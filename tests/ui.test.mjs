@@ -5,7 +5,7 @@ import {createRequire} from 'node:module';
 const require=createRequire(process.env.HERMES_DESKTOP_PACKAGE_JSON || import.meta.url);
 const {JSDOM}=require('jsdom');
 const dom=new JSDOM('<!doctype html><html><body></body></html>',{url:'https://fixture.invalid/'});
-for(const k of ['window','document','HTMLElement','Node','MutationObserver','Element'])Object.defineProperty(globalThis,k,{value:dom.window[k],configurable:true,writable:true});
+for(const k of ['window','document','HTMLElement','Node','MutationObserver','Element','Blob','FileReader'])Object.defineProperty(globalThis,k,{value:dom.window[k],configurable:true,writable:true});
 Object.defineProperty(globalThis,'navigator',{value:dom.window.navigator,configurable:true});
 globalThis.IS_REACT_ACT_ENVIRONMENT=true;
 const React=require('react');
@@ -1139,7 +1139,7 @@ function workdirFixture() {
 }
 
 test('workdirError translates backend codes; repoKey compares https and scp forms', () => {
-  assert.equal(mod.workdirError(Object.assign(Error('HTTP 422: {"detail":"workdir.dangerous"}'), {status: 422})), 'Refusé : dossier système, personnel ou privé (p.ex. /, ~, /etc, ~/.ssh, ~/.hermes). Choisis un sous-dossier de projet.');
+  assert.equal(mod.workdirError(Object.assign(Error('HTTP 422: {"detail":"workdir.dangerous"}'), {status: 422})), 'Refusé : les dossiers protégés ne peuvent pas servir de dossier de travail. Choisis un sous-dossier de projet.');
   assert.equal(mod.workdirError(Error('autre')), 'autre');
   assert.equal(mod.repoKey('https://github.com/Owner/Repo.git'), mod.repoKey('git@github.com:owner/repo'));
   assert.notEqual(mod.repoKey('https://github.com/owner/repo'), mod.repoKey('https://github.com/owner/other'));
@@ -1156,7 +1156,7 @@ test('a project is created in a chosen existing folder (native picker), a danger
   // refusal: "/" is never accepted, nothing is created
   fireEvent.change(folder, {target: {value: '/'}});
   fireEvent.click(view.getByRole('button', {name: 'Créer'}));
-  await waitFor(() => assert.match(view.getByRole('alert').textContent, /Refusé : dossier système/));
+  await waitFor(() => assert.match(view.getByRole('alert').textContent, /Refusé : les dossiers protégés/));
   assert.equal(w.projects['mon-depot'], undefined);
   // native folder picker fills the field, then creation stores the canonical folder
   fireEvent.click(view.getByRole('button', {name: /Parcourir/}));
