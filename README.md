@@ -9,6 +9,7 @@ Set **Auto-update** in the Hermes profile you use (or run `hermes plugins auto-u
 It applies to all tracked plugins in that profile. Hermes checks every update and may
 require review if the plugin's capabilities change. While this repository is private,
 the computer running Hermes needs a GitHub login with read access.
+An existing GitHub CLI login on that computer can provide access; no token belongs in this repository.
 
 Only the runnable plugin and optional inbox client are installed from this branch.
 For tests, developer notes and maintenance tools, see the [source branch](../../tree/source).
