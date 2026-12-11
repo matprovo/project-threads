@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, useEffect, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.6.16';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.6.17';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -405,7 +405,7 @@ export const MESSAGES = {
     'wd.err.notFound': 'This folder does not exist on the Hermes machine.',
     'wd.err.notDir': 'This path is a file, not a folder.',
     'wd.err.noAccess': 'Hermes cannot open this folder (permissions).',
-    'wd.err.dangerous': 'Refused: system, home or private folder (e.g. /, ~, /etc, ~/.ssh, ~/.hermes). Pick a project subfolder.',
+    'wd.err.dangerous': 'Refused: protected folders are not available for project work. Pick a project subfolder.',
     'wd.err.reserved': 'Refused: this is the plugin’s own data folder.',
     'wd.err.pilot': 'The original project keeps its folder.',
     'wd.err.notCanonical': 'Check the folder before saving it.',
@@ -832,7 +832,7 @@ export const MESSAGES = {
     'wd.err.notFound': 'Ce dossier n’existe pas sur la machine Hermes.',
     'wd.err.notDir': 'Ce chemin est un fichier, pas un dossier.',
     'wd.err.noAccess': 'Hermes ne peut pas ouvrir ce dossier (droits).',
-    'wd.err.dangerous': 'Refusé : dossier système, personnel ou privé (p.ex. /, ~, /etc, ~/.ssh, ~/.hermes). Choisis un sous-dossier de projet.',
+    'wd.err.dangerous': 'Refusé : les dossiers protégés ne peuvent pas servir de dossier de travail. Choisis un sous-dossier de projet.',
     'wd.err.reserved': 'Refusé : c’est le dossier de données du plugin lui-même.',
     'wd.err.pilot': 'Le projet d’origine garde son dossier.',
     'wd.err.notCanonical': 'Vérifie le dossier avant de l’enregistrer.',
@@ -1048,7 +1048,7 @@ function cleanRepoBranch(raw) {
   if (!b) return '';
   if (b.length > 200) throw Error(t('err.branchTooLong'));
   if (/[\s~^:?*\[\\]/.test(b) || b.includes('..') || b.includes('@{') || /^\/|\/$|\/\/|\.$|\.lock$|^-/.test(b)
-      || Array.from(b).some(c => c.charCodeAt(0) < 32))
+      || /[\u0000-\u001F]/u.test(b))
     throw Error(t('err.branchInvalid'));
   return b;
 }
@@ -2003,10 +2003,14 @@ export function liveVoiceEntry(h = host) {
   return null;
 }
 async function blobToDataUrl(blob) {
-  const bytes = new Uint8Array(await blob.arrayBuffer());
-  let bin = '';
-  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-  return `data:${blob.type || 'audio/webm'};base64,${btoa(bin)}`;
+  const input = blob.type ? blob : new Blob([blob], {type: 'audio/webm'});
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error || new Error('Cannot read recorded audio'));
+    reader.onabort = () => reject(new Error('Reading recorded audio was cancelled'));
+    reader.readAsDataURL(input);
+  });
 }
 
 // Bouton micro : géométrie GHOST_ICON_BTN du composer natif, icône `mic`. Cliquer démarre, recliquer

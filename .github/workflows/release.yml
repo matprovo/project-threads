@@ -88,4 +88,4 @@ jobs:
             --title "Project Threads $TAG" \
             --notes "Release automatique de Project Threads $TAG (commit $GITHUB_SHA).
           Livrables : plugin_api.py (backend), plugin.js (Desktop), manifest.json, plugin.yaml, project-inbox.py (boîte d'entrée des bots).
-          Installer sur la machine : scripts/install-and-restart.sh (ou le bouton Update de Hermes, cf. docs/RELEASE.md)."
+          Installer depuis Git dans Hermes. Voir README.md pour le suivi automatique."
