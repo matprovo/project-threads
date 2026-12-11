@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, useEffect, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.6.17';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.6.18';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -80,6 +80,12 @@ export const MESSAGES = {
     'err.unexpectedProjectJson': 'Unexpected project.json: nothing was changed.',
     'err.botUnavailable': '{bot} is not available on this connection.',
     'err.routeChanged': 'The route of {bot} changed: no substitute resume.',
+    'err.routeLost': 'The conversation of {bot} cannot be reached from this connection ({reason}).',
+    'coord.autoSwitched': '{from} is not reachable on this connection: the coordinator now runs on {to}. You can change it in Settings → Agents & models.',
+    'coord.recreated': 'The previous {bot} conversation cannot be reached from this connection: a new coordinator conversation was opened. The old one is kept in Hermes.',
+    'page.mainBlocked': 'The {name} conversation could not be opened.',
+    'page.retry': 'Retry',
+    'page.pickCoordinator': 'Pick the coordinator bot',
     'err.routeMissing': 'Hermes route not found.',
     'err.noSession': 'Hermes did not return the expected session.',
     'err.idChanged': 'The durable session id changed: no silent substitution.',
@@ -515,6 +521,12 @@ export const MESSAGES = {
     'err.unexpectedProjectJson': 'project.json inattendu : rien n’a été modifié.',
     'err.botUnavailable': '{bot} n’est pas disponible sur cette connexion.',
     'err.routeChanged': 'La route de {bot} a changé : aucune reprise de remplacement.',
+    'err.routeLost': 'La conversation de {bot} n’est pas joignable depuis cette connexion ({reason}).',
+    'coord.autoSwitched': '{from} n’est pas joignable sur cette connexion : le coordinateur tourne maintenant sur {to}. Tu peux le changer dans Réglages → Agents & modèles.',
+    'coord.recreated': 'L’ancienne conversation {bot} n’est pas joignable depuis cette connexion : une nouvelle conversation coordinateur a été ouverte. L’ancienne reste dans Hermes.',
+    'page.mainBlocked': 'La conversation {name} n’a pas pu s’ouvrir.',
+    'page.retry': 'Réessayer',
+    'page.pickCoordinator': 'Choisir le bot du coordinateur',
     'err.routeMissing': 'Route Hermes introuvable.',
     'err.noSession': 'Hermes n’a pas rendu la session attendue.',
     'err.idChanged': 'L’identifiant durable a changé : aucune substitution silencieuse.',
@@ -1259,12 +1271,24 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   const record = key => key === 'main' ? state.project?.main : state.project?.threads?.[key];
   const botOf = key => record(key)?.bot ?? (key === 'main' ? coordinatorBot() : undefined);
 
+  // A session's stored route names the Desktop connection that created it (e.g. the GX10's local
+  // connection). The same Hermes session seen from another Desktop (e.g. a laptop over HTTPS) has a
+  // different route. A changed route is only accepted after refresh() has resumed the SAME durable
+  // session on it (same stored id, same owner profile, same folder): that verified route is kept in
+  // memory only, so project.json is never rewritten just because another Desktop opened it.
+  const movedRoutes = new Map();
+  const routeKey = r => ['connectionId', 'profile', 'targetProfile', 'mode'].map(k => r?.[k] ?? '').join('|');
+  const liveRoute = stored => (stored && movedRoutes.get(routeKey(stored))) || stored;
   async function routeFor(bot, stored) {
     const routes = await h.profileRoutes();
     live();
     const choices = routes.filter(r => r.connectionId === connection && r.targetProfile === bot);
     if (choices.length !== 1) throw Error(t('err.botUnavailable', {bot: botLabel(bot)}));
-    if (stored && !sameRoute(stored, choices[0])) throw Error(t('err.routeChanged', {bot: botLabel(bot)}));
+    if (stored && !sameRoute(stored, choices[0]) && !sameRoute(movedRoutes.get(routeKey(stored)), choices[0])) {
+      const e = Error(t('err.routeChanged', {bot: botLabel(bot)}));
+      e.code = 'routeChanged'; e.route = Object.freeze({...choices[0]});
+      throw e;
+    }
     return Object.freeze({...choices[0]});
   }
   async function rpc(route, method, params) {
@@ -1310,9 +1334,26 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   async function refresh(key, full = true) {
     const rec = record(key);
     if (!rec?.session_id) throw Error(t('err.noDurable'));
-    const route = await routeFor(botOf(key), rec.route);
-    await retain(route);
-    adopt(key, await rpc(route, 'session.resume', {session_id: rec.session_id, omit_messages: true}), rec.session_id);
+    let route;
+    try {
+      route = await routeFor(botOf(key), rec.route);
+      await retain(route);
+      adopt(key, await rpc(route, 'session.resume', {session_id: rec.session_id, omit_messages: true}), rec.session_id);
+    } catch (e) {
+      if (e?.code !== 'routeChanged') throw e;
+      // Same bot, other route (another Desktop connection): try to resume the SAME session there.
+      // adopt() refuses another durable id, another owner or another folder.
+      route = e.route;
+      try {
+        await retain(route);
+        adopt(key, await rpc(route, 'session.resume', {session_id: rec.session_id, omit_messages: true}), rec.session_id);
+      } catch (err) {
+        const lost = Error(t('err.routeLost', {bot: botLabel(botOf(key)), reason: err?.message || String(err)}));
+        lost.code = 'routeLost';
+        throw lost;
+      }
+      movedRoutes.set(routeKey(rec.route), route);
+    }
     if (full) adopt(key, await rpc(route, 'session.resume', {session_id: rec.session_id}), rec.session_id);
     emit();
     return state.views[key];
@@ -1370,7 +1411,12 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     const request_id = id(), cwd = workRoot();
     await update(p => {
       const rec = {session_id: null, bot, route, status: 'creating', request_id, title, summary: '', cwd, created_at: now(), updated_at: now()};
-      if (key === 'main') p.main = rec; else p.threads[key] = rec;
+      if (key === 'main') {
+        // A replaced coordinator conversation is detached, never deleted in Hermes: keep its id.
+        if (p.main?.session_id) p.previous_mains = [...(Array.isArray(p.previous_mains) ? p.previous_mains : []),
+          {session_id: p.main.session_id, bot: p.main.bot, detached_at: now()}].slice(-10);
+        p.main = rec;
+      } else p.threads[key] = rec;
     });
     let snap;
     // Project model defaults apply to NEW sessions only (never a running thread). Empty = the
@@ -1450,7 +1496,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     const key = Object.keys(state.views).find(k => state.views[k].runtime && state.views[k].runtime === ev.session_id);
     if (!key) return;
     const rec = record(key);
-    if (rec?.route && ev.profile && ![rec.route.profile, rec.route.targetProfile].includes(ev.profile)) return;
+    const evRoute = liveRoute(rec?.route);
+    if (evRoute && ev.profile && ![evRoute.profile, evRoute.targetProfile, rec.route.profile, rec.route.targetProfile].includes(ev.profile)) return;
     if (Number.isInteger(ev.seq)) {
       const tag = key + ':' + (ev.replay_epoch ?? '') + ':' + ev.seq;
       if (seen.has(tag)) return;
@@ -1574,14 +1621,34 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       } catch (e) { state.phase = 'error'; state.error = e.message || String(e); throw e; }
       finally { emit(); }
     },
+    // Never leaves the coordinator stuck on « Opening… »: an unreachable coordinator bot falls back to
+    // a reachable one (settings.json default, else the first reachable bot), and a coordinator
+    // conversation that cannot be resumed from this connection is replaced by a new one (the old one
+    // stays in Hermes, its id kept in previous_mains). The original project stays locked on its bot.
     openMain: () => guard('main', async () => {
-      const want = coordinatorBot();
-      if (!(state.coordinatorChoices || []).includes(want))
-        throw Error(t('err.coordUnroutable', {bot: botLabel(want), list: (state.coordinatorChoices || []).map(botLabel).join(', ') || t('none')}));
-      const rec = state.project.main;
-      if (!rec || rec.bot !== want) return createSession('main', want, coordinatorLabel());
-      if (!rec.session_id) throw Error(t('err.coordUnconfirmed'));
-      return refresh('main');
+      state.mainError = ''; state.coordNotice = '';
+      try {
+        let want = coordinatorBot();
+        const choices = state.coordinatorChoices || [];
+        if (!choices.includes(want)) {
+          if (isPilot || !choices.length)
+            throw Error(t('err.coordUnroutable', {bot: botLabel(want), list: choices.map(botLabel).join(', ') || t('none')}));
+          const fallback = choices.includes(SETTINGS.default_coordinator_bot) ? SETTINGS.default_coordinator_bot
+            : (choices.find(b => b !== COORDINATOR) || choices[0]);
+          await api.setCoordinatorBot(fallback);
+          state.coordNotice = t('coord.autoSwitched', {from: botLabel(want), to: botLabel(fallback)});
+          want = fallback;
+        }
+        const rec = state.project.main;
+        if (!rec || rec.bot !== want) return await createSession('main', want, coordinatorLabel());
+        if (!rec.session_id) throw Error(t('err.coordUnconfirmed'));
+        try { return await refresh('main'); }
+        catch (e) {
+          if (e?.code !== 'routeLost' || isPilot) throw e;
+          state.coordNotice = t('coord.recreated', {bot: botLabel(want)});
+          return await createSession('main', want, coordinatorLabel());
+        }
+      } catch (e) { state.mainError = e?.message || String(e); throw e; }
     }),
     recreateMain: () => guard('main', async () => createSession('main', coordinatorBot(), coordinatorLabel())),
     openThread: key => guard(key, async () => {
@@ -2946,7 +3013,8 @@ function ProjectView({ctx, p, onBack}) {
   const pid = p.projectId, mainSession = p.state.project?.main?.session_id || '', pname = p.state.project?.name || pid;
   // A coordinator conversation created (or recreated on another bot) after the pin moves the pin to it.
   useEffect(() => { if (pid && mainSession) syncProjectPin(ctx, host, {id: pid, name: pname, session: mainSession}); }, [pid, mainSession, pname]);
-  useEffect(() => { p.openMain().then(() => p.drainInbox?.()).catch(e => setNotice(e.message || String(e))); }, [p]);
+  const openMain = () => p.openMain().then(() => { if (p.state.coordNotice) setNotice(p.state.coordNotice); return p.drainInbox?.(); }).catch(e => setNotice(e.message || String(e)));
+  useEffect(() => { openMain(); }, [p]);
   // Bot inbox: while the project is open, keep moving queued bot tasks into the coordinator.
   const inboxOn = !!p.state.backend?.inbox_enabled;
   useEffect(() => {
@@ -2982,14 +3050,18 @@ function ProjectView({ctx, p, onBack}) {
       pid ? (() => { const on = isProjectPinned(ctx, pid); return jsx(Ghost, {icon: on ? 'pinned' : 'pin', 'aria-pressed': on, label: t(on ? 'pin.unpin' : 'pin.pin', {name: pname}),
         onClick: () => { const r = setProjectPinned(ctx, host, {id: pid, name: pname, session: mainSession}, !on); setNotice(r === 'pending' ? t('pin.pending', {coord: p.coordinatorLabel}) : r === 'unsupported' ? t('pin.unsupported') : ''); }}); })() : null,
       jsx('span', {style: {flex: 1}}),
-      main ? jsx(CoordinatorBotPicker, {p, setNotice}) : null,
+      main || st.mainError ? jsx(CoordinatorBotPicker, {p, setNotice}) : null,
       panel ? null : jsx(Ghost, {icon: 'layout-sidebar-right', onClick: () => showPanel(true), children: [t('page.threadsContext'), waiting ? jsx(Tag, {variant: 'solid', children: waiting}) : null]})
     ]}),
     notice ? jsxs('div', {role: 'alert', style: {padding: '4px 8px 4px 14px', ...S.small, display: 'flex', gap: 8, alignItems: 'center', color: 'var(--ui-text-secondary)', background: 'color-mix(in srgb, var(--ui-yellow) 10%, transparent)', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [jsx(Icon, {name: 'warning', style: {color: 'var(--ui-yellow)'}}), jsx('span', {style: {flex: 1}, children: notice}), jsx(Ghost, {icon: 'close', label: t('close'), onClick: () => setNotice('')})]}) : null,
     jsxs('div', {style: {display: 'flex', flex: 1, minHeight: 0}, children: [
       jsxs('section', {'aria-label': master, style: {...S.col, flex: 1, minWidth: 0}, children: [
         Object.keys(st.project?.threads || {}).length ? jsx(ProjectOverview,{p,onOpen:openThread}) : null,
-        jsx(Transcript, {view: main, name: master, empty: main ? t('page.mainEmpty') : t('page.opening', {name: master})}),
+        jsx(Transcript, {view: main, name: master, empty: main ? t('page.mainEmpty') : st.mainError ? t('page.mainBlocked', {name: master}) : t('page.opening', {name: master})}),
+        !main && st.mainError ? jsxs('div', {role: 'alert', 'data-testid': 'main-blocked', style: {padding: '8px 16px', ...S.small, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap'}, children: [
+          jsx('span', {style: {flex: 1, minWidth: 200}, children: st.mainError}),
+          jsx(Button, {variant: 'outline', size: 'xs', disabled: !!st.busy.main, onClick: openMain, children: t('page.retry')}),
+          p.isPilot ? null : jsx(Button, {variant: 'link', size: 'xs', onClick: () => setSettingsOpen(true), children: t('page.pickCoordinator')})]}) : null,
         mainStatus === 'uncertain' ? jsxs('div', {role: 'alert', style: {padding: '8px 16px', ...S.small}, children: [t('page.mainUnconfirmed'), jsx(Button, {variant: 'link', size: 'xs', onClick: () => p.recreateMain().catch(e => setNotice(e.message)), children: t('page.newConversation')})]}) : null,
         jsx(DelegationNotices, {items: st.delegations, onOpen: openThread, onDismiss: i => p.dismissDelegation(i)}),
         jsx(Composer, {placeholder: t('page.writeTo', {name: master}), disabled: !main || main.running || main.uncertain, attachments: open ? [] : attachments, onDrop: drop,
