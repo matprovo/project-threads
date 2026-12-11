@@ -579,15 +579,22 @@ test('the coordinator bot is configurable on a non-pilot project and routes to a
   assert.equal(JSON.parse(projects['projx']['project.json'].text).version, '9.9.9');
   assert.deepEqual(p.state.coordinatorChoices, ['alice','bob']);   // `default` absent de cette connexion
   assert.equal(p.coordinatorBot(), 'default');
-  await assert.rejects(() => p.openMain(), /n.est pas routable|Réglages/);   // message actionnable, pas de cul-de-sac
-
-  await p.setCoordinatorBot('alice');                               // on choisit un vrai bot exposé
+  // Plus de cul-de-sac : le coordinateur bascule tout seul sur un bot joignable (le premier, sans
+  // défaut dans settings.json), le choix est enregistré et une vraie session s'ouvre dessus.
+  let v = await p.openMain();
   assert.equal(p.coordinatorBot(), 'alice');
+  assert.match(p.state.coordNotice, /joignable.*Alice/);
+  assert.equal(p.state.mainError, '');
   assert.equal(JSON.parse(projects['projx']['project.json'].text).coordinator_bot, 'alice');
   assert.ok(!p.state.project.bots.includes('alice'), 'le coordinateur n’est plus un bot délégué');
-  const v = await p.openMain();                                      // s’ouvre enfin, sur une vraie session alice
   assert.equal(p.record('main').bot, 'alice');
   assert.equal(snaps.get(p.record('main').session_id).info.profile_name, 'alice');
+
+  await p.setCoordinatorBot('bob');                                 // choix manuel toujours possible
+  assert.equal(p.coordinatorBot(), 'bob');
+  v = await p.openMain();                                            // s’ouvre sur une vraie session bob
+  assert.equal(p.record('main').bot, 'bob');
+  assert.equal(snaps.get(p.record('main').session_id).info.profile_name, 'bob');
   assert.ok(v.runtime);
   p.dispose();
 });
@@ -1441,4 +1448,71 @@ test('lifecycleError translates backend codes, leaves other errors as they are',
   assert.equal(mod.lifecycleError(Error('HTTP 403: {"detail":"project.pilot"}')), 'Le projet d’origine ne peut être ni archivé ni supprimé.');
   assert.equal(mod.lifecycleError(Error('HTTP 409: {"detail":"project.running"}')), 'Des fils tournent encore : confirme que tu veux supprimer quand même.');
   assert.equal(mod.lifecycleError(Error('project.json id must match')), 'project.json id must match');
+});
+
+test('a coordinator conversation created from another Desktop connection resumes here, or is replaced; never stuck', async () => {
+  // Bug Asus : le CRM a été ouvert la 1re fois sur le Desktop du GX10 (route « gx10-local »). Depuis
+  // le portable (connexion « local » ici, pont HTTPS en vrai) la route diffère : avant, « aucune
+  // reprise de remplacement » et chargement infini.
+  const mk = ({sessionExists, pilot}) => {
+    const f = fixture();
+    const id = pilot ? 'test' : 'crm';
+    const oldRoute = {connectionId:'gx10-local', profile:'default', targetProfile:'default', mode:'local'};
+    const main = {session_id:'dur-old', bot:'default', route:oldRoute, status:'idle', cwd:'/acc/'+id};
+    const projects = {[id]: {'project.json':{text:JSON.stringify({id, name: pilot ? 'Pilote' : 'CRM', main, threads:{}, bots:['alice'], default_bot:'alice'}),sha256:'seed'},'CONTEXT.md':{text:'# C',sha256:'seed'}}};
+    let stamp = 0, next = 0; const snaps = new Map(), calls = [];
+    if (sessionExists) snaps.set('dur-old', {session_id:'rt-old', stored_session_id:'dur-old', messages:[{role:'assistant',content:'historique'}], info:{profile_name:'default', cwd:'/acc/'+id}});
+    const routes = ['default','alice'].map(pr=>({connectionId:'local',profile:pr,targetProfile:pr,mode:'local'}));
+    const h = {...f.h, state: sdk.host.state, profileRoutes: async () => routes,
+      requestProfile: async (route, method, params) => {
+        calls.push([route.connectionId, method, params.session_id]);
+        if (method === 'session.create') { const sid='dur-'+(++next); snaps.set(sid,{session_id:'rt-'+next, stored_session_id:sid, messages:[], info:{profile_name:route.targetProfile, cwd:params.cwd}}); return snaps.get(sid); }
+        if (method === 'session.resume') { const s = snaps.get(params.session_id); if (!s) throw Error('session not found'); return s; }
+        if (method === 'prompt.submit') return {status:'accepted'};
+        throw Error('unexpected '+method);
+      }};
+    const ctx = {...f.ctx, rest: async (path, o) => {
+      if (path === '/status') return {plugin:'hermes-projects',version:'9.9.9',multiproject:true,root:'/acc',legacy_root:'/acc/test'};
+      const [,,pid,,file] = path.split('/');
+      if (!projects[pid]) throw Error('missing');
+      if (!file) return {project:pid, files:structuredClone(projects[pid])};
+      return projects[pid][file] = {text:o.body.text, sha256:String(++stamp)};
+    }};
+    Object.assign(sdk.host, h);
+    const p = mod.createProjects(h, ctx, ()=>'k'+id, pilot ? undefined : {id, name:'CRM'});
+    return {p, projects, id, calls, snaps};
+  };
+
+  // 1) La session existe sur ce Hermes : même session reprise par la nouvelle route, project.json intact.
+  let {p, projects, id, calls} = mk({sessionExists: true});
+  await p.load();
+  const before = projects[id]['project.json'].text;
+  const v = await p.openMain();
+  assert.equal(v.stored, 'dur-old');
+  assert.equal(p.record('main').session_id, 'dur-old');
+  assert.equal(p.state.mainError, '');
+  assert.equal(projects[id]['project.json'].text, before, 'la route mémorisée n’est pas réécrite');
+  await p.send('main', 'Bonjour');                                   // l’envoi passe par la route vérifiée
+  assert.ok(calls.some(c => c[0] === 'local' && c[1] === 'prompt.submit'));
+  p.dispose();
+
+  // 2) La session n’est pas joignable d’ici : nouvelle conversation coordinateur, l’ancienne gardée (jamais supprimée).
+  ({p, projects, id} = mk({sessionExists: false}));
+  await p.load();
+  await p.openMain();
+  assert.notEqual(p.record('main').session_id, 'dur-old');
+  assert.equal(p.record('main').route.connectionId, 'local');
+  assert.match(p.state.coordNotice, /ancienne/i);
+  const saved = JSON.parse(projects[id]['project.json'].text);
+  assert.deepEqual(saved.previous_mains.map(m => m.session_id), ['dur-old']);
+  p.dispose();
+
+  // 3) Projet d’origine : jamais recréé automatiquement ; erreur lisible au lieu d’un chargement infini.
+  ({p, projects, id} = mk({sessionExists: false, pilot: true}));
+  await p.load();
+  const pilotBefore = projects[id]['project.json'].text;
+  await assert.rejects(() => p.openMain(), /joignable/);
+  assert.match(p.state.mainError, /joignable/);
+  assert.equal(projects[id]['project.json'].text, pilotBefore);
+  p.dispose();
 });
