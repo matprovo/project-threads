@@ -1,0 +1,91 @@
+name: Release
+
+# Publie une Release versionnée avec les livrables du plugin. Source de vérité : `version:` de plugin.yaml.
+#
+# Deux déclencheurs, une seule logique :
+#  - AUTOMATIQUE : un push sur main (un merge de PR) qui modifie plugin.yaml.
+#    Si la Release vX.Y.Z n'existe pas encore, le job crée le tag sur le commit poussé ET publie la
+#    Release dans la même passe. Aucune action manuelle : bumper plugin.yaml dans la PR suffit.
+#    Pourquoi dans le même job : un tag poussé avec le GITHUB_TOKEN du workflow NE déclenche PAS
+#    d'autre workflow (règle GitHub anti-boucle). Un « job qui tague + job sur tag » ne publierait donc
+#    jamais rien. Ici `gh release create --target <sha>` crée le tag et la Release d'un coup.
+#  - MANUEL (toujours possible) : pousser soi-même un tag vX.Y.Z ; il doit égaler plugin.yaml.
+# Si plugin.yaml change sans bump (Release déjà publiée), le job ne fait rien.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - plugin.yaml
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lire la version et décider
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          MANIFEST="$(sed -n 's/^version:[[:space:]]*//p' plugin.yaml | tr -d '"'"'"' ' | head -1)"
+          if ! printf '%s' "$MANIFEST" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::version de plugin.yaml invalide : '$MANIFEST' (attendu X.Y.Z)"; exit 1
+          fi
+          TAG="v$MANIFEST"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            if [ "$GITHUB_REF_NAME" != "$TAG" ]; then
+              echo "::error::Le tag $GITHUB_REF_NAME ne correspond pas à plugin.yaml ($MANIFEST). Bump plugin.yaml avant de tagger."
+              exit 1
+            fi
+          fi
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG déjà publiée : rien à faire."
+            echo "publish=0" >> "$GITHUB_OUTPUT"
+          else
+            echo "Release $TAG à publier (commit $GITHUB_SHA)."
+            echo "publish=1" >> "$GITHUB_OUTPUT"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Vérifier que les livrables existent
+        if: steps.v.outputs.publish == '1'
+        run: |
+          set -euo pipefail
+          for f in dashboard/plugin_api.py desktop/plugin.js dashboard/manifest.json plugin.yaml scripts/project-inbox.py; do
+            test -f "$f" || { echo "::error::Livrable manquant : $f"; exit 1; }
+          done
+
+      - name: Créer le tag + la Release et joindre les livrables
+        if: steps.v.outputs.publish == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.v.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # --target : si le tag n'existe pas (cas automatique), il est créé sur ce commit.
+          # --latest : c'est cette Release que lisent releases/latest, update.sh et le bouton Update natif.
+          gh release create "$TAG" \
+            dashboard/plugin_api.py \
+            desktop/plugin.js \
+            dashboard/manifest.json \
+            plugin.yaml \
+            scripts/project-inbox.py \
+            --target "$GITHUB_SHA" \
+            --latest \
+            --title "Project Threads $TAG" \
+            --notes "Release automatique de Project Threads $TAG (commit $GITHUB_SHA).
+          Livrables : plugin_api.py (backend), plugin.js (Desktop), manifest.json, plugin.yaml, project-inbox.py (boîte d'entrée des bots).
+          Installer sur la machine : scripts/install-and-restart.sh (ou le bouton Update de Hermes, cf. docs/RELEASE.md)."

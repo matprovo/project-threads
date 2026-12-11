@@ -1,0 +1,8 @@
+__pycache__/
+node_modules/
+/tests/_plugin.gen.mjs
+
+# test scratch (cloud)
+.testdeps/
+.venv/
+/tests/_plugin_i18n.gen.mjs

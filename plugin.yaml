@@ -1,0 +1,16 @@
+name: hermes-projects
+version: 0.6.15
+display_name: "Project Threads"
+title: "Project Threads"
+tagline: "A Claude-like project system for Hermes"
+author: matprovo
+category: desktop
+description: "Project Threads — a Claude-like project system for Hermes Desktop. Each project gets its own coordinator chat, shared context and real Hermes threads: the coordinator delegates tasks to any of your existing agents, tracks what is running, blocked, waiting on you or ready to review, and lets you switch a thread's model without losing its session. Works with any Hermes stack: agents, labels and roster are configurable."
+provides_tools: []
+provides_hooks: []
+
+# Native Hermes update channel (hermes plugins check-updates/update + auto_apply).
+# update_url points at the latest GitHub Release of this PUBLIC repository: no GitHub key needed.
+# Approve it once per install:  hermes plugins trust-update-url hermes-projects
+update_url: https://api.github.com/repos/matprovo/project-threads/releases/latest
+update_channel: github-release          # tagged Release vX.Y.Z, not the branch tip

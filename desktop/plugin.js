@@ -1,0 +1,3228 @@
+// Project Threads — moitié Desktop du package hermes-projects (id interne inchangé).
+// Aucun nom de bot, chemin ou installation n'est codé en dur : tout vient de /status (settings.json).
+// Conversations, streaming, approvals and history stay native (gateway sessions via
+// host.requestProfile). This file only keeps project data through ctx.rest:
+// project.json (thread index) and CONTEXT.md, inside the isolated acceptance folder.
+// Import par espace de noms (motif documenté du SDK) : chaque composant natif du kit Hermes est
+// DÉTECTÉ à l'exécution. Une build Desktop qui n'exporte pas encore un composant retombe sur un repli
+// local stylé avec les variables de thème (--ui-*), au lieu d'un échec de chargement du plugin.
+import * as sdk from '@hermes/plugin-sdk';
+const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTextContent, ModelCatalogMenu, ModelMenuCloseContext, surfaceModelSwitchConfirm} = sdk;
+import {Component, useEffect, useRef, useState} from 'react';
+import {jsx, jsxs} from 'react/jsx-runtime';
+
+export const VERSION = '0.6.15';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
+const PATH = '/projects';
+const COORDINATOR = 'default';     // profil principal de Hermes
+const SLUG = /^[a-z0-9][a-z0-9-]{0,62}$/;
+
+// Réglages propres à l'installation (settings.json côté backend, relayé par /status). Valeurs neutres
+// par défaut : chaque stack Hermes nomme ses bots comme il veut, rien n'est supposé ici.
+export const DEFAULT_SETTINGS = Object.freeze({labels: {}, coordinator_label: '', default_bots: [], default_coordinator_bot: '', hidden_bots: [], pilot_name: ''});
+let SETTINGS = {...DEFAULT_SETTINGS};
+export function applySettings(raw) {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  const list = v => Array.isArray(v) ? [...new Set(v.filter(b => typeof b === 'string' && b.trim()).map(b => b.trim()))] : [];
+  const str = v => typeof v === 'string' ? v.trim() : '';
+  const labels = {};
+  if (r.labels && typeof r.labels === 'object') for (const [k, v] of Object.entries(r.labels)) if (str(v)) labels[k] = str(v);
+  SETTINGS = {labels, coordinator_label: str(r.coordinator_label), default_bots: list(r.default_bots),
+    default_coordinator_bot: str(r.default_coordinator_bot), hidden_bots: list(r.hidden_bots), pilot_name: str(r.pilot_name)};
+  return SETTINGS;
+}
+export const settings = () => SETTINGS;
+export const botLabel = bot => SETTINGS.labels[bot] || (bot === COORDINATOR ? t('bot.main') : bot ? bot[0].toUpperCase() + bot.slice(1) : '');
+const coordinatorName = () => SETTINGS.coordinator_label || t('coordinator');
+const pilotName = () => SETTINGS.pilot_name || t('pilot');
+const hidden = b => SETTINGS.hidden_bots.includes(b);
+const THREAD_KEY = /^thread-[a-zA-Z0-9-]{8,80}$/;
+const MAX_THREADS = 32;
+// Context / shared-file markers in the text sent to an agent: written in the current language,
+// recognized in every language (a transcript may mix messages sent before a language change).
+const MARK = k => LOCALES.map(l => MESSAGES[l][k]);
+const sameRoute = (a, b) => ['connectionId', 'profile', 'targetProfile', 'mode'].every(k => a?.[k] === b?.[k]);
+const clone = v => JSON.parse(JSON.stringify(v));
+const now = () => new Date().toISOString();
+
+// ---------------------------------------------------------------------------
+// i18n. English is the default language of the whole UI; French stays available.
+// Every visible string goes through t(key, vars). Catalogues must carry exactly the same keys
+// (a test checks it). Language preference (ctx.storage « locale ») : 'auto' | 'en' | 'fr'.
+// 'auto' follows the Hermes Desktop language when this SDK build exposes one to plugins
+// (probed at runtime, see hostLocale), otherwise English.
+export const DISPLAY_NAME = 'Project Threads';
+export const LOCALES = ['en', 'fr'];
+const DEFAULT_LOCALE_PREF = 'auto';
+export const MESSAGES = {
+  en: {
+    'bot.main': 'Main agent',
+    'coordinator': 'Coordinator',
+    'pilot': 'Original project',
+    'none': 'none',
+    'cancel': 'Cancel',
+    'save': 'Save',
+    'saved': 'Saved',
+    'close': 'Close',
+    'loading': 'Loading…',
+    'conflict': 'The project changed elsewhere: reopen Settings.',
+    // controller errors
+    'err.repoTooLong': 'Repository URL is too long.',
+    'err.repoInvalid': 'Invalid repository URL. Expected: https://host/owner/repo(.git) or git@host:owner/repo(.git).',
+    'err.branchTooLong': 'Branch name is too long.',
+    'err.branchInvalid': 'Invalid branch name.',
+    'err.badProjectId': 'Invalid project id.',
+    'err.viewClosed': 'View closed.',
+    'err.connectionChanged': 'The Hermes connection changed: reopen {app}.',
+    'err.profileChanged': 'The active Hermes profile changed while this project was open: reopening it.',
+    'err.backendForProfile': '{app} did not answer for the active profile ({profile}): {error}. Projects open from any profile, but ctx.rest reaches the plugin backend of the active profile. Enable {app} for this profile (Settings → Plugins), or switch to a profile where it is enabled.',
+    'err.notLoaded': 'Project not loaded.',
+    'err.unexpectedProjectJson': 'Unexpected project.json: nothing was changed.',
+    'err.botUnavailable': '{bot} is not available on this connection.',
+    'err.routeChanged': 'The route of {bot} changed: no substitute resume.',
+    'err.routeMissing': 'Hermes route not found.',
+    'err.noSession': 'Hermes did not return the expected session.',
+    'err.idChanged': 'The durable session id changed: no silent substitution.',
+    'err.notOwner': 'This session does not belong to {bot}.',
+    'err.wrongCwd': 'This session is not working in the project folder.',
+    'err.noDurable': 'No durable session for this thread.',
+    'err.busy': 'Action already in progress.',
+    'err.fileUnreadable': 'Shared file unreadable: {path} ({reason})',
+    'err.fileTooLarge': 'Shared file too large: {path}',
+    'err.createUnconfirmed': 'Creation not confirmed by Hermes. Nothing is recreated automatically. {reason}',
+    'err.turnRunning': 'A turn is already running.',
+    'err.sendUnconfirmed': 'Send not confirmed. Nothing is resent automatically: check the history. {reason}',
+    'err.botNotAllowed': 'Bot “{bot}” is not allowed in this project.',
+    'err.statusNotSaved': 'Status not saved: {reason}',
+    'err.noRoutes': 'This Hermes Desktop does not provide the required profile routes.',
+    'err.unexpectedBackend': 'Unexpected {app} backend: stopping.',
+    'err.badRoot': 'Invalid projects folder.',
+    'err.pilotMissing': 'The original project is missing.',
+    'err.coordUnroutable': 'The coordinator “{bot}” is not routable on this connection. Pick its bot in Settings → Agents & models (available: {list}).',
+    'err.coordUnconfirmed': 'The coordinator conversation was not confirmed when it was created. Check in Hermes before creating another one.',
+    'err.threadBotNotAllowed': 'This bot is not allowed in this project.',
+    'err.threadLimit': 'Limit of {n} threads reached.',
+    'err.badThreadId': 'Invalid thread id.',
+    'err.emptyMessage': 'Empty message.',
+    'err.instructThreadOnly': 'Instructions target a thread.',
+    'err.emptyInstruction': 'Empty instruction.',
+    'err.steerRefused': 'Instruction refused by Hermes ({status}). No automatic fallback.',
+    'err.badReview': 'Invalid follow-up state.',
+    'err.threadMissing': 'Thread missing.',
+    'err.oneBot': 'At least one bot is required.',
+    'err.pilotCoord': 'The original project keeps its coordinator ({bot}).',
+    'err.pickCoord': 'Pick a bot for the coordinator.',
+    'err.noThreadSession': 'This thread has no session yet.',
+    'err.modelProvider': 'Model and provider required (Hermes core refuses a pick without --provider).',
+    'err.invalidName': 'Choose a valid project name.',
+    'err.createProjectUnconfirmed': 'Creation not confirmed. Refresh the list before retrying.',
+    'err.projectExists': 'This project already exists. Choose another name.',
+    'msg.interrupted': 'Reply interrupted.',
+    'msg.failed': 'The reply failed: {reason}',
+    'msg.hermesError': 'Hermes error',
+    'steer.unknown': 'unknown',
+    'steer.noReceipt': 'no receipt',
+    'steer.fallback': 'new turn (fallback)',
+    'steer.sent': 'sent',
+    'thread.newTitle': 'New thread',
+    // text sent to the agents (context header and delegation protocol)
+    'prompt.ctxOpen': '[Project context ',
+    'prompt.ctxClose': '[/Context]',
+    'prompt.fileOpen': '[Shared file: ',
+    'prompt.fileClose': '[/File]',
+    'prompt.repo': ' Attached repository: {url}{branch}.',
+    'prompt.branch': ' (branch {branch})',
+    'prompt.goal': ' Project goal: {goal}',
+    'prompt.role': 'You are working in the project {name} ({app}, Hermes Desktop). Folder: {root}.{repo}{goal}',
+    'prompt.coordinator': 'You are the project coordinator. To hand a task to an allowed bot, add this block to your reply:\n'
+      + '```hermes-delegate\n{"bot":"{bot}","chantier":"short-stable-id","title":"Thread title","task":"Complete instruction for the bot"}\n```\n'
+      + 'The plugin then opens a real Hermes thread with that bot, sends it the instruction and opens it on the right. '
+      + 'For a follow-up on the same workstream, reuse the same “chantier”: the plugin reopens the same thread instead of creating another one. '
+      + 'Do not do the bot’s work yourself: delegate it, then tell the person what you handed over. '
+      + 'Allowed bots: {roster}.',
+    'prompt.botPlaceholder': 'bot-name',
+    'prompt.noneYet': 'none yet',
+    'prompt.emptyContext': '(empty context)',
+    // time
+    'ago.now': 'just now',
+    'ago.min': '{n} min',
+    'ago.h': '{n} h',
+    'ago.d': '{n} d',
+    // statuses (dot labels) and buckets (groups, custom-view states)
+    'status.creating': 'Creating',
+    'status.active': 'Running',
+    'status.ready_review': 'To review',
+    'status.resolved': 'Closed',
+    'status.awaiting_input': 'Needs you',
+    'status.idle': 'Done',
+    'status.uncertain': 'To check',
+    'status.uncertain_submission': 'Send to check',
+    'status.error': 'Error',
+    'status.interrupted': 'Interrupted',
+    'bucket.waiting': 'Waiting for you',
+    'bucket.blocked': 'Blocked',
+    'bucket.review': 'To review',
+    'bucket.running': 'Running',
+    'bucket.done': 'Done',
+    'bucket.closed': 'Closed',
+    // transcript and composer
+    'tr.steer': 'Instruction during the turn',
+    'tr.context': 'Project context attached',
+    'tr.file': 'File: {name}',
+    'tr.via': 'Sent by {bot} on your behalf',
+    'inbox.title': 'Bot inbox',
+    'inbox.on': 'Enabled: your Hermes bots can drop tasks into this project.',
+    'inbox.off': 'Disabled. To enable it, create the token file {file} (chmod 600) on the machine that hosts the Hermes data, then reopen the project.',
+    'inbox.pending': '{n} task(s) waiting',
+    'inbox.how': 'From a bot on that machine:',
+    'inbox.cmdAria': 'Command a bot runs to drop a task here',
+    'inbox.limit': 'Limit: a task reaches {name} only while this project is open in Hermes Desktop (checked on open, after each reply and every 15 s). When Desktop is closed, tasks wait in the queue.',
+    'inbox.chantier': '(chantier: {slug})',
+    'err.inboxSend': 'Bot inbox: send not confirmed, the task stays queued. {reason}',
+    'err.inboxAck': 'Bot inbox: task delivered but not acknowledged ({reason}).',
+    'tr.working': '{name} is working…',
+    'composer.send': 'Send',
+    'composer.remove': 'Remove {path}',
+    'voice.dictate': 'Dictate (speech to text)',
+    'voice.stop': 'Stop and transcribe',
+    'voice.transcribing': 'Transcribing…',
+    'voice.denied': 'Microphone access was refused. Allow it for Hermes in your system settings.',
+    'voice.empty': 'No speech detected.',
+    'voice.failed': 'Dictation failed: {error}',
+    'voice.unavailable': 'Voice input is not available in this Hermes Desktop build.',
+    'voice.chat': 'Voice chat',
+    'voice.chatNative': 'Voice chat: opens this same conversation in the Hermes chat, where the native voice controls are',
+    // thread list, overview, delegations
+    'row.thread': 'Thread',
+    'row.newResult': 'New result',
+    'overview.title': 'Project tracking',
+    'overview.summary': 'Project tracking · {n} to look at',
+    'overview.running': '{n} running',
+    'overview.hint': 'Write to {name} in the centre to start a thread.',
+    'deleg.aria': 'Delegations',
+    'deleg.refused': 'Delegation refused ({bot}): {reason}',
+    'deleg.followup': 'Follow-up handed to {bot}',
+    'deleg.handed': 'Handed to {bot}',
+    'deleg.open': 'Open thread',
+    'deleg.dismiss': 'Hide delegation',
+    'list.view': 'View: {name}',
+    'list.allStates': 'all states',
+    'list.search': 'Search threads',
+    'list.noMatch': 'No thread matches.',
+    'list.noneInView': 'No thread in this view.',
+    'list.none': 'No threads yet.',
+    'list.emptyHint': 'Threads are opened by {name} from the conversation.',
+    // custom views
+    'view.add': 'Add a view',
+    'view.addTitle': 'New custom view',
+    'view.name': 'Name',
+    'view.nameAria': 'View name',
+    'view.placeholder': 'E.g. To review + blocked',
+    'view.states': 'States to show (none = all)',
+    'view.create': 'Create view',
+    'view.scheduled': 'Scheduled tasks',
+    'cron.limit': "Each run happens in the Hermes gateway (even with Desktop closed) and delivers its result to {bot}'s Bot Chat, not to this project conversation: hermes cron has no \"session\" target.",
+    'cron.reading': "Reading hermes cron tasks…",
+    'cron.empty': "No scheduled task for this project.",
+    'cron.emptyHint': "Create one below.",
+    'cron.unavailable': "Scheduled tasks are unavailable on this install: {reason}.",
+    'cron.unknownReason': "unknown reason",
+    'cron.cardAria': "Task {name}",
+    'cron.active': "Active",
+    'cron.paused': "Paused",
+    'cron.line': "Delivery: {deliver} · Last: {last} · Next: {next}",
+    'cron.pause': "Pause",
+    'cron.resume': "Resume",
+    'cron.remove': "Delete",
+    'cron.confirmRemove': "Confirm deletion",
+    'cron.newTitle': "New scheduled task",
+    'cron.newAria': "New scheduled task",
+    'cron.name': "Name",
+    'cron.nameAria': "Task name",
+    'cron.namePlaceholder': "E.g. Morning review",
+    'cron.freq': "Frequency",
+    'cron.freqAria': "Preset frequency",
+    'cron.custom': "Custom…",
+    'cron.schedule': "Schedule (cron or \"every 2h\")",
+    'cron.scheduleAria': "Schedule",
+    'cron.prompt': "Instruction",
+    'cron.promptAria': "Task instruction",
+    'cron.deliverTo': "Delivered to: {deliver} · tag {tag}",
+    'cron.create': "Create task",
+    'cron.creating': "Creating…",
+    'cron.addView': "Add \"{name}\"",
+    'cron.addHint': "The project's hermes cron tasks, delivered to the coordinator's Bot Chat.",
+    'cron.already': "The \"{name}\" view is already open in this project.",
+    'cron.badAction': "Unknown action.",
+    'cron.p.weekdays9': "Every weekday at 9 am",
+    'cron.p.daily8': "Every day at 8 am",
+    'cron.p.monday9': "Every Monday at 9 am",
+    'cron.p.hourly': "Every hour",
+    'cron.p.30m': "Every 30 min",
+    'sched.every': "Every {n} {unit}",
+    'sched.u.s': "s",
+    'sched.u.m': "min",
+    'sched.u.h': "h",
+    'sched.u.d': "day(s)",
+    'sched.everyMinute': "Every minute",
+    'sched.hourlyAt': "Every hour at :{m}",
+    'sched.daily': "Every day at {at}",
+    'sched.weekdays': "Every weekday at {at}",
+    'sched.weekly': "Every {days} at {at}",
+    'sched.monthly': "On day {d} of every month at {at}",
+    'dow.0': "Sunday",
+    'dow.1': "Monday",
+    'dow.2': "Tuesday",
+    'dow.3': "Wednesday",
+    'dow.4': "Thursday",
+    'dow.5': "Friday",
+    'dow.6': "Saturday",
+    'view.tab': 'View',
+    'view.delete': 'Delete view {name}',
+    'view.deleteTitle': 'Delete view',
+    // settings
+    'settings.title': 'Project settings',
+    'settings.close': 'Close settings',
+    'settings.sections': 'Settings sections',
+    'settings.general': 'General',
+    'settings.agents': 'Agents & models',
+    'settings.context': 'Context & memory',
+    'settings.env': 'Environment',
+    'kit.note': 'Appearance: {n}/{total} native Hermes components',
+    'kit.missing': ' (missing from this Desktop version, replaced by a theme-coloured equivalent: {list})',
+    'general.name': 'Name',
+    'general.nameAria': 'Project name',
+    'general.pilotName': 'The original project keeps its name.',
+    'general.icon': 'Icon (emoji)',
+    'general.iconAria': 'Project icon',
+    'general.goal': 'Goal',
+    'general.goalAria': 'Project goal',
+    'general.goalHint': 'The goal is attached to the coordinator’s context. Name and icon show in the gallery.',
+    'lang.label': 'Language',
+    'lang.auto': 'Automatic ({lang})',
+    'lang.hintHost': 'Automatic follows the Hermes Desktop language.',
+    'lang.hintNoHost': 'This Hermes Desktop does not expose its language to plugins: Automatic means English. Choose a language to override it.',
+    'agents.title': 'Allowed agents',
+    'agents.hint': 'Who can run a thread. The coordinator ({coord}){hidden} are managed separately. The agent is distinct from the model.',
+    'agents.hidden': ' and hidden profiles ({list})',
+    'agents.unavailable': 'unavailable on this connection',
+    'agents.none': 'No routable agent detected on this connection.',
+    'agents.default': 'Default agent (new threads)',
+    'agents.defaultAria': 'Default bot',
+    'agents.save': 'Save agents',
+    'coord.bot': 'Coordinator bot ({name})',
+    'coord.botAria': 'Coordinator bot',
+    'coord.updated': 'Coordinator updated',
+    'coord.unavailableHere': ' — unavailable here',
+    'coord.unavailable': ' — unavailable',
+    'coord.hint': '{name} = this real gateway bot. If your main agent (default) is not exposed on this connection, pick a routable bot. Changing the bot opens a new coordinator conversation; the old one is not deleted.',
+    'models.title': 'Models',
+    'models.hint': 'The model is distinct from the agent. Empty = the profile’s default model. Applies to threads created afterwards, never to a thread already open. To change the model of a running thread without recreating it, use its model picker (same session).',
+    'models.providerHint': 'Provider is optional. Empty = Hermes resolves the slug; a local model (e.g. a vLLM/Ollama server) needs its provider.',
+    'models.coord': 'Coordinator model ({name})',
+    'models.coordAria': 'Coordinator model',
+    'models.profileDefault': 'profile default',
+    'models.coordProvider': 'Coordinator provider',
+    'models.thread': 'Default thread model',
+    'models.threadAria': 'Thread model',
+    'models.threadProvider': 'Thread provider',
+    'models.save': 'Save models',
+    'env.title': 'Environment',
+    'env.cwd': 'Working folder for new threads',
+    'env.cwdAria': 'Working folder',
+    'env.cwdHint': 'Each new thread starts in this folder (Hermes session cwd). The project’s own files (project.json, CONTEXT.md) always stay in the plugin’s data folder.',
+    'wd.title': 'Project folder',
+    'wd.isManaged': 'Folder managed by the plugin (default).',
+    'wd.isChosen': 'Folder you chose: the plugin writes nothing in it.',
+    'wd.pilotLocked': 'The original project keeps its folder: it cannot be moved.',
+    'wd.backendOld': 'This backend cannot change the folder yet: update the plugin on the machine that runs Hermes.',
+    // archive / delete (Settings → General → Danger zone; gallery → Archived)
+    'danger.title': 'Danger zone',
+    'danger.pilot': 'The original project can be neither archived nor deleted.',
+    'danger.backendOld': 'This backend cannot archive or delete projects yet: update the plugin on the machine that runs Hermes.',
+    'danger.archiveTitle': 'Archive project',
+    'danger.archiveHint': 'Hides the project from the gallery. Nothing is deleted: its files, threads, conversations and scheduled tasks stay as they are. Restore it any time from « Archived » in the gallery.',
+    'danger.archive': 'Archive project',
+    'danger.archived': 'Project {name} archived. Find it under « Archived » to restore it.',
+    'danger.deleteTitle': 'Delete project',
+    'danger.deleteHint': 'Remove this project and its scheduled tasks. Its Hermes conversations stay in Chats.',
+    'danger.delete': 'Delete project…',
+    'del.title': 'Delete {name}?',
+    'del.loading': 'Checking what would be deleted…',
+    'del.removed': 'Will be removed',
+    'del.folder': 'The project’s folder managed by the plugin, moved to the trash: {dir}',
+    'del.files': 'Files in it: {list}',
+    'del.jobs': 'Its scheduled tasks (hermes cron): {list}',
+    'del.noJobs': 'Scheduled tasks: none',
+    'del.unpin': 'Its pin in Chats (unpinned)',
+    'del.trash': 'Moved, not erased: you can still recover it by hand from {dir} on {machine}.',
+    'del.kept': 'Will NOT be removed',
+    'del.sessions': 'The {n} Hermes conversations of this project (coordinator and threads): only detached, they stay in Chats.',
+    'del.workdir': 'Your working folder and its git repository: {dir}',
+    'del.noWorkdir': 'No working folder of yours is involved (the project only used its managed folder).',
+    'del.otherJobs': 'Your other scheduled tasks and the other projects.',
+    'del.running': 'These threads are still running: {list}. Deleting will not stop them; they keep running in Chats.',
+    'del.runningAck': 'I understand, delete anyway',
+    'del.cronError': 'The scheduled tasks cannot be read ({error}): deletion is refused so none is left orphaned.',
+    'del.confirm': 'To confirm, type the project name: {name}',
+    'del.confirmAria': 'Project name to confirm the deletion',
+    'del.submit': 'Delete project',
+    'del.deleting': 'Deleting…',
+    'del.done': 'Project {name} deleted. Its folder is in the trash: {dir}.',
+    'err.project.pilot': 'The original project can be neither archived nor deleted.',
+    'err.project.confirmName': 'The name typed does not match the project name.',
+    'err.project.running': 'Some threads are still running: confirm that you want to delete anyway.',
+    'err.project.cronUnreadable': 'The scheduled tasks cannot be read, so the project was not deleted.',
+    'gallery.archived': 'Archived ({n})',
+    'gallery.active': 'Projects',
+    'gallery.noArchived': 'No archived project.',
+    'gallery.restore': 'Restore {name}',
+    'gallery.restored': 'Project {name} restored.',
+    'wd.change': 'Use an existing folder',
+    'wd.pathAria': 'Path of the project folder',
+    'wd.placeholder': '/path/to/an/existing/folder',
+    'wd.browse': 'Browse…',
+    'wd.where': 'The path is checked on {machine}, where Hermes runs the sessions. « Browse… » opens a picker on this computer: use it only if Hermes runs here, otherwise type the path.',
+    'wd.thisHost': 'the Hermes machine',
+    'wd.check': 'Check folder',
+    'wd.use': 'Use this folder',
+    'wd.backToManaged': 'Back to the managed folder',
+    'wd.ok': 'Folder OK: {path}',
+    'wd.readOnly': 'Read-only for Hermes: threads will be able to read but not write here.',
+    'wd.git': 'Git repository: origin {origin}, branch {branch}.',
+    'wd.gitBare': 'Git repository (details not readable here).',
+    'wd.repoMismatch': 'Heads-up: the attached repository ({repo}) is not this folder’s origin ({origin}).',
+    'wd.attachRepo': 'Attach this repository to the project',
+    'wd.repoAttached': 'Repository attached',
+    'wd.confirmTitle': 'Change the project folder?',
+    'wd.confirmFromTo': 'From {from} to {to}.',
+    'wd.confirmEffect': 'New threads will start in the new folder. Existing threads and the coordinator keep their session, history and current folder (Hermes fixes a session’s folder when it is created). Nothing is moved, copied or deleted, in either folder.',
+    'wd.confirm': 'Change folder',
+    'wd.saved': 'Folder changed',
+    'wd.savedManaged': 'Back to the managed folder',
+    'wd.err.invalid': 'Invalid path (empty, “..” or control characters).',
+    'wd.err.relative': 'Give an absolute path (starting with / or ~/).',
+    'wd.err.notFound': 'This folder does not exist on the Hermes machine.',
+    'wd.err.notDir': 'This path is a file, not a folder.',
+    'wd.err.noAccess': 'Hermes cannot open this folder (permissions).',
+    'wd.err.dangerous': 'Refused: system, home or private folder (e.g. /, ~, /etc, ~/.ssh, ~/.hermes). Pick a project subfolder.',
+    'wd.err.reserved': 'Refused: this is the plugin’s own data folder.',
+    'wd.err.pilot': 'The original project keeps its folder.',
+    'wd.err.notCanonical': 'Check the folder before saving it.',
+    'env.repo': 'GitHub repository',
+    'env.url': 'Repository URL',
+    'env.urlAria': 'GitHub repository URL',
+    'env.branch': 'Branch',
+    'env.branchAria': 'Repository branch',
+    'env.branchPh': 'repository default (e.g. main)',
+    'env.detached': 'Detached',
+    'env.saveRepo': 'Save repository',
+    'env.detach': 'Detach repository',
+    'env.repoHint': 'The URL and branch are saved with the project and attached to the coordinator’s context ({name} sees them). Leaving the URL empty detaches the repository.',
+    'env.limit': 'Current limit: Hermes does not clone the repository per thread like Claude cloud. A thread works in the project folder above — point it at the folder where you already cloned the repository. (Native per-project worktree: coming later.)',
+    // thread view
+    'model.refused': 'Model switch refused by Hermes.',
+    'model.aria': 'Model: {model} (change it without leaving this conversation)',
+    'model.label': 'Model',
+    'model.unknown': 'unknown',
+    'effort.title': 'Reasoning',
+    'effort.aria': 'Reasoning: {level}',
+    'effort.off': 'Off (no thinking)',
+    'resize.aria': 'Resize panel',
+    'resize.title': 'Drag to resize',
+    'thread.back': 'Back to threads',
+    'thread.openInHermes': 'Open in Hermes',
+    'thread.openInHermesTitle': 'Open the same session in Hermes (model, approvals, tools)',
+    'thread.followUp': 'Follow-up',
+    'thread.followUpAria': 'Thread follow-up',
+    'thread.auto': 'Automatic',
+    'thread.stop': 'Stop this thread',
+    'thread.loading': 'Loading thread…',
+    'thread.unconfirmed': 'Send not confirmed. ',
+    'thread.verify': 'Check history',
+    'thread.steerPh': 'Instruction for the running turn…',
+    'thread.replyPh': 'Reply to {bot}…',
+    'thread.sendSteer': 'Send instruction',
+    'thread.steerHint': 'The instruction joins this thread’s active turn only.',
+    // context panel
+    'ctx.dropped': '[Dropped file: {name}]',
+    'ctx.droppedDefault': 'file',
+    'ctx.noTextDropped': 'No readable text file was dropped.',
+    'ctx.instructionsAria': 'Project instructions',
+    'ctx.title': 'Instructions · CONTEXT.md',
+    'ctx.dropHere': 'Drop the files to add them to the instructions.',
+    'ctx.hint': 'Attached to the next message of each conversation after a change. Drag and drop text files here to add them.',
+    'ctx.conflict': 'The context changed elsewhere: reread it before saving.',
+    'ctx.reread': 'Reread',
+    'ctx.rereadDone': 'Reloaded',
+    'ctx.shared': 'Shared files',
+    'ctx.folder': 'Folder',
+    'ctx.noFolder': 'No authorized folder. Files are only attached on request.',
+    'ctx.attached': 'attached',
+    'ctx.attach': 'attach',
+    // project page and gallery
+    'page.allProjects': 'All projects',
+    'page.projects': 'Projects',
+    'page.threadsContext': 'Threads · Context',
+    'page.threads': 'Threads',
+    'page.context': 'Context',
+    'page.mainEmpty': 'Work threads appear on the right.',
+    'page.opening': 'Opening the {name} conversation…',
+    'page.mainUnconfirmed': 'The main conversation was not confirmed. ',
+    'page.newConversation': 'Create a new conversation',
+    'page.writeTo': 'Write to {name}…',
+    'page.replying': '{name} is replying…',
+    'page.coordinatorHint': '{name} · coordinator',
+    'page.toYou': '{n} for you',
+    'page.hidePanel': 'Hide panel',
+    'gallery.tagline': 'A Claude-like project system for Hermes',
+    'gallery.projectName': 'Project name',
+    'gallery.creating': 'Creating…',
+    'gallery.create': 'Create',
+    'gallery.folder': 'Working folder (optional)',
+    'gallery.folderAria': 'Working folder of the new project',
+    'gallery.folderHint': 'Empty = a folder managed by the plugin. Or give an existing folder (e.g. a repository you already have) checked on {machine}: the plugin writes nothing in it.',
+    'gallery.newProject': '+ New project',
+    'gallery.open': 'Open {name}',
+    'pin.pin': 'Pin {name} to Chats',
+    'pin.unpin': 'Unpin {name} from Chats',
+    'pin.pinned': 'Pinned',
+    'pin.pending': 'Pinned here. It will appear under Pinned in Chats once {coord} has a conversation in this project.',
+    'pin.unsupported': 'This Hermes Desktop cannot pin sessions from a plugin (host.sessions.pin missing). The project stays pinned at the top of this gallery only.',
+    'pin.openProject': 'Open project {name}'
+  },
+  fr: {
+    'bot.main': 'Agent principal',
+    'coordinator': 'Coordinateur',
+    'pilot': 'Projet d’origine',
+    'none': 'aucun',
+    'cancel': 'Annuler',
+    'save': 'Enregistrer',
+    'saved': 'Enregistré',
+    'close': 'Fermer',
+    'loading': 'Chargement…',
+    'conflict': 'Le projet a changé ailleurs : rouvrez Réglages.',
+    'err.repoTooLong': 'URL de dépôt trop longue.',
+    'err.repoInvalid': 'URL de dépôt invalide. Attendu : https://hôte/owner/repo(.git) ou git@hôte:owner/repo(.git).',
+    'err.branchTooLong': 'Nom de branche trop long.',
+    'err.branchInvalid': 'Nom de branche invalide.',
+    'err.badProjectId': 'Identifiant de projet invalide.',
+    'err.viewClosed': 'Vue fermée.',
+    'err.connectionChanged': 'La connexion Hermes a changé : rouvrez {app}.',
+    'err.profileChanged': 'Le profil Hermes actif a changé pendant que ce projet était ouvert : réouverture.',
+    'err.backendForProfile': '{app} n’a pas répondu pour le profil actif ({profile}) : {error}. Les projets s’ouvrent depuis n’importe quel profil, mais ctx.rest joint le backend du plugin du profil actif. Activez {app} pour ce profil (Réglages → Plugins), ou passez à un profil où il est activé.',
+    'err.notLoaded': 'Projet non chargé.',
+    'err.unexpectedProjectJson': 'project.json inattendu : rien n’a été modifié.',
+    'err.botUnavailable': '{bot} n’est pas disponible sur cette connexion.',
+    'err.routeChanged': 'La route de {bot} a changé : aucune reprise de remplacement.',
+    'err.routeMissing': 'Route Hermes introuvable.',
+    'err.noSession': 'Hermes n’a pas rendu la session attendue.',
+    'err.idChanged': 'L’identifiant durable a changé : aucune substitution silencieuse.',
+    'err.notOwner': 'Cette session n’appartient pas à {bot}.',
+    'err.wrongCwd': 'Cette session ne travaille pas dans le dossier du projet.',
+    'err.noDurable': 'Aucune session durable pour ce fil.',
+    'err.busy': 'Action déjà en cours.',
+    'err.fileUnreadable': 'Fichier partagé illisible : {path} ({reason})',
+    'err.fileTooLarge': 'Fichier partagé trop volumineux : {path}',
+    'err.createUnconfirmed': 'Création non confirmée par Hermes. Rien n’est recréé automatiquement. {reason}',
+    'err.turnRunning': 'Un tour est déjà en cours.',
+    'err.sendUnconfirmed': 'Envoi non confirmé. Rien n’est renvoyé automatiquement : vérifiez l’historique. {reason}',
+    'err.botNotAllowed': 'Bot « {bot} » non autorisé pour ce projet.',
+    'err.statusNotSaved': 'Statut non enregistré : {reason}',
+    'err.noRoutes': 'Ce Hermes Desktop n’offre pas les routes de profils requises.',
+    'err.unexpectedBackend': 'Backend {app} inattendu : arrêt.',
+    'err.badRoot': 'Dossier des projets invalide.',
+    'err.pilotMissing': 'Le projet pilote est absent.',
+    'err.coordUnroutable': 'Le coordinateur « {bot} » n’est pas routable sur cette connexion. Choisis son bot dans Réglages → Agents & modèles (disponibles : {list}).',
+    'err.coordUnconfirmed': 'La conversation du coordonnateur n’a pas été confirmée lors de sa création. Vérifiez dans Hermes avant d’en créer une autre.',
+    'err.threadBotNotAllowed': 'Ce bot n’est pas autorisé pour ce projet.',
+    'err.threadLimit': 'Limite de {n} fils atteinte.',
+    'err.badThreadId': 'Identifiant de fil invalide.',
+    'err.emptyMessage': 'Message vide.',
+    'err.instructThreadOnly': 'Les consignes visent un fil.',
+    'err.emptyInstruction': 'Consigne vide.',
+    'err.steerRefused': 'Consigne refusée par Hermes ({status}). Aucun repli automatique.',
+    'err.badReview': 'État de suivi invalide.',
+    'err.threadMissing': 'Fil absent.',
+    'err.oneBot': 'Au moins un bot est requis.',
+    'err.pilotCoord': 'Le projet pilote garde son coordinateur ({bot}).',
+    'err.pickCoord': 'Choisis un bot pour le coordinateur.',
+    'err.noThreadSession': 'Ce fil n’a pas encore de session.',
+    'err.modelProvider': 'Modèle et fournisseur requis (le cœur Hermes refuse un choix sans --provider).',
+    'err.invalidName': 'Choisissez un nom de projet valide.',
+    'err.createProjectUnconfirmed': 'Création non confirmée. Actualisez la liste avant de réessayer.',
+    'err.projectExists': 'Ce projet existe déjà. Choisissez un autre nom.',
+    'msg.interrupted': 'Réponse interrompue.',
+    'msg.failed': 'La réponse a échoué : {reason}',
+    'msg.hermesError': 'erreur Hermes',
+    'steer.unknown': 'inconnu',
+    'steer.noReceipt': 'sans reçu',
+    'steer.fallback': 'nouveau tour (repli)',
+    'steer.sent': 'envoyé',
+    'thread.newTitle': 'Nouveau fil',
+    'prompt.ctxOpen': '[Contexte du projet ',
+    'prompt.ctxClose': '[/Contexte]',
+    'prompt.fileOpen': '[Fichier partagé : ',
+    'prompt.fileClose': '[/Fichier]',
+    'prompt.repo': ' Dépôt attaché : {url}{branch}.',
+    'prompt.branch': ' (branche {branch})',
+    'prompt.goal': ' Objectif du projet : {goal}',
+    'prompt.role': 'Tu échanges dans le projet {name} ({app}, Hermes Desktop). Dossier : {root}.{repo}{goal}',
+    'prompt.coordinator': 'Tu es le coordonnateur du projet. Pour confier une tâche à un bot autorisé, ajoute dans ta réponse un bloc :\n'
+      + '```hermes-delegate\n{"bot":"{bot}","chantier":"id-court-stable","title":"Titre du fil","task":"Consigne complète pour le bot"}\n```\n'
+      + 'Le plugin ouvre alors un vrai fil Hermes avec ce bot, lui transmet la consigne, et l’ouvre à droite. '
+      + 'Pour un suivi sur le même chantier, réutilise le même « chantier » : le plugin rouvre le même fil au lieu d’en créer un autre. '
+      + 'Ne fais pas le travail du bot à sa place : délègue-le, puis explique à la personne ce que tu as confié. '
+      + 'Bots autorisés : {roster}.',
+    'prompt.botPlaceholder': 'nom-du-bot',
+    'prompt.noneYet': 'aucun pour l’instant',
+    'prompt.emptyContext': '(contexte vide)',
+    'ago.now': 'à l’instant',
+    'ago.min': '{n} min',
+    'ago.h': '{n} h',
+    'ago.d': '{n} j',
+    'status.creating': 'Création',
+    'status.active': 'En cours',
+    'status.ready_review': 'À réviser',
+    'status.resolved': 'Clos',
+    'status.awaiting_input': 'À vous',
+    'status.idle': 'Terminé',
+    'status.uncertain': 'À vérifier',
+    'status.uncertain_submission': 'Envoi à vérifier',
+    'status.error': 'En erreur',
+    'status.interrupted': 'Interrompu',
+    'bucket.waiting': 'Attend ta réponse',
+    'bucket.blocked': 'Bloqués',
+    'bucket.review': 'À réviser',
+    'bucket.running': 'En cours',
+    'bucket.done': 'Terminés',
+    'bucket.closed': 'Clos',
+    'tr.steer': 'Consigne en cours de tour',
+    'tr.context': 'Contexte du projet joint',
+    'tr.file': 'Fichier : {name}',
+    'tr.via': 'Déposé par {bot} en ton nom',
+    'inbox.title': 'Boîte d’entrée des bots',
+    'inbox.on': 'Activée : tes bots Hermes peuvent déposer des tâches dans ce projet.',
+    'inbox.off': 'Désactivée. Pour l’activer, crée le fichier jeton {file} (chmod 600) sur la machine qui héberge les données Hermes, puis rouvre le projet.',
+    'inbox.pending': '{n} tâche(s) en attente',
+    'inbox.how': 'Depuis un bot sur cette machine :',
+    'inbox.cmdAria': 'Commande qu’un bot lance pour déposer une tâche ici',
+    'inbox.limit': 'Limite : une tâche n’atteint {name} que lorsque ce projet est ouvert dans Hermes Desktop (vérifié à l’ouverture, après chaque réponse et toutes les 15 s). Desktop fermé, les tâches attendent dans la file.',
+    'inbox.chantier': '(chantier : {slug})',
+    'err.inboxSend': 'Boîte d’entrée : envoi non confirmé, la tâche reste en file. {reason}',
+    'err.inboxAck': 'Boîte d’entrée : tâche livrée mais non acquittée ({reason}).',
+    'tr.working': '{name} travaille…',
+    'composer.send': 'Envoyer',
+    'composer.remove': 'Retirer {path}',
+    'voice.dictate': 'Dicter (voix → texte)',
+    'voice.stop': 'Arrêter et transcrire',
+    'voice.transcribing': 'Transcription…',
+    'voice.denied': 'L’accès au micro a été refusé. Autorisez-le pour Hermes dans les réglages du système.',
+    'voice.empty': 'Aucune parole détectée.',
+    'voice.failed': 'La dictée a échoué : {error}',
+    'voice.unavailable': 'La saisie vocale n’est pas disponible dans cette build de Hermes Desktop.',
+    'voice.chat': 'Conversation vocale',
+    'voice.chatNative': 'Conversation vocale : ouvre cette même conversation dans le chat Hermes, où se trouvent les commandes vocales natives',
+    'row.thread': 'Fil',
+    'row.newResult': 'Nouveau résultat',
+    'overview.title': 'Suivi du projet',
+    'overview.summary': 'Suivi du projet · {n} à regarder',
+    'overview.running': '{n} en cours',
+    'overview.hint': 'Écris à {name} au centre pour lancer un fil.',
+    'deleg.aria': 'Délégations',
+    'deleg.refused': 'Délégation refusée ({bot}) : {reason}',
+    'deleg.followup': 'Suivi confié à {bot}',
+    'deleg.handed': 'Confié à {bot}',
+    'deleg.open': 'Ouvrir le fil',
+    'deleg.dismiss': 'Masquer la délégation',
+    'list.view': 'Vue : {name}',
+    'list.allStates': 'tous les états',
+    'list.search': 'Rechercher des fils',
+    'list.noMatch': 'Aucun fil ne correspond.',
+    'list.noneInView': 'Aucun fil dans cette vue.',
+    'list.none': 'Aucun fil pour l’instant.',
+    'list.emptyHint': 'Les fils sont ouverts par {name} depuis la conversation.',
+    'view.add': 'Ajouter une vue',
+    'view.addTitle': 'Nouvelle vue personnalisée',
+    'view.name': 'Nom',
+    'view.nameAria': 'Nom de la vue',
+    'view.placeholder': 'Ex. : À réviser + bloqués',
+    'view.states': 'États à montrer (aucun = tous)',
+    'view.create': 'Créer la vue',
+    'view.scheduled': 'Tâches planifiées',
+    'cron.limit': "Chaque exécution tourne dans le gateway Hermes (même Desktop fermé) et livre son résultat dans le Bot Chat de {bot}, pas dans cette conversation de projet : hermes cron n’a pas de cible « session ».",
+    'cron.reading': "Lecture des tâches hermes cron…",
+    'cron.empty': "Aucune tâche planifiée pour ce projet.",
+    'cron.emptyHint': "Crée-en une ci-dessous.",
+    'cron.unavailable': "Tâches planifiées indisponibles sur cette install : {reason}.",
+    'cron.unknownReason': "raison inconnue",
+    'cron.cardAria': "Tâche {name}",
+    'cron.active': "Active",
+    'cron.paused': "En pause",
+    'cron.line': "Livraison : {deliver} · Dernière : {last} · Prochaine : {next}",
+    'cron.pause': "Mettre en pause",
+    'cron.resume': "Réactiver",
+    'cron.remove': "Supprimer",
+    'cron.confirmRemove': "Confirmer la suppression",
+    'cron.newTitle': "Nouvelle tâche planifiée",
+    'cron.newAria': "Nouvelle tâche planifiée",
+    'cron.name': "Nom",
+    'cron.nameAria': "Nom de la tâche",
+    'cron.namePlaceholder': "Ex. : Revue du matin",
+    'cron.freq': "Fréquence",
+    'cron.freqAria': "Fréquence prédéfinie",
+    'cron.custom': "Personnalisée…",
+    'cron.schedule': "Planification (cron ou « every 2h »)",
+    'cron.scheduleAria': "Planification",
+    'cron.prompt': "Consigne",
+    'cron.promptAria': "Consigne de la tâche",
+    'cron.deliverTo': "Livrée à : {deliver} · étiquette {tag}",
+    'cron.create': "Créer la tâche",
+    'cron.creating': "Création…",
+    'cron.addView': "Ajouter « {name} »",
+    'cron.addHint': "Tâches hermes cron du projet, livrées dans le Bot Chat du coordinateur.",
+    'cron.already': "La vue « {name} » est déjà ouverte dans ce projet.",
+    'cron.badAction': "Action inconnue.",
+    'cron.p.weekdays9': "Chaque jour ouvré à 9 h",
+    'cron.p.daily8': "Chaque jour à 8 h",
+    'cron.p.monday9': "Chaque lundi à 9 h",
+    'cron.p.hourly': "Toutes les heures",
+    'cron.p.30m': "Toutes les 30 min",
+    'sched.every': "Toutes les {n} {unit}",
+    'sched.u.s': "s",
+    'sched.u.m': "min",
+    'sched.u.h': "h",
+    'sched.u.d': "jour(s)",
+    'sched.everyMinute': "Chaque minute",
+    'sched.hourlyAt': "Chaque heure à :{m}",
+    'sched.daily': "Chaque jour à {at}",
+    'sched.weekdays': "Chaque jour ouvré à {at}",
+    'sched.weekly': "Chaque {days} à {at}",
+    'sched.monthly': "Le {d} de chaque mois à {at}",
+    'dow.0': "dimanche",
+    'dow.1': "lundi",
+    'dow.2': "mardi",
+    'dow.3': "mercredi",
+    'dow.4': "jeudi",
+    'dow.5': "vendredi",
+    'dow.6': "samedi",
+    'view.tab': 'Vue',
+    'view.delete': 'Supprimer la vue {name}',
+    'view.deleteTitle': 'Supprimer la vue',
+    'settings.title': 'Réglages du projet',
+    'settings.close': 'Fermer les réglages',
+    'settings.sections': 'Sections des réglages',
+    'settings.general': 'Général',
+    'settings.agents': 'Agents & modèles',
+    'settings.context': 'Contexte & mémoire',
+    'settings.env': 'Environnement',
+    'kit.note': 'Apparence : {n}/{total} composants natifs Hermes',
+    'kit.missing': ' (absents de cette version du Desktop, remplacés par un équivalent aux couleurs du thème : {list})',
+    'general.name': 'Nom',
+    'general.nameAria': 'Nom du projet',
+    'general.pilotName': 'Le projet pilote garde son nom.',
+    'general.icon': 'Icône (emoji)',
+    'general.iconAria': 'Icône du projet',
+    'general.goal': 'Objectif',
+    'general.goalAria': 'Objectif du projet',
+    'general.goalHint': 'L’objectif est joint au contexte du coordonnateur. Nom et icône s’affichent dans la galerie.',
+    'lang.label': 'Langue',
+    'lang.auto': 'Automatique ({lang})',
+    'lang.hintHost': 'Automatique suit la langue de Hermes Desktop.',
+    'lang.hintNoHost': 'Ce Hermes Desktop n’expose pas sa langue aux plugins : Automatique = anglais. Choisis une langue pour la forcer.',
+    'agents.title': 'Agents autorisés',
+    'agents.hint': 'Qui peut mener un fil. Le coordonnateur ({coord}){hidden} sont gérés à part. L’agent est distinct du modèle.',
+    'agents.hidden': ' et les profils masqués ({list})',
+    'agents.unavailable': 'indisponible sur cette connexion',
+    'agents.none': 'Aucun agent routable détecté sur cette connexion.',
+    'agents.default': 'Agent par défaut (nouveaux fils)',
+    'agents.defaultAria': 'Bot par défaut',
+    'agents.save': 'Enregistrer les agents',
+    'coord.bot': 'Bot du coordinateur ({name})',
+    'coord.botAria': 'Bot du coordinateur',
+    'coord.updated': 'Coordinateur mis à jour',
+    'coord.unavailableHere': ' — indisponible ici',
+    'coord.unavailable': ' — indisponible',
+    'coord.hint': '{name} = ce vrai bot du gateway. Si ton agent principal (default) n’est pas exposé sur cette connexion, choisis un bot routable. Changer de bot ouvre une nouvelle conversation coordinateur ; l’ancienne n’est pas supprimée.',
+    'models.title': 'Modèles',
+    'models.hint': 'Le modèle est distinct de l’agent. Vide = modèle par défaut du profil. S’applique aux fils créés ensuite, jamais à un fil déjà ouvert. Pour changer le modèle d’un fil en cours sans le recréer, utilise son sélecteur de modèle (même session).',
+    'models.providerHint': 'Fournisseur facultatif. Vide = Hermes résout le slug ; un modèle local (p.ex. un serveur vLLM/Ollama) exige son fournisseur.',
+    'models.coord': 'Modèle du coordinateur ({name})',
+    'models.coordAria': 'Modèle du coordinateur',
+    'models.profileDefault': 'défaut du profil',
+    'models.coordProvider': 'Fournisseur du coordinateur',
+    'models.thread': 'Modèle par défaut des fils',
+    'models.threadAria': 'Modèle des fils',
+    'models.threadProvider': 'Fournisseur des fils',
+    'models.save': 'Enregistrer les modèles',
+    'env.title': 'Environnement',
+    'env.cwd': 'Dossier de travail des nouveaux fils',
+    'env.cwdAria': 'Dossier de travail',
+    'env.cwdHint': 'Chaque nouveau fil démarre dans ce dossier (cwd de la session Hermes). Les fichiers propres au projet (project.json, CONTEXT.md) restent toujours dans le dossier de données du plugin.',
+    'wd.title': 'Dossier du projet',
+    'wd.isManaged': 'Dossier géré par le plugin (par défaut).',
+    'wd.isChosen': 'Dossier choisi par toi : le plugin n’y écrit rien.',
+    'wd.pilotLocked': 'Le projet d’origine garde son dossier : il ne peut pas être déplacé.',
+    'wd.backendOld': 'Ce backend ne sait pas encore changer de dossier : mets à jour le plugin sur la machine qui fait tourner Hermes.',
+    'danger.title': 'Zone de danger',
+    'danger.pilot': 'Le projet d’origine ne peut être ni archivé ni supprimé.',
+    'danger.backendOld': 'Ce backend ne sait pas encore archiver ni supprimer un projet : mets à jour le plugin sur la machine qui fait tourner Hermes.',
+    'danger.archiveTitle': 'Archiver le projet',
+    'danger.archiveHint': 'Masque le projet de la galerie. Rien n’est supprimé : ses fichiers, fils, conversations et tâches planifiées restent tels quels. Tu peux le restaurer à tout moment depuis « Archivés » dans la galerie.',
+    'danger.archive': 'Archiver le projet',
+    'danger.archived': 'Projet {name} archivé. Retrouve-le sous « Archivés » pour le restaurer.',
+    'danger.deleteTitle': 'Supprimer le projet',
+    'danger.deleteHint': 'Retire ce projet et ses tâches planifiées. Ses conversations Hermes restent dans Chats.',
+    'danger.delete': 'Supprimer le projet…',
+    'del.title': 'Supprimer {name} ?',
+    'del.loading': 'Vérification de ce qui serait supprimé…',
+    'del.removed': 'Sera retiré',
+    'del.folder': 'Le dossier du projet géré par le plugin, déplacé vers la corbeille : {dir}',
+    'del.files': 'Fichiers qu’il contient : {list}',
+    'del.jobs': 'Ses tâches planifiées (hermes cron) : {list}',
+    'del.noJobs': 'Tâches planifiées : aucune',
+    'del.unpin': 'Son épingle dans Chats (désépinglé)',
+    'del.trash': 'Déplacé, pas effacé : tu peux encore le récupérer à la main depuis {dir} sur {machine}.',
+    'del.kept': 'Ne sera PAS supprimé',
+    'del.sessions': 'Les {n} conversations Hermes de ce projet (coordinateur et fils) : seulement détachées, elles restent dans Chats.',
+    'del.workdir': 'Ton dossier de travail et son dépôt git : {dir}',
+    'del.noWorkdir': 'Aucun dossier de travail à toi n’est concerné (le projet n’utilisait que son dossier géré).',
+    'del.otherJobs': 'Tes autres tâches planifiées et les autres projets.',
+    'del.running': 'Ces fils tournent encore : {list}. Supprimer ne les arrête pas ; ils continuent dans Chats.',
+    'del.runningAck': 'Je comprends, supprimer quand même',
+    'del.cronError': 'Les tâches planifiées sont illisibles ({error}) : suppression refusée pour n’en laisser aucune orpheline.',
+    'del.confirm': 'Pour confirmer, tape le nom du projet : {name}',
+    'del.confirmAria': 'Nom du projet pour confirmer la suppression',
+    'del.submit': 'Supprimer le projet',
+    'del.deleting': 'Suppression…',
+    'del.done': 'Projet {name} supprimé. Son dossier est dans la corbeille : {dir}.',
+    'err.project.pilot': 'Le projet d’origine ne peut être ni archivé ni supprimé.',
+    'err.project.confirmName': 'Le nom tapé ne correspond pas au nom du projet.',
+    'err.project.running': 'Des fils tournent encore : confirme que tu veux supprimer quand même.',
+    'err.project.cronUnreadable': 'Les tâches planifiées sont illisibles, le projet n’a donc pas été supprimé.',
+    'gallery.archived': 'Archivés ({n})',
+    'gallery.active': 'Projets',
+    'gallery.noArchived': 'Aucun projet archivé.',
+    'gallery.restore': 'Restaurer {name}',
+    'gallery.restored': 'Projet {name} restauré.',
+    'wd.change': 'Utiliser un dossier existant',
+    'wd.pathAria': 'Chemin du dossier du projet',
+    'wd.placeholder': '/chemin/vers/un/dossier/existant',
+    'wd.browse': 'Parcourir…',
+    'wd.where': 'Le chemin est vérifié sur {machine}, là où Hermes fait tourner les sessions. « Parcourir… » ouvre un sélecteur sur CET ordinateur : utilise-le seulement si Hermes tourne ici, sinon tape le chemin.',
+    'wd.thisHost': 'la machine Hermes',
+    'wd.check': 'Vérifier le dossier',
+    'wd.use': 'Utiliser ce dossier',
+    'wd.backToManaged': 'Revenir au dossier géré',
+    'wd.ok': 'Dossier valide : {path}',
+    'wd.readOnly': 'En lecture seule pour Hermes : les fils pourront lire mais pas écrire ici.',
+    'wd.git': 'Dépôt git : origin {origin}, branche {branch}.',
+    'wd.gitBare': 'Dépôt git (détails non lisibles ici).',
+    'wd.repoMismatch': 'Attention : le dépôt attaché ({repo}) n’est pas l’origin de ce dossier ({origin}).',
+    'wd.attachRepo': 'Attacher ce dépôt au projet',
+    'wd.repoAttached': 'Dépôt attaché',
+    'wd.confirmTitle': 'Changer le dossier du projet ?',
+    'wd.confirmFromTo': 'De {from} vers {to}.',
+    'wd.confirmEffect': 'Les nouveaux fils démarreront dans le nouveau dossier. Les fils existants et le coordinateur gardent leur session, leur historique et leur dossier actuel (Hermes fixe le dossier d’une session à sa création). Rien n’est déplacé, copié ni supprimé, dans aucun des deux dossiers.',
+    'wd.confirm': 'Changer de dossier',
+    'wd.saved': 'Dossier changé',
+    'wd.savedManaged': 'Retour au dossier géré',
+    'wd.err.invalid': 'Chemin invalide (vide, « .. » ou caractères de contrôle).',
+    'wd.err.relative': 'Donne un chemin absolu (commençant par / ou ~/).',
+    'wd.err.notFound': 'Ce dossier n’existe pas sur la machine Hermes.',
+    'wd.err.notDir': 'Ce chemin est un fichier, pas un dossier.',
+    'wd.err.noAccess': 'Hermes ne peut pas ouvrir ce dossier (droits).',
+    'wd.err.dangerous': 'Refusé : dossier système, personnel ou privé (p.ex. /, ~, /etc, ~/.ssh, ~/.hermes). Choisis un sous-dossier de projet.',
+    'wd.err.reserved': 'Refusé : c’est le dossier de données du plugin lui-même.',
+    'wd.err.pilot': 'Le projet d’origine garde son dossier.',
+    'wd.err.notCanonical': 'Vérifie le dossier avant de l’enregistrer.',
+    'env.repo': 'Dépôt GitHub',
+    'env.url': 'URL du dépôt',
+    'env.urlAria': 'URL du dépôt GitHub',
+    'env.branch': 'Branche',
+    'env.branchAria': 'Branche du dépôt',
+    'env.branchPh': 'défaut du dépôt (p.ex. main)',
+    'env.detached': 'Détaché',
+    'env.saveRepo': 'Enregistrer le dépôt',
+    'env.detach': 'Détacher le dépôt',
+    'env.repoHint': 'L’URL et la branche sont enregistrées avec le projet et jointes au contexte du coordonnateur ({name} les voit). Laisser l’URL vide détache le dépôt.',
+    'env.limit': 'Limite actuelle : Hermes ne clone pas le dépôt par fil comme Claude cloud. Un fil travaille dans le dossier du projet ci-dessus — fais-le pointer vers le dossier où tu as déjà cloné le dépôt. (Worktree natif par projet : câblage à venir.)',
+    'model.refused': 'Changement de modèle refusé par Hermes.',
+    'model.aria': 'Modèle : {model} (le changer sans quitter cette conversation)',
+    'model.label': 'Modèle',
+    'model.unknown': 'inconnu',
+    'effort.title': 'Réflexion',
+    'effort.aria': 'Réflexion : {level}',
+    'effort.off': 'Désactivée (sans réflexion)',
+    'resize.aria': 'Redimensionner le panneau',
+    'resize.title': 'Glisser pour redimensionner',
+    'thread.back': 'Retour aux fils',
+    'thread.openInHermes': 'Ouvrir dans Hermes',
+    'thread.openInHermesTitle': 'Ouvrir la même session dans Hermes (modèle, approbations, outils)',
+    'thread.followUp': 'Suivi',
+    'thread.followUpAria': 'Suivi du fil',
+    'thread.auto': 'Automatique',
+    'thread.stop': 'Arrêter ce fil',
+    'thread.loading': 'Chargement du fil…',
+    'thread.unconfirmed': 'Envoi non confirmé. ',
+    'thread.verify': 'Vérifier l’historique',
+    'thread.steerPh': 'Consigne pour le tour en cours…',
+    'thread.replyPh': 'Répondre à {bot}…',
+    'thread.sendSteer': 'Envoyer la consigne',
+    'thread.steerHint': 'La consigne rejoint le tour actif de ce fil uniquement.',
+    'ctx.dropped': '[Fichier déposé : {name}]',
+    'ctx.droppedDefault': 'fichier',
+    'ctx.noTextDropped': 'Aucun fichier texte lisible n’a été déposé.',
+    'ctx.instructionsAria': 'Instructions du projet',
+    'ctx.title': 'Instructions · CONTEXT.md',
+    'ctx.dropHere': 'Déposez les fichiers pour les ajouter aux instructions.',
+    'ctx.hint': 'Joint au prochain message de chaque conversation après une modification. Glissez-déposez des fichiers texte ici pour les ajouter.',
+    'ctx.conflict': 'Le contexte a changé ailleurs : relisez avant d’enregistrer.',
+    'ctx.reread': 'Relire',
+    'ctx.rereadDone': 'Relu',
+    'ctx.shared': 'Fichiers partagés',
+    'ctx.folder': 'Dossier',
+    'ctx.noFolder': 'Aucun dossier autorisé. Les fichiers ne sont joints que sur demande.',
+    'ctx.attached': 'joint',
+    'ctx.attach': 'joindre',
+    'page.allProjects': 'Tous les projets',
+    'page.projects': 'Projets',
+    'page.threadsContext': 'Threads · Context',
+    'page.threads': 'Threads',
+    'page.context': 'Context',
+    'page.mainEmpty': 'Les fils de travail apparaissent à droite.',
+    'page.opening': 'Ouverture de la conversation {name}…',
+    'page.mainUnconfirmed': 'La conversation principale n’a pas été confirmée. ',
+    'page.newConversation': 'Créer une nouvelle conversation',
+    'page.writeTo': 'Écrire à {name}…',
+    'page.replying': '{name} répond…',
+    'page.coordinatorHint': '{name} · coordonnateur',
+    'page.toYou': '{n} à vous',
+    'page.hidePanel': 'Masquer le panneau',
+    'gallery.tagline': 'Un système de projets façon Claude pour Hermes',
+    'gallery.projectName': 'Nom du projet',
+    'gallery.creating': 'Création…',
+    'gallery.create': 'Créer',
+    'gallery.folder': 'Dossier de travail (facultatif)',
+    'gallery.folderAria': 'Dossier de travail du nouveau projet',
+    'gallery.folderHint': 'Vide = un dossier géré par le plugin. Ou donne un dossier existant (p.ex. un dépôt que tu as déjà), vérifié sur {machine} : le plugin n’y écrit rien.',
+    'gallery.newProject': '+ Nouveau projet',
+    'gallery.open': 'Ouvrir {name}',
+    'pin.pin': 'Épingler {name} dans Chats',
+    'pin.unpin': 'Désépingler {name} de Chats',
+    'pin.pinned': 'Épinglé',
+    'pin.pending': 'Épinglé ici. Il apparaîtra sous Pinned dans Chats dès que {coord} aura une conversation dans ce projet.',
+    'pin.unsupported': 'Ce Hermes Desktop ne permet pas à un plugin d’épingler une session (host.sessions.pin absent). Le projet reste épinglé en tête de cette galerie seulement.',
+    'pin.openProject': 'Ouvrir le projet {name}'
+  }
+};
+// Language names are always shown in their own language.
+export const LOCALE_NAMES = {en: 'English', fr: 'Français'};
+let LOCALE = 'en';
+const localeListeners = new Set();
+export const getLocale = () => LOCALE;
+export function t(key, vars) {
+  const s = MESSAGES[LOCALE]?.[key] ?? MESSAGES.en[key] ?? key;
+  return vars ? s.replace(/\{(\w+)\}/g, (m, k) => (k in vars ? String(vars[k]) : m)) : s;
+}
+const asLocale = v => { const l = String(v || '').trim().toLowerCase().slice(0, 2); return LOCALES.includes(l) ? l : ''; };
+// Language of Hermes Desktop, if this SDK build exposes one to plugins (none is documented today):
+// probed without ever throwing. '' = not exposed → the UI stays in English unless the person picks.
+export function hostLocale(mod = sdk) {
+  const tries = [() => mod.getLocale?.(), () => mod.locale, () => mod.host?.locale,
+    () => mod.host?.state?.locale?.get?.(), () => mod.host?.state?.language?.get?.(), () => mod.i18n?.language];
+  for (const f of tries) { try { const l = asLocale(f()); if (l) return l; } catch { /* not exposed */ } }
+  return '';
+}
+export function resolveLocale(pref, mod = sdk) {
+  return asLocale(pref) || hostLocale(mod) || 'en';
+}
+export function setLocale(l) {
+  const next = asLocale(l) || 'en';
+  if (next !== LOCALE) { LOCALE = next; for (const fn of localeListeners) fn(next); }
+  return LOCALE;
+}
+export const onLocaleChange = fn => { localeListeners.add(fn); return () => localeListeners.delete(fn); };
+const localePref = ctx => { const v = ctx?.storage?.get?.('locale', DEFAULT_LOCALE_PREF); return v === 'auto' || asLocale(v) ? v : DEFAULT_LOCALE_PREF; };
+export function applyLocalePref(ctx, pref) {
+  if (pref !== undefined) ctx?.storage?.set?.('locale', pref);
+  return setLocale(resolveLocale(pref !== undefined ? pref : localePref(ctx)));
+}
+
+// Project pins. Hermes Desktop lets a plugin pin a session in the Chats sidebar through
+// host.sessions.pin(storedSessionId, pinned): the SAME store as the row's own ⇧-click / context
+// menu, so the coordinator conversation of a pinned project shows up under « Pinned ». The SDK
+// exposes no way to READ the user's pins, so this plugin remembers (ctx.storage, per install,
+// like the app's own pins) which pins IT made, and only ever unpins those. Projects whose
+// coordinator has no conversation yet stay pinned here and are pinned natively once it exists.
+const PIN_KEY = 'pinnedProjects', SESSIONS_KEY = 'projectSessions';
+const pinListeners = new Set();
+const notifyPins = () => { for (const f of pinListeners) f(); };
+export const onPinsChange = f => { pinListeners.add(f); return () => pinListeners.delete(f); };
+const okSession = s => typeof s === 'string' && s.length > 0 && s.length <= 200 ? s : '';
+export function pinnedProjects(ctx) {
+  const v = ctx?.storage?.get?.(PIN_KEY, []);
+  return Array.isArray(v) ? v.filter(x => x && typeof x.id === 'string' && SLUG.test(x.id)) : [];
+}
+export const isProjectPinned = (ctx, id) => pinnedProjects(ctx).some(x => x.id === id);
+export const canPinNatively = h => typeof h?.sessions?.pin === 'function';
+function projectSessions(ctx) {
+  const v = ctx?.storage?.get?.(SESSIONS_KEY, {});
+  return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+}
+// Remembers which stored session is a project's coordinator (for the sidebar row badge).
+export function rememberProjectSession(ctx, {id, name, session}) {
+  session = okSession(session);
+  if (!session || !SLUG.test(id || '')) return;
+  const map = projectSessions(ctx), cur = map[session];
+  if (cur?.id === id && cur?.name === name) return;
+  const next = Object.fromEntries(Object.entries(map).filter(([, v]) => v?.id !== id));
+  next[session] = {id, name: String(name || id)};
+  ctx?.storage?.set?.(SESSIONS_KEY, next);
+  notifyPins();
+}
+export const projectForSession = (ctx, session) => projectSessions(ctx)[session] || null;
+// A deleted project: its Chats rows lose the project badge (the conversations themselves stay).
+export function forgetProjectSessions(ctx, id) {
+  const map = projectSessions(ctx), next = Object.fromEntries(Object.entries(map).filter(([, v]) => v?.id !== id));
+  if (Object.keys(next).length !== Object.keys(map).length) { ctx?.storage?.set?.(SESSIONS_KEY, next); notifyPins(); }
+}
+// Pins / unpins a project. Returns 'native' (shown under Pinned in Chats), 'pending' (no
+// coordinator conversation yet), 'unsupported' (old Desktop: gallery only) or 'unpinned'.
+export function setProjectPinned(ctx, h, {id, name, session}, pinned) {
+  session = okSession(session);
+  const all = pinnedProjects(ctx), prev = all.find(x => x.id === id), rest = all.filter(x => x.id !== id);
+  const native = canPinNatively(h);
+  if (!pinned) {
+    if (native && prev?.native && prev.session) h.sessions.pin(prev.session, false);
+    ctx?.storage?.set?.(PIN_KEY, rest); notifyPins();
+    return 'unpinned';
+  }
+  let mine = !!(prev?.native && prev.session === session);
+  if (native && session && !mine) { h.sessions.pin(session, true); mine = true; }
+  ctx?.storage?.set?.(PIN_KEY, [...rest, {id, name: String(name || id), session, native: mine}]);
+  if (session) rememberProjectSession(ctx, {id, name, session});
+  notifyPins();
+  return !native ? 'unsupported' : mine ? 'native' : 'pending';
+}
+// Keeps a pin attached to the project's CURRENT coordinator session (created later, or recreated
+// on another bot): pins the new one, unpins only the old one this plugin pinned itself.
+export function syncProjectPin(ctx, h, {id, name, session}) {
+  session = okSession(session);
+  if (session) rememberProjectSession(ctx, {id, name, session});
+  const prev = pinnedProjects(ctx).find(x => x.id === id);
+  if (!prev || !session || !canPinNatively(h) || (prev.native && prev.session === session)) return;
+  if (prev.native && prev.session) h.sessions.pin(prev.session, false);
+  setProjectPinned(ctx, h, {id, name: name || prev.name, session}, true);
+}
+export function openProjectRoute(h, id) {
+  const to = PATH + '?project=' + encodeURIComponent(id);
+  if (typeof h?.navigate === 'function') h.navigate(to);
+  else if (typeof window !== 'undefined') window.location.hash = '#' + to;
+  if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('hermes-projects:open', {detail: id}));
+}
+export function requestedProject() {
+  if (typeof window === 'undefined') return '';
+  const hash = String(window.location.hash || ''), q = hash.indexOf('?');
+  const id = q < 0 ? '' : new URLSearchParams(hash.slice(q + 1)).get('project') || '';
+  return SLUG.test(id) ? id : '';
+}
+
+// Attache de dépôt : on ENREGISTRE l'URL + la branche dans project.json (métadonnée du projet).
+// On ne clone rien et on ne simule aucun clonage — la limite est affichée telle quelle dans
+// Réglages → Environnement. Formes acceptées : https(s)://hôte/owner/repo(.git) et la forme SCP
+// git@hôte:owner/repo(.git). Vide = aucun dépôt attaché (détaché).
+const REPO_HTTPS = /^https?:\/\/[^\s/@:]+(?::\d+)?\/[^\s]+?(?:\.git)?\/?$/;
+const REPO_SCP = /^[^\s@]+@[^\s/@:]+:[^\s]+?(?:\.git)?\/?$/;
+function cleanRepoUrl(raw) {
+  const url = String(raw || '').trim();
+  if (!url) return '';
+  if (url.length > 400) throw Error(t('err.repoTooLong'));
+  if (!REPO_HTTPS.test(url) && !REPO_SCP.test(url))
+    throw Error(t('err.repoInvalid'));
+  return url;
+}
+// Nom de branche git (sous-ensemble sûr de git check-ref-format). Vide = branche par défaut du dépôt.
+function cleanRepoBranch(raw) {
+  const b = String(raw || '').trim();
+  if (!b) return '';
+  if (b.length > 200) throw Error(t('err.branchTooLong'));
+  if (/[\s~^:?*\[\\]/.test(b) || b.includes('..') || b.includes('@{') || /^\/|\/$|\/\/|\.$|\.lock$|^-/.test(b)
+      || Array.from(b).some(c => c.charCodeAt(0) < 32))
+    throw Error(t('err.branchInvalid'));
+  return b;
+}
+
+// Working folder of a project. The backend checks it on the machine that runs the sessions and
+// answers with a stable code (workdir.<reason>); the Desktop only translates it.
+const WORKDIR_CODES = ['invalid', 'relative', 'notFound', 'notDir', 'noAccess', 'dangerous', 'reserved', 'pilot', 'notCanonical'];
+export function workdirError(e) {
+  const raw = [e?.detail, e?.body?.detail, e?.message].filter(x => typeof x === 'string').join(' ');
+  const m = raw.match(/workdir\.([A-Za-z]+)/);
+  return m && WORKDIR_CODES.includes(m[1]) ? t('wd.err.' + m[1]) : (e?.message || String(e));
+}
+// Same repository? Compares host/owner/repo of an https or scp-style URL (case, .git and slashes ignored).
+const LIFECYCLE_CODES = ['pilot', 'confirmName', 'running', 'cronUnreadable'];
+export function lifecycleError(e) {
+  const code = String(e?.message || e || '').replace(/^.*?(project\.\w+).*$/s, '$1');
+  const k = code.startsWith('project.') ? code.slice(8) : '';
+  return LIFECYCLE_CODES.includes(k) ? t('err.project.' + k) : (e?.message || String(e));
+}
+export function repoKey(url) {
+  const u = String(url || '').trim().replace(/\/+$/, '').replace(/\.git$/i, '');
+  const m = u.match(/^https?:\/\/(?:[^@/]*@)?([^/:]+)(?::\d+)?\/(.+)$/i) || u.match(/^(?:ssh:\/\/)?[^@\s]+@([^:/\s]+)[:/](.+)$/i);
+  return m ? (m[1] + '/' + m[2]).toLowerCase() : '';
+}
+
+export function textOf(row) {
+  if (typeof row?.content === 'string') return row.content;
+  if (typeof row?.text === 'string') return row.text;
+  if (Array.isArray(row?.content)) return row.content.map(x => (typeof x === 'string' ? x : x?.text || '')).join('');
+  return '';
+}
+
+// The plugin prefixes context and attached files to the text it sends; the transcript shows
+// only what the person wrote, with a note that context was attached.
+// Bot inbox: a task a Hermes bot dropped into the project is written into the coordinator
+// conversation wrapped like this. splitPrompt unwraps it and shows it as the person's message with
+// the relaying bot's name. A real message in the real session: nothing is simulated.
+const OOB_FROM = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+export function wrapOutOfBand(sender, text) {
+  return '[OUT-OF-BAND USER MESSAGE' + (OOB_FROM.test(String(sender || '')) ? ' from=' + sender : '') + ']\n' + String(text) + '\n[/OUT-OF-BAND USER MESSAGE]';
+}
+const unwrapOutOfBand = body => {
+  const m = body.match(/^\[OUT-OF-BAND USER MESSAGE([^\]\n]*)\][ \t]*\r?\n([\s\S]*?)\r?\n\[\/OUT-OF-BAND USER MESSAGE\]\s*$/);
+  if (!m) return null;
+  const from = m[1].match(/\bfrom=([a-z0-9][a-z0-9_-]{0,62})\b/);
+  return {body: m[2], via: from ? from[1] : ''};
+};
+export function splitPrompt(text) {
+  let body = String(text || ''), context = false, via = '';
+  const early = unwrapOutOfBand(body);
+  if (early) ({body, via} = early);
+  const files = [];
+  const ctxOpen = MARK('prompt.ctxOpen'), ctxClose = MARK('prompt.ctxClose'), fileOpen = MARK('prompt.fileOpen'), fileClose = MARK('prompt.fileClose');
+  const ci = ctxOpen.findIndex(m => body.startsWith(m));
+  if (ci >= 0) {
+    const end = body.indexOf(ctxClose[ci]);
+    if (end >= 0) { body = body.slice(end + ctxClose[ci].length).replace(/^\s+/, ''); context = true; }
+  }
+  for (let fi; (fi = fileOpen.findIndex(m => body.startsWith(m))) >= 0;) {
+    const nameEnd = body.indexOf(']'), end = body.indexOf(fileClose[fi]);
+    if (nameEnd < 0 || end < 0) break;
+    files.push(body.slice(fileOpen[fi].length, nameEnd));
+    body = body.slice(end + fileClose[fi].length).replace(/^\s+/, '');
+  }
+  // The coordinator path prefixes context/files BEFORE the wrapped task: unwrap after stripping them.
+  const late = !early && unwrapOutOfBand(body);
+  if (late) ({body, via} = late);
+  return {body, context, files, via};
+}
+
+export function summarize(text, max = 140) {
+  const line = String(stripDelegations(text)).replace(/```[\s\S]*?```/g, ' ').replace(/[#*_`>|]/g, '').split(/\n+/).map(s => s.trim()).find(Boolean) || '';
+  return line.length > max ? line.slice(0, max - 1).trimEnd() + '…' : line;
+}
+
+// Delegation bridge (étape 2). The coordinator cannot use the native inter-bot
+// messageagent capability — that permission is not granted to the coordinator profile and
+// must not be changed. Instead the coordinator signals intent by emitting an hermes-delegate
+// block in its reply; the plugin turns it into a REAL Hermes thread (session.create via
+// host.requestProfile, the same native path the manual « Nouveau fil » uses). No simulation,
+// no hidden sub-agent: the thread is a first-class session visible in the right panel.
+const DELEGATE_RE = /```hermes-delegate[ \t]*\r?\n([\s\S]*?)```/g;
+export function parseDelegations(text) {
+  const out = [];
+  const src = String(text || '');
+  for (const m of src.matchAll(DELEGATE_RE)) {
+    let d;
+    try { d = JSON.parse(m[1]); } catch { continue; }
+    if (!d || typeof d !== 'object' || typeof d.bot !== 'string' || typeof d.task !== 'string' || !d.task.trim()) continue;
+    out.push({bot: d.bot, task: String(d.task), title: typeof d.title === 'string' ? d.title.trim() : '', chantier: typeof d.chantier === 'string' ? d.chantier.trim() : ''});
+  }
+  return out;
+}
+export function stripDelegations(text) {
+  return String(text || '').replace(DELEGATE_RE, '').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+const visibleMessages = messages => (messages || []).filter(m => (m.role === 'user' || m.role === 'assistant') && textOf(m).trim());
+
+// ---------------------------------------------------------------------------
+// Controller: one per mounted page. Dependencies are injected for offline tests only.
+export function createProjects(h, ctx, id = () => crypto.randomUUID(), options = {}) {
+  const projectId = options.id || PROJECT_ID;
+  if (!SLUG.test(projectId)) throw Error(t('err.badProjectId'));
+  // `root` = the project's folder managed by the plugin (where project.json / CONTEXT.md live).
+  // workRoot() = where its sessions start: the folder chosen by the person (project.workdir), else
+  // the managed one. The original project (pilot) always stays in its own folder.
+  let root = '', projectName = options.name || (projectId === PROJECT_ID ? pilotName() : projectId);
+  const isPilot = projectId === PROJECT_ID;
+  const workRoot = () => (!isPilot && typeof state.project?.workdir === 'string' && state.project.workdir) || root;
+  // Le coordinateur pointe sur un VRAI bot du gateway. Par défaut l'agent principal (`default`), mais
+  // configurable par projet via `coordinator_bot` : sur une connexion où `default` n'est pas routé
+  // (p.ex. un pont distant qui n'expose que certains profils), on choisit un bot réellement exposé.
+  // Le projet d'origine (dossier `test` d'une install antérieure) reste verrouillé sur `default`.
+  const coordinatorBot = () => isPilot ? COORDINATOR : (state.project?.coordinator_bot || COORDINATOR);
+  const coordinatorLabel = () => isPilot ? botLabel(COORDINATOR) : coordinatorName();
+  // Profil Hermes actif au moment d'ouvrir le projet. Il ne choisit RIEN côté sessions : le
+  // coordinateur et les fils passent par des routes explicites (host.requestProfile vers
+  // coordinator_bot / le bot du fil). Il ne sert qu'à ctx.rest, qui suit le profil actif : on fige
+  // ce profil pour que project.json ne soit jamais lu sur un backend et écrit sur un autre.
+  const activeProfile = h.state.profile.get() ?? null;
+  let disposed = false, connection = '', qualified = false, queue = Promise.resolve(), delegating = Promise.resolve();
+  const subscribers = new Set(), leases = new Map(), seen = new Map();
+  const state = {phase: 'idle', error: '', project: null, files: {}, views: {}, busy: {}, backend: null};
+  const emit = () => { if (!disposed) for (const fn of subscribers) fn(); };
+  const live = () => { if (disposed) throw Error(t('err.viewClosed')); };
+
+  function scope() {
+    live();
+    if (!connection || h.state.connectionId.get() !== connection) throw Error(t('err.connectionChanged', {app: DISPLAY_NAME}));
+    if ((h.state.profile.get() ?? null) !== activeProfile) throw Error(t('err.profileChanged'));
+  }
+  async function rest(path, opts) {
+    scope();
+    const out = await ctx.rest(path, opts);
+    scope();
+    return out;
+  }
+  async function writeFile(name, text) {
+    if (!qualified) throw Error(t('err.notLoaded'));
+    const previous = state.files[name];
+    const out = await rest('/projects/' + projectId + '/files/' + name, {method: 'PUT', body: {text, expected_sha256: previous?.sha256 ?? null}});
+    state.files[name] = out;
+    return out;
+  }
+  async function reloadFiles() {
+    const inv = await rest('/projects/' + projectId);
+    state.files = inv.files || {};
+    return state.files;
+  }
+  function parseProject() {
+    const raw = state.files['project.json']?.text;
+    if (!raw) return null;
+    const p = JSON.parse(raw);
+    if (p?.id !== projectId) throw Error(t('err.unexpectedProjectJson'));
+    return p;
+  }
+  function normalize(p) {
+    const out = {...p};
+    if (projectId === PROJECT_ID) out.name = pilotName();
+    else if (typeof out.name !== 'string' || !out.name.trim()) out.name = projectName;
+    out.version = state.backend?.version || VERSION;   // version réelle rapportée par /status ; VERSION = repli
+    if (typeof out.icon !== 'string') out.icon = '';
+    if (typeof out.goal !== 'string') out.goal = '';
+    if (typeof out.coordinator_model !== 'string') out.coordinator_model = '';
+    if (typeof out.thread_model !== 'string') out.thread_model = '';
+    if (typeof out.coordinator_provider !== 'string') out.coordinator_provider = '';
+    if (typeof out.thread_provider !== 'string') out.thread_provider = '';
+    if (typeof out.repo_url !== 'string') out.repo_url = '';
+    if (typeof out.repo_branch !== 'string') out.repo_branch = '';
+    // Chosen working folder: optional key, never added when absent (the pilot's project.json is not
+    // rewritten for it) and ignored on the pilot.
+    if ('workdir' in out && (typeof out.workdir !== 'string' || projectId === PROJECT_ID)) delete out.workdir;
+    const coord = projectId === PROJECT_ID ? COORDINATOR : (typeof out.coordinator_bot === 'string' && out.coordinator_bot.trim() ? out.coordinator_bot.trim() : COORDINATOR);
+    out.coordinator_bot = coord;
+    if (!Array.isArray(out.bots) || !out.bots.length) out.bots = SETTINGS.default_bots.slice();
+    out.bots = out.bots.filter(b => typeof b === 'string' && b !== coord && !hidden(b));
+    if (!out.bots.includes(out.default_bot)) out.default_bot = out.bots[0] || '';
+    if (!out.threads || typeof out.threads !== 'object') out.threads = {};
+    if (!out.chantiers || typeof out.chantiers !== 'object') out.chantiers = {};
+    // Vues personnalisées : filtres de fils sauvegardés (sur les états existants), ajoutés via le « + »
+    // du panneau. Pure persistance client — aucun appel gateway. (cf. REA : le « + » du vrai produit est
+    // un menu « ajouter une vue », pas un bouton « nouveau fil ».)
+    out.views = sanitizeViews(out.views);
+    if (out.main === undefined) out.main = null;
+    return out;
+  }
+  // Serialized compare-and-swap on project.json. A conflict re-reads once and re-applies the change.
+  function update(mutate) {
+    const run = queue.then(async () => {
+      for (let attempt = 0; ; attempt++) {
+        const next = clone(state.project);
+        mutate(next);
+        try {
+          await writeFile('project.json', JSON.stringify(next, null, 2));
+          state.project = next;
+          return next;
+        } catch (e) {
+          if (e?.status !== 409 || attempt) throw e;
+          await reloadFiles();
+          state.project = normalize(parseProject());
+        }
+      }
+    });
+    queue = run.catch(() => {});
+    return run;
+  }
+  const record = key => key === 'main' ? state.project?.main : state.project?.threads?.[key];
+  const botOf = key => record(key)?.bot ?? (key === 'main' ? coordinatorBot() : undefined);
+
+  async function routeFor(bot, stored) {
+    const routes = await h.profileRoutes();
+    live();
+    const choices = routes.filter(r => r.connectionId === connection && r.targetProfile === bot);
+    if (choices.length !== 1) throw Error(t('err.botUnavailable', {bot: botLabel(bot)}));
+    if (stored && !sameRoute(stored, choices[0])) throw Error(t('err.routeChanged', {bot: botLabel(bot)}));
+    return Object.freeze({...choices[0]});
+  }
+  async function rpc(route, method, params) {
+    live();
+    const routes = await h.profileRoutes();
+    live();
+    if (routes.filter(r => sameRoute(r, route)).length !== 1) throw Error(t('err.routeMissing'));
+    const out = await h.requestProfile(route, method, {...params, profile: route.targetProfile});
+    live();
+    return out;
+  }
+  async function retain(route) {
+    const k = route.connectionId + '/' + route.profile;
+    if (leases.has(k) || typeof h.retainProfile !== 'function') return;
+    const release = await h.retainProfile(route, {spawnPriority: 'foreground'});
+    if (disposed) { release(); return; }
+    leases.set(k, release);
+  }
+  function adopt(key, snap, expectedId) {
+    if (!snap?.session_id || !snap.stored_session_id) throw Error(t('err.noSession'));
+    if (expectedId && snap.stored_session_id !== expectedId) throw Error(t('err.idChanged'));
+    if (snap.info?.profile_name && snap.info.profile_name !== botOf(key)) throw Error(t('err.notOwner', {bot: botLabel(botOf(key))}));
+    // A session keeps the folder it was created in (Hermes fixes cwd at creation): accept the folder
+    // recorded for this session, else the managed folder (sessions created before 0.6.10) or the
+    // current working folder. Anything else is not this project's session.
+    const rec0 = record(key), okCwd = new Set([rec0?.cwd, root, workRoot()].filter(Boolean));
+    if (snap.info?.cwd && !okCwd.has(snap.info.cwd)) throw Error(t('err.wrongCwd'));
+    const prior = state.views[key] || {};
+    state.views[key] = {
+      ...prior, runtime: snap.session_id, stored: snap.stored_session_id, generation: snap.execution_generation,
+      model: typeof snap.info?.model === 'string' ? snap.info.model : prior.model,
+      // Fournisseur et réflexion de la session (session.info : provider, reasoning_effort, _wire) :
+      // la barre du composer les affiche comme le vrai chat, sans deviner côté client.
+      provider: typeof snap.info?.provider === 'string' ? snap.info.provider : prior.provider,
+      effort: typeof snap.info?.reasoning_effort === 'string' ? snap.info.reasoning_effort : prior.effort,
+      effortWire: typeof snap.info?.reasoning_effort_wire === 'string' ? snap.info.reasoning_effort_wire : prior.effortWire,
+      running: !!snap.running, title: snap.info?.title || prior.title || '',
+      messages: snap.messages_omitted ? prior.messages || [] : visibleMessages(snap.messages),
+      loaded: prior.loaded || !snap.messages_omitted, live: snap.running ? prior.live || '' : '', deltas: prior.deltas || 0
+    };
+    return state.views[key];
+  }
+  async function refresh(key, full = true) {
+    const rec = record(key);
+    if (!rec?.session_id) throw Error(t('err.noDurable'));
+    const route = await routeFor(botOf(key), rec.route);
+    await retain(route);
+    adopt(key, await rpc(route, 'session.resume', {session_id: rec.session_id, omit_messages: true}), rec.session_id);
+    if (full) adopt(key, await rpc(route, 'session.resume', {session_id: rec.session_id}), rec.session_id);
+    emit();
+    return state.views[key];
+  }
+  async function guard(key, fn) {
+    live();
+    if (state.busy[key]) throw Error(t('err.busy'));
+    state.busy[key] = true; emit();
+    try { return await fn(); }
+    finally { delete state.busy[key]; emit(); }
+  }
+
+  // availableBots = the project's bots that have exactly one route here; routableBots = every
+  // non-coordinator, non-hidden profile reachable here (what Settings can add to the project).
+  async function recomputeBots() {
+    const routes = await h.profileRoutes();
+    live();
+    const mine = routes.filter(r => r.connectionId === connection);
+    const routable = b => mine.filter(r => r.targetProfile === b).length === 1;
+    state.availableBots = (state.project?.bots || []).filter(routable);
+    state.routableBots = [...new Set(mine.map(r => r.targetProfile))].filter(b => b && b !== coordinatorBot() && !hidden(b) && routable(b)).sort();
+    // Bots éligibles pour INCARNER le coordinateur : tout profil routable sur cette connexion (hors
+    // profils masqués), y compris `default` là où il est exposé. Vide = « choisir un bot ».
+    state.coordinatorChoices = [...new Set(mine.map(r => r.targetProfile))].filter(b => b && !hidden(b) && routable(b)).sort();
+  }
+
+  function contextBlock(forCoordinator) {
+    const text = (state.files['CONTEXT.md']?.text || '').trim();
+    const repo = (state.project?.repo_url || '').trim();
+    const repoLine = repo ? t('prompt.repo', {url: repo, branch: state.project?.repo_branch ? t('prompt.branch', {branch: state.project.repo_branch}) : ''}) : '';
+    const role = t('prompt.role', {name: projectName, app: DISPLAY_NAME, root: workRoot(), repo: repoLine, goal: state.project?.goal ? t('prompt.goal', {goal: state.project.goal}) : ''});
+    let extra = '';
+    if (forCoordinator) {
+      const roster = (state.availableBots?.length ? state.availableBots : (state.project?.bots || [])).map(botLabel).join(', ');
+      extra = '\n\n' + t('prompt.coordinator', {bot: state.project?.default_bot || t('prompt.botPlaceholder'), roster: roster || t('prompt.noneYet')});
+    }
+    return t('prompt.ctxOpen') + projectName + ' — CONTEXT.md]\n' + role + extra + '\n\n' + (text || t('prompt.emptyContext')) + '\n' + t('prompt.ctxClose') + '\n\n';
+  }
+  async function compose(key, text, attachments) {
+    const rec = record(key), sha = state.files['CONTEXT.md']?.sha256 || 'empty';
+    let out = '';
+    if (rec.context_sha !== sha) out += contextBlock(key === 'main');
+    for (const a of attachments || []) {
+      const r = await ctx.files.readText(a.folder, a.path);
+      if (!r?.ok) throw Error(t('err.fileUnreadable', {path: a.path, reason: r?.message || r?.error}));
+      if (r.text.length > 200000) throw Error(t('err.fileTooLarge', {path: a.path}));
+      out += t('prompt.fileOpen') + a.path + ']\n' + r.text + '\n' + t('prompt.fileClose') + '\n\n';
+    }
+    return {text: out + text, sha};
+  }
+
+  async function createSession(key, bot, title) {
+    const route = await routeFor(bot);
+    await retain(route);
+    const request_id = id(), cwd = workRoot();
+    await update(p => {
+      const rec = {session_id: null, bot, route, status: 'creating', request_id, title, summary: '', cwd, created_at: now(), updated_at: now()};
+      if (key === 'main') p.main = rec; else p.threads[key] = rec;
+    });
+    let snap;
+    // Project model defaults apply to NEW sessions only (never a running thread). Empty = the
+    // profile's own default model. A slug Hermes rejects surfaces as "création non confirmée".
+    const create = {request_id, source: 'gui', cwd, cwd_explicit: true, title: projectName + ' · ' + title};
+    const model = key === 'main' ? (state.project?.coordinator_model || '') : (state.project?.thread_model || '');
+    const provider = key === 'main' ? (state.project?.coordinator_provider || '') : (state.project?.thread_provider || '');
+    if (model) create.model = model;
+    if (provider) create.provider = provider;   // sans fournisseur, un slug non ambigu est résolu par Hermes ; un modèle local (p.ex. un serveur local) a besoin du sien
+    try {
+      snap = await rpc(route, 'session.create', create);
+    } catch (e) {
+      await update(p => { const r = key === 'main' ? p.main : p.threads[key]; r.status = 'uncertain'; r.error = String(e.message || e).slice(0, 300); }).catch(() => {});
+      throw Error(t('err.createUnconfirmed', {reason: e.message || e}));
+    }
+    adopt(key, snap);
+    await update(p => { const r = key === 'main' ? p.main : p.threads[key]; r.session_id = snap.stored_session_id; r.status = 'idle'; r.updated_at = now(); });
+    return state.views[key];
+  }
+
+  async function submit(key, text, attachments) {
+    const v = await refresh(key, false), rec = record(key);
+    if (v.running || h.state.busyBySession.get()[v.runtime]) throw Error(t('err.turnRunning'));
+    const {text: full, sha} = await compose(key, text, attachments);
+    const route = await routeFor(botOf(key), rec.route);
+    v.messages = [...v.messages, {role: 'user', content: full}];
+    v.running = true; v.live = ''; v.error = '';
+    emit();
+    try {
+      // Contrat natif du gateway (cf. gateway_chat_view.submit) : le champ de corrélation est `input_id`,
+      // pas `submission_id` (que le backend refuse : « Extra inputs are not permitted »).
+      v.receipt = await rpc(route, 'prompt.submit', {session_id: v.runtime, text: full, input_id: id()});
+    } catch (e) {
+      v.running = false; v.uncertain = true;
+      await update(p => { const r = key === 'main' ? p.main : p.threads[key]; r.status = 'uncertain_submission'; }).catch(() => {});
+      throw Error(t('err.sendUnconfirmed', {reason: e.message || e}));
+    }
+    await update(p => { const r = key === 'main' ? p.main : p.threads[key]; r.status = 'active'; r.context_sha = sha; r.updated_at = now(); });
+    return v.receipt;
+  }
+
+  function noteDelegation(entry) {
+    state.delegations = [...(state.delegations || []), {at: now(), ...entry}].slice(-8);
+    if (entry.key) state.lastDelegationOpen = entry.key;
+    emit();
+  }
+  // Create (or reuse by « chantier ») a real thread for one coordinator directive.
+  async function delegateOne(d) {
+    if (disposed || !state.project) return;
+    const slug = projectSlug(d.chantier);
+    const existingKey = slug ? state.project.chantiers?.[slug] : '';
+    const existing = existingKey && record(existingKey);
+    if (existing && existing.session_id && existing.review !== 'resolved' && existing.status !== 'resolved') {
+      await api.send(existingKey, d.task, []);                 // follow-up to the thread already on this chantier
+      noteDelegation({key: existingKey, bot: existing.bot, title: existing.title, chantier: slug, reused: true});
+      return;
+    }
+    if (!(state.project.bots || []).includes(d.bot)) throw Error(t('err.botNotAllowed', {bot: botLabel(d.bot)}));
+    const key = await api.newThread(d.bot, d.title, d.task, []); // real session.create via host.requestProfile
+    if (slug) await update(p => { if (!p.chantiers || typeof p.chantiers !== 'object') p.chantiers = {}; p.chantiers[slug] = key; });
+    noteDelegation({key, bot: d.bot, title: d.title || record(key)?.title || '', chantier: slug, reused: false});
+  }
+  // Serialized: one coordinator message may carry several directives.
+  function runDelegations(text) {
+    const items = parseDelegations(text);
+    if (!items.length) return;
+    delegating = delegating.then(async () => {
+      for (const d of items) {
+        try { await delegateOne(d); }
+        catch (e) { if (!disposed) noteDelegation({bot: d.bot, title: d.title, error: e.message || String(e)}); }
+      }
+    }).catch(() => {});
+  }
+
+  const onEvent = ctx.onEvent('*', ev => {
+    if (disposed || ev?.replayed || !state.project) return;
+    const key = Object.keys(state.views).find(k => state.views[k].runtime && state.views[k].runtime === ev.session_id);
+    if (!key) return;
+    const rec = record(key);
+    if (rec?.route && ev.profile && ![rec.route.profile, rec.route.targetProfile].includes(ev.profile)) return;
+    if (Number.isInteger(ev.seq)) {
+      const tag = key + ':' + (ev.replay_epoch ?? '') + ':' + ev.seq;
+      if (seen.has(tag)) return;
+      seen.set(tag, 1);
+      if (seen.size > 8192) seen.clear();
+    }
+    const v = state.views[key];
+    if (ev.type === 'message.start') { v.running = true; v.live = ''; v.error = ''; }
+    else if (ev.type === 'message.delta') {
+      if (typeof ev.payload?.text === 'string') { v.live += ev.payload.text; v.deltas = (v.deltas || 0) + 1; }
+      else if (ev.payload?.text === null && v.live && !v.live.endsWith('\n\n')) v.live += '\n\n';
+    } else if (ev.type === 'message.complete') {
+      const p = ev.payload || {};
+      const failed = p.status === 'error' || p.outcome === 'failed' || !!p.error;
+      const interrupted = p.status === 'interrupted' || p.outcome === 'cancelled';
+      const finalText = typeof p.text === 'string' && p.text ? p.text : v.live;
+      v.running = false;
+      v.error = interrupted ? t('msg.interrupted') : failed ? t('msg.failed', {reason: String(p.error || t('msg.hermesError'))}) : '';
+      v.completions = (v.completions || 0) + 1;
+      const status = failed ? 'error' : interrupted ? 'interrupted' : 'idle';
+      update(r => { const t = key === 'main' ? r.main : r.threads[key]; if (!t) return; t.status = status; t.updated_at = now(); if (key !== 'main') t.unread = !v.focused; if (finalText) t.summary = summarize(finalText); })
+        .catch(e => { state.error = t('err.statusNotSaved', {reason: e.message || e}); emit(); });
+      // Coordinator reply may carry hermes-delegate blocks → open/continue real threads.
+      if (key === 'main' && !failed && !interrupted && finalText) runDelegations(finalText);
+      refresh(key).then(() => { v.live = ''; emit(); if (key === 'main') api.drainInbox().catch(() => {}); }).catch(e => { state.error = e.message || String(e); emit(); });
+    }
+    emit();
+  });
+
+  const api = {
+    state,
+    subscribe(fn) { subscribers.add(fn); return () => subscribers.delete(fn); },
+    record, botOf, coordinatorBot, isPilot, projectId,
+    get coordinatorLabel() { return coordinatorLabel(); },
+    getRoot: () => workRoot(),
+    getManagedRoot: () => root,
+    // The backend can check/store a chosen working folder (0.6.10+).
+    get workdirSupported() { return !isPilot && state.backend?.workdir === true; },
+    get lifecycleSupported() { return !isPilot && state.backend?.lifecycle === true; },
+    // Archive / delete. The pilot is refused here AND by the backend. Delete never erases: the
+    // backend moves the plugin's own project folder to <data>/.trash, removes only `[project:<id>]`
+    // cron jobs, and leaves the Hermes sessions (only detached: they stay in Chats) and the person's
+    // working folder alone. Nothing here calls the gateway to delete or interrupt a session.
+    runningThreads() {
+      const out = [];
+      for (const [k, rec] of Object.entries({main: state.project?.main, ...(state.project?.threads || {})})) {
+        if (!rec) continue;
+        if (state.views[k]?.running || ['creating', 'active'].includes(rec.status)) out.push({key: k, title: k === 'main' ? coordinatorLabel() : (rec.title || k)});
+      }
+      return out;
+    },
+    async archive(on = true) {
+      if (isPilot) throw Error(t('err.project.pilot'));
+      const out = await rest('/projects/' + projectId + '/archive', {method: 'POST', body: {archived: !!on}});
+      await reloadFiles(); state.project = normalize(parseProject()); emit();
+      return out;
+    },
+    async deletePlan() {
+      if (isPilot) throw Error(t('err.project.pilot'));
+      return rest('/projects/' + projectId + '/delete');
+    },
+    async deleteProject({confirm_name, allow_running = false} = {}) {
+      if (isPilot) throw Error(t('err.project.pilot'));
+      const out = await rest('/projects/' + projectId + '/delete', {method: 'POST', body: {confirm_name: String(confirm_name || ''), allow_running: !!allow_running}});
+      if (!out?.deleted) throw Error(t('err.createProjectUnconfirmed'));
+      return out;
+    },
+    // Read-only check of a candidate folder, on the machine that runs the sessions.
+    checkWorkdir(path) {
+      if (isPilot) throw Error(t('wd.err.pilot'));
+      return rest('/workdir/check', {method: 'POST', body: {path: String(path || '').trim()}});
+    },
+    // Point the project at an existing folder ('' = back to the managed folder). Moves, copies and
+    // deletes nothing; existing sessions keep their folder and history, new ones start in the new one.
+    async setWorkdir(path) {
+      if (isPilot) throw Error(t('wd.err.pilot'));
+      const wanted = String(path || '').trim();
+      const checked = wanted ? await api.checkWorkdir(wanted) : null;
+      await update(p => { if (checked) p.workdir = checked.path; else delete p.workdir; });
+      emit();
+      return checked;
+    },
+    // Loads project data only: no session or model call.
+    async load() {
+      connection = h.state.connectionId.get() || '';
+      if (typeof h.profileRoutes !== 'function' || typeof h.requestProfile !== 'function') throw Error(t('err.noRoutes'));
+      state.phase = 'loading'; state.error = ''; emit();
+      try {
+        state.backend = await statusFor(ctx, () => rest('/status'), activeProfile);
+        applySettings(state.backend?.settings);
+        if (state.backend.plugin !== 'hermes-projects') throw Error(t('err.unexpectedBackend', {app: DISPLAY_NAME}));
+        if (state.backend.multiproject === true) {
+          const base = state.backend.root;
+          if (typeof base !== 'string' || !base.startsWith('/') || base.split('/').includes('..')) throw Error(t('err.badRoot'));
+          root = projectId === PROJECT_ID ? state.backend.legacy_root : base + '/' + projectId;
+          if (!root) throw Error(t('err.pilotMissing'));
+        } else {
+          // Backend mono-projet (ancienne version) : son dossier unique EST le projet d'origine.
+          if (projectId !== PROJECT_ID || typeof state.backend.root !== 'string' || !state.backend.root.startsWith('/')) throw Error(t('err.unexpectedBackend', {app: DISPLAY_NAME}));
+          root = state.backend.root;
+        }
+        await reloadFiles();
+        qualified = true;
+        const parsed = parseProject();
+        if (projectId !== PROJECT_ID && parsed?.name) projectName = parsed.name;
+        else if (projectId === PROJECT_ID) projectName = pilotName();
+        const base = parsed || {id: projectId, fixture_id: id()};
+        const next = normalize(base);
+        if (JSON.stringify(next) !== JSON.stringify(parsed)) {
+          state.project = parsed ? normalize(parsed) : next;
+          await update(p => Object.assign(p, next));
+        } else state.project = next;
+        if (state.files['CONTEXT.md'] == null) await writeFile('CONTEXT.md', '# ' + projectName + '\n');
+        await recomputeBots();
+        // Roster vide (nouvelle install sans settings.json) : on propose les bots réellement routables ici.
+        if (!state.project.bots.length && state.routableBots.length) {
+          await update(p => { p.bots = state.routableBots.slice(); if (!p.bots.includes(p.default_bot)) p.default_bot = p.bots[0]; });
+          await recomputeBots();
+        }
+        state.phase = 'ready';
+      } catch (e) { state.phase = 'error'; state.error = e.message || String(e); throw e; }
+      finally { emit(); }
+    },
+    openMain: () => guard('main', async () => {
+      const want = coordinatorBot();
+      if (!(state.coordinatorChoices || []).includes(want))
+        throw Error(t('err.coordUnroutable', {bot: botLabel(want), list: (state.coordinatorChoices || []).map(botLabel).join(', ') || t('none')}));
+      const rec = state.project.main;
+      if (!rec || rec.bot !== want) return createSession('main', want, coordinatorLabel());
+      if (!rec.session_id) throw Error(t('err.coordUnconfirmed'));
+      return refresh('main');
+    }),
+    recreateMain: () => guard('main', async () => createSession('main', coordinatorBot(), coordinatorLabel())),
+    openThread: key => guard(key, async () => {
+      const v = await refresh(key);
+      if (record(key)?.unread) await update(p => { p.threads[key].unread = false; });
+      for (const k of Object.keys(state.views)) state.views[k].focused = k === key;
+      if (record(key)?.status === 'awaiting_input') await update(p => { p.threads[key].status = 'idle'; });
+      return v;
+    }),
+    closeThread() { for (const k of Object.keys(state.views)) state.views[k].focused = false; emit(); },
+    newThread: (bot, title, text, attachments) => guard('new', async () => {
+      if (!state.project.bots.includes(bot)) throw Error(t('err.threadBotNotAllowed'));
+      if (Object.values(state.project.threads).filter(Boolean).length >= MAX_THREADS) throw Error(t('err.threadLimit', {n: MAX_THREADS}));
+      const key = 'thread-' + id();
+      if (!THREAD_KEY.test(key)) throw Error(t('err.badThreadId'));
+      const name = (title || summarize(text, 60) || t('thread.newTitle')).trim();
+      await createSession(key, bot, name);
+      state.views[key].focused = true;
+      if (text.trim()) await submit(key, text, attachments);
+      return key;
+    }),
+    send: (key, text, attachments) => guard(key, async () => {
+      if (!text.trim()) throw Error(t('err.emptyMessage'));
+      return submit(key, text, attachments);
+    }),
+    // Instruction to one open thread: native steer on an active turn, otherwise a new turn in the same thread.
+    instruct: (key, text) => guard(key, async () => {
+      if (key === 'main') throw Error(t('err.instructThreadOnly'));
+      if (!text.trim()) throw Error(t('err.emptyInstruction'));
+      const v = await refresh(key, false), rec = record(key);
+      if (v.running || h.state.busyBySession.get()[v.runtime]) {
+        const route = await routeFor(rec.bot, rec.route);
+        const receipt = await rpc(route, 'session.steer', {session_id: v.runtime, execution_generation: v.generation, text});
+        v.steer = {kind: 'session.steer', status: receipt?.status || t('steer.unknown'), at: now()};
+        if (!['queued', 'redirected'].includes(receipt?.status)) throw Error(t('err.steerRefused', {status: receipt?.status || t('steer.noReceipt')}));
+        v.messages = [...v.messages, {role: 'user', content: text, steer: true}];
+        emit();
+        return v.steer;
+      }
+      await submit(key, text, []);
+      v.steer = {kind: t('steer.fallback'), status: t('steer.sent'), at: now()};
+      return v.steer;
+    }),
+    setReview: (key, review) => guard(key, async () => {
+      if (key === 'main' || !['', 'awaiting_input', 'ready_review', 'resolved'].includes(review))
+        throw Error(t('err.badReview'));
+      await update(p => { const r = p.threads[key]; if (!r) throw Error(t('err.threadMissing')); r.review = review; });
+    }),
+    interrupt: key => guard(key, async () => {
+      const v = await refresh(key, false);
+      if (!v.running) return false;
+      const route = await routeFor(botOf(key), record(key).route);
+      await rpc(route, 'session.interrupt', {session_id: v.runtime, execution_generation: v.generation});
+      return true;
+    }),
+    verify: key => guard(key, async () => {
+      const v = await refresh(key);
+      v.uncertain = false;
+      await update(p => { const r = key === 'main' ? p.main : p.threads[key]; r.status = v.running ? 'active' : 'idle'; });
+      return v;
+    }),
+    async saveContext(text) {
+      await writeFile('CONTEXT.md', text);
+      await update(p => { p.context_revision = id(); p.context_updated_at = now(); });
+    },
+    async rereadContext() { await reloadFiles(); state.project = normalize(parseProject()); emit(); },
+    // Delegation notices shown in the coordinator column.
+    ackDelegationOpen() { state.lastDelegationOpen = null; },
+    // Bot inbox: moves ONE queued task into the coordinator conversation (the next one waits for the
+    // coordinator's turn to end), through the normal submit path (real session, context attached like
+    // a typed message), wrapped so it shows as the person's message with the relaying bot. Acked once
+    // sent; on a failed send it stays queued and is retried on the next pass. Returns 1 when moved.
+    async drainInbox() {
+      if (disposed || !state.project || !state.backend?.inbox_enabled) return 0;
+      const main = state.views.main;
+      if (!state.project.main?.session_id || !main || main.running || state.busy.main) return 0;
+      let data;
+      try { data = await rest('/projects/' + projectId + '/inbox'); } catch { return 0; }
+      state.inbox = {pending: Number(data?.pending) || 0};
+      const item = Array.isArray(data?.items) ? data.items[0] : null;
+      if (!item) { emit(); return 0; }
+      const ack = () => rest('/projects/' + projectId + '/inbox/ack', {method: 'POST', body: {ids: [item.id]}});
+      const sender = OOB_FROM.test(String(item.from || '')) ? item.from : '';
+      let text = String(item.text || '').slice(0, 8192);
+      if (!text.trim()) { await ack().catch(() => {}); return 0; }
+      if (item.chantier && OOB_FROM.test(item.chantier)) text += '\n\n' + t('inbox.chantier', {slug: item.chantier});
+      try { await api.send('main', wrapOutOfBand(sender, text), []); }
+      catch (e) { state.error = t('err.inboxSend', {reason: e.message || e}); emit(); return 0; }
+      try { const r = await ack(); state.inbox = {pending: Number(r?.pending) || 0}; }
+      catch (e) { state.error = t('err.inboxAck', {reason: e.message || e}); }
+      state.lastInbox = {from: sender, at: now()};
+      emit();
+      return 1;
+    },
+    dismissDelegation(i) { state.delegations = (state.delegations || []).filter((_, idx) => idx !== i); emit(); },
+    // Project settings persisted in project.json. Agent (bot) roster and model are distinct axes.
+    async saveSettings(bots, default_bot) {
+      const allowed = [...new Set((bots || []).filter(b => typeof b === 'string' && b !== coordinatorBot() && !hidden(b)))];
+      if (!allowed.length) throw Error(t('err.oneBot'));
+      const def = allowed.includes(default_bot) ? default_bot : allowed[0];
+      await update(p => { p.bots = allowed; p.default_bot = def; });
+      await recomputeBots();
+      emit();
+    },
+    // Choisir le VRAI bot du gateway qui incarne le coordinateur. Le projet d'origine reste sur
+    // `default`. Doit être routable sur la connexion active. Changer de bot = nouvelle conversation
+    // coordinateur (agent différent → pas de même session_id) ; l'ancienne n'est PAS supprimée côté
+    // Hermes, seulement détachée du projet. N'affecte jamais le projet d'origine.
+    async setCoordinatorBot(bot) {
+      if (isPilot) throw Error(t('err.pilotCoord', {bot: botLabel(COORDINATOR)}));
+      const b = String(bot || '').trim();
+      if (!b || hidden(b)) throw Error(t('err.pickCoord'));
+      await routeFor(b);                                       // refuse un bot non routable sur cette connexion
+      const changed = (state.project?.coordinator_bot || COORDINATOR) !== b;
+      await update(p => {
+        p.coordinator_bot = b;
+        p.bots = (p.bots || []).filter(x => x !== b);           // le coordinateur n'est pas aussi un bot délégué
+        if (!p.bots.includes(p.default_bot)) p.default_bot = p.bots[0] || '';
+        if (changed && p.main && p.main.bot !== b) p.main = null; // détache l'ancien coordinateur (non supprimé côté Hermes)
+      });
+      if (changed) delete state.views.main;
+      await recomputeBots();
+      emit();
+    },
+    // Général : nom (sauf pilote), icône, objectif. Le pilote garde son nom (keep_pilot).
+    async saveGeneral({name, icon, goal} = {}) {
+      await update(p => {
+        if (projectId !== PROJECT_ID && typeof name === 'string' && name.trim()) p.name = name.trim().slice(0, 120);
+        if (typeof icon === 'string') p.icon = icon.trim().slice(0, 8);
+        if (typeof goal === 'string') p.goal = goal.slice(0, 2000);
+      });
+      if (projectId !== PROJECT_ID && state.project?.name) projectName = state.project.name;
+      emit();
+    },
+    // Modèles : coordinateur et défaut des nouveaux fils. Distincts de l'agent. Vide = défaut du
+    // profil. N'affecte QUE les fils créés ensuite (jamais un fil déjà ouvert).
+    async saveModels({coordinator_model, thread_model, coordinator_provider, thread_provider} = {}) {
+      await update(p => {
+        if (typeof coordinator_model === 'string') p.coordinator_model = coordinator_model.trim().slice(0, 120);
+        if (typeof thread_model === 'string') p.thread_model = thread_model.trim().slice(0, 120);
+        if (typeof coordinator_provider === 'string') p.coordinator_provider = coordinator_provider.trim().slice(0, 120);
+        if (typeof thread_provider === 'string') p.thread_provider = thread_provider.trim().slice(0, 120);
+      });
+      emit();
+    },
+    // Vues personnalisées : filtres de fils nommés, persistés dans project.json. Aucun appel gateway.
+    async saveViews(views) {
+      const clean = sanitizeViews(views);
+      await update(p => { p.views = clean; });
+      emit();
+      return clean;
+    },
+    // Scheduled tasks = native `hermes cron`, driven by this plugin's backend (dashboard/plugin_api.py,
+    // CronBridge): it reads ~/.hermes/cron/jobs.json and changes jobs only through the CLI; only jobs
+    // tagged `[project:<id>]` are visible/changeable. Delivery = the coordinator bot's Bot Chat
+    // (hermes cron has no « session » target).
+    listSchedules: () => rest('/projects/' + projectId + '/schedules'),
+    createSchedule: ({name, schedule, prompt} = {}) => rest('/projects/' + projectId + '/schedules', {method: 'POST',
+      body: {name: String(name || '').trim(), schedule: String(schedule || '').trim(), prompt: String(prompt || '').trim()}}),
+    scheduleAction: (job, action) => {
+      if (!['pause', 'resume', 'remove'].includes(action)) throw Error(t('cron.badAction'));
+      return rest('/projects/' + projectId + '/schedules/' + encodeURIComponent(job) + '/' + action, {method: 'POST', body: {}});
+    },
+    // Dépôt GitHub attaché au projet : URL + branche, enregistrées dans project.json. Métadonnée
+    // de projet (Environnement) ; aucun clone n'est fait ici. Vide = détacher le dépôt.
+    async saveRepo({repo_url, repo_branch} = {}) {
+      const url = cleanRepoUrl(repo_url);
+      const branch = url ? cleanRepoBranch(repo_branch) : '';
+      await update(p => { p.repo_url = url; p.repo_branch = branch; });
+      emit();
+    },
+    probeOutside: async () => {
+      try { await rest('/projects/hors-recette/files/CONTEXT.md'); }
+      catch (e) { return {refused: [403, 404].includes(e.status), status: e.status, message: e.message}; }
+      return {refused: false};
+    },
+    // Changer le modèle d'un fil EN COURS par la voie native (config.set key=model, comme le
+    // composer). Même session_id → l'historique est conservé ; refresh() le vérifie (adopt exige
+    // l'identifiant durable). Sur garde « modèle coûteux », renvoie confirm_required ; le resend
+    // porte confirm_expensive_model après l'accord natif (surfaceModelSwitchConfirm côté UI).
+    async switchModel(key, {model, provider, confirm_expensive_model} = {}) {
+      return guard(key, async () => {
+        const rec = record(key), v = state.views[key];
+        if (!rec?.session_id || !v?.runtime) throw Error(t('err.noThreadSession'));
+        if (v.running || h.state.busyBySession.get()[v.runtime]) throw Error(t('err.turnRunning'));
+        if (!model || !provider) throw Error(t('err.modelProvider'));
+        const route = await routeFor(botOf(key), rec.route);
+        // Le cœur attend la valeur du composer : la chaîne `<model> --provider <id>` (pickerModelMutation,
+        // canonical-protocol.ts). Le producteur la réécrit en session.mutate operation=model (même session).
+        const res = await rpc(route, 'config.set', {session_id: v.runtime, key: 'model',
+          value: `${model} --provider ${provider}`, ...(confirm_expensive_model ? {confirm_expensive_model: true} : {})}) || {};
+        if (res.confirm_required) return {confirm_required: true, confirm_message: res.confirm_message || ''};
+        await refresh(key, false);                 // re-lit info.model ; adopt exige le même session_id
+        await update(p => { const r = key === 'main' ? p.main : p.threads[key]; if (r) { r.model = state.views[key].model; r.updated_at = now(); } });
+        return {ok: true, model: state.views[key].model, session_id: rec.session_id};
+      });
+    },
+    // Niveau de réflexion du fil en cours (sous-menu natif du sélecteur), même voie config.set et
+    // même session_id. '' = défaut du profil. Garde le sélecteur natif complet, sans bouton mort.
+    async setThreadEffort(key, effort) {
+      return guard(key, async () => {
+        const rec = record(key), v = state.views[key];
+        if (!rec?.session_id || !v?.runtime) throw Error(t('err.noThreadSession'));
+        const route = await routeFor(botOf(key), rec.route);
+        await rpc(route, 'config.set', {session_id: v.runtime, key: 'reasoning', value: effort || null});
+        await refresh(key, false);
+      });
+    },
+    openInHermes: async key => {
+      const rec = record(key);
+      const route = await routeFor(botOf(key), rec.route);
+      return h.openSession(rec.session_id, {route, awaitHydration: true});
+    },
+    // Dictée : la MÊME route que le composer natif (POST /api/audio/transcribe, STT configuré du profil),
+    // par le pont natif window.hermesDesktop.api, sur la connexion + le profil qui servent CETTE session
+    // (comme hermesApiAs(owner) côté cœur). Retourne le texte ; rien n'est envoyé à l'agent ici.
+    async transcribe(key, blob) {
+      const bridge = options.desktop || desktopBridge();
+      if (!bridge || typeof bridge.api !== 'function') throw Error(t('voice.unavailable'));
+      const route = await routeFor(botOf(key), record(key)?.route);
+      const dataUrl = await blobToDataUrl(blob);
+      live();
+      const res = await bridge.api({connectionId: route.connectionId, profile: route.profile, priority: 'foreground',
+        path: '/api/audio/transcribe', method: 'POST', body: {data_url: dataUrl, mime_type: blob.type || 'audio/webm'},
+        timeoutMs: Math.min(600000, Math.max(180000, Math.ceil(dataUrl.length * 0.1)))});
+      live();
+      return String(res?.transcript || '').trim();
+    },
+    // Conversation vocale : le SDK v0.23.6 n'exporte pas le moteur vocal du composer. Si une build
+    // l'expose (liveVoiceEntry), on la démarre EN PLACE sur la même session ; sinon on ouvre cette même
+    // session dans le chat Hermes natif, qui porte le bouton de conversation vocale. Jamais simulé.
+    async voiceChat(key) {
+      const rec = record(key);
+      if (!rec?.session_id) throw Error(t('err.noThreadSession'));
+      const route = await routeFor(botOf(key), rec.route);
+      const entry = liveVoiceEntry();
+      if (entry) return entry({storedSessionId: rec.session_id, sessionId: state.views[key]?.runtime || null, route});
+      return h.openSession(rec.session_id, {route, awaitHydration: true});
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true; onEvent(); leases.forEach(f => f()); leases.clear(); subscribers.clear();
+      // Never interrupts, deletes, archives, or changes a model on teardown.
+    }
+  };
+  return api;
+}
+
+// ---------------------------------------------------------------------------
+// UI
+// Hermes Desktop est une fenêtre sans cadre : le cœur dessine les boutons natifs (réduire / agrandir /
+// fermer) en overlay en HAUT À DROITE du contenu, et la barre de titre est une zone de glissement
+// (`-webkit-app-region: drag`) qui AVALE les clics des éléments qu'elle recouvre. Deux conséquences,
+// toutes deux signalées en recette : (a) le sélecteur de coordinateur, au coin supérieur droit,
+// tombe SOUS le bouton « fermer » et n'est pas cliquable ; (b) les contrôles du haut, pris dans la
+// zone de glissement, n'reçoivent plus les clics (p.ex. « + Nouveau fil »). Correctif : chaque
+// contrôle interactif est marqué « no-drag » (lui rend ses clics ; inerte hors Electron), et la
+// barre d'en-tête réserve à droite la largeur des boutons natifs pour ne jamais les chevaucher.
+const WINDOW_CONTROLS_RESERVE = 148;                 // largeur des contrôles natifs (droite) — Windows/Linux
+const NO_DRAG = {WebkitAppRegion: 'no-drag'};        // CSS réel lu par Electron (ignoré par jsdom/navigateur)
+const NO_DRAG_ATTR = {'data-app-region': 'no-drag'}; // marqueur testable de l'intention « no-drag »
+// Mise en page : uniquement des variables de thème Hermes (--ui-*, documentées pour les plugins et
+// valables dans les deux coques, classique et redesign). Aucune couleur, police ni rayon codé en dur :
+// le plugin se repeint avec chaque thème clair/sombre comme le reste de l'app.
+const S = {
+  page: {display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, color: 'var(--ui-text-primary)', background: 'var(--ui-chat-surface-background, transparent)'},
+  bar: {display: 'flex', alignItems: 'center', gap: 8, padding: '0 12px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', flexShrink: 0, minHeight: 'var(--titlebar-control-height, 40px)'},
+  muted: {color: 'var(--ui-text-tertiary)'},
+  small: {fontSize: 12},
+  col: {display: 'flex', flexDirection: 'column', minHeight: 0, minWidth: 0},
+  h2: {margin: 0, fontSize: 13, fontWeight: 600, flex: 1, color: 'var(--ui-text-primary)'},
+  field: {...{display: 'flex', flexDirection: 'column'}, gap: 4, fontSize: 12, color: 'var(--ui-text-secondary)'},
+  input: {padding: '4px 8px', minHeight: 28, borderRadius: 4, background: 'transparent', color: 'var(--ui-text-primary)', border: '1px solid var(--ui-stroke-secondary)', font: 'inherit', fontSize: 12, ...NO_DRAG},
+  column: {width: '100%', maxWidth: 'var(--composer-width, 760px)', margin: '0 auto'}
+};
+
+// ---------------------------------------------------------------------------
+// Kit natif Hermes. Chaque entrée = le composant du Desktop s'il est exporté par cette build du SDK,
+// sinon un repli local. `nativeKit()` dit lesquels sont réellement natifs (affiché dans Réglages →
+// Général et vérifié par les tests) : on montre la limite au lieu d'imiter à l'œil.
+const NATIVE_PARTS = ['Button', 'Input', 'Textarea', 'Checkbox', 'Badge', 'StatusDot', 'Tabs', 'Dialog', 'PanelSectionLabel', 'PanelEmpty', 'composerSurfaceRing', 'PRIMARY_ICON_BTN', 'cn'];
+export function nativeKit(mod = sdk) {
+  const has = k => k === 'Tabs' ? !!(mod.Tabs && mod.TabsList && mod.TabsTrigger)
+    : k === 'Dialog' ? !!(mod.Dialog && mod.DialogContent && mod.DialogTitle) : mod[k] != null;
+  const native = NATIVE_PARTS.filter(has);
+  return {native, missing: NATIVE_PARTS.filter(k => !native.includes(k))};
+}
+const cn = sdk.cn || ((...a) => a.filter(Boolean).join(' '));
+const ND = {...NO_DRAG_ATTR};                         // marqueur no-drag sur les contrôles
+
+// Bouton fantôme / icône : le Button natif (variantes ghost, tailles sm / icon-xs).
+function Ghost({icon, label, children, size, style, ...rest}) {
+  return jsxs(Button, {variant: 'ghost', size: size || (children ? 'sm' : 'icon-xs'), 'aria-label': label, title: rest.title || label, ...ND, ...rest,
+    style: {...NO_DRAG, ...style}, children: [icon ? jsx(Icon, {name: icon}) : null, children].filter(x => x != null && x !== false)});
+}
+function Field(props) {
+  if (sdk.Input) return jsx(sdk.Input, {...ND, ...props, style: {...NO_DRAG, ...props.style}});
+  return jsx('input', {...ND, ...props, style: {...S.input, ...props.style}});
+}
+// Liste déroulante : <select> natif du navigateur, habillé aux variables de thème. Le Select du kit
+// Hermes (Radix, rendu en portail) n'a pas d'API « value/onChange » compatible formulaire : limite
+// assumée, à migrer quand un usage le justifie.
+function Choice(props) {
+  return jsx('select', {...ND, ...props, style: {...S.input, ...props.style}});
+}
+function Check({label, checked, onChange, disabled}) {
+  if (sdk.Checkbox) return jsx(sdk.Checkbox, {'aria-label': label, checked: !!checked, disabled, onCheckedChange: () => onChange()});
+  return jsx('input', {type: 'checkbox', 'aria-label': label, checked: !!checked, disabled, onChange});
+}
+function Tag({children, variant = 'outline', ...rest}) {
+  if (sdk.Badge) return jsx(sdk.Badge, {variant, ...rest, children});
+  return jsx('span', {...rest, style: {fontSize: 11, border: '1px solid var(--ui-stroke-secondary)', borderRadius: 3, padding: '1px 5px', flexShrink: 0, ...(variant === 'solid' ? {background: 'var(--ui-accent)', color: 'var(--ui-base)', border: 0} : null)}, children});
+}
+const TONE_COLOR = {good: 'var(--ui-accent)', warn: 'var(--ui-yellow)', bad: 'var(--ui-red)', muted: 'var(--ui-text-quaternary)'};
+function Dot({tone, title}) {
+  const dot = sdk.StatusDot ? jsx(sdk.StatusDot, {tone}) : jsx('span', {'aria-hidden': true, style: {display: 'inline-block', width: 6, height: 6, borderRadius: 9, background: TONE_COLOR[tone]}});
+  return jsx('span', {title, 'data-tone': tone, style: {display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 14, height: 18, flexShrink: 0}, children: dot});
+}
+function SectionLabel({children, style}) {
+  if (sdk.PanelSectionLabel) return jsx('div', {style: {padding: '12px 10px 4px', ...style}, children: jsx(sdk.PanelSectionLabel, {children})});
+  return jsx('div', {style: {padding: '12px 10px 4px', fontSize: 10, fontWeight: 500, textTransform: 'uppercase', letterSpacing: '.06em', color: 'var(--ui-text-quaternary)', ...style}, children});
+}
+function Empty({icon = 'inbox', title, description}) {
+  if (sdk.PanelEmpty) return jsx(sdk.PanelEmpty, {icon, title, description});
+  return jsxs('div', {style: {padding: '40px 24px', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8}, children: [
+    jsx(Icon, {name: icon, size: 20, style: S.muted}), title ? jsx('p', {style: {margin: 0, fontSize: 13, fontWeight: 500}, children: title}) : null,
+    description ? jsx('p', {style: {margin: 0, ...S.small, ...S.muted, maxWidth: 360}, children: description}) : null]});
+}
+// Onglets : Tabs/TabsList/TabsTrigger natifs (Radix). Le contenu reste rendu par l'appelant.
+function TabBar({value, onChange, label, children, style}) {
+  if (sdk.Tabs && sdk.TabsList) return jsx(sdk.Tabs, {value, onValueChange: onChange, style: {gap: 0, minWidth: 0}, children: jsx(sdk.TabsList, {'aria-label': label, style: {justifyContent: 'flex-start', flexWrap: 'wrap', height: 'auto', minHeight: 32, ...style}, children})});
+  return jsx('div', {role: 'tablist', 'aria-label': label, style: {display: 'flex', alignItems: 'center', gap: 2, flexWrap: 'wrap', ...style}, children});
+}
+function Tab({value, current, onChange, icon, children}) {
+  const body = [icon ? jsx(Icon, {name: icon}) : null, ...[].concat(children)].filter(x => x != null && x !== false);
+  if (sdk.TabsTrigger) return jsx(sdk.TabsTrigger, {value, ...ND, style: NO_DRAG, onClick: () => onChange(value), children: body});
+  return jsx(Button, {variant: 'ghost', size: 'sm', role: 'tab', 'aria-selected': current === value, ...ND, onClick: () => onChange(value),
+    style: {...NO_DRAG, background: current === value ? 'var(--ui-control-active-background)' : undefined}, children: body});
+}
+
+class Safe extends Component {
+  constructor(p) { super(p); this.state = {failed: false}; }
+  static getDerivedStateFromError() { return {failed: true}; }
+  render() { return this.state.failed ? jsx('div', {style: {whiteSpace: 'pre-wrap'}, children: this.props.text}) : this.props.children; }
+}
+const Markdown = ({text}) => jsx(Safe, {text, children: jsx(MessageTextContent, {text, media: false})});
+
+function Icon({name, spin, size = 14, style}) {
+  return jsx(Codicon, {name, size, spinning: spin, 'aria-hidden': true, style});
+}
+
+function ago(iso) {
+  const at = Date.parse(iso || '');
+  if (!at) return '';
+  const s = Math.max(0, (Date.now() - at) / 1000);
+  if (s < 60) return t('ago.now');
+  if (s < 3600) return t('ago.min', {n: Math.floor(s / 60)});
+  if (s < 86400) return t('ago.h', {n: Math.floor(s / 3600)});
+  return t('ago.d', {n: Math.floor(s / 86400)});
+}
+
+// Tons = vocabulaire de StatusDot (good / warn / bad / muted) : même code couleur que les pastilles
+// de session de Hermes (ambre = attend une action, accent = travaille, rouge = erreur).
+const STATUS_TONE = {creating: 'good', active: 'good', ready_review: 'good', resolved: 'muted', awaiting_input: 'warn',
+  idle: 'muted', uncertain: 'warn', uncertain_submission: 'warn', error: 'bad', interrupted: 'muted'};
+const statusOf = s => { const key = s in STATUS_TONE ? s : 'idle'; return {tone: STATUS_TONE[key], label: t('status.' + key)}; };
+const statusLabel = s => s in STATUS_TONE ? t('status.' + s) : '';
+
+function Transcript({view, name, empty}) {
+  const end = useRef(null);
+  const count = (view?.messages?.length || 0) + (view?.live?.length || 0);
+  useEffect(() => { end.current?.scrollIntoView?.({block: 'end'}); }, [count]);
+  const rows = (view?.messages || []).map((m, i) => {
+    if (m.role === 'user') {
+      const {body, context, files, via} = splitPrompt(textOf(m));
+      return jsxs('div', {style: {display: 'flex', flexDirection: 'column', alignItems: 'flex-end', margin: '18px 0'}, children: [
+        (context || files.length || m.steer || via) ? jsx('div', {style: {...S.muted, ...S.small, marginBottom: 4}, children: [m.steer ? t('tr.steer') : '', via ? t('tr.via', {bot: botLabel(via)}) : '', context ? t('tr.context') : '', ...files.map(f => t('tr.file', {name: f}))].filter(Boolean).join(' · ')}) : null,
+        jsx('div', {style: {background: 'var(--ui-chat-bubble-background, var(--ui-bg-elevated))', borderRadius: 12, padding: '10px 14px', maxWidth: '85%', whiteSpace: 'pre-wrap'}, children: body})
+      ]}, i);
+    }
+    return jsxs('div', {style: {margin: '18px 0'}, children: [
+      jsx('div', {style: {...S.muted, ...S.small, marginBottom: 4}, children: name}),
+      jsx(Markdown, {text: stripDelegations(textOf(m))})
+    ]}, i);
+  });
+  return jsxs('div', {'data-deltas': view?.deltas || 0, 'data-session': view?.stored || '', style: {flex: 1, overflowY: 'auto', minHeight: 0}, children: [
+    jsxs('div', {style: {...S.column, padding: '8px 24px 24px', fontSize: 'var(--conversation-text-font-size, 14px)'}, children: [
+      rows.length || view?.live ? null : jsx('p', {style: {...S.muted, ...S.small, marginTop: 40, textAlign: 'center'}, children: empty}),
+      ...rows,
+      view?.live && stripDelegations(view.live) ? jsxs('div', {style: {margin: '18px 0'}, children: [jsx('div', {style: {...S.muted, ...S.small, marginBottom: 4}, children: name}), jsx('div', {style: {whiteSpace: 'pre-wrap'}, children: stripDelegations(view.live)})]}) : null,
+      view?.running ? jsxs('div', {role: 'status', style: {...S.muted, ...S.small, display: 'flex', gap: 6, alignItems: 'center'}, children: [sdk.GlyphSpinner ? jsx(sdk.GlyphSpinner, {}) : jsx(Icon, {name: 'loading', spin: true}), t('tr.working', {name})]}) : null,
+      view?.error ? jsx('p', {role: 'alert', style: {color: 'var(--ui-red)'}, children: view.error}) : null,
+      jsx('div', {ref: end})
+    ]})
+  ]});
+}
+
+// ---------------------------------------------------------------------------
+// Voix dans le composer. Le SDK Hermes Desktop v0.23.6 n'exporte AUCUN composant ni hook vocal du
+// composer (VoiceFan, StartVoiceButton, useVoiceConversation, onComposerDictationRequest restent
+// internes ; `host.composer` n'a que getDraft/setDraft/insertText/submit/focus). Ce qui est joignable :
+//  - Dictée (micro) : permission native window.hermesDesktop.requestMicrophoneAccess + MediaRecorder,
+//    puis la route native POST /api/audio/transcribe (voir p.transcribe). Le texte arrive dans le champ.
+//  - Conversation vocale / live voice : liveVoiceEntry() détecte à l'exécution une entrée vocale
+//    exposée aux plugins ; sans elle, le bouton ouvre la même session dans le chat Hermes natif.
+// Détails et limites : docs/VOIX.md.
+const desktopBridge = () => (typeof window !== 'undefined' && window.hermesDesktop) || null;
+export const MAX_DICTATION_MS = 120000;
+export function dictationSupport(bridge = desktopBridge(), env = globalThis) {
+  return !!(bridge && typeof bridge.api === 'function' && typeof bridge.requestMicrophoneAccess === 'function'
+    && typeof env.navigator?.mediaDevices?.getUserMedia === 'function' && typeof env.MediaRecorder === 'function');
+}
+// Point d'intégration « live voice » : une build future de Hermes qui exposerait la conversation
+// vocale aux plugins (host.voice.startConversation / host.voice.start, ou host.composer.startVoice).
+// Rien de tout cela n'existe en v0.23.6 : la fonction renvoie null et aucun bouton en place n'est rendu.
+export function liveVoiceEntry(h = host) {
+  const cands = [[h?.voice, 'startConversation'], [h?.voice, 'start'], [h?.composer, 'startVoice']];
+  for (const [o, name] of cands) if (o && typeof o[name] === 'function') return args => o[name](args);
+  return null;
+}
+async function blobToDataUrl(blob) {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return `data:${blob.type || 'audio/webm'};base64,${btoa(bin)}`;
+}
+
+// Bouton micro : géométrie GHOST_ICON_BTN du composer natif, icône `mic`. Cliquer démarre, recliquer
+// arrête et transcrit ; plafond MAX_DICTATION_MS comme voice.max_recording_seconds.
+export function DictationButton({onText, transcribe, onError, disabled}) {
+  const [phase, setPhase] = useState('idle');           // idle | recording | transcribing
+  const cur = useRef(null);
+  useEffect(() => () => { const c = cur.current; cur.current = null; if (c) { c.aborted = true; clearTimeout(c.cap); try { c.mr.state !== 'inactive' && c.mr.stop(); } catch {} c.stream.getTracks().forEach(x => x.stop()); } }, []);
+  const fail = msg => { onError?.(msg); setPhase('idle'); };
+  const start = async () => {
+    const bridge = desktopBridge();
+    try {
+      if (!(await bridge.requestMicrophoneAccess())) return fail(t('voice.denied'));
+      const stream = await navigator.mediaDevices.getUserMedia({audio: true});
+      const mr = new MediaRecorder(stream), chunks = [];
+      const c = {mr, stream, aborted: false, cap: 0};
+      mr.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+      mr.onstop = async () => {
+        clearTimeout(c.cap); stream.getTracks().forEach(x => x.stop());
+        if (c.aborted) return;
+        cur.current = null;
+        const blob = new Blob(chunks, {type: mr.mimeType || chunks[0]?.type || 'audio/webm'});
+        if (!blob.size) { onError?.(t('voice.empty')); setPhase('idle'); return; }
+        setPhase('transcribing');
+        try { const text = await transcribe(blob); if (text) onText(text); else onError?.(t('voice.empty')); }
+        catch (e) { onError?.(t('voice.failed', {error: e?.message || String(e)})); }
+        finally { setPhase('idle'); }
+      };
+      c.cap = setTimeout(() => { if (mr.state === 'recording') mr.stop(); }, MAX_DICTATION_MS);
+      cur.current = c; mr.start(); setPhase('recording');
+    } catch (e) {
+      fail(e?.name === 'NotAllowedError' ? t('voice.denied') : t('voice.failed', {error: e?.message || String(e)}));
+    }
+  };
+  const stop = () => { const c = cur.current; if (c && c.mr.state === 'recording') c.mr.stop(); };
+  const label = phase === 'recording' ? t('voice.stop') : phase === 'transcribing' ? t('voice.transcribing') : t('voice.dictate');
+  return jsx(Button, {variant: 'ghost', size: 'icon', 'data-testid': 'dictation-button', 'data-phase': phase, 'aria-label': label, title: label,
+    'aria-pressed': phase === 'recording', ...ND, className: sdk.GHOST_ICON_BTN || undefined,
+    disabled: phase === 'transcribing' || (disabled && phase === 'idle'),
+    style: {...NO_DRAG, width: 28, height: 28, ...(phase === 'recording' ? {color: 'var(--ui-red)'} : null)},
+    onClick: phase === 'recording' ? stop : start,
+    children: phase === 'transcribing' ? jsx(Icon, {name: 'loading', spin: true}) : jsx(Icon, {name: phase === 'recording' ? 'debug-stop' : 'mic'})});
+}
+
+// Composer : la surface du composer de Hermes (anneau `composerSurfaceRing`, fond `--composer-fill`,
+// rayon et largeur de colonne du chat), bouton d'envoi rond `PRIMARY_ICON_BTN`. Le champ reste un
+// Textarea natif : l'éditeur riche du composer (chips @/slash) n'est pas exporté aux plugins.
+function Composer({placeholder, disabled, onSend, attachments, onDrop, hint, controls, voice, submitLabel = t('composer.send')}) {
+  const [text, setText] = useState('');
+  const [sending, setSending] = useState(false);
+  const send = async () => {
+    if (!text.trim() || disabled || sending) return;
+    setSending(true);
+    try { if (await onSend(text)) setText(''); } finally { setSending(false); }
+  };
+  const ring = sdk.composerSurfaceRing || '';
+  return jsx('div', {style: {padding: '8px 16px 14px', flexShrink: 0}, children: jsxs('div', {'data-slot': 'composer-surface', 'data-plugin-composer': '', className: cn('relative', ring),
+    style: {...S.column, position: 'relative', borderRadius: 'var(--portal-radius-composer, 16px)', background: 'var(--composer-fill, var(--ui-bg-elevated))', padding: '8px 8px 6px 12px', boxShadow: 'var(--portal-shadow-composer, none)', ...(ring ? null : {border: '1px solid var(--ui-stroke-secondary)'})}, children: [
+    attachments?.length ? jsx('div', {style: {display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 6}, children: attachments.map(a => jsx(Tag, {variant: 'muted', children: [jsx(Icon, {name: 'file', size: 12}), a.path, jsx(Ghost, {icon: 'close', label: t('composer.remove', {path: a.path}), onClick: () => onDrop(a), style: {width: 16, height: 16}})]}, a.folder + a.path))}) : null,
+    jsx(Textarea, {'aria-label': placeholder, placeholder, value: text, rows: 2, disabled: disabled || sending, onChange: e => setText(e.target.value),
+      onKeyDown: e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent?.isComposing) { e.preventDefault(); send(); } },
+      style: {width: '100%', resize: 'none', border: 0, background: 'transparent', boxShadow: 'none', outline: 'none', padding: '4px 0', minHeight: 0, fontSize: 'var(--conversation-text-font-size, 14px)', color: 'var(--ui-text-primary)'}}),
+    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8, ...S.small, ...S.muted}, children: [
+      jsx('span', {style: {flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: hint || ''}),
+      controls || null,
+      voice?.transcribe && dictationSupport() ? jsx(DictationButton, {disabled: disabled || sending, transcribe: voice.transcribe, onError: voice.onError,
+        onText: said => setText(cur => cur.trim() ? cur.replace(/\s+$/, '') + ' ' + said : said)}) : null,
+      voice?.chat ? jsx(Button, {variant: 'ghost', size: 'icon', 'data-testid': 'voice-chat-button', ...ND, className: sdk.GHOST_ICON_BTN || undefined,
+        'aria-label': voice.chatInPlace ? t('voice.chat') : t('voice.chatNative'), title: voice.chatInPlace ? t('voice.chat') : t('voice.chatNative'),
+        disabled: !!voice.chatDisabled, style: {...NO_DRAG, width: 28, height: 28}, onClick: voice.chat, children: jsx(Icon, {name: 'unmute'})}) : null,
+      sdk.PRIMARY_ICON_BTN
+        ? jsx(Button, {variant: 'ghost', size: 'icon', 'aria-label': submitLabel, title: submitLabel, className: sdk.PRIMARY_ICON_BTN, style: {width: 28, height: 28}, disabled: disabled || sending || !text.trim(), onClick: send, children: jsx(Icon, {name: 'arrow-up'})})
+        : jsx(Button, {size: 'sm', disabled: disabled || sending || !text.trim(), onClick: send, children: submitLabel})
+    ]})
+  ]})});
+}
+
+export function threadBucket(r) {
+  if (['creating','active'].includes(r.status)) return 'running';
+  if (r.status === 'error' || r.status?.startsWith('uncertain')) return 'blocked';
+  if (r.review === 'awaiting_input' || (!r.review && r.status === 'awaiting_input')) return 'waiting';
+  if (r.review === 'ready_review') return 'review';
+  if (r.review === 'resolved') return 'closed';
+  return 'done';
+}
+
+// Ligne de fil : géométrie des lignes de session de la barre latérale (pastille de statut, titre,
+// âge à droite, survol `--ui-row-hover-background`), sur deux lignes pour garder le résumé.
+function ThreadRow({rec, onOpen}) {
+  const st = statusOf(rec.review || rec.status);
+  const [hover, setHover] = useState(false);
+  return jsxs('button', {type: 'button', onClick: onOpen, ...ND, onMouseEnter: () => setHover(true), onMouseLeave: () => setHover(false),
+    style: {all: 'unset', ...NO_DRAG, boxSizing: 'border-box', cursor: 'pointer', width: '100%', display: 'flex', alignItems: 'flex-start', gap: 8, padding: '6px 8px', borderRadius: 6,
+      background: hover ? 'var(--ui-row-hover-background, var(--chrome-action-hover))' : 'transparent', color: 'var(--ui-text-secondary)'}, children: [
+    jsx(Dot, {tone: st.tone, title: st.label}),
+    jsxs('span', {style: {...S.col, flex: 1, gap: 2}, children: [
+      jsxs('span', {style: {display: 'flex', gap: 6, alignItems: 'center', minWidth: 0}, children: [
+        jsx('span', {style: {fontSize: 13, fontWeight: 500, color: 'var(--ui-text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: rec.title || t('row.thread')}),
+        rec.unread ? jsx('span', {'aria-label': t('row.newResult'), title: t('row.newResult'), style: {display: 'inline-flex'}, children: jsx(Dot, {tone: 'good'})}) : null,
+        jsx(Tag, {size: 'xs', children: botLabel(rec.bot)})
+      ]}),
+      jsx('span', {style: {...S.small, ...S.muted, overflow: 'hidden', textOverflow: 'ellipsis', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical'}, children: rec.summary || st.label})
+    ]}),
+    jsx('span', {style: {fontSize: 11, fontVariantNumeric: 'tabular-nums', color: 'var(--ui-text-quaternary)', flexShrink: 0, paddingTop: 2}, children: ago(rec.updated_at)})
+  ]});
+}
+
+// Thread states (stable ids, stored in custom views). Labels come from the catalogue (bucket.*).
+export const GROUPS = ['waiting', 'blocked', 'review', 'running', 'done', 'closed'];
+export const bucketLabel = id => t('bucket.' + id);
+// Views saved by versions ≤ 0.6.2 stored the French labels: they are migrated to the ids.
+const LEGACY_BUCKETS = {'Attend ta réponse': 'waiting', 'Bloqués': 'blocked', 'À réviser': 'review', 'En cours': 'running', 'Terminés': 'done', 'Clos': 'closed'};
+
+// Une vue personnalisée = {id, name, buckets[]} : un filtre nommé sur les états de fils ci-dessus.
+// buckets vide ⇒ la vue montre tous les états (comme l'onglet Threads, mais nommée et épinglée).
+export function sanitizeViews(views) {
+  if (!Array.isArray(views)) return [];
+  const seen = new Set();
+  return views
+    .filter(v => v && typeof v === 'object' && typeof v.name === 'string' && v.name.trim())
+    .slice(0, 12)
+    .map(v => {
+      let id = typeof v.id === 'string' && /^view-[a-z0-9]+$/.test(v.id) ? v.id : ('view-' + Math.random().toString(36).slice(2, 9));
+      while (seen.has(id)) id = 'view-' + Math.random().toString(36).slice(2, 9);
+      seen.add(id);
+      if (v.kind === 'schedules') return {id, kind: 'schedules', name: v.name.trim().slice(0, 40), buckets: []};
+      const buckets = Array.isArray(v.buckets) ? [...new Set(v.buckets.map(b => LEGACY_BUCKETS[b] || b).filter(b => GROUPS.includes(b)))] : [];
+      return {id, name: v.name.trim().slice(0, 40), buckets};
+    })
+    // One « Scheduled tasks » view per project.
+    .filter((v, i, all) => v.kind !== 'schedules' || all.findIndex(x => x.kind === 'schedules') === i);
+}
+
+// ---------------------------------------------------------------------------
+// Scheduled tasks (hermes cron).
+const CRON_PRESETS = [['cron.p.weekdays9', '0 9 * * 1-5'], ['cron.p.daily8', '0 8 * * *'], ['cron.p.monday9', '0 9 * * 1'], ['cron.p.hourly', 'every 1h'], ['cron.p.30m', '30m']];
+const SCHED_UNIT = {s: 's', m: 'm', min: 'm', h: 'h', d: 'd'};
+// Readable schedule: « 30m », « every 2h », common 5-field cron. Anything else = the raw expression.
+export function describeSchedule(expr) {
+  const e = String(expr || '').trim();
+  let m = e.match(/^(?:every\s+)?(\d+)\s*(s|m|min|h|d)$/i);
+  if (m) return t('sched.every', {n: m[1], unit: t('sched.u.' + SCHED_UNIT[m[2].toLowerCase()])});
+  const f = e.split(/\s+/);
+  if (f.length !== 5) return e;
+  const [mi, hr, dom, mon, dow] = f;
+  const num = x => /^\d+$/.test(x);
+  if (mi === '*' && hr === '*' && dom === '*' && mon === '*' && dow === '*') return t('sched.everyMinute');
+  if ((m = mi.match(/^\*\/(\d+)$/)) && hr === '*' && dom === '*' && mon === '*' && dow === '*') return t('sched.every', {n: m[1], unit: t('sched.u.m')});
+  if (num(mi) && hr === '*' && dom === '*' && mon === '*' && dow === '*') return t('sched.hourlyAt', {m: mi.padStart(2, '0')});
+  if (!num(mi) || !num(hr) || mon !== '*') return e;
+  const at = hr.padStart(2, '0') + ':' + mi.padStart(2, '0');
+  if (dom === '*' && dow === '*') return t('sched.daily', {at});
+  if (dom === '*' && dow === '1-5') return t('sched.weekdays', {at});
+  if (dom === '*' && /^[0-7](,[0-7])*$/.test(dow)) return t('sched.weekly', {days: dow.split(',').map(d => t('dow.' + (+d % 7))).join(', '), at});
+  if (num(dom) && dow === '*') return t('sched.monthly', {d: dom, at});
+  return e;
+}
+function when(v) {
+  if (v == null || v === '') return '—';
+  const ms = typeof v === 'number' ? (v > 1e12 ? v : v * 1000) : Date.parse(v);
+  return Number.isFinite(ms) && ms ? new Date(ms).toLocaleString(getLocale(), {dateStyle: 'short', timeStyle: 'short'}) : String(v);
+}
+
+// « Scheduled tasks » view: the project's real hermes cron jobs. When the backend cannot reach
+// hermes cron, the exact reason is shown and no form is offered (no dead button).
+function SchedulesPanel({p, setNotice}) {
+  const [data, setData] = useState(null);
+  const [busy, setBusy] = useState('');
+  const [confirm, setConfirm] = useState('');
+  const [form, setForm] = useState({name: '', schedule: '0 9 * * 1-5', prompt: ''});
+  const load = async () => { try { setData(await p.listSchedules()); } catch (e) { setData({available: false, reason: e.message || String(e), jobs: []}); } };
+  useEffect(() => { load(); }, []);
+  const act = async (id, action) => {
+    setBusy(id + action);
+    try { const out = await p.scheduleAction(id, action); setData(d => ({...d, jobs: out.jobs || []})); setConfirm(''); }
+    catch (e) { setNotice(e.message || String(e)); } finally { setBusy(''); }
+  };
+  const create = async () => {
+    setBusy('create');
+    try { await p.createSchedule(form); setForm(f => ({...f, name: '', prompt: ''})); await load(); }
+    catch (e) { setNotice(e.message || String(e)); } finally { setBusy(''); }
+  };
+  if (!data) return jsx('div', {style: {padding: 16, ...S.small, ...S.muted}, children: t('cron.reading')});
+  const bot = botLabel(data.coordinator_bot || p.coordinatorBot());
+  const jobs = data.jobs || [];
+  const set = k => e => setForm(f => ({...f, [k]: e.target.value}));
+  return jsx('section', {'aria-label': t('view.scheduled'), style: {...S.col, flex: 1}, children: jsx(ScrollPane, {gap: 10, padding: '8px 12px 16px', children: [
+    jsxs('div', {role: 'note', style: {...S.small, display: 'flex', gap: 8, color: 'var(--ui-text-secondary)'}, children: [
+      jsx(Icon, {name: 'info', style: S.muted}), jsx('span', {children: t('cron.limit', {bot})})]}),
+    data.available ? null : jsxs('div', {role: 'alert', style: {...S.small, display: 'flex', gap: 8, color: 'var(--ui-text-secondary)'}, children: [
+      jsx(Icon, {name: 'warning', style: {color: 'var(--ui-yellow)'}}), jsx('span', {children: t('cron.unavailable', {reason: data.reason || t('cron.unknownReason')})})]}),
+    jobs.length ? null : jsx(Empty, {icon: 'clock', title: t('cron.empty'), description: data.available ? t('cron.emptyHint') : null}),
+    ...jobs.map(j => jsxs('article', {'aria-label': t('cron.cardAria', {name: j.name}), style: {...S.col, gap: 4, padding: '8px 10px', border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', borderRadius: 8}, children: [
+      jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [
+        jsx(Dot, {tone: j.paused ? 'muted' : 'good', title: t(j.paused ? 'cron.paused' : 'cron.active')}),
+        jsx('strong', {style: {fontSize: 13, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis'}, children: j.name}),
+        jsx(Tag, {children: t(j.paused ? 'cron.paused' : 'cron.active')})]}),
+      jsx('span', {style: S.small, title: j.schedule, children: describeSchedule(j.schedule) + (describeSchedule(j.schedule) !== j.schedule ? ' · ' + j.schedule : '')}),
+      jsx('span', {style: {...S.small, ...S.muted, whiteSpace: 'pre-wrap', display: '-webkit-box', WebkitLineClamp: 3, WebkitBoxOrient: 'vertical', overflow: 'hidden'}, children: j.prompt}),
+      jsx('span', {style: {...S.small, ...S.muted}, children: t('cron.line', {deliver: j.deliver || '—', last: when(j.last_run) + (j.last_status ? ' (' + j.last_status + ')' : ''), next: j.paused ? '—' : when(j.next_run)})}),
+      jsxs('div', {style: {display: 'flex', gap: 6}, children: [
+        jsx(Ghost, {icon: j.paused ? 'play' : 'debug-pause', disabled: !!busy, onClick: () => act(j.id, j.paused ? 'resume' : 'pause'), children: t(j.paused ? 'cron.resume' : 'cron.pause')}),
+        confirm === j.id
+          ? jsxs('span', {style: {display: 'flex', gap: 6}, children: [
+              jsx(Button, {size: 'sm', variant: 'destructive', ...ND, style: NO_DRAG, disabled: !!busy, onClick: () => act(j.id, 'remove'), children: t('cron.confirmRemove')}),
+              jsx(Ghost, {onClick: () => setConfirm(''), children: t('cancel')})]})
+          : jsx(Ghost, {icon: 'trash', disabled: !!busy, onClick: () => setConfirm(j.id), children: t('cron.remove')})]})
+    ]}, j.id)),
+    data.available ? jsxs('form', {'aria-label': t('cron.newAria'), onSubmit: e => { e.preventDefault(); create(); }, style: {...S.col, gap: 8, paddingTop: 6, borderTop: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
+      jsx('strong', {style: {fontSize: 13}, children: t('cron.newTitle')}),
+      jsxs('label', {style: S.field, children: [t('cron.name'), jsx(Field, {'aria-label': t('cron.nameAria'), value: form.name, maxLength: 60, placeholder: t('cron.namePlaceholder'), onChange: set('name')})]}),
+      jsxs('label', {style: S.field, children: [t('cron.freq'), jsx(Choice, {'aria-label': t('cron.freqAria'), value: CRON_PRESETS.some(([, v]) => v === form.schedule) ? form.schedule : '', onChange: e => e.target.value && setForm(f => ({...f, schedule: e.target.value})),
+        children: [jsx('option', {value: '', children: t('cron.custom')}), ...CRON_PRESETS.map(([k, v]) => jsx('option', {value: v, children: t(k)}, v))]})]}),
+      jsxs('label', {style: S.field, children: [t('cron.schedule'), jsx(Field, {'aria-label': t('cron.scheduleAria'), value: form.schedule, maxLength: 80, onChange: set('schedule')}),
+        jsx('span', {style: {...S.small, ...S.muted}, children: describeSchedule(form.schedule)})]}),
+      jsxs('label', {style: S.field, children: [t('cron.prompt'), jsx('textarea', {'aria-label': t('cron.promptAria'), ...ND, value: form.prompt, maxLength: 4000, rows: 4, onChange: set('prompt'), style: {...S.input, resize: 'vertical'}})]}),
+      jsx('span', {style: {...S.small, ...S.muted}, children: t('cron.deliverTo', {deliver: data.deliver || 'bot-chat', tag: data.tag || ''})}),
+      jsx(Button, {size: 'sm', type: 'submit', ...ND, style: NO_DRAG, disabled: !!busy || !form.name.trim() || !form.schedule.trim() || !form.prompt.trim(), children: busy === 'create' ? t('cron.creating') : t('cron.create')})
+    ]}) : null
+  ]})});
+}
+
+function ProjectOverview({p, onOpen}) {
+  const threads = Object.entries(p.state.project?.threads || {}).filter(([, r]) => !!r);
+  const urgent = threads.filter(([,r]) => ['waiting','blocked','review'].includes(threadBucket(r)));
+  return jsxs('details', {style: {padding: '6px 12px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', ...S.small}, children: [
+    jsx('summary', {style: {cursor: 'pointer', color: 'var(--ui-text-secondary)', padding: '2px 0'}, children: t('overview.summary', {n: urgent.length})}),
+    jsx('section', {'aria-label': t('overview.title'), children: jsxs('div', {style: {...S.col, gap: 4}, children: [
+      jsx('span', {style: S.small, children: t('overview.running', {n: threads.filter(([,r]) => threadBucket(r) === 'running').length})}),
+      ...urgent.map(([k,r]) => jsx(ThreadRow,{rec:r,onOpen:()=>onOpen(k)},k)),
+      // Les fils ne se créent jamais à la main : on écrit au coordinateur, qui délègue et ouvre le fil.
+      jsx('span', {style: {...S.small, ...S.muted}, children: t('overview.hint', {name: p.coordinatorLabel})})
+    ]})})
+  ]});
+}
+
+function DelegationNotices({items, onOpen, onDismiss}) {
+  if (!items?.length) return null;
+  return jsx('div', {'aria-label': t('deleg.aria'), style: {padding: '6px 16px', display: 'flex', flexDirection: 'column', gap: 6, flexShrink: 0}, children: items.map((d, i) =>
+    jsxs('div', {role: 'note', style: {...S.small, ...S.column, display: 'flex', gap: 8, alignItems: 'center', background: 'var(--ui-bg-card, var(--ui-bg-elevated))', border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', borderRadius: 8, padding: '4px 6px 4px 10px'}, children: [
+      jsx(Icon, {name: d.error ? 'warning' : 'comment-discussion', size: 14, style: d.error ? {color: 'var(--ui-yellow)'} : S.muted}),
+      jsx('span', {style: {flex: 1}, children: d.error
+        ? t('deleg.refused', {bot: botLabel(d.bot), reason: d.error})
+        : t(d.reused ? 'deleg.followup' : 'deleg.handed', {bot: botLabel(d.bot)}) + (d.title ? ' · ' + d.title : '')}),
+      d.key && !d.error ? jsx(Button, {variant: 'link', size: 'xs', ...ND, style: NO_DRAG, onClick: () => onOpen(d.key), children: t('deleg.open')}) : null,
+      jsx(Ghost, {icon: 'close', label: t('deleg.dismiss'), onClick: () => onDismiss(i)})
+    ]}, (d.key || 'err') + ':' + i))});
+}
+
+// Liste des fils. `view` (facultatif) = vue personnalisée : restreint aux états cochés.
+function ThreadList({p, onOpen, view}) {
+  const [q, setQ] = useState('');
+  const groups = view && view.buckets && view.buckets.length ? GROUPS.filter(g => view.buckets.includes(g)) : GROUPS;
+  const all = Object.entries(p.state.project?.threads || {}).filter(([, r]) => r)
+    .filter(([, r]) => groups.includes(threadBucket(r)))
+    .filter(([, r]) => !q.trim() || (r.title + ' ' + r.summary + ' ' + botLabel(r.bot)).toLowerCase().includes(q.trim().toLowerCase()))
+    .sort((a, b) => String(b[1].updated_at).localeCompare(String(a[1].updated_at)));
+  return jsxs('div', {style: {...S.col, flex: 1}, children: [
+    view ? jsx('div', {style: {...S.small, ...S.muted, padding: '8px 12px 0'}, children: t('list.view', {name: view.name}) + ' · ' + (view.buckets.length ? view.buckets.map(bucketLabel).join(', ') : t('list.allStates'))}) : null,
+    jsx('div', {style: {padding: '8px 10px 4px'}, children: sdk.SearchField
+      ? jsx(sdk.SearchField, {'aria-label': t('list.search'), placeholder: t('list.search'), value: q, onChange: setQ})
+      : jsx(Field, {'aria-label': t('list.search'), placeholder: t('list.search'), value: q, onChange: e => setQ(e.target.value), style: {width: '100%'}})}),
+    jsxs('div', {style: {flex: 1, overflowY: 'auto', padding: '0 6px 12px'}, children: [
+      ...groups.map(group => {
+        const rows = all.filter(([,r]) => threadBucket(r) === group);
+        if (!rows.length) return null;
+        const label = bucketLabel(group);
+        return jsxs('section', {'aria-label': label, 'data-bucket': group, children: [
+          jsx(SectionLabel, {children: label + ' · ' + rows.length}),
+          ...rows.map(([k, r]) => jsx(ThreadRow, {rec: r, onOpen: () => onOpen(k)}, k))
+        ]}, group);
+      }),
+      // Pas de bouton « nouveau fil » : les fils sont ouverts par le coordinateur depuis la conversation.
+      all.length ? null : jsx(Empty, {icon: q ? 'search' : 'list-unordered', title: q ? t('list.noMatch') : (view && view.buckets.length ? t('list.noneInView') : t('list.none')),
+        description: q ? null : t('list.emptyHint', {name: p.coordinatorLabel})})
+    ]})
+  ]});
+}
+
+// Menu « + » du panneau : AJOUTER UNE VUE (comme le vrai Claude Projects, où le « + » après les
+// onglets ajoute des vues, pas des fils). Vue personnalisée = filtre de fils ; Tâches planifiées =
+// vraie vue sur `hermes cron` (SchedulesPanel).
+function AddViewMenu({p, onClose, onCreated, setNotice}) {
+  const [name, setName] = useState('');
+  const [buckets, setBuckets] = useState([]);
+  const toggle = g => setBuckets(b => b.includes(g) ? b.filter(x => x !== g) : [...b, g]);
+  const hasSchedules = (p.state.project?.views || []).some(v => v.kind === 'schedules');
+  const addSchedules = async () => {
+    try {
+      const views = await p.saveViews([...(p.state.project?.views || []), {kind: 'schedules', name: t('view.scheduled')}]);
+      onCreated(views.find(v => v.kind === 'schedules')?.id);
+    } catch (e) { setNotice(e.message || String(e)); }
+  };
+  const save = async () => {
+    if (!name.trim()) return;
+    try {
+      const existing = p.state.project?.views || [];
+      const views = await p.saveViews([...existing, {name, buckets}]);
+      onCreated(views[views.length - 1]?.id);
+    } catch (e) { setNotice(e.message || String(e)); }
+  };
+  // Carte flottante : mêmes jetons que les menus flottants de Hermes (fond popover, bord, ombre).
+  return jsx('div', {role: 'dialog', 'aria-label': t('view.add'), style: {position: 'absolute', top: 44, right: 8, zIndex: 20, width: 264, background: 'var(--ui-bg-elevated)', color: 'var(--ui-text-primary)', border: '1px solid var(--ui-stroke-secondary)', borderRadius: 8, padding: 12, boxShadow: 'var(--portal-shadow-floating, 0 8px 24px color-mix(in srgb, var(--ui-base) 18%, transparent))'}, children: jsxs('div', {style: {...S.col, gap: 10}, children: [
+    jsx('strong', {style: {fontSize: 13}, children: t('view.addTitle')}),
+    jsxs('label', {style: S.field, children: [t('view.name'), jsx(Field, {autoFocus: true, 'aria-label': t('view.nameAria'), value: name, maxLength: 40, placeholder: t('view.placeholder'), onChange: e => setName(e.target.value)})]}),
+    jsxs('fieldset', {style: {border: 0, margin: 0, padding: 0, ...S.col, gap: 2}, children: [
+      jsx('legend', {style: {...S.small, ...S.muted, padding: 0}, children: t('view.states')}),
+      ...GROUPS.map(g => jsxs('label', {style: {...S.small, display: 'flex', gap: 8, alignItems: 'center', padding: '2px 0'}, children: [
+        jsx(Check, {label: bucketLabel(g), checked: buckets.includes(g), onChange: () => toggle(g)}), bucketLabel(g)
+      ]}, g))
+    ]}),
+    jsxs('div', {style: {display: 'flex', gap: 6}, children: [
+      jsx(Button, {size: 'sm', disabled: !name.trim(), onClick: save, children: t('view.create')}),
+      jsx(Ghost, {onClick: onClose, children: t('cancel')})
+    ]}),
+    sdk.Separator ? jsx(sdk.Separator, {}) : jsx('hr', {style: {border: 0, borderTop: '1px solid var(--ui-stroke-secondary)', margin: '2px 0'}}),
+    hasSchedules
+      ? jsx('span', {style: {...S.small, ...S.muted}, children: t('cron.already', {name: t('view.scheduled')})})
+      : jsxs('div', {style: {...S.col, gap: 4}, children: [
+          jsx(Ghost, {icon: 'clock', onClick: addSchedules, children: t('cron.addView', {name: t('view.scheduled')})}),
+          jsx('span', {style: {...S.small, ...S.muted}, children: t('cron.addHint')})
+        ]})
+  ]})});
+}
+
+// Lecture client des fichiers glissés-déposés (DataTransfer). On ne lit que du texte, borné, sans
+// jamais toucher au disque hôte : le contenu rejoint les Instructions, que la personne enregistre.
+async function readDroppedTextFiles(dt, max = 200000) {
+  const out = [];
+  const list = dt && dt.files ? Array.from(dt.files) : [];
+  for (const file of list) {
+    let text = '';
+    try { text = await file.text(); } catch { continue; }
+    if (typeof text !== 'string' || !text) continue;
+    out.push({name: file.name || t('ctx.droppedDefault'), text: text.length > max ? text.slice(0, max) : text});
+  }
+  return out;
+}
+
+// Fenêtre modale des réglages. Si le SDK exporte Dialog/DialogContent/DialogTitle, c'est LE dialogue
+// natif de Hermes (portail, fond, Échap, clic extérieur, focus piégé). Sinon, repli en ligne.
+function Modal({title, onClose, children, width = 680}) {
+  const header = (T) => jsxs('div', {style: {...S.bar, flexShrink: 0, padding: '0 8px 0 16px', minHeight: 44}, children: [
+    jsx(T, {style: {flex: 1, fontSize: 14, fontWeight: 600, margin: 0}, children: title}),
+    jsx(Ghost, {icon: 'close', label: t('settings.close'), onClick: onClose})
+  ]});
+  const box = {...S.col, width, maxWidth: '94vw', maxHeight: '88vh', height: 'min(640px, 88vh)'};
+  if (sdk.Dialog && sdk.DialogContent && sdk.DialogTitle) {
+    return jsx(sdk.Dialog, {open: true, onOpenChange: o => { if (!o) onClose(); }, children: jsxs(sdk.DialogContent, {
+      showCloseButton: false, 'aria-describedby': undefined, 'aria-label': title, fitContent: true,
+      bodyClassName: 'flex min-h-0 flex-1 flex-col p-0 gap-0', style: {...box, padding: 0, overflow: 'hidden'},
+      children: [header(sdk.DialogTitle), jsx('div', {style: {...S.col, flex: 1, minHeight: 0}, children})]})});
+  }
+  return jsx(InlineModal, {title, onClose, box, header: header('strong'), children});
+}
+function InlineModal({title, onClose, box, header, children}) {
+  useEffect(() => {
+    const onKey = e => { if (e.key === 'Escape') onClose(); };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [onClose]);
+  return jsx('div', {role: 'presentation', onMouseDown: e => { if (e.target === e.currentTarget) onClose(); },
+    style: {position: 'fixed', inset: 0, zIndex: 50, background: 'color-mix(in srgb, var(--ui-base, black) 40%, transparent)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24},
+    children: jsxs('div', {role: 'dialog', 'aria-modal': 'true', 'aria-label': title,
+      style: {...box, background: 'var(--ui-bg-card, var(--ui-bg-elevated))', color: 'var(--ui-text-primary)', border: '1px solid var(--ui-stroke-secondary)', borderRadius: 12, overflow: 'hidden', boxShadow: 'var(--portal-shadow-floating, 0 12px 48px color-mix(in srgb, var(--ui-base, black) 30%, transparent))'}, children: [
+      header, jsx('div', {style: {...S.col, flex: 1, minHeight: 0}, children})
+    ]})});
+}
+
+// Réglages du projet, ouverts depuis l'en-tête (gear) dans une modale. Quatre sections, comme Claude Projects.
+function Settings({ctx, p, setNotice, attachments, onAttach, onLeave}) {
+  const [sub, setSub] = useState('general');
+  const isPilot = p.isPilot;
+  const subBtn = (id, label) => jsx(Tab, {value: id, current: sub, onChange: setSub, children: label}, id);
+  return jsxs('div', {style: {...S.col, flex: 1, minHeight: 0}, children: [
+    jsx('div', {style: {padding: '0 12px 8px', flexShrink: 0, borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: jsx(TabBar, {value: sub, onChange: setSub, label: t('settings.sections'), children: [
+      subBtn('general', t('settings.general')), subBtn('agents', t('settings.agents')), subBtn('context', t('settings.context')), subBtn('env', t('settings.env'))
+    ]})}),
+    sub === 'general' ? jsx(SettingsGeneral, {ctx, p, setNotice, isPilot, onLeave}) :
+      sub === 'agents' ? jsx(SettingsAgents, {p, setNotice}) :
+      sub === 'context' ? jsx(ContextPanel, {ctx, p, attachments, onAttach, setNotice}) :
+      jsx(SettingsEnv, {ctx, p, setNotice})
+  ]});
+}
+
+// Apparence : quels composants viennent réellement du kit natif de CETTE build Hermes Desktop.
+function KitNote() {
+  const {native, missing} = nativeKit();
+  return jsx('p', {'data-testid': 'native-kit', style: {...S.small, ...S.muted, margin: 0}, children: t('kit.note', {n: native.length, total: NATIVE_PARTS.length})
+    + (missing.length ? t('kit.missing', {list: missing.join(', ')}) : '') + '.'});
+}
+
+// Corps défilant d'un onglet de réglages. Le conteneur externe défile (hauteur bornée par la modale) ;
+// la colonne interne n'a AUCUNE hauteur imposée, donc ses sections gardent leur taille de contenu et
+// s'empilent avec `gap`. Avant (0.6.4) la colonne était elle-même le conteneur borné : ses sections
+// (S.col → minHeight: 0) rétrécissaient sous leur contenu, qui débordait sur la section suivante —
+// « Save agents » par-dessus « Default agent », « Models » par-dessus « Coordinator bot ».
+function ScrollPane({gap = 12, padding = 16, label, children}) {
+  return jsx('div', {'data-testid': 'scroll-pane', 'aria-label': label, style: {flex: 1, minHeight: 0, overflowY: 'auto'},
+    children: jsx('div', {'data-testid': 'pane-stack', style: {display: 'flex', flexDirection: 'column', gap, padding, minWidth: 0}, children})});
+}
+
+// Language of the plugin UI (per install, ctx.storage). Automatic = Hermes Desktop's language if this
+// SDK build exposes it to plugins, otherwise English.
+function LanguagePicker({ctx}) {
+  const [pref, setPref] = useState(() => { const v = ctx?.storage?.get?.('locale', DEFAULT_LOCALE_PREF); return v === 'auto' || asLocale(v) ? v : DEFAULT_LOCALE_PREF; });
+  const host = hostLocale();
+  return jsxs('label', {style: S.field, children: [t('lang.label'),
+    jsx(Choice, {'aria-label': t('lang.label'), value: pref, style: {maxWidth: 240}, onChange: e => { setPref(e.target.value); applyLocalePref(ctx, e.target.value); },
+      children: [jsx('option', {value: 'auto', children: t('lang.auto', {lang: LOCALE_NAMES[host || 'en']})}, 'auto'),
+        ...LOCALES.map(l => jsx('option', {value: l, children: LOCALE_NAMES[l]}, l))]}),
+    jsx('span', {style: {...S.small, ...S.muted}, children: t(host ? 'lang.hintHost' : 'lang.hintNoHost')})]});
+}
+
+function SettingsGeneral({ctx, p, setNotice, isPilot, onLeave}) {
+  const project = p.state.project || {};
+  const [name, setName] = useState(project.name || '');
+  const [icon, setIcon] = useState(project.icon || '');
+  const [goal, setGoal] = useState(project.goal || '');
+  const [saved, setSaved] = useState('');
+  const dirty = (!isPilot && name.trim() !== (project.name || '')) || icon !== (project.icon || '') || goal !== (project.goal || '');
+  return jsx(ScrollPane, {gap: 12, children: [
+    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [jsx('h2', {style: S.h2, children: t('settings.general')}), saved ? jsx('span', {style: {...S.small, ...S.muted}, children: saved}) : null]}),
+    jsxs('label', {style: S.field, children: [t('general.name'), jsx(Field, {'aria-label': t('general.nameAria'), value: name, disabled: isPilot, maxLength: 120, onChange: e => { setName(e.target.value); setSaved(''); }})]}),
+    isPilot ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('general.pilotName')}) : null,
+    jsxs('label', {style: S.field, children: [t('general.icon'), jsx(Field, {'aria-label': t('general.iconAria'), value: icon, maxLength: 8, placeholder: '🗂️', onChange: e => { setIcon(e.target.value); setSaved(''); }, style: {width: 90}})]}),
+    jsxs('label', {style: S.field, children: [t('general.goal'), jsx(Textarea, {'aria-label': t('general.goalAria'), value: goal, rows: 3, onChange: e => { setGoal(e.target.value); setSaved(''); }, style: {width: '100%'}})]}),
+    jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('general.goalHint')}),
+    jsx(LanguagePicker, {ctx}),
+    jsx(KitNote, {}),
+    jsx('div', {children: jsx(Button, {size: 'sm', disabled: !dirty, onClick: async () => { try { await p.saveGeneral({name, icon, goal}); setSaved(t('saved')); } catch (e) { setNotice(e?.status === 409 ? t('conflict') : (e.message || String(e))); } }, children: t('save')})}),
+    jsx(DangerZone, {ctx, p, setNotice, onLeave})
+  ]});
+}
+
+// Danger zone (as in Claude Projects → Project settings → General): Archive (reversible) and Delete.
+function DangerZone({ctx, p, setNotice, onLeave}) {
+  const [busy, setBusy] = useState(false), [confirming, setConfirming] = useState(false);
+  const name = p.state.project?.name || p.projectId;
+  const box = {...S.col, gap: 10, marginTop: 8, padding: 12, borderRadius: 8, border: '1px solid color-mix(in srgb, var(--ui-red) 45%, var(--ui-stroke-secondary))'};
+  const row = (title, hint, button) => jsxs('div', {style: {display: 'flex', gap: 12, alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap'}, children: [
+    jsxs('div', {style: {...S.col, gap: 2, flex: '1 1 240px', minHeight: 'auto'}, children: [jsx('strong', {style: {fontSize: 13, fontWeight: 600}, children: title}), jsx('span', {style: {...S.small, ...S.muted}, children: hint})]}), button]});
+  const body = p.isPilot ? [jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('danger.pilot')})]
+    : !p.lifecycleSupported ? [jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('danger.backendOld')})]
+    : [
+      row(t('danger.archiveTitle'), t('danger.archiveHint'), jsx(Button, {size: 'sm', variant: 'outline', disabled: busy, onClick: async () => {
+        setBusy(true);
+        try { await p.archive(true); onLeave?.(t('danger.archived', {name})); } catch (e) { setNotice(lifecycleError(e)); } finally { setBusy(false); }
+      }, children: t('danger.archive')})),
+      row(t('danger.deleteTitle'), t('danger.deleteHint'), jsx(Button, {size: 'sm', variant: 'destructive', disabled: busy, onClick: () => setConfirming(true), children: t('danger.delete')}))
+    ];
+  return jsxs('section', {'aria-label': t('danger.title'), style: box, children: [
+    jsx('h2', {style: {...S.h2, color: 'var(--ui-red)'}, children: t('danger.title')}), ...body,
+    confirming ? jsx(DeleteProjectDialog, {ctx, p, name, onClose: () => setConfirming(false), onDeleted: out => {
+      setConfirming(false);
+      // Unpin only what this plugin pinned itself; the conversations stay in Chats.
+      setProjectPinned(ctx, host, {id: p.projectId, name}, false);
+      forgetProjectSessions(ctx, p.projectId);
+      onLeave?.(t('del.done', {name, dir: out.trashed_to}));
+    }}) : null
+  ]});
+}
+
+// Explicit confirmation: says EXACTLY what goes (from the backend's own plan) and what stays, and
+// asks for the project name. Native Dialog through Modal.
+function DeleteProjectDialog({ctx, p, name, onClose, onDeleted}) {
+  const [plan, setPlan] = useState(null), [error, setError] = useState(''), [typed, setTyped] = useState('');
+  const [ack, setAck] = useState(false), [busy, setBusy] = useState(false);
+  useEffect(() => { let alive = true; p.deletePlan().then(x => { if (alive) setPlan(x); }).catch(e => { if (alive) setError(lifecycleError(e)); }); return () => { alive = false; }; }, [p]);
+  const live = p.runningThreads();
+  const running = plan ? [...new Map([...live, ...plan.running.map(r => ({key: r.key, title: r.key === 'main' ? p.coordinatorLabel : (r.title || r.key)}))].map(x => [x.key, x])).values()] : live;
+  const pinned = isProjectPinned(ctx, p.projectId);
+  const machine = p.state.backend?.machine || t('wd.thisHost');
+  const li = (text, key) => jsx('li', {style: {margin: '2px 0'}, children: text}, key);
+  const ok = plan && !plan.cron_error && typed.trim() === plan.name && (!running.length || ack) && !busy;
+  const submit = async () => {
+    setBusy(true); setError('');
+    try { onDeleted(await p.deleteProject({confirm_name: typed.trim(), allow_running: running.length > 0 && ack})); }
+    catch (e) { setError(lifecycleError(e)); setBusy(false); }
+  };
+  return jsx(Modal, {title: t('del.title', {name}), onClose: busy ? () => {} : onClose, width: 560, children: jsx(ScrollPane, {gap: 10, label: t('del.title', {name}), children: [
+    !plan && !error ? jsx('p', {role: 'status', style: {...S.small, ...S.muted, margin: 0}, children: t('del.loading')}) : null,
+    plan ? jsxs('div', {'data-testid': 'delete-plan', style: {...S.col, gap: 8, minHeight: 'auto', ...S.small}, children: [
+      jsx('strong', {children: t('del.removed')}),
+      jsxs('ul', {style: {margin: 0, paddingLeft: 18}, children: [
+        li(t('del.folder', {dir: plan.managed_dir}), 'f'),
+        plan.files?.length ? li(t('del.files', {list: plan.files.join(', ')}), 'fl') : null,
+        li(plan.jobs.length ? t('del.jobs', {list: plan.jobs.map(j => j.name).join(', ')}) : t('del.noJobs'), 'j'),
+        pinned ? li(t('del.unpin'), 'p') : null
+      ]}),
+      jsx('p', {style: {...S.muted, margin: 0}, children: t('del.trash', {dir: plan.trash_dir, machine})}),
+      jsx('strong', {children: t('del.kept')}),
+      jsxs('ul', {style: {margin: 0, paddingLeft: 18}, children: [
+        li(t('del.sessions', {n: plan.sessions.length}), 's'),
+        li(plan.workdir ? t('del.workdir', {dir: plan.workdir}) : t('del.noWorkdir'), 'w'),
+        li(t('del.otherJobs'), 'o')
+      ]})
+    ]}) : null,
+    plan?.cron_error ? jsx('p', {role: 'alert', style: {...S.small, color: 'var(--ui-red)', margin: 0}, children: t('del.cronError', {error: plan.cron_error})}) : null,
+    running.length ? jsxs('div', {role: 'alert', style: {...S.col, gap: 6, minHeight: 'auto', ...S.small, padding: 8, borderRadius: 6, background: 'color-mix(in srgb, var(--ui-yellow) 12%, transparent)'}, children: [
+      jsx('span', {children: t('del.running', {list: running.map(r => r.title).join(', ')})}),
+      jsxs('label', {style: {display: 'flex', gap: 8, alignItems: 'center'}, children: [jsx(Check, {label: t('del.runningAck'), checked: ack, disabled: busy, onChange: () => setAck(v => !v)}), jsx('span', {children: t('del.runningAck')})]})
+    ]}) : null,
+    plan ? jsxs('label', {style: S.field, children: [t('del.confirm', {name: plan.name}),
+      jsx(Field, {'aria-label': t('del.confirmAria'), value: typed, autoFocus: true, disabled: busy, onChange: e => setTyped(e.target.value)})]}) : null,
+    error ? jsx('p', {role: 'alert', style: {...S.small, color: 'var(--ui-red)', margin: 0}, children: error}) : null,
+    jsxs('div', {style: {display: 'flex', gap: 8, justifyContent: 'flex-end'}, children: [
+      jsx(Ghost, {disabled: busy, onClick: onClose, children: t('cancel')}),
+      jsx(Button, {size: 'sm', variant: 'destructive', disabled: !ok, onClick: submit, children: busy ? t('del.deleting') : t('del.submit')})
+    ]})
+  ]})});
+}
+
+function SettingsAgents({p, setNotice}) {
+  const project = p.state.project || {};
+  const candidates = [...new Set([...(p.state.routableBots || []), ...(project.bots || [])])].sort();
+  const [bots, setBots] = useState((project.bots || []).slice());
+  const [def, setDef] = useState(project.default_bot || (project.bots || [])[0] || '');
+  const [saved, setSaved] = useState('');
+  const toggle = b => setBots(list => { const next = list.includes(b) ? list.filter(x => x !== b) : [...list, b]; setSaved(''); if (!next.includes(def)) setDef(next[0] || ''); return next; });
+  const dirty = JSON.stringify([...bots].sort()) !== JSON.stringify([...(project.bots || [])].sort()) || def !== project.default_bot;
+  const [coord, setCoord] = useState(project.coordinator_model || '');
+  const [coordP, setCoordP] = useState(project.coordinator_provider || '');
+  const [tmodel, setTModel] = useState(project.thread_model || '');
+  const [tmodelP, setTModelP] = useState(project.thread_provider || '');
+  const [msaved, setMSaved] = useState('');
+  const cbot = project.coordinator_bot || COORDINATOR;
+  const cchoices = [...new Set([...(p.state.coordinatorChoices || []), cbot])].sort();
+  const mdirty = coord !== (project.coordinator_model || '') || tmodel !== (project.thread_model || '')
+    || coordP !== (project.coordinator_provider || '') || tmodelP !== (project.thread_provider || '');
+  return jsx(ScrollPane, {gap: 16, children: [
+    jsxs('section', {'aria-label': t('agents.title'), style: {...S.col, gap: 8}, children: [
+      jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [jsx('h2', {style: S.h2, children: t('agents.title')}), saved ? jsx('span', {style: {...S.small, ...S.muted}, children: saved}) : null]}),
+      jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('agents.hint', {coord: p.coordinatorLabel, hidden: SETTINGS.hidden_bots.length ? t('agents.hidden', {list: SETTINGS.hidden_bots.map(botLabel).join(', ')}) : ''})}),
+      ...candidates.map(b => {
+        const routable = (p.state.routableBots || []).includes(b);
+        return jsxs('label', {style: {display: 'flex', alignItems: 'center', gap: 8, ...S.small}, children: [
+          jsx(Check, {label: botLabel(b), checked: bots.includes(b), onChange: () => toggle(b)}),
+          jsx('span', {style: {flex: 1}, children: botLabel(b)}),
+          routable ? null : jsx('span', {style: S.muted, children: t('agents.unavailable')})
+        ]}, b);
+      }),
+      candidates.length ? null : jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('agents.none')}),
+      jsxs('label', {style: {...S.col, gap: 4, ...S.small, marginTop: 4}, children: [t('agents.default'), jsx(Choice, {'aria-label': t('agents.defaultAria'), value: def, disabled: !bots.length, onChange: e => { setDef(e.target.value); setSaved(''); }, children: bots.map(b => jsx('option', {value: b, children: botLabel(b)}, b))})]}),
+      jsx('div', {children: jsx(Button, {size: 'sm', disabled: !dirty || !bots.length, onClick: async () => { try { await p.saveSettings(bots, def); setSaved(t('saved')); } catch (e) { setNotice(e?.status === 409 ? t('conflict') : (e.message || String(e))); } }, children: t('agents.save')})}),
+      jsxs('label', {style: {...S.col, gap: 4, ...S.small, marginTop: 8, borderTop: '1px solid var(--ui-stroke-secondary)', paddingTop: 8}, children: [
+        t('coord.bot', {name: p.coordinatorLabel}),
+        jsx(Choice, {'aria-label': t('coord.botAria'), value: cbot, disabled: p.isPilot,
+          onChange: async e => { try { await p.setCoordinatorBot(e.target.value); setSaved(t('coord.updated')); await p.openMain(); } catch (err) { setNotice(err?.status === 409 ? t('conflict') : (err.message || String(err))); } },
+          children: cchoices.map(b => jsx('option', {value: b, children: botLabel(b) + ((p.state.coordinatorChoices || []).includes(b) ? '' : t('coord.unavailableHere'))}, b))})
+      ]}),
+      p.isPilot
+        ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('err.pilotCoord', {bot: botLabel(COORDINATOR)})})
+        : jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('coord.hint', {name: p.coordinatorLabel})})
+    ]}),
+    jsxs('section', {'aria-label': t('models.title'), style: {...S.col, gap: 8}, children: [
+      jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [jsx('h2', {style: S.h2, children: t('models.title')}), msaved ? jsx('span', {style: {...S.small, ...S.muted}, children: msaved}) : null]}),
+      jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('models.hint')}),
+      jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('models.providerHint')}),
+      jsxs('label', {style: S.field, children: [t('models.coord', {name: p.coordinatorLabel}), jsx(Field, {'aria-label': t('models.coordAria'), value: coord, placeholder: t('models.profileDefault'), onChange: e => { setCoord(e.target.value); setMSaved(''); }})]}),
+      jsxs('label', {style: S.field, children: [t('models.coordProvider'), jsx(Field, {'aria-label': t('models.coordProvider'), value: coordP, placeholder: 'auto', onChange: e => { setCoordP(e.target.value); setMSaved(''); }})]}),
+      jsxs('label', {style: S.field, children: [t('models.thread'), jsx(Field, {'aria-label': t('models.threadAria'), value: tmodel, placeholder: t('models.profileDefault'), onChange: e => { setTModel(e.target.value); setMSaved(''); }})]}),
+      jsxs('label', {style: S.field, children: [t('models.threadProvider'), jsx(Field, {'aria-label': t('models.threadProvider'), value: tmodelP, placeholder: 'auto', onChange: e => { setTModelP(e.target.value); setMSaved(''); }})]}),
+      jsx('div', {children: jsx(Button, {size: 'sm', disabled: !mdirty, onClick: async () => { try { await p.saveModels({coordinator_model: coord, thread_model: tmodel, coordinator_provider: coordP, thread_provider: tmodelP}); setMSaved(t('saved')); } catch (e) { setNotice(e?.status === 409 ? t('conflict') : (e.message || String(e))); } }, children: t('models.save')})})
+    ]})
+  ]});
+}
+
+// Path field + the app's native folder picker (ctx.files.requestFolder, an OS dialog on THIS
+// computer). The picked path is only a suggestion: the backend checks it where sessions run.
+function FolderField({ctx, value, onChange, label, disabled}) {
+  const pick = ctx?.files?.requestFolder;
+  return jsxs('div', {style: {display: 'flex', gap: 6, alignItems: 'center'}, children: [
+    jsx(Field, {'aria-label': label, value, disabled, placeholder: t('wd.placeholder'), onChange: e => onChange(e.target.value), style: {flex: 1, minWidth: 0}}),
+    typeof pick === 'function' ? jsx(Ghost, {icon: 'folder', disabled, onClick: async () => {
+      const r = await pick();
+      if (r?.ok && r.folder?.path) onChange(r.folder.path);
+    }, children: t('wd.browse')}) : null
+  ]});
+}
+
+function WorkdirSection({ctx, p, setNotice}) {
+  const project = p.state.project || {};
+  const current = p.getRoot?.() || '', managed = p.getManagedRoot?.() || current;
+  const chosen = !p.isPilot && typeof project.workdir === 'string' && project.workdir ? project.workdir : '';
+  const machine = p.state.backend?.machine || '';
+  const [path, setPath] = useState(chosen);
+  const [check, setCheck] = useState(null), [error, setError] = useState(''), [busy, setBusy] = useState(false);
+  const [confirm, setConfirm] = useState(null), [saved, setSaved] = useState('');
+  const edit = v => { setPath(v); setCheck(null); setError(''); setSaved(''); setConfirm(null); };
+  const run = async fn => { setBusy(true); try { await fn(); } catch (e) { setError(e?.status === 409 ? t('conflict') : workdirError(e)); } finally { setBusy(false); } };
+  const verify = () => run(async () => { setCheck(await p.checkWorkdir(path)); });
+  const apply = target => run(async () => {
+    const r = await p.setWorkdir(target);
+    setConfirm(null); setCheck(r); setPath(r?.path || ''); setSaved(r ? t('wd.saved') : t('wd.savedManaged'));
+  });
+  const git = check?.git, repoUrl = project.repo_url || '';
+  const head = [
+    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [jsx('h2', {style: S.h2, children: t('wd.title')}), saved ? jsx('span', {role: 'status', style: {...S.small, ...S.muted}, children: saved}) : null]}),
+    jsxs('label', {style: S.field, children: [t('env.cwd'), jsx(Field, {'aria-label': t('env.cwdAria'), value: current, readOnly: true, style: {opacity: 0.8}})]}),
+    jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: chosen ? t('wd.isChosen') : t('wd.isManaged')})
+  ];
+  if (p.isPilot) return jsxs('section', {'aria-label': t('wd.title'), style: {...S.col, gap: 8}, children: [...head, jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('wd.pilotLocked')})]});
+  if (!p.workdirSupported) return jsxs('section', {'aria-label': t('wd.title'), style: {...S.col, gap: 8}, children: [...head, jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('wd.backendOld')})]});
+  const same = check && check.path === chosen;
+  return jsxs('section', {'aria-label': t('wd.title'), style: {...S.col, gap: 8}, children: [
+    ...head,
+    jsxs('label', {style: S.field, children: [t('wd.change'), jsx(FolderField, {ctx, value: path, onChange: edit, label: t('wd.pathAria'), disabled: busy})]}),
+    jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('wd.where', {machine: machine || t('wd.thisHost')})}),
+    jsxs('div', {style: {display: 'flex', gap: 6, flexWrap: 'wrap'}, children: [
+      jsx(Button, {size: 'sm', disabled: busy || !path.trim(), onClick: verify, children: t('wd.check')}),
+      check && !same ? jsx(Button, {size: 'sm', disabled: busy, onClick: () => setConfirm({to: check.path}), children: t('wd.use')}) : null,
+      chosen ? jsx(Ghost, {disabled: busy, onClick: () => setConfirm({to: ''}), children: t('wd.backToManaged')}) : null
+    ]}),
+    error ? jsx('p', {role: 'alert', style: {...S.small, color: 'var(--ui-red)', margin: 0}, children: error}) : null,
+    check ? jsxs('div', {'data-testid': 'workdir-check', style: {...S.small, display: 'flex', flexDirection: 'column', gap: 2}, children: [
+      jsx('span', {children: t('wd.ok', {path: check.path})}),
+      check.writable ? null : jsx('span', {style: S.muted, children: t('wd.readOnly')}),
+      git ? jsx('span', {style: S.muted, children: git.origin ? t('wd.git', {origin: git.origin, branch: git.branch || '?'}) : t('wd.gitBare')}) : null,
+      git?.origin && repoUrl && repoKey(repoUrl) !== repoKey(git.origin) ? jsx('span', {role: 'alert', style: {color: 'var(--ui-yellow, var(--ui-red))'}, children: t('wd.repoMismatch', {repo: repoUrl, origin: git.origin})}) : null,
+      git?.origin && !repoUrl && repoKey(git.origin) ? jsx('div', {children: jsx(Ghost, {disabled: busy, onClick: () => run(async () => { await p.saveRepo({repo_url: git.origin, repo_branch: git.branch || ''}); setSaved(t('wd.repoAttached')); }), children: t('wd.attachRepo')})}) : null
+    ]}) : null,
+    confirm ? jsxs('div', {role: 'alertdialog', 'aria-label': t('wd.confirmTitle'), style: {...S.col, gap: 6, padding: 10, border: '1px solid var(--ui-stroke-secondary)', borderRadius: 8, background: 'var(--ui-bg-elevated)'}, children: [
+      jsx('strong', {style: S.small, children: t('wd.confirmTitle')}),
+      jsx('p', {style: {...S.small, margin: 0}, children: t('wd.confirmFromTo', {from: current, to: confirm.to || managed})}),
+      jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('wd.confirmEffect')}),
+      jsxs('div', {style: {display: 'flex', gap: 6}, children: [
+        jsx(Button, {size: 'sm', disabled: busy, onClick: () => apply(confirm.to), children: t('wd.confirm')}),
+        jsx(Ghost, {disabled: busy, onClick: () => setConfirm(null), children: t('cancel')})
+      ]})
+    ]}) : null
+  ]});
+}
+
+function SettingsEnv({ctx, p, setNotice}) {
+  const project = p.state.project || {};
+  const [url, setUrl] = useState(project.repo_url || '');
+  const [branch, setBranch] = useState(project.repo_branch || '');
+  const [saved, setSaved] = useState('');
+  const dirty = url.trim() !== (project.repo_url || '') || branch.trim() !== (project.repo_branch || '');
+  return jsx(ScrollPane, {gap: 12, children: [
+    jsx('h2', {style: {...S.h2, flex: 'none'}, children: t('env.title')}),
+    jsx(WorkdirSection, {ctx, p, setNotice}),
+    jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('env.cwdHint')}),
+    jsxs('section', {'aria-label': t('env.repo'), style: {...S.col, gap: 8, marginTop: 4, borderTop: '1px solid var(--ui-stroke-secondary)', paddingTop: 10}, children: [
+      jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [jsx('h2', {style: S.h2, children: t('env.repo')}), saved ? jsx('span', {style: {...S.small, ...S.muted}, children: saved}) : null]}),
+      jsxs('label', {style: S.field, children: [t('env.url'), jsx(Field, {'aria-label': t('env.urlAria'), value: url, placeholder: 'https://github.com/owner/repo', onChange: e => { setUrl(e.target.value); setSaved(''); }})]}),
+      jsxs('label', {style: S.field, children: [t('env.branch'), jsx(Field, {'aria-label': t('env.branchAria'), value: branch, placeholder: t('env.branchPh'), disabled: !url.trim(), onChange: e => { setBranch(e.target.value); setSaved(''); }})]}),
+      jsx('div', {children: jsx(Button, {size: 'sm', disabled: !dirty, onClick: async () => { try { await p.saveRepo({repo_url: url, repo_branch: branch}); const np = p.state.project || {}; setUrl(np.repo_url || ''); setBranch(np.repo_branch || ''); setSaved((np.repo_url ? t('saved') : t('env.detached'))); } catch (e) { setNotice?.(e?.status === 409 ? t('conflict') : (e.message || String(e))); } }, children: url.trim() ? t('env.saveRepo') : t('env.detach')})}),
+      jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('env.repoHint', {name: p.coordinatorLabel})}),
+      jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('env.limit')})
+    ]}),
+    jsx(InboxSection, {p})
+  ]});
+}
+
+// Bot inbox: honest state (enabled or how to enable), the exact command a bot runs for THIS project,
+// and the Desktop-open limit. No button: bots write, Desktop drains on its own.
+export function inboxCommand(pid) {
+  return 'python3 ~/.hermes/plugins/hermes-projects/scripts/project-inbox.py --project ' + pid + ' --from <bot> "<task>"';
+}
+function InboxSection({p}) {
+  const on = !!p.state.backend?.inbox_enabled;
+  const root = String(p.state.backend?.root || '').replace(/\/projects\/?$/, '') || '~/hermes-projects';
+  const pending = p.state.inbox?.pending || 0;
+  return jsxs('section', {'aria-label': t('inbox.title'), style: {...S.col, gap: 8, marginTop: 4, borderTop: '1px solid var(--ui-stroke-secondary)', paddingTop: 10}, children: [
+    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [jsx('h2', {style: S.h2, children: t('inbox.title')}),
+      on && pending ? jsx('span', {style: {...S.small, ...S.muted}, children: t('inbox.pending', {n: pending})}) : null]}),
+    jsx('p', {style: {...S.small, margin: 0}, children: on ? t('inbox.on') : t('inbox.off', {file: root + '/inbox.token'})}),
+    on ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('inbox.how')}) : null,
+    on ? jsx(Field, {'aria-label': t('inbox.cmdAria'), value: inboxCommand(p.projectId), readOnly: true, style: {fontFamily: 'var(--font-mono, monospace)', fontSize: 12}}) : null,
+    jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('inbox.limit', {name: p.coordinatorLabel})})
+  ]});
+}
+
+// Contrôleur du MÊME ModelCatalogMenu que le composer natif (pas un fork, pas une simulation).
+// Choisir un modèle écrit dans la session en cours via config.set ; la garde « modèle coûteux »
+// passe par surfaceModelSwitchConfirm (dialogue natif). La session garde son session_id.
+function modelController(p, k, setNotice) {
+  const view = p.state.views[k];
+  return {
+    allowSpeed: false,                                      // pas de voie d'écriture « fast » pour un plugin
+    current: {effort: view?.effort || '', effortWire: view?.effortWire || '', fast: false, model: view?.model || '', provider: view?.provider || ''},
+    presetFor: () => ({}),
+    applyPreset: () => {},                                  // on ne réécrit pas le défaut mémorisé du composer
+    setOptions: patch => { if (patch.effort !== undefined) p.setThreadEffort(k, patch.effort).catch(e => setNotice(e.message)); },
+    select: async (model, provider) => {
+      try {
+        const r = await p.switchModel(k, {model, provider});
+        if (r?.confirm_required) return await surfaceModelSwitchConfirm({model, confirmMessage: r.confirm_message,
+          failureMessage: t('model.refused'),
+          requestConfirmed: () => p.switchModel(k, {model, provider, confirm_expensive_model: true})});
+        return true;
+      } catch (e) { setNotice(e.message || String(e)); return false; }
+    }
+  };
+}
+
+// Libellés courts des niveaux de réflexion : ceux du SDK (reasoningEffortLabel) quand il les exporte,
+// sinon la même table que le cœur (Off/Min/Low/Med/High/XHigh/Max/Ultra).
+const EFFORT_SHORT = {none: 'Off', minimal: 'Min', low: 'Low', medium: 'Med', high: 'High', xhigh: 'XHigh', max: 'Max', ultra: 'Ultra'};
+const EFFORT_LEVELS = () => ['none', ...(Array.isArray(sdk.REASONING_EFFORTS) ? sdk.REASONING_EFFORTS : ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'])];
+export function effortLabel(effort, wire) {
+  const e = String(effort || sdk.DEFAULT_REASONING_EFFORT || 'medium').trim().toLowerCase();
+  if (typeof sdk.reasoningEffortLabel === 'function') { try { const l = sdk.reasoningEffortLabel(e, wire); if (l) return l; } catch {} }
+  return EFFORT_SHORT[e] || e;
+}
+
+// Pastille du composer : géométrie du model pill / reasoning pill natifs (hauteur
+// --composer-control-size, texte tertiaire, survol --chrome-action-hover). Les composants natifs
+// eux-mêmes ne sont pas exportés aux plugins (ils lisent la SessionView du chat principal).
+const PILL = {height: 'var(--composer-control-size, 28px)', display: 'inline-flex', alignItems: 'center', gap: 4, padding: '0 8px', borderRadius: 6,
+  fontSize: 12, fontWeight: 400, color: 'var(--ui-text-tertiary)', flexShrink: 0, maxWidth: 220};
+const PILL_CLASS = 'h-(--composer-control-size) shrink-0 gap-1 rounded-md px-2 text-xs font-normal text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground';
+function Popover({open, onClose, children, width = 288}) {
+  const ref = useRef(null);
+  useEffect(() => {
+    if (!open) return;
+    const down = e => { if (ref.current && !ref.current.contains(e.target)) onClose(); };
+    const key = e => { if (e.key === 'Escape') onClose(); };
+    document.addEventListener('mousedown', down); document.addEventListener('keydown', key);
+    return () => { document.removeEventListener('mousedown', down); document.removeEventListener('keydown', key); };
+  }, [open]);
+  if (!open) return null;
+  return jsx('div', {ref, style: {position: 'absolute', bottom: 'calc(100% + 8px)', right: 0, zIndex: 30, width, maxWidth: '80vw',
+    background: 'var(--ui-bg-elevated)', border: '1px solid var(--ui-stroke-secondary)', borderRadius: 8, overflow: 'hidden', boxShadow: 'var(--portal-shadow-floating, none)'}, children});
+}
+function Pill({label, aria, disabled, onClick, testid, expanded}) {
+  return jsxs(Button, {variant: 'ghost', type: 'button', className: PILL_CLASS, 'aria-label': aria, title: aria, 'aria-haspopup': 'menu', 'aria-expanded': !!expanded,
+    'data-testid': testid, disabled, ...ND, onClick, style: {...PILL, ...NO_DRAG}, children: [
+    jsx('span', {style: {overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: testid === 'model-pill' ? 600 : 400, color: testid === 'model-pill' ? 'var(--ui-text-secondary)' : undefined}, children: label}),
+    jsx(Icon, {name: 'chevron-down', size: 10, style: {opacity: 0.5}})
+  ]});
+}
+
+// Barre « modèle + réflexion » DANS le composer, comme le vrai chat Hermes (« GPT-x · Med ⌄ »).
+// Modèle → le ModelCatalogMenu natif (recherche, groupes fournisseurs, sous-menu réflexion) ;
+// Réflexion → la liste des niveaux Hermes (Off + REASONING_EFFORTS). Même session_id conservé.
+// Voix d'un composer (coordinateur ou fil) : dictée sur la session de CE composer, conversation vocale
+// sur cette même session (en place si le Desktop l'expose, sinon dans le chat Hermes natif).
+function composerVoice(p, k, setNotice) {
+  const rec = p.record(k);
+  return {transcribe: blob => p.transcribe(k, blob), onError: setNotice,
+    chat: rec?.session_id ? () => p.voiceChat(k).catch(e => setNotice(e.message || String(e))) : null,
+    chatInPlace: !!liveVoiceEntry()};
+}
+export function ComposerModelBar({p, k, setNotice}) {
+  const [open, setOpen] = useState('');
+  const rec = p.record(k), view = p.state.views[k];
+  const disabled = !rec?.session_id || !view?.runtime || !!view?.running || !!p.state.busy[k];
+  const model = view?.model || '';
+  const effort = view?.effort || '';
+  const close = () => setOpen('');
+  const levelAria = t('effort.aria', {level: effortLabel(effort, view?.effortWire)});
+  return jsxs('div', {'data-testid': 'composer-model-bar', style: {position: 'relative', display: 'inline-flex', alignItems: 'center', gap: 2, minWidth: 0}, children: [
+    jsx(Pill, {testid: 'model-pill', label: model || t('model.label'), aria: t('model.aria', {model: model || t('model.unknown')}), disabled, expanded: open === 'model',
+      onClick: () => setOpen(o => o === 'model' ? '' : 'model')}),
+    model ? jsx(Pill, {testid: 'reasoning-pill', label: effortLabel(effort, view?.effortWire), aria: levelAria, disabled, expanded: open === 'effort',
+      onClick: () => setOpen(o => o === 'effort' ? '' : 'effort')}) : null,
+    jsx(Popover, {open: open === 'model', onClose: close,
+      children: jsx(ModelMenuCloseContext.Provider, {value: close, children: jsx(ModelCatalogMenu, {controller: modelController(p, k, setNotice)})})}),
+    jsx(Popover, {open: open === 'effort', onClose: close, width: 208, children: jsxs('div', {role: 'menu', 'aria-label': t('effort.title'), style: {padding: 4, display: 'flex', flexDirection: 'column'}, children: [
+      jsx('div', {style: {padding: '6px 8px 4px', fontSize: 11, color: 'var(--ui-text-quaternary)'}, children: t('effort.title')}),
+      ...EFFORT_LEVELS().map(lv => {
+        const on = (effort || sdk.DEFAULT_REASONING_EFFORT || 'medium') === lv;
+        return jsxs(Button, {key: lv, variant: 'ghost', size: 'sm', role: 'menuitemradio', 'aria-checked': on, ...ND,
+          style: {...NO_DRAG, justifyContent: 'flex-start', width: '100%'},
+          onClick: async () => { close(); try { await p.setThreadEffort(k, lv); } catch (e) { setNotice(e.message || String(e)); } },
+          children: [jsx(Icon, {name: on ? 'check' : 'blank', size: 12}), jsx('span', {style: {flex: 1, textAlign: 'left'}, children: lv === 'none' ? t('effort.off') : effortLabel(lv)})]});
+      })
+    ]})})
+  ]});
+}
+
+// Poignée de redimensionnement : on glisse DIRECTEMENT la ligne de séparation du panneau (retour de
+// recette), plus de petit curseur. Le panneau est à droite → tirer la poignée vers la gauche élargit.
+// Clavier accessible (flèches). Les écouteurs posés le temps du glissement sont retirés au relâchement.
+function ResizeHandle({width, min, max, onResize}) {
+  const clamp = w => Math.min(max, Math.max(min, Math.round(w)));
+  const start = e => {
+    e.preventDefault();
+    const x0 = e.clientX, w0 = width;
+    const move = ev => onResize(clamp(w0 + (x0 - ev.clientX)));   // glisser à gauche = plus large
+    const up = () => {
+      document.removeEventListener('mousemove', move);
+      document.removeEventListener('mouseup', up);
+      if (document.body) document.body.style.cursor = '';
+    };
+    document.addEventListener('mousemove', move);
+    document.addEventListener('mouseup', up);
+    if (document.body) document.body.style.cursor = 'col-resize';
+  };
+  const onKey = e => {
+    if (e.key === 'ArrowLeft') { e.preventDefault(); onResize(clamp(width + 24)); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); onResize(clamp(width - 24)); }
+  };
+  return jsx('div', {role: 'separator', 'aria-orientation': 'vertical', 'aria-label': t('resize.aria'),
+    'aria-valuenow': width, 'aria-valuemin': min, 'aria-valuemax': max, tabIndex: 0, title: t('resize.title'),
+    ...NO_DRAG_ATTR, onMouseDown: start, onKeyDown: onKey,
+    style: {position: 'absolute', left: -3, top: 0, bottom: 0, width: 7, cursor: 'col-resize', zIndex: 5, touchAction: 'none', ...NO_DRAG}});
+}
+
+// Sélecteur du BOT qui incarne le coordinateur, sur son propre panneau. Le bot et le modèle
+// sont deux axes distincts : ici on choisit le bot réel du gateway (changer de bot ouvre une nouvelle
+// conversation coordinateur, agent différent). Masqué pour le pilote (verrouillé sur son coordinateur).
+export function CoordinatorBotPicker({p, setNotice}) {
+  if (p.isPilot) return null;
+  const current = p.state.project?.coordinator_bot || COORDINATOR;
+  const choices = [...new Set([...(p.state.coordinatorChoices || []), current])].sort();
+  const busy = !!p.state.busy.main;
+  // Marqué « no-drag » : ce sélecteur vit au coin supérieur droit, là où la barre de titre native
+  // happerait ses clics. La barre d'en-tête réserve par ailleurs la place des boutons natifs.
+  return jsxs('label', {style: {...S.small, display: 'inline-flex', alignItems: 'center', gap: 4, ...NO_DRAG}, children: [
+    jsx(Icon, {name: 'person'}),
+    jsx(Choice, {'aria-label': t('coord.botAria'), value: current, disabled: busy, ...NO_DRAG_ATTR,
+      style: {minHeight: 24, padding: '2px 6px'},
+      onChange: async e => { try { await p.setCoordinatorBot(e.target.value); await p.openMain(); } catch (err) { setNotice(err.message || String(err)); } },
+      children: choices.map(b => jsx('option', {value: b, children: botLabel(b) + ((p.state.coordinatorChoices || []).includes(b) ? '' : t('coord.unavailable'))}, b))})
+  ]});
+}
+
+function ThreadView({p, k, onBack, attachments, onDrop, setNotice}) {
+  const rec = p.record(k), view = p.state.views[k];
+  const running = !!view?.running;
+  const uncertain = view?.uncertain || rec?.status === 'uncertain_submission';
+  return jsxs('div', {style: {...S.col, flex: 1}, children: [
+    jsxs('div', {style: {...S.bar, padding: '6px 8px'}, children: [
+      jsx(Ghost, {icon: 'arrow-left', label: t('thread.back'), onClick: onBack}),
+      jsxs('div', {style: {...S.col, flex: 1}, children: [
+        jsx('strong', {style: {fontSize: 13, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: rec?.title || t('row.thread')}),
+        jsx('span', {style: {...S.small, ...S.muted}, children: [botLabel(rec?.bot),view?.model,statusLabel(rec?.review || rec?.status)].filter(Boolean).join(' · ')})
+      ]}),
+      jsx(Ghost, {icon: 'link-external', title: t('thread.openInHermesTitle'), label: t('thread.openInHermes'), onClick: () => p.openInHermes(k).catch(e => setNotice(e.message))})
+    ]}),
+    jsxs('div', {style:{...S.bar, padding:'4px 8px', minHeight: 36}, children:[
+      jsxs('label', {style:{...S.small, ...S.muted, display: 'inline-flex', alignItems: 'center', gap: 6}, children:[t('thread.followUp') + ' ', jsx(Choice, {'aria-label':t('thread.followUpAria'), value:rec?.review || '', disabled:!rec?.session_id || !!p.state.busy[k], onChange:e=>p.setReview(k,e.target.value).catch(err=>setNotice(err.message)), children:[
+        jsx('option',{value:'',children:t('thread.auto')}), jsx('option',{value:'awaiting_input',children:bucketLabel('waiting')}),
+        jsx('option',{value:'ready_review',children:bucketLabel('review')}), jsx('option',{value:'resolved',children:bucketLabel('closed')})
+      ]})]}),
+      running ? jsx(Ghost, {icon: 'debug-stop', onClick:()=>p.interrupt(k).catch(e=>setNotice(e.message)), children:t('thread.stop')}) : null
+    ]}),
+    jsx(Transcript, {view, name: botLabel(rec?.bot), empty: t('thread.loading')}),
+    uncertain ? jsxs('div', {role: 'alert', style: {padding: '8px 16px', ...S.small}, children: [t('thread.unconfirmed'), jsx(Button, {variant: 'link', size: 'xs', onClick: () => p.verify(k).catch(e => setNotice(e.message)), children: t('thread.verify')})]}) : null,
+    jsx(Composer, {placeholder: running ? t('thread.steerPh') : t('thread.replyPh', {bot: botLabel(rec?.bot)}), disabled: !view || uncertain, attachments: running ? [] : attachments, onDrop,
+      submitLabel: running ? t('thread.sendSteer') : t('composer.send'), hint: running ? t('thread.steerHint') : '',
+      controls: jsx(ComposerModelBar, {p, k, setNotice}),
+      voice: composerVoice(p, k, setNotice),
+      onSend: async text => {
+        try {
+          if (running) await p.instruct(k, text); else { await p.send(k, text, attachments); attachments.forEach(onDrop); }
+          return true;
+        } catch (e) { setNotice(e.message || String(e)); return false; }
+      }})
+  ]});
+}
+
+function ContextPanel({ctx, p, attachments, onAttach, setNotice}) {
+  const [text, setText] = useState(p.state.files['CONTEXT.md']?.text || '');
+  const [folders, setFolders] = useState([]);
+  const [entries, setEntries] = useState({});
+  const [saved, setSaved] = useState('');
+  const [over, setOver] = useState(false);
+  const files = ctx.files;
+  // Glisser-déposer : le contenu texte des fichiers déposés est ajouté aux Instructions (non
+  // enregistré tant que la personne ne clique pas « Enregistrer »). Aucun accès disque hôte.
+  const appendDropped = items => {
+    if (!items.length) return;
+    const add = items.map(it => '\n\n' + t('ctx.dropped', {name: it.name}) + '\n' + it.text).join('');
+    setText(t => (t || '') + add);
+    setSaved('');
+  };
+  const onDrop = async e => {
+    e.preventDefault(); setOver(false);
+    try {
+      const items = await readDroppedTextFiles(e.dataTransfer);
+      if (items.length) appendDropped(items);
+      else setNotice(t('ctx.noTextDropped'));
+    } catch (err) { setNotice(err.message || String(err)); }
+  };
+  const onDragOver = e => { if (e.dataTransfer?.types?.includes?.('Files') ?? true) { e.preventDefault(); setOver(true); } };
+  const onDragLeave = e => { if (e.currentTarget === e.target) setOver(false); };
+  const loadFolders = async () => {
+    if (!files?.folders) return;
+    const list = await files.folders();
+    setFolders(list);
+    const out = {};
+    for (const f of list) {
+      const r = await files.list(f.id, '');
+      out[f.id] = r?.ok ? r.entries.filter(e => !e.isDirectory).slice(0, 200) : [];
+    }
+    setEntries(out);
+  };
+  useEffect(() => { loadFolders().catch(() => {}); }, []);
+  const dirty = text !== (p.state.files['CONTEXT.md']?.text || '');
+  return jsx(ScrollPane, {gap: 12, children: [
+    jsxs('section', {'aria-label': t('ctx.instructionsAria'), onDragOver, onDragLeave, onDrop,
+      style: {...S.col, gap: 8, borderRadius: 10, padding: over ? 8 : 0, outline: over ? '2px dashed var(--ui-accent)' : 'none', transition: 'outline-color .1s'}, children: [
+      jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [jsx('h2', {style: S.h2, children: t('ctx.title')}), saved ? jsx('span', {style: {...S.small, ...S.muted}, children: saved}) : null]}),
+      jsx(Textarea, {'aria-label': 'CONTEXT.md', value: text, rows: 14, onChange: e => { setText(e.target.value); setSaved(''); }, style: {width: '100%', fontFamily: 'var(--portal-font-mono, var(--font-mono, ui-monospace, monospace))', fontSize: 12}}),
+      jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: over ? t('ctx.dropHere') : t('ctx.hint')}),
+      jsxs('div', {style: {display: 'flex', gap: 8}, children: [
+        jsx(Button, {size: 'sm', disabled: !dirty, onClick: async () => { try { await p.saveContext(text); setSaved(t('saved')); } catch (e) { setNotice(e.status === 409 ? t('ctx.conflict') : e.message); } }, children: t('save')}),
+        jsx(Button, {size: 'sm', variant: 'ghost', onClick: async () => { try { await p.rereadContext(); setText(p.state.files['CONTEXT.md']?.text || ''); setSaved(t('ctx.rereadDone')); } catch (e) { setNotice(e.message); } }, children: t('ctx.reread')})
+      ]})
+    ]}),
+    jsxs('section', {'aria-label': t('ctx.shared'), style: {...S.col, gap: 6}, children: [
+      jsxs('div', {style: {display: 'flex', alignItems: 'center'}, children: [jsx('h2', {style: S.h2, children: t('ctx.shared')}),
+        files?.requestFolder ? jsx(Ghost, {onClick: async () => { const r = await files.requestFolder(); if (r?.ok) await loadFolders(); else if (r?.message) setNotice(r.message); }, icon: 'add', children: t('ctx.folder')}) : null]}),
+      folders.length ? null : jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('ctx.noFolder')}),
+      ...folders.map(f => jsxs('div', {children: [
+        jsx(SectionLabel, {style: {padding: '6px 0 2px'}, children: f.name}),
+        ...(entries[f.id] || []).map(e => {
+          const on = attachments.some(a => a.folder === f.id && a.path === e.path);
+          return jsxs(Button, {variant: 'ghost', size: 'sm', style: {width: '100%', justifyContent: 'flex-start'}, onClick: () => onAttach({folder: f.id, path: e.path}), children: [jsx(Icon, {name: on ? 'check' : 'file', size: 12}), jsx('span', {style: {flex: 1, textAlign: 'left'}, children: e.name}), jsx('span', {style: S.muted, children: on ? t('ctx.attached') : t('ctx.attach')})]}, e.path);
+        })
+      ]}, f.id))
+    ]})
+  ]});
+}
+
+function ProjectView({ctx, p, onBack}) {
+  const [, paint] = useState(0);
+  const [panel, setPanel] = useState(ctx.storage?.get?.('panel', true) ?? true);
+  const [tab, setTab] = useState('threads');
+  const [width, setWidth] = useState(() => Math.min(760, Math.max(280, Number(ctx.storage?.get?.('threadsWidth', 400)) || 400)));
+  const [open, setOpen] = useState(null);
+  const [addView, setAddView] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [attachments, setAttachments] = useState([]);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  useEffect(() => p.subscribe(() => paint(x => x + 1)), [p]);
+  useEffect(() => onPinsChange(() => paint(x => x + 1)), []);
+  const pid = p.projectId, mainSession = p.state.project?.main?.session_id || '', pname = p.state.project?.name || pid;
+  // A coordinator conversation created (or recreated on another bot) after the pin moves the pin to it.
+  useEffect(() => { if (pid && mainSession) syncProjectPin(ctx, host, {id: pid, name: pname, session: mainSession}); }, [pid, mainSession, pname]);
+  useEffect(() => { p.openMain().then(() => p.drainInbox?.()).catch(e => setNotice(e.message || String(e))); }, [p]);
+  // Bot inbox: while the project is open, keep moving queued bot tasks into the coordinator.
+  const inboxOn = !!p.state.backend?.inbox_enabled;
+  useEffect(() => {
+    if (!inboxOn) return;
+    const h = setInterval(() => { p.drainInbox().catch(() => {}); }, 15000);
+    return () => clearInterval(h);
+  }, [p, inboxOn]);
+  const st = p.state, main = st.views.main;
+  const threads = Object.values(st.project?.threads || {}).filter(Boolean);
+  const waiting = threads.filter(r => threadBucket(r) === 'waiting').length;
+  const toggleAttach = a => setAttachments(list => list.some(x => x.folder === a.folder && x.path === a.path) ? list.filter(x => !(x.folder === a.folder && x.path === a.path)) : [...list, a]);
+  const drop = a => setAttachments(list => list.filter(x => !(x.folder === a.folder && x.path === a.path)));
+  const showPanel = v => { setPanel(v); ctx.storage?.set?.('panel', v); };
+  const openThread = async k => { setOpen(k); setTab('threads'); showPanel(true); try { await p.openThread(k); } catch (e) { setNotice(e.message || String(e)); } };
+  // A coordinator delegation opens its thread on the right automatically.
+  useEffect(() => { if (st.lastDelegationOpen) { const k = st.lastDelegationOpen; p.ackDelegationOpen(); openThread(k); } }, [st.lastDelegationOpen]);
+  const selectTab = id => { setTab(id); if (id !== 'threads') { setOpen(null); p.closeThread(); } };
+  const tabBtn = (id, label, icon, extra) => jsx(Tab, {value: id, current: knownTabRef(), onChange: selectTab, icon, children: [label, extra]}, id);
+  const views = st.project?.views || [];
+  // Si l'onglet pointe vers une vue supprimée ailleurs, on retombe sur Threads (sans setState en rendu).
+  const knownTab = (tab === 'context' || views.some(v => v.id === tab)) ? tab : 'threads';
+  function knownTabRef() { return knownTab; }
+  const currentView = views.find(v => v.id === knownTab) || null;
+  const mainStatus = st.project?.main?.status;
+  const master = p.coordinatorLabel;
+  const minW = 280, maxW = 690;
+  const applyWidth = w => { const c = Math.min(maxW, Math.max(minW, Math.round(w))); setWidth(c); ctx.storage?.set?.('threadsWidth', c); };
+  return jsxs('div', {style: S.page, children: [
+    jsxs('div', {'data-testid': 'project-header', style: {...S.bar, paddingRight: WINDOW_CONTROLS_RESERVE}, children: [
+      jsxs(Button, {variant: 'ghost', size: 'sm', ...ND, style: {...NO_DRAG, color: 'var(--ui-text-tertiary)'}, onClick: onBack, 'aria-label': t('page.allProjects'), children: [jsx(Icon, {name: 'folder-library'}), t('page.projects'), jsx(Icon, {name: 'chevron-right', size: 12})]}),
+      jsx('strong', {style: {fontSize: 13, fontWeight: 600}, children: (st.project?.icon ? st.project.icon + ' ' : '') + (st.project?.name || '')}),
+      jsx(Ghost, {icon: 'settings-gear', label: t('settings.title'), onClick: () => setSettingsOpen(true)}),
+      pid ? (() => { const on = isProjectPinned(ctx, pid); return jsx(Ghost, {icon: on ? 'pinned' : 'pin', 'aria-pressed': on, label: t(on ? 'pin.unpin' : 'pin.pin', {name: pname}),
+        onClick: () => { const r = setProjectPinned(ctx, host, {id: pid, name: pname, session: mainSession}, !on); setNotice(r === 'pending' ? t('pin.pending', {coord: p.coordinatorLabel}) : r === 'unsupported' ? t('pin.unsupported') : ''); }}); })() : null,
+      jsx('span', {style: {flex: 1}}),
+      main ? jsx(CoordinatorBotPicker, {p, setNotice}) : null,
+      panel ? null : jsx(Ghost, {icon: 'layout-sidebar-right', onClick: () => showPanel(true), children: [t('page.threadsContext'), waiting ? jsx(Tag, {variant: 'solid', children: waiting}) : null]})
+    ]}),
+    notice ? jsxs('div', {role: 'alert', style: {padding: '4px 8px 4px 14px', ...S.small, display: 'flex', gap: 8, alignItems: 'center', color: 'var(--ui-text-secondary)', background: 'color-mix(in srgb, var(--ui-yellow) 10%, transparent)', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [jsx(Icon, {name: 'warning', style: {color: 'var(--ui-yellow)'}}), jsx('span', {style: {flex: 1}, children: notice}), jsx(Ghost, {icon: 'close', label: t('close'), onClick: () => setNotice('')})]}) : null,
+    jsxs('div', {style: {display: 'flex', flex: 1, minHeight: 0}, children: [
+      jsxs('section', {'aria-label': master, style: {...S.col, flex: 1, minWidth: 0}, children: [
+        Object.keys(st.project?.threads || {}).length ? jsx(ProjectOverview,{p,onOpen:openThread}) : null,
+        jsx(Transcript, {view: main, name: master, empty: main ? t('page.mainEmpty') : t('page.opening', {name: master})}),
+        mainStatus === 'uncertain' ? jsxs('div', {role: 'alert', style: {padding: '8px 16px', ...S.small}, children: [t('page.mainUnconfirmed'), jsx(Button, {variant: 'link', size: 'xs', onClick: () => p.recreateMain().catch(e => setNotice(e.message)), children: t('page.newConversation')})]}) : null,
+        jsx(DelegationNotices, {items: st.delegations, onOpen: openThread, onDismiss: i => p.dismissDelegation(i)}),
+        jsx(Composer, {placeholder: t('page.writeTo', {name: master}), disabled: !main || main.running || main.uncertain, attachments: open ? [] : attachments, onDrop: drop,
+          hint: main?.running ? t('page.replying', {name: master}) : t('page.coordinatorHint', {name: master}),
+          controls: main ? jsx(ComposerModelBar, {p, k: 'main', setNotice}) : null,
+          voice: main ? composerVoice(p, 'main', setNotice) : null,
+          onSend: async text => { try { await p.send('main', text, open ? [] : attachments); if (!open) setAttachments([]); return true; } catch (e) { setNotice(e.message || String(e)); return false; } }})
+      ]}),
+      panel ? jsxs('aside', {'aria-label': t('page.threadsContext'), style: {...S.col, position: 'relative', width, maxWidth: '60%', flexShrink: 0, borderLeft: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', background: 'var(--ui-sidebar-surface-background, transparent)'}, children: [
+        jsx(ResizeHandle, {width, min: minW, max: maxW, onResize: applyWidth}),
+        jsxs('div', {style: {...S.bar, padding: '4px 6px 4px 8px', gap: 4}, children: [
+          jsx(TabBar, {value: knownTab, onChange: selectTab, label: t('page.threadsContext'), style: {flex: '0 1 auto'}, children: [
+            tabBtn('threads', t('page.threads'), 'list-unordered', waiting ? jsx(Tag, {variant: 'solid', 'aria-label': t('page.toYou', {n: waiting}), children: waiting}) : null),
+            tabBtn('context', t('page.context'), 'book'),
+            // Onglets des vues personnalisées (chacun avec son ✕ de suppression).
+            ...views.flatMap(v => [
+              tabBtn(v.id, v.name, v.kind === 'schedules' ? 'clock' : 'list-filter'),
+              jsx(Ghost, {icon: 'close', label: t('view.delete', {name: v.name}), title: t('view.deleteTitle'), onClick: async () => { try { await p.saveViews(views.filter(x => x.id !== v.id)); if (tab === v.id) setTab('threads'); } catch (e) { setNotice(e.message || String(e)); } }})
+            ])
+          ]}),
+          // « + » = AJOUTER UNE VUE (pas un fil : les fils viennent du coordinateur).
+          jsx(Ghost, {icon: 'add', label: t('view.add'), 'aria-expanded': addView, onClick: () => setAddView(v => !v), children: t('view.tab')}),
+          jsx('span', {style: {flex: 1}}),
+          jsx(Ghost, {icon: 'layout-sidebar-right-off', label: t('page.hidePanel'), onClick: () => showPanel(false)})
+        ]}),
+        addView ? jsx(AddViewMenu, {p, setNotice, onClose: () => setAddView(false), onCreated: id => { setAddView(false); if (id) { setOpen(null); p.closeThread(); setTab(id); } }}) : null,
+        knownTab === 'context' ? jsx(ContextPanel, {ctx, p, attachments, onAttach: toggleAttach, setNotice}) :
+          currentView?.kind === 'schedules' ? jsx(SchedulesPanel, {p, setNotice}, currentView.id) :
+            open ? jsx(ThreadView, {p, k: open, attachments, onDrop: drop, setNotice, onBack: () => { setOpen(null); p.closeThread(); }}) :
+              jsx(ThreadList, {p, onOpen: openThread, view: currentView})
+      ]}) : null
+    ]}),
+    settingsOpen ? jsx(Modal, {title: t('settings.title'), onClose: () => setSettingsOpen(false),
+      children: jsx(Settings, {ctx, p, setNotice, attachments, onAttach: toggleAttach, onLeave: note => { setSettingsOpen(false); onBack(note); }})}) : null
+  ]});
+}
+
+export function projectSlug(name) {
+  return String(name).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 63).replace(/-$/, '');
+}
+
+// /status est le premier appel ctx.rest d'une vue. ctx.rest joint le backend du plugin du profil
+// ACTIF : sur un profil où le plugin n'est pas chargé, on le dit (profil nommé + voie de sortie)
+// au lieu d'un « 404 » ou d'un chargement sans fin.
+export async function statusFor(ctx, call = () => ctx.rest('/status'), profile = host.state?.profile?.get?.() ?? null) {
+  try { return await call(); }
+  catch (e) {
+    if (!profile || profile === COORDINATOR) throw e;
+    throw Error(t('err.backendForProfile', {app: DISPLAY_NAME, profile: botLabel(profile), error: e?.message || String(e)}));
+  }
+}
+
+export async function projectsCatalog(ctx) {
+  const info = await statusFor(ctx);
+  if (info?.plugin !== 'hermes-projects') throw Error(t('err.unexpectedBackend', {app: DISPLAY_NAME}));
+  applySettings(info.settings);
+  if (!info.multiproject) return {canCreate: false, projects: [{id: PROJECT_ID, name: pilotName(), coordinator: COORDINATOR}]};
+  const rows = await ctx.rest('/projects');
+  return {canCreate: true, workdir: info.workdir === true, lifecycle: info.lifecycle === true, machine: typeof info.machine === 'string' ? info.machine : '', projects: (rows.projects || []).filter(row => SLUG.test(row.id))};
+}
+
+export async function createProject(ctx, name, workdir = '') {
+  name = String(name).trim();
+  const id = projectSlug(name);
+  if (!id || id === PROJECT_ID || name.length > 120) throw Error(t('err.invalidName'));
+  workdir = String(workdir || '').trim();
+  const receipt = await ctx.rest('/projects', {method: 'POST', body: workdir ? {id, name, workdir} : {id, name}});
+  if (receipt?.project !== id) throw Error(t('err.createProjectUnconfirmed'));
+  return {id, name, coordinator: coordinatorName()};
+}
+
+function OpenProject({ctx, entry, controller, onBack}) {
+  const [p, setP] = useState(() => controller || createProjects(host, ctx, undefined, entry));
+  const [, paint] = useState(0);
+  // Changer de profil Hermes pendant qu'un projet est ouvert : on rouvre le MÊME projet sur le
+  // nouveau profil (ctx.rest suit le profil actif) au lieu de figer la vue sur une erreur.
+  useEffect(() => {
+    if (controller || typeof host.state?.profile?.listen !== 'function') return undefined;
+    let last = host.state.profile.get() ?? null;
+    return host.state.profile.listen(next => {
+      if ((next ?? null) === last) return;
+      last = next ?? null;
+      setP(createProjects(host, ctx, undefined, entry));
+    });
+  }, [controller, ctx, entry]);
+  useEffect(() => {
+    const off = p.subscribe(() => paint(x => x + 1));
+    p.load().catch(() => paint(x => x + 1));
+    return () => { off(); if (!controller) p.dispose(); };
+  }, [p, controller]);
+  if (p.state.phase === 'ready') return jsx(ProjectView, {ctx, p, onBack});
+  return jsxs('div', {style: S.page, children: [
+    jsx('div', {style: S.bar, children: jsx(Ghost, {icon: 'arrow-left', onClick: onBack, children: t('page.allProjects')})}),
+    p.state.phase === 'error' ? jsx('p', {role: 'alert', style: {padding: 16, color: 'var(--ui-red)'}, children: p.state.error})
+      : jsx('div', {role: 'status', style: {padding: 16, ...S.small, ...S.muted, display: 'flex', gap: 6, alignItems: 'center'}, children: [sdk.GlyphSpinner ? jsx(sdk.GlyphSpinner, {key: 's'}) : null, p.state.error || t('loading')]})
+  ]});
+}
+
+export function ProjectsPage({ctx, controller}) {
+  // Language: applied before the first render, re-rendered on change (Settings → General).
+  const [, setLang] = useState(() => applyLocalePref(ctx));
+  useEffect(() => onLocaleChange(setLang), []);
+  const [opened, setOpened] = useState(null), [rows, setRows] = useState(null), [error, setError] = useState('');
+  const [newName, setName] = useState(''), [creating, setCreating] = useState(false), [form, setForm] = useState(false);
+  const [newFolder, setFolder] = useState('');
+  const [, repin] = useState(0), [pinNote, setPinNote] = useState('');
+  const [wanted, setWanted] = useState(() => requestedProject());
+  const [showArchived, setShowArchived] = useState(false), [reload, setReload] = useState(0);
+  const busy = useRef(false);
+  useEffect(() => onPinsChange(() => repin(x => x + 1)), []);
+  useEffect(() => {
+    // A click on a project badge in the Chats sidebar navigates here with ?project=<id>.
+    if (typeof window === 'undefined') return undefined;
+    const take = e => setWanted((e?.detail && SLUG.test(e.detail) ? e.detail : requestedProject()) || '');
+    window.addEventListener('hashchange', take); window.addEventListener('hermes-projects:open', take);
+    return () => { window.removeEventListener('hashchange', take); window.removeEventListener('hermes-projects:open', take); };
+  }, []);
+  useEffect(() => {
+    let alive = true;
+    projectsCatalog(ctx).then(data => {
+      if (!alive) return;
+      for (const e of data.projects) if (e.session) syncProjectPin(ctx, host, {id: e.id, name: e.name, session: e.session});
+      setRows(data);
+    }).catch(e => { if (alive) setError(e.message); });
+    return () => { alive = false; };
+  }, [ctx, opened, reload]);
+  useEffect(() => {
+    if (!wanted || !rows) return;
+    const hit = rows.projects.find(e => e.id === wanted);
+    setWanted('');
+    if (hit && hit.id !== opened?.id) setOpened(hit);
+  }, [wanted, rows]);
+  const togglePin = entry => {
+    const on = !isProjectPinned(ctx, entry.id);
+    const r = setProjectPinned(ctx, host, entry, on);
+    setPinNote(r === 'pending' ? t('pin.pending', {coord: entry.coordinator || coordinatorName()}) : r === 'unsupported' ? t('pin.unsupported') : '');
+  };
+  const order = list => {
+    const pins = pinnedProjects(ctx).map(x => x.id);
+    const rank = e => { const i = pins.indexOf(e.id); return i < 0 ? Infinity : i; };
+    return list.map((e, i) => [e, i]).sort((a, b) => (rank(a[0]) - rank(b[0])) || (a[1] - b[1])).map(x => x[0]);
+  };
+  const submit = async e => {
+    e.preventDefault();
+    if (busy.current) return;
+    busy.current = true; setCreating(true); setError('');
+    try { const entry = await createProject(ctx, newName, rows?.workdir ? newFolder : ''); setName(''); setFolder(''); setForm(false); setOpened(entry); }
+    catch (err) { setError(err?.status === 409 ? t('err.projectExists') : workdirError(err)); }
+    finally { busy.current = false; setCreating(false); }
+  };
+  const restore = async entry => {
+    try { await ctx.rest('/projects/' + entry.id + '/archive', {method: 'POST', body: {archived: false}}); setPinNote(t('gallery.restored', {name: entry.name})); setReload(x => x + 1); }
+    catch (e) { setError(lifecycleError(e)); }
+  };
+  // Back from a project; a string = what happened there (archived, deleted), shown on the gallery.
+  const back = note => { setOpened(null); setPinNote(typeof note === 'string' ? note : ''); };
+  if (opened) return jsx(OpenProject, {ctx, entry: opened, controller, onBack: back}, opened.id);
+  const archivedRows = rows ? rows.projects.filter(e => e.archived && e.id !== PROJECT_ID) : [];
+  const visible = rows ? (showArchived ? archivedRows : rows.projects.filter(e => !e.archived || e.id === PROJECT_ID)) : [];
+  // Galerie : en-tête et cartes aux jetons de Hermes (carte --ui-bg-card, bord, survol des lignes).
+  return jsxs('div', {style: {...S.page, overflowY: 'auto'}, children: [
+    jsx('div', {style: S.bar, children: jsxs('div', {style: {display: 'flex', alignItems: 'baseline', gap: 8}, children: [jsx('strong', {style: {fontSize: 13, fontWeight: 600}, children: DISPLAY_NAME}), jsx('span', {style: {...S.small, ...S.muted}, children: t('gallery.tagline')})]})}),
+    jsxs('div', {style: {padding: '24px 24px 40px', width: '100%', maxWidth: 'var(--page-content-max-width, 1000px)', margin: '0 auto', boxSizing: 'border-box'}, children: [
+      error ? jsx('p', {role: 'alert', style: {color: 'var(--ui-red)', ...S.small}, children: error}) : null,
+      pinNote ? jsx('p', {role: 'status', style: {...S.small, ...S.muted, margin: '0 0 12px'}, children: pinNote}) : null,
+      rows && (archivedRows.length || showArchived) ? jsx('div', {style: {display: 'flex', gap: 4, marginBottom: 12}, children: jsx(TabBar, {value: showArchived ? 'archived' : 'active', onChange: v => setShowArchived(v === 'archived'), label: t('gallery.active'), children: [
+        jsx(Tab, {value: 'active', current: showArchived ? 'archived' : 'active', onChange: v => setShowArchived(v === 'archived'), icon: 'folder-library', children: t('gallery.active')}, 'active'),
+        jsx(Tab, {value: 'archived', current: showArchived ? 'archived' : 'active', onChange: v => setShowArchived(v === 'archived'), icon: 'archive', children: t('gallery.archived', {n: archivedRows.length})}, 'archived')
+      ]})}) : null,
+      rows && showArchived && !archivedRows.length ? jsx('p', {style: {...S.small, ...S.muted}, children: t('gallery.noArchived')}) : null,
+      rows ? jsxs('div', {style: {display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(230px, 1fr))', gap: 12}, children: [
+        ...order(visible).map(entry => showArchived
+          ? jsx(ArchivedCard, {entry, onRestore: () => restore(entry)}, entry.id)
+          : jsx(ProjectCard, {entry, pinned: isProjectPinned(ctx, entry.id), onPin: () => togglePin(entry), onOpen: () => setOpened(entry)}, entry.id)),
+        rows.canCreate && !showArchived ? jsx(ProjectCard, {dashed: true, onOpen: () => setForm(true)}) : null
+      ]}) : !error ? jsx('p', {role: 'status', style: {...S.small, ...S.muted}, children: t('loading')}) : null,
+      form && rows?.canCreate ? jsxs('form', {onSubmit: submit, style: {display: 'flex', flexDirection: 'column', gap: 8, marginTop: 16, maxWidth: 560}, children: [
+        jsxs('label', {style: {...S.field, minWidth: 260}, children: [t('gallery.projectName'), jsx(Field, {'aria-label': t('gallery.projectName'), autoFocus: true, required: true, maxLength: 120, value: newName, onChange: e => setName(e.target.value)})]}),
+        rows.workdir ? jsxs('label', {style: S.field, children: [t('gallery.folder'), jsx(FolderField, {ctx, value: newFolder, onChange: setFolder, label: t('gallery.folderAria'), disabled: creating})]}) : null,
+        rows.workdir ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('gallery.folderHint', {machine: rows.machine || t('wd.thisHost')})}) : null,
+        jsxs('div', {style: {display: 'flex', gap: 8}, children: [
+          jsx(Button, {type: 'submit', size: 'sm', disabled: creating || !projectSlug(newName), children: creating ? t('gallery.creating') : t('gallery.create')}),
+          jsx(Ghost, {disabled: creating, onClick: () => setForm(false), children: t('cancel')})
+        ]})
+      ]}) : null
+    ]})
+  ]});
+}
+
+// Archived project: not openable from here (restore first), nothing else to do on it.
+function ArchivedCard({entry, onRestore}) {
+  return jsxs('div', {'data-testid': 'archived-card', style: {display: 'flex', flexDirection: 'column', gap: 8, padding: 16, minHeight: 84, boxSizing: 'border-box', borderRadius: 'var(--portal-radius-card, 10px)', border: '1px dashed var(--ui-stroke-secondary)', color: 'var(--ui-text-secondary)'}, children: [
+    jsxs('strong', {style: {fontSize: 13, fontWeight: 600, display: 'flex', gap: 6, alignItems: 'center'}, children: [jsx(Icon, {name: 'archive', style: S.muted}), entry.name]}),
+    jsx('div', {children: jsx(Button, {size: 'sm', variant: 'outline', ...ND, style: NO_DRAG, 'aria-label': t('gallery.restore', {name: entry.name}), onClick: onRestore, children: t('gallery.restore', {name: entry.name})})})
+  ]});
+}
+
+function ProjectCard({entry, dashed, onOpen, pinned, onPin}) {
+  const card = jsx(ProjectCardButton, {entry, dashed, onOpen, pinned});
+  if (dashed || !onPin) return card;
+  // The pin is a sibling of the card button (never a button inside a button).
+  return jsxs('div', {style: {position: 'relative', display: 'flex'}, children: [card,
+    jsx(Ghost, {icon: pinned ? 'pinned' : 'pin', label: t(pinned ? 'pin.unpin' : 'pin.pin', {name: entry.name}), 'aria-pressed': !!pinned, onClick: onPin,
+      style: {position: 'absolute', top: 8, right: 8, color: pinned ? 'var(--ui-text-primary)' : 'var(--ui-text-tertiary)'}})]});
+}
+
+function ProjectCardButton({entry, dashed, onOpen, pinned}) {
+  const [hover, setHover] = useState(false);
+  const label = dashed ? t('gallery.newProject') : t('gallery.open', {name: entry.name});
+  return jsxs('button', {type: 'button', 'aria-label': dashed ? undefined : label, onClick: onOpen, ...ND, onMouseEnter: () => setHover(true), onMouseLeave: () => setHover(false),
+    style: {all: 'unset', ...NO_DRAG, boxSizing: 'border-box', flex: 1, cursor: 'pointer', display: 'flex', flexDirection: 'column', gap: 4, padding: dashed ? 16 : '16px 40px 16px 16px', minHeight: 84, borderRadius: 'var(--portal-radius-card, 10px)',
+      background: dashed ? 'transparent' : (hover ? 'var(--ui-row-hover-background, var(--ui-bg-elevated))' : 'var(--ui-bg-card, var(--ui-bg-elevated))'),
+      border: (dashed ? '1px dashed ' : '1px solid ') + 'var(--ui-stroke-secondary)', color: dashed ? 'var(--ui-text-secondary)' : 'var(--ui-text-primary)',
+      ...(dashed ? {alignItems: 'center', justifyContent: 'center'} : null)},
+    children: dashed ? [jsx(Icon, {name: 'add'}), jsx('span', {style: {fontSize: 13}, children: t('gallery.newProject')})] : [
+      jsxs('strong', {style: {fontSize: 13, fontWeight: 600, display: 'flex', gap: 6, alignItems: 'center'}, children: [jsx(Icon, {name: 'folder', style: S.muted}), entry.name]}),
+      jsxs('span', {style: {...S.small, ...S.muted, display: 'flex', gap: 6, alignItems: 'center'}, children: [entry.id === PROJECT_ID ? botLabel(COORDINATOR) : coordinatorName(), pinned ? jsx(Tag, {variant: 'muted', children: t('pin.pinned')}) : null]})]});
+}
+
+export function ProjectRowBadge({ctx, sessionId}) {
+  const [, tick] = useState(0);
+  useEffect(() => onPinsChange(() => tick(x => x + 1)), []);
+  const hit = projectForSession(ctx, sessionId);
+  if (!hit) return null;
+  const go = e => { e.stopPropagation(); e.preventDefault(); openProjectRoute(host, hit.id); };
+  return jsx(Ghost, {icon: 'folder-library', label: t('pin.openProject', {name: hit.name}), onClick: go, onMouseDown: e => e.stopPropagation(), style: {width: 16, height: 16, color: 'var(--ui-text-tertiary)'}});
+}
+
+export default {
+  id: 'hermes-projects',
+  name: DISPLAY_NAME,
+  defaultEnabled: false,
+  register(ctx) {
+    ctx.register({id: 'projects-page', area: ROUTES_AREA, data: {path: PATH}, render: () => jsx(ProjectsPage, {ctx})});
+    ctx.register({id: 'projects-nav', area: SIDEBAR_NAV_AREA, data: {path: PATH, label: DISPLAY_NAME, codicon: 'folder-library'}});
+    // Badge on a project's coordinator row in Chats (Pinned and Recents): one click opens the project.
+    if (sdk.SESSION_ROW_AREAS?.leading) ctx.register({id: 'projects-row-badge', area: sdk.SESSION_ROW_AREAS.leading, data: {render: ({sessionId}) => jsx(ProjectRowBadge, {ctx, sessionId})}});
+  }
+};
