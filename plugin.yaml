@@ -1,5 +1,5 @@
 name: hermes-projects
-version: 0.6.15
+version: 0.6.16
 display_name: "Project Threads"
 title: "Project Threads"
 tagline: "A Claude-like project system for Hermes"
@@ -9,8 +9,5 @@ description: "Project Threads — a Claude-like project system for Hermes Deskto
 provides_tools: []
 provides_hooks: []
 
-# Native Hermes update channel (hermes plugins check-updates/update + auto_apply).
-# update_url points at the latest GitHub Release of this PUBLIC repository: no GitHub key needed.
-# Approve it once per install:  hermes plugins trust-update-url hermes-projects
-update_url: https://api.github.com/repos/matprovo/project-threads/releases/latest
-update_channel: github-release          # tagged Release vX.Y.Z, not the branch tip
+# Native Hermes follows the origin/main of this unpinned Git install.
+# No update_url: the GitHub Releases API is not a Hermes YAML update feed.

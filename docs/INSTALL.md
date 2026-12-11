@@ -10,6 +10,8 @@ Project Threads has two halves: a small FastAPI router served by the Hermes **da
 hermes plugins install https://github.com/matprovo/project-threads
 ```
 
+For automatic updates, use a Git install without a pinned ref and see [RELEASE.md](RELEASE.md).
+
 The dashboard router is mounted when the dashboard backend starts and is not hot-reloaded: after an
 install or update, reload the backend that hosts plugin routers (not the agent gateway), then check
 that `GET /api/plugins/hermes-projects/status` reports `multiproject: true` and the expected `version`.

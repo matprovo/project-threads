@@ -25,20 +25,21 @@ class ProjectsHTTP(unittest.TestCase):
             import json
             self.assertEqual(json.loads(seeded.json()['files']['project.json']['text'])['version'], expected)
 
-    def test_status_exposes_native_update_url_from_plugin_yaml(self):
-        # Le canal de mise à jour natif (Release GitHub) est déclaré dans plugin.yaml et relayé par /status.
+    def test_tracked_git_install_does_not_advertise_a_release_feed(self):
+        import json
         import re
-        manifest = (Path(__file__).resolve().parent.parent / 'plugin.yaml').read_text()
-        expected = re.search(r'^update_url:\s*(.+)$', manifest, re.M).group(1).strip().strip('"\'')
-        self.assertEqual(PLUGIN_UPDATE_URL, expected)
-        self.assertEqual(_plugin_update_url(), expected)
-        self.assertTrue(expected.startswith('https://'))
+        root = Path(__file__).resolve().parent.parent
+        manifest = (root / 'plugin.yaml').read_text()
+        self.assertIsNone(re.search(r'^update_url:', manifest, re.M))
+        self.assertNotIn('update_url', json.loads((root / 'dashboard/manifest.json').read_text()))
+        self.assertIsNone(PLUGIN_UPDATE_URL)
+        self.assertIsNone(_plugin_update_url())
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             app = FastAPI()
             app.include_router(make_router(home / 'projects', bootstrap_from=home))
             c = TestClient(app)
-            self.assertEqual(c.get('/status').json()['update_url'], expected)
+            self.assertIsNone(c.get('/status').json()['update_url'])
 
     def test_create_read_reopen_and_keep_pilot(self):
         with tempfile.TemporaryDirectory() as tmp:

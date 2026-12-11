@@ -27,27 +27,23 @@ Le script **ne redémarre rien** et ne touche pas au gateway. Pour activer la ve
 
 Variables : `HERMES_STATUS_URL`, `HERMES_AUTH` (si `/status` est derrière l'auth), `REPO`, `PLUGIN_DIR`, `DESKTOP_PLUGIN_DIR`.
 
-## Canal natif Hermes (bouton « Update » de la section Plugins)
-Confirmé dans le cœur (`~/.hermes/hermes-agent/hermes_cli`, cf. `docs/hermes-core-channels.md`) : Hermes a un
-gestionnaire de plugins natif — `hermes plugins check-updates` / `update`, auto-update 24 h via
-`plugins.auto_apply` (ON) — qui lit un **`update_url` par plugin**, confirmé par **`trust-update-url`**.
+## Mises à jour automatiques natives
 
-Le plugin déclare donc le canal dans `plugin.yaml` (et le miroir `dashboard/manifest.json`, relayé par `/status`) :
+Installe Project Threads une fois depuis `https://github.com/matprovo/project-threads`,
+sans `--ref`. Le gestionnaire Hermes suit alors la branche par défaut du dépôt (`main`).
+Les installations par copie de fichiers et les installations épinglées à un SHA ne
+suivent pas ce canal.
 
-```yaml
-update_url: https://api.github.com/repos/matprovo/project-threads/releases/latest
-update_channel: github-release   # on tire la Release taguée vX.Y.Z, pas le tip de branche
-```
+Dans Hermès, **Plugins → Auto-update** (ou `hermes plugins auto-update on`) active la
+vérification du profil. Ce réglage s’applique aux plugins suivis de ce profil, pas à un
+plugin isolé. Hermès peut encore demander une confirmation de sécurité pour un changement
+qui en a besoin. Sur un dépôt privé, le compte qui exécute Hermès doit pouvoir lire le
+dépôt, par exemple via sa connexion GitHub CLI existante. Aucun jeton n’est fourni par ce plugin.
 
-Pour qu'une install consomme ce canal (à faire une seule fois, côté Hermes, sans toucher au gateway) :
+Pour publier une version, mettre à jour `version` dans `plugin.yaml` et fusionner dans
+`main`. Le workflow produit aussi une Release GitHub pour l’installation manuelle.
+L’URL JSON de cette Release n’est pas un flux de mise à jour Hermes.
 
-1. Côté dépôt (cloud) : merger le travail, puis publier la Release — bump `plugin.yaml` déjà fait, il reste
-   le tag : `git tag vX.Y.Z && git push origin vX.Y.Z` (le workflow publie la Release et ses livrables).
-2. Côté install, une fois : `hermes plugins trust-update-url hermes-projects` — approuve l'URL (sinon le
-   cœur refuse de tirer d'une source non confiée).
-3. Ensuite le bouton **Update** de la section Plugins (et l'auto-update 24 h) détecte la nouvelle Release et
-   la pose. Reste à **activer** la version posée (publier le JS Desktop + recharger le backend du plugin,
-   cf. `docs/INSTALL.md`) — jamais le gateway partagé.
-
-`scripts/update.sh` reste le filet pour les installs non adoptées en provenance `git`/non confiées : même
-Release, pose les mêmes fichiers.
+Ne désinstalle pas le plugin pour changer de dépôt : sauvegarde les données projet et
+préserve les sessions. Après un changement de version, compare la version sur disque
+et celle que présente réellement Desktop; voir [INSTALL.md](INSTALL.md).
