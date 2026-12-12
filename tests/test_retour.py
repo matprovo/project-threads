@@ -1,0 +1,279 @@
+"""scripts/project-retour.py: thread reports to the coordinator while Desktop is closed.
+Uses temporary Hermes databases and a fake `hermes` CLI; never touches a real install."""
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+SCRIPT = Path(__file__).resolve().parent.parent / 'scripts' / 'project-retour.py'
+FAKE = r'''
+import json, os, sys
+args = sys.argv[1:]
+q = args[args.index('--query-file') + 1]
+text = open(q, encoding='utf-8').read()
+with open(os.environ['FAKE_LOG'], 'a', encoding='utf-8') as f:
+    f.write(json.dumps({'argv': args, 'text': text}) + '\n')
+sys.exit(int(os.environ.get('FAKE_CODE', '0')))
+'''
+
+
+def mkdb(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path)
+    db.execute('CREATE TABLE session_admissions (seq INTEGER PRIMARY KEY, target_session_id TEXT, status TEXT, outcome TEXT, completed_at REAL)')
+    db.execute('CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, finish_reason TEXT, timestamp REAL)')
+    db.commit()
+    return db
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.home, self.root = self.tmp / 'hermes', self.tmp / 'projects-home'
+        (self.root / 'projects' / 'demo').mkdir(parents=True)
+        (self.root / 'settings.json').write_text(json.dumps({'labels': {'alice': 'Alice'}, 'language': 'fr'}))
+        self.coord = mkdb(self.home / 'state.db')
+        self.alice = mkdb(self.home / 'profiles' / 'alice' / 'state.db')
+        fake = self.tmp / 'fake_hermes.py'
+        fake.write_text(FAKE)
+        self.log = self.tmp / 'sent.jsonl'
+        self.env = {**os.environ, 'HERMES_HOME': str(self.home), 'HERMES_PROJECTS_HOME': str(self.root),
+                    'HERMES_CLI': '%s %s' % (sys.executable, fake), 'FAKE_LOG': str(self.log)}
+        self.project({'thread-aaaa1111': {'session_id': 'th-1', 'bot': 'alice', 'status': 'active', 'report_pending': True, 'title': 'Correctifs'}})
+
+    def project(self, threads, chantiers=None):
+        (self.root / 'projects' / 'demo' / 'project.json').write_text(json.dumps({
+            'id': 'demo', 'main': {'session_id': 'main-1', 'bot': 'default'}, 'coordinator_bot': 'default',
+            'threads': threads, 'chantiers': chantiers or {}}))
+
+    def turn(self, db, sid, status='terminal', outcome='completed', age=600, text=None):
+        db.execute('INSERT INTO session_admissions (target_session_id, status, outcome, completed_at) VALUES (?,?,?,?)',
+                   (sid, status, outcome, time.time() - age))
+        if text is not None:
+            db.execute('INSERT INTO messages (session_id, role, content, finish_reason) VALUES (?,?,?,?)', (sid, 'assistant', text, 'stop'))
+        db.commit()
+
+    def run_script(self, *args, code=0):
+        r = subprocess.run([sys.executable, '-I', str(SCRIPT), *args], env={**self.env, 'FAKE_CODE': str(code)},
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.stdout, '', 'a no-agent cron job delivers stdout: it must stay empty')
+        return r.returncode
+
+    def sent(self):
+        return [json.loads(l) for l in self.log.read_text().splitlines()] if self.log.exists() else []
+
+
+
+class Retour(Base):
+    def test_finished_thread_is_reported_once_through_the_gateway_cli(self):
+        self.turn(self.alice, 'th-1', text='Les deux correctifs sont faits.')
+        self.assertEqual(self.run_script(), 0)
+        s = self.sent()
+        self.assertEqual(len(s), 1)
+        argv = s[0]['argv']
+        self.assertEqual(argv[:3], ['chat', '--resume', 'main-1'])
+        self.assertIn('--oneshot', argv)
+        self.assertNotIn('-p', argv, 'the default coordinator needs no profile flag')
+        self.assertRegex(s[0]['text'], r'^\[THREAD REPORT thread=thread-aaaa1111 bot=alice status=done ref=bfaf7692 title=Correctifs\]')
+        self.assertIn('Les deux correctifs sont faits.', s[0]['text'])
+        self.assertIn('« Correctifs » (Alice)', s[0]['text'])
+        # the coordinator session now holds it (the gateway wrote the turn): next pass sends nothing
+        self.coord.execute('INSERT INTO messages (session_id, role, content) VALUES (?,?,?)', ('main-1', 'user', s[0]['text']))
+        self.coord.commit()
+        self.run_script()
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_waits_for_running_turns_and_settle_time(self):
+        self.turn(self.alice, 'th-1', status='running', outcome=None)
+        self.run_script()
+        self.turn(self.alice, 'th-1', age=10, text='Fini.')
+        self.run_script()
+        self.assertEqual(self.sent(), [], 'still running, then too recent (Desktop may be reporting it live)')
+        self.turn(self.coord, 'main-1', status='running', outcome=None)
+        self.turn(self.alice, 'th-1', age=600, text='Fini.')
+        self.run_script()
+        self.assertEqual(self.sent(), [], 'the coordinator is mid-turn: report waits for a later pass')
+
+    def test_one_report_per_pass_failed_turn_and_undelegated_threads(self):
+        self.project({
+            'thread-aaaa1111': {'session_id': 'th-1', 'bot': 'alice', 'status': 'active', 'report_pending': True, 'title': 'Un'},
+            'thread-bbbb2222': {'session_id': 'th-2', 'bot': 'alice', 'status': 'active', 'title': 'Deux'},       # via chantier
+            'thread-dddd4444': {'session_id': 'th-4', 'bot': 'alice', 'status': 'idle', 'title': 'Tapé à la main'},  # not delegated
+        }, chantiers={'deux': 'thread-bbbb2222'})
+        self.turn(self.alice, 'th-1', outcome='failed')
+        self.turn(self.alice, 'th-2', text='Deux fait.')
+        self.turn(self.alice, 'th-4', text='Rien à rapporter.')
+        self.run_script()
+        self.assertEqual(len(self.sent()), 1, 'one report per pass')
+        self.assertIn('status=error', self.sent()[0]['text'])
+        self.coord.execute('INSERT INTO messages (session_id, role, content) VALUES (?,?,?)', ('main-1', 'user', self.sent()[0]['text']))
+        self.coord.commit()
+        self.run_script()
+        self.assertEqual(len(self.sent()), 2)
+        self.assertIn('thread=thread-bbbb2222', self.sent()[1]['text'])
+        self.coord.execute('INSERT INTO messages (session_id, role, content) VALUES (?,?,?)', ('main-1', 'user', self.sent()[1]['text']))
+        self.coord.commit()
+        self.run_script()
+        self.assertEqual(len(self.sent()), 2, 'an undelegated thread is never reported')
+
+    def test_dry_run_and_failed_send_are_logged(self):
+        self.turn(self.alice, 'th-1', text='Fini.')
+        self.assertEqual(self.run_script('--dry-run'), 0)
+        self.assertEqual(self.sent(), [])
+        self.assertIn('[dry-run]', (self.root / 'retour.log').read_text())
+        self.assertEqual(self.run_script(code=1), 4)
+        self.assertIn('échec', (self.root / 'retour.log').read_text())
+
+    def test_interrupted_turn_is_not_reported(self):
+        self.turn(self.alice, 'th-1', outcome='interrupted', text='Partiel.')
+        self.run_script()
+        self.assertEqual(self.sent(), [])
+
+
+class AllerRetour(Base):
+    """Desktop closed: the coordinator's relaunch of a thread it already has is sent to that thread."""
+    def setUp(self):
+        super().setUp()
+        self.project({'thread-aaaa1111': {'session_id': 'th-1', 'bot': 'alice', 'status': 'idle', 'title': 'Export'}}, chantiers={'export': 'thread-aaaa1111'})
+
+    def answer(self, text, age=600):
+        self.coord.execute('INSERT INTO messages (session_id, role, content, finish_reason, timestamp) VALUES (?,?,?,?,?)',
+                           ('main-1', 'assistant', text, 'stop', time.time() - age))
+        self.coord.commit()
+
+    def pj(self):
+        return json.loads((self.root / 'projects' / 'demo' / 'project.json').read_text())
+
+    def wait_sent(self, n):
+        for _ in range(200):
+            if len(self.sent()) >= n:
+                return
+            time.sleep(0.02)
+        self.fail('expected %d sends, got %d' % (n, len(self.sent())))
+
+    def test_first_pass_records_history_then_relaunch_runs_once_and_is_reported_back(self):
+        self.answer('```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Ancienne."}\n```')
+        self.run_script()
+        self.assertEqual(self.sent(), [], 'history is only recorded')
+        self.assertEqual(len(self.pj()['main']['delegated_refs']), 1)
+        self.answer('Je relance.\n```hermes-delegate\n{"bot":"alice","chantier":"export","task":" Ajoute un test. "}\n```')
+        self.run_script()
+        self.wait_sent(1)
+        s = self.sent()[0]
+        self.assertEqual(s['argv'][:5], ['-p', 'alice', 'chat', '--resume', 'th-1'])
+        self.assertEqual(s['text'], ' Ajoute un test. ')
+        rec = self.pj()['threads']['thread-aaaa1111']
+        self.assertEqual((rec['report_pending'], rec['status'], rec['auto_rounds']), (True, 'active', 1))
+        self.assertIn('1d541752', self.pj()['main']['delegated_refs'], 'same ref as plugin.js')
+        self.run_script()
+        time.sleep(0.2)
+        self.assertEqual(len(self.sent()), 1, 'never twice')
+        # the thread finishes that turn → its report goes back to the coordinator (the loop closes)
+        self.turn(self.alice, 'th-1', text='Test ajouté.', age=0)
+        self.run_script('--settle', '0')
+        self.wait_sent(2)
+        self.assertIn('[THREAD REPORT thread=thread-aaaa1111', self.sent()[1]['text'])
+        rec = self.pj()['threads']['thread-aaaa1111']
+        self.assertEqual(rec['status'], 'idle', 'no longer « active » once reported')
+        self.assertNotIn('report_pending', rec)
+        self.assertNotIn('relaunched_at', rec)
+
+    def test_relaunch_never_reports_the_previous_answer(self):
+        # GX10 recette 2026-12-12: the relaunch and the old « FIL B — prêt » answer were sent in one pass.
+        self.turn(self.alice, 'th-1', text='Ancien rapport.')
+        self.answer('rien')
+        self.run_script()                                                  # ledger seeded
+        self.answer('```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Refais."}\n```')
+        self.run_script()
+        self.wait_sent(1)
+        time.sleep(0.2)
+        self.assertEqual(len(self.sent()), 1, 'relaunch only, no report in the same pass')
+        self.run_script()                                                  # new turn not admitted yet
+        time.sleep(0.2)
+        self.assertFalse(any('Ancien rapport' in x['text'] for x in self.sent()), 'old answer never relayed')
+        self.turn(self.alice, 'th-1', text='Nouveau rapport.', age=0)
+        self.run_script('--settle', '0')
+        self.wait_sent(2)
+        self.assertIn('Nouveau rapport.', self.sent()[1]['text'])
+
+    def test_limit_new_threads_running_threads_and_recent_answers(self):
+        self.answer('rien')
+        self.run_script()                                                  # ledger seeded (empty)
+        self.answer('```hermes-delegate\n{"bot":"alice","chantier":"nouveau","task":"Nouveau chantier."}\n```')
+        self.answer('```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Trop tôt."}\n```', age=5)
+        self.run_script()
+        time.sleep(0.2)
+        self.assertEqual(self.sent(), [], 'a new chantier is left to Desktop; a 5-second-old answer waits')
+        self.assertNotIn('rounds', json.dumps(self.pj()['threads']))
+        p = self.pj(); p['threads']['thread-aaaa1111']['auto_rounds'] = 6
+        (self.root / 'projects' / 'demo' / 'project.json').write_text(json.dumps(p))
+        self.answer('```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Septième."}\n```')
+        self.run_script()
+        time.sleep(0.2)
+        self.assertFalse(any('Septième' in x['text'] for x in self.sent()), 'stopped after 6 relaunches')
+        self.assertIn('arrêté', (self.root / 'retour.log').read_text())
+
+
+    def test_instruction_queued_by_desktop_is_sent_once_the_thread_is_idle(self):
+        self.answer('rien')
+        self.run_script()                                                  # ledger seeded
+        p = self.pj(); p['threads']['thread-aaaa1111']['pending_followups'] = [{'ref': 'abc12345', 'task': 'Ajoute un test.'}]
+        (self.root / 'projects' / 'demo' / 'project.json').write_text(json.dumps(p))
+        self.turn(self.alice, 'th-1', status='running', outcome=None)
+        self.run_script()
+        time.sleep(0.2)
+        self.assertEqual(self.sent(), [], 'waits while the thread works')
+        self.turn(self.alice, 'th-1', text='Fini.')
+        self.run_script()
+        self.wait_sent(1)
+        self.assertEqual(self.sent()[0]['text'], 'Ajoute un test.')
+        rec = self.pj()['threads']['thread-aaaa1111']
+        self.assertNotIn('pending_followups', rec)
+        self.assertEqual((rec['report_pending'], rec['auto_rounds']), (True, 1))
+        self.run_script()
+        time.sleep(0.2)
+        self.assertEqual(len(self.sent()), 1, 'once')
+
+
+class SansNomFige(unittest.TestCase):
+    def test_coordinator_comes_from_project_then_settings_then_hermes_root_profile(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('retour', SCRIPT)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        self.assertEqual(m.coord_bot({'main': {'bot': 'ana'}, 'coordinator_bot': 'bea'}, {'default_coordinator_bot': 'cy'}), 'ana')
+        self.assertEqual(m.coord_bot({'coordinator_bot': 'bea'}, {'default_coordinator_bot': 'cy'}), 'bea')
+        self.assertEqual(m.coord_bot({}, {'default_coordinator_bot': 'cy'}), 'cy')
+        self.assertEqual(m.coord_bot({}, {}), 'default')
+        src = SCRIPT.read_text(encoding='utf-8').lower()
+        for name in ('jarvis', 'julien', 'eames', 'sophie', 'gpt-', 'qwen'):
+            self.assertNotIn(name, src)
+
+
+class EcritureConcurrente(unittest.TestCase):
+    def test_write_project_reapplies_on_a_concurrent_write_instead_of_overwriting_it(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('retour', SCRIPT)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        pj = Path(tempfile.mkdtemp()) / 'project.json'
+        pj.write_text(json.dumps({'id': 'demo', 'threads': {}}))
+        calls = []
+
+        def change(p):
+            calls.append(1)
+            if len(calls) == 1:   # the Desktop writes while this change is being prepared
+                pj.write_text(json.dumps({'id': 'demo', 'threads': {}, 'desktop': True}))
+            p['script'] = True
+        out = m.write_project(pj, change)
+        self.assertEqual(len(calls), 2, 're-read and re-applied once')
+        self.assertEqual(json.loads(pj.read_text()), {'id': 'demo', 'threads': {}, 'desktop': True, 'script': True})
+        self.assertTrue(out['desktop'])
+
+if __name__ == '__main__':
+    unittest.main()

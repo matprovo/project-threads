@@ -51,6 +51,30 @@ function fixture(settings){
 
 const until=async(fn,ms=3000)=>{const t=Date.now();for(;;){let r;try{r=await fn();}catch{r=false;}if(r)return r;if(Date.now()-t>ms)throw Error('timeout');await new Promise(z=>setTimeout(z,5));}};
 
+test('conflit de révision : relu et réappliqué, même sans statut HTTP (pont Desktop) et plusieurs fois de suite', async () => {
+  const bridge='Error invoking remote method \'hermes:api\': Error: 409: {"detail":"Revision conflict; reread before explicit retry"}';
+  assert.ok(mod.isConflict(Error(bridge)));
+  assert.ok(mod.isConflict({status:409}));
+  assert.ok(!mod.isConflict(Error('HTTP 409: {"detail":"project.running"}')),'another 409 is not a revision conflict');
+  assert.ok(!mod.isConflict(Error('boom')));
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const rest=f.ctx.rest;let clashes=3;
+  f.ctx.rest=async(path,o)=>{
+    if(o?.method==='PUT'&&path.endsWith('/project.json')&&clashes>0){
+      clashes--;   // another writer (Desktop-closed job) changed the file just before
+      const cur=JSON.parse(f.files['project.json'].text);cur.ext=(cur.ext||0)+1;
+      f.files['project.json']={name:'project.json',text:JSON.stringify(cur),sha256:'x'+clashes};
+    }
+    try{return await rest(path,o);}catch(e){if(e.status===409)throw Error(bridge);throw e;}
+  };
+  const p=mod.createProjects(sdk.host,f.ctx);await p.load();
+  await p.saveViews([{name:'Urgents',buckets:['waiting']}]);
+  const saved=JSON.parse(f.files['project.json'].text);
+  assert.equal(saved.ext,3,'the other writes are kept');
+  assert.equal(saved.views[0].name,'Urgents','our change is applied');
+  p.dispose();
+});
+
 test('parseDelegations / stripDelegations',()=>{
   const txt='Je confie ça à Alice.\n```hermes-delegate\n{"bot":"alice","chantier":"Export CSV","title":"Corriger l\\u2019export","task":"Analyse le bug."}\n```\nVoilà.';
   const d=mod.parseDelegations(txt);
@@ -134,9 +158,17 @@ test('Claude-like journey: cards → project, Agent principal centre, thread rig
   tsess.running=false;tsess.messages.push({role:'assistant',content:'un deux trois'});
   f.emit({type:'message.complete',session_id:tsess.rt,profile:'alice',seq:4,payload:{text:'un deux trois'}});
   await waitFor(()=>assert.equal(JSON.parse(f.files['project.json'].text).threads[key].summary,'un deux trois'));
+  // the delegated thread ended → its report reaches the coordinator (real session), shown as « Retour du fil »
+  await waitFor(()=>assert.equal(f.sessions[mainId].messages.length,1));
+  assert.match(f.sessions[mainId].messages[0].content,/\[THREAD REPORT thread=[^ ]+ bot=alice status=done ref=[0-9a-f]{8} title=Liste trois mots\.\][\s\S]*un deux trois/);
+  await waitFor(()=>within(main).getByTestId('thread-report'));
+  // the coordinator answers that report (its summary) → its turn ends
+  f.sessions[mainId].messages.push({role:'assistant',content:'Alice a listé trois mots : voir le fil.'});
+  f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:20,payload:{text:'Alice a listé trois mots : voir le fil.'}});
+  await until(()=>pc.state.views.main.running===false);
   // back to list
   fireEvent.click(v.getByRole('button',{name:'Retour aux fils'}));
-  await waitFor(()=>v.getByRole('region',{name:'Terminés'}));assert.ok(v.getByText('un deux trois'));
+  await waitFor(()=>v.getByRole('region',{name:'Terminés'}));assert.ok(within(v.getByRole('region',{name:'Terminés'})).getByText('un deux trois'));
   // context
   fireEvent.click(v.getByRole('tab',{name:'Context'}));
   fireEvent.change(v.getByRole('textbox',{name:'CONTEXT.md'}),{target:{value:'# demo\nCTX-NEW'}});
@@ -146,8 +178,8 @@ test('Claude-like journey: cards → project, Agent principal centre, thread rig
   // Agent principal send carries new context; stays out of thread
   fireEvent.change(v.getByRole('textbox',{name:'Écrire à Agent principal…'}),{target:{value:'Bonjour Agent principal'}});
   fireEvent.click(within(main).getByRole('button',{name:'Envoyer'}));
-  await waitFor(()=>assert.equal(f.sessions[mainId].messages.length,1));
-  assert.match(f.sessions[mainId].messages[0].content,/CTX-NEW[\s\S]*Bonjour Agent principal$/);
+  await waitFor(()=>assert.equal(f.sessions[mainId].messages.length,3));
+  assert.match(f.sessions[mainId].messages[2].content,/CTX-NEW[\s\S]*Bonjour Agent principal$/);
   assert.equal(tsess.messages.filter(m=>/Bonjour Agent principal/.test(m.content)).length,0);
   await waitFor(()=>within(main).getByText('Bonjour Agent principal'));
   assert.ok(within(main).getByText('Contexte du projet joint'));
@@ -317,8 +349,8 @@ test('create a second project, isolate context, and reopen the same Coordinateur
   }};
   Object.assign(sdk.host,h);
   const view = render(React.createElement(mod.ProjectsPage,{ctx}));
-  await waitFor(()=>view.getByRole('button',{name:'+ Nouveau projet'}));
-  fireEvent.click(view.getByRole('button',{name:'+ Nouveau projet'}));
+  await waitFor(()=>view.getByRole('button',{name:'Nouveau projet'}));
+  fireEvent.click(view.getByRole('button',{name:'Nouveau projet'}));
   fireEvent.change(view.getByRole('textbox',{name:'Nom du projet'}),{target:{value:'Application Lapin'}});
   fireEvent.click(view.getByRole('button',{name:'Créer'}));
   await waitFor(()=>assert.equal(JSON.parse(projects['application-lapin']['project.json'].text).main?.session_id,'durable-1'));
@@ -723,6 +755,17 @@ test('generic install: no bot names or paths baked in; settings.json drives labe
     p.dispose();
   }
   mod.applySettings(null);
+});
+
+test('aucun bot codé en dur : coordinateur par défaut = settings.json, sinon le profil racine de Hermes', () => {
+  mod.applySettings(null);
+  assert.equal(mod.fallbackCoordinator(), 'default', 'sans réglage : profil racine de Hermes');
+  mod.applySettings({default_coordinator_bot: 'zoe'});
+  assert.equal(mod.fallbackCoordinator(), 'zoe', 'réglage de cette installation');
+  mod.applySettings(null);
+  const src = fs.readFileSync(new URL('../desktop/plugin.js', import.meta.url), 'utf8').toLowerCase();
+  for (const name of ['jarvis', 'julien', 'eames', 'sophie', 'gpt-', 'qwen', 'profile 2'])
+    assert.ok(!src.includes(name), 'nom figé dans le plugin : ' + name);
 });
 
 test('design natif Hermes : kit du SDK détecté, utilisé, et replis honnêtes sur une build sans kit', async () => {
@@ -1155,8 +1198,8 @@ test('workdirError translates backend codes; repoKey compares https and scp form
 test('a project is created in a chosen existing folder (native picker), a dangerous path is refused, sessions start there', async () => {
   const w = workdirFixture(); Object.assign(sdk.host, w.h);
   const view = render(React.createElement(mod.ProjectsPage, {ctx: w.ctx}));
-  await waitFor(() => view.getByRole('button', {name: '+ Nouveau projet'}));
-  fireEvent.click(view.getByRole('button', {name: '+ Nouveau projet'}));
+  await waitFor(() => view.getByRole('button', {name: 'Nouveau projet'}));
+  fireEvent.click(view.getByRole('button', {name: 'Nouveau projet'}));
   fireEvent.change(view.getByRole('textbox', {name: 'Nom du projet'}), {target: {value: 'Mon Depot'}});
   const folder = view.getByRole('textbox', {name: 'Dossier de travail du nouveau projet'});
   assert.match(view.container.textContent, /vérifié sur hermes-box/);
@@ -1746,5 +1789,338 @@ test('an older gateway that refuses `attachments` gets the same turn without it 
   await waitFor(() => assert.equal(f.calls.filter(c => c[1] === 'prompt.submit').length, 1));
   assert.equal(refused, 1);
   assert.equal(f.calls.filter(c => c[1] === 'image.detach').length, 0, 'image gardée en file pour le tour');
+  v.unmount();
+});
+
+test('thread report: a delegated thread that ends reports back to the coordinator, which summarizes it in the main chat; typed turns do not',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  let n=0;const p=mod.createProjects(sdk.host,f.ctx,()=>'reportkey-'+(++n));
+  await p.load();await p.openMain();
+  await p.send('main','Corrige l’export');
+  const mainRt=p.state.views.main.runtime;const mainSess=f.sessions[p.record('main').session_id];
+  f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:10,payload:{text:'Je confie.\n```hermes-delegate\n{"bot":"alice","chantier":"export","title":"Export CSV","task":"Corrige l’export."}\n```'}});
+  const key=await until(()=>{const t=Object.keys(p.state.project.threads);return t.length===1&&p.record(t[0]).session_id&&t[0];});
+  assert.equal(p.record(key).report_pending,true,'delegated turn flagged in project.json');
+  const thRt=p.state.views[key].runtime;const before=mainSess.messages.length;
+  // the thread finishes → ONE report reaches the real coordinator session
+  f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:1,payload:{text:'Export corrigé, 3 tests verts.\n\nDétails…'}});
+  await until(()=>mainSess.messages.length===before+1);
+  const sent=mainSess.messages.at(-1).content;
+  assert.match(sent,/\[THREAD REPORT thread=thread-reportkey-\S+ bot=alice status=done ref=[0-9a-f]{8} title=Export CSV\]/);
+  assert.match(sent,/Export corrigé, 3 tests verts\./);assert.match(sent,/« Export CSV »/);
+  const parts=mod.splitPrompt(sent);
+  assert.deepEqual(parts.report,{key,bot:'alice',status:'done',title:'Export CSV',answer:'Export corrigé, 3 tests verts.\n\nDétails…'});
+  await until(()=>!p.record(key).report_pending&&p.record(key).status==='idle');
+  assert.match(p.record(key).summary,/Export corrigé/);
+  // a turn the person types in the thread is NOT reported
+  await p.send(key,'Merci, ajoute un test');
+  f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:2,payload:{text:'Test ajouté.'}});
+  await until(()=>p.record(key).summary==='Test ajouté.');
+  await new Promise(z=>setTimeout(z,50));
+  assert.equal(mainSess.messages.length,before+1,'no report for a typed turn');
+  // a failed delegated turn reports with status=error
+  f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:11,payload:{text:'```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Relance."}\n```'}});
+  await until(()=>p.record(key).report_pending===true);
+  await until(()=>!p.state.busy[key]);
+  f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:3,payload:{status:'error',error:'usage limit reached'}});
+  await until(()=>mainSess.messages.length===before+2);
+  assert.match(mainSess.messages.at(-1).content,/status=error/);assert.match(mainSess.messages.at(-1).content,/usage limit reached/);
+  p.dispose();
+});
+
+test('thread report catch-up: a delegated thread that ended while the project was closed is reconciled and reported on open',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  f.sessions['stored-main']={rt:'rt-main',profile:'default',messages:[{role:'user',content:'go'},{role:'assistant',content:'Je confie.'}],title:'Coordinateur'};
+  f.sessions['stored-th']={rt:'rt-th',profile:'alice',messages:[{role:'user',content:'Corrige.'},{role:'assistant',content:'Les deux correctifs sont faits.'}],title:'Correctifs'};
+  f.files['project.json'].text=JSON.stringify({id:'test',fixture_id:'c58082f6-b4b6',name:'Test Lot 0',bots:['alice','bob'],default_bot:'alice',
+    main:{session_id:'stored-main',bot:'default',route:{connectionId:'local',profile:'default',targetProfile:'default'},status:'idle',title:'Coordinateur',cwd:'/srv/hermes-projects/test'},
+    threads:{'thread-aaaa1111':{session_id:'stored-th',bot:'alice',route:{connectionId:'local',profile:'alice',targetProfile:'alice'},status:'active',title:'Correctifs',summary:'',cwd:'/srv/hermes-projects/test'}},
+    chantiers:{correctifs:'thread-aaaa1111'}});
+  const p=mod.createProjects(sdk.host,f.ctx,()=>'x'+Math.random().toString(16).slice(2,10));
+  await p.load();await p.openMain();await p.drainReports();
+  await until(()=>p.record('thread-aaaa1111').status==='idle');
+  assert.match(p.record('thread-aaaa1111').summary,/Les deux correctifs/);
+  await until(()=>f.sessions['stored-main'].messages.some(m=>/THREAD REPORT thread=thread-aaaa1111 bot=alice status=done/.test(m.content)));
+  assert.equal(f.sessions['stored-main'].messages.filter(m=>/THREAD REPORT/.test(m.content)).length,1,'reported once');
+  p.dispose();
+});
+
+test('thread report row: the coordinator chat shows « Retour du fil » with a button that opens the thread on the right',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const report=mod.wrapThreadReport({key:'thread-bbbb2222',bot:'alice',title:'Export CSV',status:'done',text:'Export corrigé.'});
+  f.sessions['stored-main']={rt:'rt-main',profile:'default',messages:[{role:'user',content:report},{role:'assistant',content:'Alice a corrigé l’export : voir le fil Export CSV.'}],title:'Coordinateur'};
+  f.sessions['stored-th']={rt:'rt-th',profile:'alice',messages:[{role:'user',content:'Corrige.'},{role:'assistant',content:'Export corrigé.'}],title:'Export CSV'};
+  f.files['project.json'].text=JSON.stringify({id:'test',fixture_id:'c58082f6-b4b6',name:'Test Lot 0',bots:['alice','bob'],default_bot:'alice',
+    main:{session_id:'stored-main',bot:'default',route:{connectionId:'local',profile:'default',targetProfile:'default'},status:'idle',title:'Coordinateur',cwd:'/srv/hermes-projects/test'},
+    threads:{'thread-bbbb2222':{session_id:'stored-th',bot:'alice',route:{connectionId:'local',profile:'alice',targetProfile:'alice'},status:'idle',title:'Export CSV',summary:'Export corrigé.',cwd:'/srv/hermes-projects/test'}},
+    chantiers:{export:'thread-bbbb2222'}});
+  const pc=mod.createProjects(sdk.host,f.ctx,()=>'y'+Math.random().toString(16).slice(2,10));
+  const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx,controller:pc}));
+  await waitFor(()=>v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
+  const row=await waitFor(()=>v.getByTestId('thread-report'));
+  assert.equal(row.getAttribute('aria-label'),'Retour du fil « Export CSV » (Alice) · terminé');
+  const link=within(row).getByTestId('thread-link');
+  assert.match(link.textContent,/⌒\s*Export CSV/);
+  assert.match(within(row).getByTestId('report-answer').textContent,/Export corrigé\./,'the thread\'s answer is shown as text');
+  assert.ok(!/THREAD REPORT|Réponse finale du fil/.test(row.textContent),'no raw envelope');
+  assert.equal(within(row).queryByTestId('thread-peek'),null);
+  fireEvent.mouseEnter(link);
+  const peek=within(row).getByTestId('thread-peek');
+  assert.match(within(peek).getByTestId('peek-status').textContent,/Terminé/);
+  assert.match(peek.textContent,/Export CSV/);assert.match(peek.textContent,/Alice/);
+  assert.match(within(peek).getByTestId('peek-gist').textContent,/Export corrigé\./);
+  assert.ok(!/Dis à la personne/.test(v.getByRole('region',{name:'Agent principal'}).textContent),'the instruction to the coordinator is not shown as a user bubble');
+  // the coordinator's own message names the thread → a link to it, too
+  const mentions=await waitFor(()=>v.getByTestId('thread-mentions'));
+  assert.equal(within(mentions).getByTestId('thread-link').getAttribute('data-thread'),'thread-bbbb2222');
+  fireEvent.click(within(peek).getByRole('button',{name:'Ouvrir le fil'}));
+  await waitFor(()=>v.getByRole('button',{name:'Retour aux fils'}));
+  v.unmount();pc.dispose();
+});
+
+test('fil : liens de PR détectés (toute forge), fils cités, long retour replié, délégation = lien avec bulle', () => {
+  assert.deepEqual(mod.prLinks('voir https://github.com/o/r/pull/22, https://gitlab.example/g/p/-/merge_requests/7 et https://github.com/o/r/pull/22 ; pas https://github.com/o/r/issues/3'),
+    [{url:'https://github.com/o/r/pull/22',label:'#22'},{url:'https://gitlab.example/g/p/-/merge_requests/7',label:'#7'}]);
+  const threads={'thread-a':{title:'Export CSV'},'thread-b':{title:'Recette B'},'thread-c':{title:'ok'}};
+  assert.deepEqual(mod.mentionedThreads('Le fil export csv est fini, Recette B aussi. ok.',threads,['thread-b']).map(x=>x.key),['thread-a'],'title match, skip, 4 letters minimum');
+  const long='Début. '+'x'.repeat(900)+' FIN';
+  const v=render(React.createElement(mod.ReportCard,{report:{key:'thread-a',bot:'alice',status:'done',title:'Export CSV',answer:long+'\nPR : https://github.com/o/r/pull/9'},onOpenThread:()=>{}}));
+  assert.ok(!/FIN/.test(v.getByTestId('report-answer').textContent),'folded');
+  fireEvent.click(v.getByRole('button',{name:'Voir tout le retour'}));
+  assert.match(v.getByTestId('report-answer').textContent,/FIN/);
+  fireEvent.mouseEnter(v.getByTestId('thread-link'));
+  const pr=v.getByTestId('card-pr');assert.equal(pr.textContent,'#9');assert.equal(pr.getAttribute('href'),'https://github.com/o/r/pull/9');assert.equal(pr.getAttribute('target'),'_blank');
+  assert.ok(v.getByRole('button',{name:'Voir la PR'}));
+  v.unmount();
+});
+
+test('thread report: envelope from the Desktop-closed script (other language, leading blank, long answer) is recognized', () => {
+  const env='\n[THREAD REPORT thread=thread-dddd4444 bot=luc status=error ref=0a1b2c3d title=Recette B]\nThe thread “Recette B” (Luc) you delegated has failed.\n\nFinal answer of the thread:\nLigne 1\n- point **gras**\n[/THREAD REPORT]\n';
+  const r=mod.splitPrompt(env).report;
+  assert.ok(r,'recognized');
+  assert.deepEqual([r.key,r.bot,r.status,r.title,r.answer],['thread-dddd4444','luc','error','Recette B','Ligne 1\n- point **gras**']);
+  const own=mod.unwrapThreadReport(mod.wrapThreadReport({key:'thread-eeee5555',bot:'alice',title:'T',status:'done',text:'Fait.\n```hermes-delegate\n{}\n```'}));
+  assert.equal(own.answer,'Fait.');
+  assert.equal(mod.unwrapThreadReport('Bonjour [THREAD REPORT thread=x bot=y status=done title=z]\nfoo\n[/THREAD REPORT]'),null,'only at the start of the message');
+});
+
+test('thread report ref: same hash as scripts/project-retour.py; a report already posted (Desktop closed) is not posted again',async()=>{
+  assert.equal(mod.reportRef('Les deux correctifs sont faits.'),'bfaf7692');
+  assert.equal(mod.reportRef('  Éé — ok\r\n'),'81b9b0b3');
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const done=mod.wrapThreadReport({key:'thread-cccc3333',bot:'alice',title:'Correctifs',status:'done',text:'Les deux correctifs sont faits.'});
+  assert.match(done,/ ref=bfaf7692 /);
+  f.sessions['stored-main']={rt:'rt-main',profile:'default',messages:[{role:'user',content:done},{role:'assistant',content:'Résumé.'}],title:'Coordinateur'};
+  f.sessions['stored-th']={rt:'rt-th',profile:'alice',messages:[{role:'user',content:'Corrige.'},{role:'assistant',content:'Les deux correctifs sont faits.'}],title:'Correctifs'};
+  f.files['project.json'].text=JSON.stringify({id:'test',fixture_id:'c58082f6-b4b6',name:'Test Lot 0',bots:['alice','bob'],default_bot:'alice',
+    main:{session_id:'stored-main',bot:'default',route:{connectionId:'local',profile:'default',targetProfile:'default'},status:'idle',title:'Coordinateur',cwd:'/srv/hermes-projects/test'},
+    threads:{'thread-cccc3333':{session_id:'stored-th',bot:'alice',route:{connectionId:'local',profile:'alice',targetProfile:'alice'},status:'active',report_pending:true,title:'Correctifs',summary:'',cwd:'/srv/hermes-projects/test'}},
+    chantiers:{correctifs:'thread-cccc3333'}});
+  const p=mod.createProjects(sdk.host,f.ctx,()=>'z'+Math.random().toString(16).slice(2,10));
+  await p.load();await p.openMain();
+  await until(()=>p.record('thread-cccc3333').status==='idle'&&!p.record('thread-cccc3333').report_pending);
+  await p.drainReports();await new Promise(z=>setTimeout(z,30));await p.drainReports();
+  assert.equal(f.sessions['stored-main'].messages.filter(m=>/THREAD REPORT/.test(m.content)).length,1,'not posted twice');
+  p.dispose();
+});
+
+test('coordinator autonomy: rules say delegate without waiting for a go; context re-sent every 12 turns and when the rules change',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const p=mod.createProjects(sdk.host,f.ctx,()=>'auto'+Math.random().toString(16).slice(2,10));
+  await p.load();await p.openMain();
+  const sess=()=>f.sessions[p.record('main').session_id].messages;
+  let seq=100;
+  const turn=async txt=>{await p.send('main',txt);f.emit({type:'message.complete',session_id:p.state.views.main.runtime,profile:'default',seq:++seq,payload:{text:'ok'}});await until(()=>p.state.views.main.running===false&&!p.state.busy.main);};
+  await turn('t0');
+  assert.match(sess()[0].content,/n’attends pas de « go »/);assert.match(sess()[0].content,/UNE question claire oui\/non/);
+  for(let i=1;i<=13;i++) await turn('t'+i);
+  const withCtx=sess().map((m,i)=>/\[Contexte du projet/.test(m.content)?i:-1).filter(i=>i>=0);
+  assert.deepEqual(withCtx,[0,13],'context at the first turn, then again after 12 turns without it');
+  p.dispose();
+});
+
+test('back-and-forth: coordinator relaunches the same thread automatically, at most MAX_AUTO_ROUNDS times; the person stepping in resets it; a directive never runs twice',async()=>{
+  assert.equal(mod.delegationRef({bot:'alice',chantier:'export',task:' Ajoute un test. '}),'1d541752','same ref as scripts/project-retour.py');
+  const f=fixture();Object.assign(sdk.host,f.h);
+  let n=0;const p=mod.createProjects(sdk.host,f.ctx,()=>'loopkey-'+(++n));
+  await p.load();await p.openMain();
+  await p.send('main','Corrige l’export');
+  const mainRt=p.state.views.main.runtime;let seq=10;
+  const coord=async txt=>{f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:++seq,payload:{text:txt}});};
+  await coord('```hermes-delegate\n{"bot":"alice","chantier":"export","title":"Export","task":"Corrige."}\n```');
+  const key=await until(()=>{const t=Object.keys(p.state.project.threads);return t.length===1&&p.record(t[0]).session_id&&t[0];});
+  const th=f.sessions[p.record(key).session_id];const thRt=p.state.views[key].runtime;let tseq=0;
+  await until(()=>!p.state.busy[key]&&!p.state.busy.new);
+  // the thread ends → report → the coordinator relaunches the same thread, again and again
+  for(let i=1;i<=mod.MAX_AUTO_ROUNDS;i++){
+    f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:++tseq,payload:{text:'Étape '+i+' faite.'}});
+    await until(()=>p.state.views.main.running===true);
+    await coord('Suite.\n```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Étape '+(i+1)+'."}\n```');
+    await until(()=>th.messages.some(m=>m.content.includes('Étape '+(i+1)+'.')));
+    await until(()=>p.record(key).auto_rounds===i&&!p.state.busy[key]);
+  }
+  // limit reached: the next relaunch is not sent, a notice says why
+  f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:++tseq,payload:{text:'Encore.'}});
+  await until(()=>p.state.views.main.running===true);
+  const before=th.messages.length;
+  await coord('```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Étape de trop."}\n```');
+  await until(()=>p.state.delegations.some(d=>d.error&&/arrêté après 6 relances/.test(d.error)));
+  assert.equal(th.messages.length,before,'no 7th relaunch');
+  // the same directive replayed (reload, catch-up) never runs twice
+  await coord('Suite.\n```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Étape 2."}\n```');
+  await new Promise(z=>setTimeout(z,50));
+  assert.equal(th.messages.filter(m=>m.content.includes('Étape 2.')).length,1);
+  // the person writes to the coordinator → counters back to zero
+  await until(()=>p.state.views.main.running===false&&!p.state.busy.main);
+  await p.send('main','Continue encore un peu');
+  await until(()=>p.record(key).auto_rounds===0);
+  p.dispose();
+});
+
+test('fil occupé : la consigne du coordinateur attend la fin du tour (pas de « tour déjà en cours »), puis part une seule fois',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  let n=0;const p=mod.createProjects(sdk.host,f.ctx,()=>'busykey-'+(++n));
+  await p.load();await p.openMain();
+  await p.send('main','Corrige l’export');
+  const mainRt=p.state.views.main.runtime;let seq=10;
+  const coord=async txt=>{f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:++seq,payload:{text:txt}});};
+  await coord('```hermes-delegate\n{"bot":"alice","chantier":"export","title":"Export","task":"Corrige."}\n```');
+  const key=await until(()=>{const t=Object.keys(p.state.project.threads);return t.length===1&&p.record(t[0]).session_id&&t[0];});
+  const th=f.sessions[p.record(key).session_id];const thRt=p.state.views[key].runtime;
+  await until(()=>!p.state.busy[key]&&!p.state.busy.new);
+  // the thread is still working (its first turn has not ended) and the coordinator relaunches it
+  th.running=true;p.state.views[key].running=true;
+  await until(()=>p.state.views.main.running===false&&!p.state.busy.main);
+  await p.send('main','Et ajoute un test');
+  await coord('```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Ajoute un test."}\n```');
+  await until(()=>p.state.delegations.some(d=>d.queued));
+  assert.ok(!p.state.delegations.some(d=>d.error),'no refusal');
+  assert.deepEqual(p.record(key).pending_followups.map(x=>x.task),['Ajoute un test.']);
+  assert.ok(!th.messages.some(m=>m.content.includes('Ajoute un test.')),'not sent during the turn');
+  // the turn ends → the waiting instruction goes out, once
+  th.running=false;f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:1,payload:{text:'Corrigé.'}});
+  await until(()=>th.messages.some(m=>m.content.includes('Ajoute un test.')));
+  await until(()=>!p.record(key).pending_followups);
+  assert.equal(th.messages.filter(m=>m.content.includes('Ajoute un test.')).length,1);
+  p.dispose();
+});
+
+test('catch-up on open: a relaunch the coordinator wrote while Desktop was closed runs once; old history is only recorded',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const old='```hermes-delegate\n{"bot":"alice","chantier":"correctifs","task":"Ancienne consigne."}\n```';
+  f.sessions['stored-main']={rt:'rt-main',profile:'default',messages:[{role:'user',content:'go'},{role:'assistant',content:old}],title:'Coordinateur'};
+  f.sessions['stored-th']={rt:'rt-th',profile:'alice',messages:[{role:'user',content:'Ancienne consigne.'},{role:'assistant',content:'Fait.'}],title:'Correctifs'};
+  const pj={id:'test',fixture_id:'c58082f6-b4b6',name:'Test Lot 0',bots:['alice','bob'],default_bot:'alice',
+    main:{session_id:'stored-main',bot:'default',route:{connectionId:'local',profile:'default',targetProfile:'default'},status:'idle',title:'Coordinateur',cwd:'/srv/hermes-projects/test'},
+    threads:{'thread-eeee5555':{session_id:'stored-th',bot:'alice',route:{connectionId:'local',profile:'alice',targetProfile:'alice'},status:'idle',title:'Correctifs',summary:'Fait.',cwd:'/srv/hermes-projects/test'}},
+    chantiers:{correctifs:'thread-eeee5555'}};
+  f.files['project.json'].text=JSON.stringify(pj);
+  let p=mod.createProjects(sdk.host,f.ctx,()=>'c'+Math.random().toString(16).slice(2,10));
+  await p.load();await p.openMain();await p.catchUpDelegations();
+  await until(()=>Array.isArray(p.state.project.main.delegated_refs));
+  assert.equal(f.sessions['stored-th'].messages.length,2,'history never replayed (first run only records)');
+  p.dispose();
+  // Desktop closed: the coordinator answered a report with a relaunch
+  f.sessions['stored-main'].messages.push({role:'user',content:'[THREAD REPORT …]'},{role:'assistant',content:'Je relance.\n```hermes-delegate\n{"bot":"alice","chantier":"correctifs","task":"Ajoute les tests."}\n```'});
+  p=mod.createProjects(sdk.host,f.ctx,()=>'d'+Math.random().toString(16).slice(2,10));
+  await p.load();await p.openMain();await p.catchUpDelegations();
+  await until(()=>f.sessions['stored-th'].messages.some(m=>m.content.includes('Ajoute les tests.')));
+  await until(()=>p.record('thread-eeee5555').report_pending===true&&p.record('thread-eeee5555').auto_rounds===1);
+  await new Promise(z=>setTimeout(z,30));await p.catchUpDelegations();await new Promise(z=>setTimeout(z,30));
+  assert.equal(f.sessions['stored-th'].messages.filter(m=>m.content.includes('Ajoute les tests.')).length,1,'once');
+  p.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// Gallery redesign (0.7.0): header + « Nouveau projet », search, sort, pinned first, rich cards.
+function galleryFixture(rows) {
+  const w = workdirFixture();
+  const store = {};
+  const ctx = {...w.ctx, storage: {get: (k, d) => (k in store ? store[k] : d), set: (k, v) => { store[k] = v; }},
+    rest: async (path, o) => (path === '/projects' && !o?.method) ? {projects: rows} : w.ctx.rest(path, o)};
+  return {...w, ctx, store};
+}
+const iso = minutesAgo => new Date(Date.now() - minutesAgo * 60000).toISOString();
+
+test('gallery: projectThreadStats buckets threads like the thread list; sortProjects by activity or name', () => {
+  const s = mod.projectThreadStats({threads: [{status: 'active'}, {status: 'creating', unread: true}, {status: 'idle', review: 'awaiting_input'}, {status: 'error'}, {status: 'idle', review: 'ready_review', unread: true}, {status: 'idle'}, null]});
+  assert.equal(s.total, 6); assert.equal(s.unread, 2);
+  assert.deepEqual(s.counts, {waiting: 1, blocked: 1, review: 1, running: 2, done: 1, closed: 0});
+  assert.deepEqual(mod.projectThreadStats({}).total, 0);
+  const list = [{name: 'beta', updated_at: iso(60)}, {name: 'Alpha', updated_at: iso(5)}, {name: 'gamma'}];
+  assert.deepEqual(mod.sortProjects(list).map(e => e.name), ['Alpha', 'beta', 'gamma']);
+  assert.deepEqual(mod.sortProjects(list, 'name').map(e => e.name), ['Alpha', 'beta', 'gamma']);
+  assert.deepEqual(mod.sortProjects([{name: 'b', updated_at: iso(1)}, {name: 'a', updated_at: iso(90)}]).map(e => e.name), ['b', 'a']);
+});
+
+test('gallery: header with Nouveau projet, rich cards (goal, repo, coordinator, thread states, unread, activity), search, sort, pinned section', async () => {
+  const rows = [
+    {id: 'test', name: 'Projet d’origine', coordinator: 'default', session: null, threads: [], updated_at: iso(3000)},
+    {id: 'crm', name: 'CRM', coordinator_bot: 'alice', goal: 'Refaire le CRM des électros', repo_url: 'https://github.com/acme/crm.git', repo_branch: 'main', updated_at: iso(120),
+      threads: [{status: 'active'}, {status: 'active'}, {status: 'idle', review: 'awaiting_input'}, {status: 'idle', unread: true}]},
+    {id: 'hermes-dev', name: 'Hermes Dev', coordinator_bot: 'bob', workdir: '/home/u/Dev/hermes/agent', updated_at: iso(2), threads: [{status: 'error'}]},
+    {id: 'vieux', name: 'Vieux', archived: true, threads: []}
+  ];
+  const g = galleryFixture(rows); Object.assign(sdk.host, g.h);
+  const v = render(React.createElement(mod.ProjectsPage, {ctx: g.ctx}));
+  await waitFor(() => v.getByRole('button', {name: 'Ouvrir CRM'}));
+  // Header: page title and a visible primary action.
+  assert.equal(v.getByRole('heading', {level: 1}).textContent, 'Projets');
+  const header = v.getByTestId('gallery-header');
+  assert.ok(within(header).getByRole('button', {name: 'Nouveau projet'}));
+  // Rich card.
+  const crm = v.getByRole('button', {name: 'Ouvrir CRM'});
+  assert.match(crm.textContent, /Refaire le CRM des électros/);
+  assert.match(crm.textContent, /acme\/crm · main/);
+  assert.match(crm.textContent, /Alice/, 'coordinator label comes from the project, not a fixed name');
+  assert.match(crm.textContent, /4 fils/);
+  assert.match(crm.textContent, /2 en cours/);
+  assert.match(crm.textContent, /1 attend ta réponse/);
+  assert.match(within(crm).getByTestId('card-unread').textContent, /1 nouveau retour/);
+  assert.match(crm.textContent, /Actif il y a 2 h/);
+  const dev = v.getByRole('button', {name: 'Ouvrir Hermes Dev'});
+  assert.match(dev.textContent, /…\/hermes\/agent/);
+  assert.match(dev.textContent, /1 bloqué\b/); assert.doesNotMatch(dev.textContent, /1 bloqués/);
+  assert.match(v.getByRole('button', {name: 'Ouvrir Projet d’origine'}).textContent, /Pas encore de description/);
+  // Recent activity first; archived hidden; Archived tab offered.
+  const order = () => v.getAllByRole('button', {name: /^Ouvrir /}).map(b => b.getAttribute('aria-label'));
+  assert.deepEqual(order(), ['Ouvrir Hermes Dev', 'Ouvrir CRM', 'Ouvrir Projet d’origine']);
+  assert.equal(v.queryByRole('button', {name: 'Ouvrir Vieux'}), null);
+  assert.ok(v.getByText('Archivés (1)'));
+  // Sort by name.
+  fireEvent.change(v.getByRole('combobox', {name: 'Trier les projets'}), {target: {value: 'name'}});
+  assert.deepEqual(order(), ['Ouvrir CRM', 'Ouvrir Hermes Dev', 'Ouvrir Projet d’origine']);
+  // Search on name, goal, repo, folder.
+  const search = v.getByLabelText('Rechercher un projet');
+  fireEvent.change(search, {target: {value: 'électros'}});
+  assert.deepEqual(order(), ['Ouvrir CRM']);
+  fireEvent.change(search, {target: {value: 'hermes/agent'}});
+  assert.deepEqual(order(), ['Ouvrir Hermes Dev']);
+  fireEvent.change(search, {target: {value: 'zzz'}});
+  assert.match(v.getByRole('status').textContent, /Aucun projet ne correspond à « zzz »/);
+  fireEvent.change(search, {target: {value: ''}});
+  // Pinned section first.
+  fireEvent.click(v.getByRole('button', {name: 'Épingler Projet d’origine dans Chats'}));
+  await waitFor(() => v.getByRole('region', {name: 'Épinglés'}));
+  assert.deepEqual(within(v.getByRole('region', {name: 'Épinglés'})).getAllByRole('button', {name: /^Ouvrir /}).map(b => b.getAttribute('aria-label')), ['Ouvrir Projet d’origine']);
+  assert.ok(v.getByRole('region', {name: 'Tous les projets'}));
+  // « Nouveau projet » opens a dialog with the creation form.
+  fireEvent.click(within(header).getByRole('button', {name: 'Nouveau projet'}));
+  const dlg = await waitFor(() => v.getByRole('dialog', {name: 'Nouveau projet'}));
+  assert.ok(within(dlg).getByLabelText('Nom du projet'));
+  fireEvent.click(within(dlg).getByRole('button', {name: 'Annuler'}));
+  await waitFor(() => assert.equal(v.queryByRole('dialog'), null));
+  v.unmount();
+});
+
+test('gallery: empty install shows a real empty state with a create button', async () => {
+  const g = galleryFixture([]); Object.assign(sdk.host, g.h);
+  const v = render(React.createElement(mod.ProjectsPage, {ctx: g.ctx}));
+  const empty = await waitFor(() => v.getByTestId('gallery-empty'));
+  assert.match(empty.textContent, /Aucun projet pour l’instant/);
+  assert.equal(v.queryByRole('combobox', {name: 'Trier les projets'}), null);
+  fireEvent.click(within(empty).getByRole('button', {name: 'Créer un projet'}));
+  await waitFor(() => v.getByRole('dialog', {name: 'Nouveau projet'}));
   v.unmount();
 });

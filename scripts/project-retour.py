@@ -1,0 +1,748 @@
+#!/usr/bin/env python3
+"""Thread reports back to the coordinator, even while Hermes Desktop is closed.
+
+Run by a native Hermes scheduled task without an agent (runs inside the gateway, Desktop open or not):
+
+  hermes cron create "every 2m" --no-agent --script project-retour.py --deliver local \
+      --name hermes-projects-retour --paused        # created paused; resume after checking
+
+Each pass, read-only on the Hermes databases:
+  * for every project, threads the coordinator delegated (report_pending in project.json, or a
+    thread attached to a « chantier » still marked running) are looked up in the bot's state.db;
+  * when the thread's latest turn is terminal (completed or failed) and ended more than
+    --settle seconds ago, the report is composed from its last final answer;
+  * it is skipped if the coordinator conversation already holds the same report (same thread and
+    ref hash: the Desktop plugin uses the same envelope and hash, so nothing is posted twice);
+  * it is skipped while the coordinator is in the middle of a turn (sent on a later pass);
+  * otherwise it is written into the coordinator's REAL session through the canonical gateway path:
+    `hermes [-p bot] chat --resume <session> --query-file <file> --oneshot -Q`. The coordinator then
+    answers (its summary) like for a message the person typed.
+At most ONE report per pass, so several threads ending together do not wake the coordinator in a loop.
+
+Hermes runs scripts from ~/.hermes/scripts, so the job runs a copy of this file. That copy immediately
+re-executes the plugin's own scripts/project-retour.py when it exists: after one copy, `hermes plugins
+update hermes-projects` alone keeps the job up to date.
+
+Bot inbox (scripts/project-inbox.py) while Desktop is closed: when no report was sent in a pass, the
+oldest task a bot queued in a project's inbox.json more than --inbox-settle seconds ago (default 60,
+well past the Desktop's 15 s poll, so an open Desktop always takes it first) is claimed under the
+same flock as the Desktop backend (.inbox.lock), removed from the queue, and written into the
+coordinator's real session with the same OUT-OF-BAND envelope as the plugin (« Déposé par X en ton
+nom »). If the send fails, the task is put back at the head of the queue. One task per pass; only when
+the inbox is enabled (inbox.token or HERMES_PROJECTS_INBOX_TOKEN).
+Prints nothing on stdout (a no-agent cron job delivers its stdout): a log goes to <data root>/retour.log.
+
+Environment: HERMES_PROJECTS_HOME (data root, default ~/hermes-projects), HERMES_HOME (default ~/.hermes),
+HERMES_CLI (hermes command, default: hermes_cli.chat_launch.hermes_command() or `hermes` in PATH),
+HERMES_PROJECTS_LANG (fr|en, default from settings.json `language`, else fr).
+Options: --dry-run (log what would be sent, send nothing), --settle N (default 90), --inbox-settle N (default 60),
+--no-inbox, --once-project ID.
+Exit code 0 even when nothing is sent; 4 when a send failed (logged).
+"""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def _run_installed_copy():
+    """The cron job runs a COPY of this file (~/.hermes/scripts/project-retour.py: Hermes scripts must live
+    there). So that `hermes plugins update` is enough, a copy hands over at once to the plugin's own,
+    always up-to-date script; it only runs itself when the plugin's script is missing."""
+    if os.environ.get('HERMES_PROJECTS_RETOUR_DELEGATED') == '1':
+        return
+    home = os.environ.get('HERMES_HOME', '').strip()
+    home = Path(home) if home and Path(home).is_absolute() else Path.home() / '.hermes'
+    target = home / 'plugins' / 'hermes-projects' / 'scripts' / 'project-retour.py'
+    try:
+        if not target.is_file() or os.path.realpath(target) == os.path.realpath(__file__):
+            return
+    except OSError:
+        return
+    os.environ['HERMES_PROJECTS_RETOUR_DELEGATED'] = '1'
+    os.execv(sys.executable, [sys.executable, str(target)] + sys.argv[1:])
+
+
+if __name__ == '__main__':
+    _run_installed_copy()
+
+THREAD_KEY = re.compile(r'^thread-[a-zA-Z0-9-]{8,80}$')
+BOT = re.compile(r'^[a-z0-9][a-z0-9_-]{0,62}$')
+PID = re.compile(r'^[a-z0-9][a-z0-9-]{0,62}$')
+REPORT_MAX = 4000
+DONE, FAILED = {'completed', 'complete', 'done', 'success', 'ok'}, {'failed', 'error'}
+
+TEXT = {
+    'fr': {
+        'done': 'terminé', 'error': 'échoué', 'untitled': 'Nouveau fil',
+        'prompt': ('Le fil « {title} » ({bot}) que tu as délégué a {status}. Sa réponse finale est ci-dessous. '
+                   'Dis à la personne en 2 à 4 phrases courtes ce qui a été fait, ce qui reste ou ce qu’elle doit décider, '
+                   'et nomme le fil « {title} » pour qu’elle puisse l’ouvrir. Ne recopie pas toute la réponse et ne refais pas ni ne revérifie le travail du fil avec tes propres outils. '
+                   'Si ce résultat débloque l’étape suivante du chantier, délègue-la tout de suite dans la même réponse (même « chantier ») sans redemander ; ne demande que pour une action irréversible, la production, une dépense ou un changement d’objectif, avec une question oui/non.'),
+        'answer': 'Réponse finale du fil :', 'empty': '(aucun texte dans la réponse finale)',
+    },
+    'en': {
+        'done': 'finished', 'error': 'failed', 'untitled': 'New thread',
+        'prompt': ('The thread “{title}” ({bot}) you delegated has {status}. Its final answer is below. '
+                   'Tell the person in 2 to 4 short sentences what was done, what is left or what they need to decide, '
+                   'and name the thread “{title}” so they can open it. Do not repeat the whole answer and do not redo or re-check the thread’s work with your own tools. '
+                   'If this result unlocks the next step of the workstream, delegate it now in the same reply (same “chantier”) without asking; ask only for an irreversible action, production, an expense or a change of goal, with one yes/no question.'),
+        'answer': 'Final answer of the thread:', 'empty': '(no text in the final answer)',
+    },
+}
+
+
+# ---------- shared with desktop/plugin.js (same envelope, same hash) ----------
+def report_ref(text: str) -> str:
+    """FNV-1a 32-bit over the UTF-8 bytes of the trimmed final answer (CRLF → LF), 8 hex chars."""
+    h = 0x811c9dc5
+    for b in str(text or '').replace('\r\n', '\n').strip().encode('utf-8'):
+        h ^= b
+        h = (h * 0x01000193) & 0xffffffff
+    return '%08x' % h
+
+
+DELEG = re.compile(r'```hermes-delegate[ \t]*\r?\n[\s\S]*?```')
+DELEG_BODY = re.compile(r'```hermes-delegate[ \t]*\r?\n([\s\S]*?)```')
+MAX_AUTO_ROUNDS = 6   # same as plugin.js
+
+
+def parse_delegations(text):
+    out = []
+    for m in DELEG_BODY.finditer(str(text or '')):
+        try:
+            d = json.loads(m.group(1))
+        except ValueError:
+            continue
+        if not isinstance(d, dict) or not isinstance(d.get('bot'), str) or not isinstance(d.get('task'), str) or not d['task'].strip():
+            continue
+        out.append({'bot': d['bot'], 'task': d['task'], 'title': (d.get('title') or '').strip() if isinstance(d.get('title'), str) else '',
+                    'chantier': d['chantier'].strip() if isinstance(d.get('chantier'), str) else ''})
+    return out
+
+
+def delegation_ref(d):
+    return report_ref(d['bot'] + '\n' + d['chantier'] + '\n' + d['task'].strip())
+
+
+def project_slug(name):
+    import unicodedata
+    s = ''.join(c for c in unicodedata.normalize('NFD', str(name)) if not unicodedata.combining(c)).lower()
+    s = re.sub(r'[^a-z0-9]+', '-', s).strip('-')[:63]
+    return s.rstrip('-')
+
+
+def wrap_report(lang, key, bot, label, title, status, text):
+    T = TEXT.get(lang, TEXT['fr'])
+    st = status if status in ('done', 'error') else 'done'
+    k = key if THREAD_KEY.match(key or '') else ''
+    b = bot if BOT.match(bot or '') else ''
+    name = re.sub(r'[\]\r\n]', ' ', str(title or '')).strip()[:80] or T['untitled']
+    answer = DELEG.sub('', str(text or '')).strip()
+    if len(answer) > REPORT_MAX:
+        answer = answer[:REPORT_MAX] + '…'
+    body = T['prompt'].format(title=name, bot=label, status=T[st]) + '\n\n' + T['answer'] + '\n' + (answer or T['empty'])
+    return ('[THREAD REPORT thread=%s bot=%s status=%s ref=%s title=%s]\n%s\n[/THREAD REPORT]'
+            % (k, b, st, report_ref(text), name, body))
+
+
+# ---------- sqlite helpers (read-only) ----------
+def ro(path: Path):
+    return sqlite3.connect('file:%s?mode=ro' % path, uri=True, timeout=5)
+
+
+def cols(db, table):
+    try:
+        return [r[1] for r in db.execute('PRAGMA table_info(%s)' % table)]
+    except sqlite3.Error:
+        return []
+
+
+def pick(names, *wanted):
+    for w in wanted:
+        if w in names:
+            return w
+    return None
+
+
+def to_epoch(v):
+    if v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return v / 1000.0 if v > 1e12 else float(v)
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(str(v).replace('Z', '+00:00')).timestamp()
+    except ValueError:
+        return None
+
+
+def latest_turn(db, session_id):
+    """Latest admission row of a session: (state, ended_at). state ∈ running|done|error|stopped|None."""
+    c = cols(db, 'session_admissions')
+    if not c or 'target_session_id' not in c:
+        return None, None
+    order = pick(c, 'seq', 'id', 'rowid') or 'rowid'
+    tcol = pick(c, 'completed_at', 'finished_at', 'ended_at', 'updated_at', 'created_at')
+    sel = ', '.join(x for x in ('status', 'outcome', tcol) if x and (x in c))
+    row = db.execute('SELECT %s FROM session_admissions WHERE target_session_id=? ORDER BY %s DESC LIMIT 1' % (sel, order),
+                     (session_id,)).fetchone()
+    if not row:
+        return None, None
+    d = dict(zip([x for x in ('status', 'outcome', tcol) if x and (x in c)], row))
+    status, outcome = str(d.get('status') or ''), str(d.get('outcome') or '')
+    ended = to_epoch(d.get(tcol)) if tcol else None
+    if status != 'terminal':
+        return 'running', ended
+    if outcome in DONE:
+        return 'done', ended
+    if outcome in FAILED:
+        return 'error', ended
+    return 'stopped', ended
+
+
+def last_answer(db, session_id):
+    c = cols(db, 'messages')
+    if not c:
+        return ''
+    order = pick(c, 'id', 'timestamp') or 'rowid'
+    fin = 'finish_reason' in c
+    q = ('SELECT content%s FROM messages WHERE session_id=? AND role=\'assistant\' ORDER BY %s DESC LIMIT 40'
+         % (', finish_reason' if fin else '', order))
+    for row in db.execute(q, (session_id,)):
+        content = row[0]
+        if fin and row[1] not in (None, 'stop', 'end_turn'):
+            continue
+        if isinstance(content, str) and content.strip():
+            return content
+    return ''
+
+
+def recent_answers(db, session_id, n=3):
+    """Last n final coordinator answers: [(text, epoch or None)], oldest first."""
+    c = cols(db, 'messages')
+    if not c:
+        return []
+    order = pick(c, 'id', 'timestamp') or 'rowid'
+    tcol = pick(c, 'timestamp', 'created_at')
+    fin = 'finish_reason' in c
+    q = 'SELECT content%s%s FROM messages WHERE session_id=? AND role=\'assistant\' ORDER BY %s DESC LIMIT 60' % (
+        ', ' + tcol if tcol else '', ', finish_reason' if fin else '', order)
+    out = []
+    for row in db.execute(q, (session_id,)):
+        content = row[0]
+        ts = to_epoch(row[1]) if tcol else None
+        if fin and row[-1] not in (None, 'stop', 'end_turn'):
+            continue
+        if isinstance(content, str) and content.strip():
+            out.append((content, ts))
+        if len(out) >= n:
+            break
+    return list(reversed(out))
+
+
+def write_project(path: Path, change, tries=5):
+    """Read-modify-write of project.json (atomic replace). If the file changed while the change was
+    prepared (the Desktop plugin writes it too, through the backend's compare-and-swap), re-read and
+    re-apply instead of overwriting the other write. The Desktop side re-reads on its own conflicts."""
+    for attempt in range(tries):
+        before = path.read_bytes()
+        proj = json.loads(before.decode('utf-8'))
+        change(proj)
+        tmp = path.with_name('.project.json.retour')
+        tmp.write_text(json.dumps(proj, ensure_ascii=False, indent=2), encoding='utf-8')
+        if path.read_bytes() == before:
+            os.replace(tmp, path)
+            return proj
+        tmp.unlink(missing_ok=True)
+        time.sleep(0.05 * (attempt + 1))
+    raise OSError('project.json changed during %d attempts' % tries)
+
+
+def coord_bot(proj, conf=None):
+    """Coordinator profile, never a fixed name: project's main bot, then the project's coordinator_bot,
+    then settings.json default_coordinator_bot, and only then Hermes' own root profile (`default`)."""
+    main = proj.get('main') or {}
+    conf = conf if isinstance(conf, dict) else {}
+    for v in (main.get('bot'), proj.get('coordinator_bot'), conf.get('default_coordinator_bot')):
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return 'default'
+
+
+def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
+    """Back-and-forth while Desktop is closed: the coordinator's answer relaunches a thread it already
+    has (same « chantier ») → the instruction is sent to that thread, which reports back when done.
+    New threads are left to Desktop (it runs them when the project is opened)."""
+    main = proj.get('main') or {}
+    msid, mbot = main.get('session_id'), coord_bot(proj, conf)
+    if not msid or not BOT.match(mbot):
+        return 0
+    try:
+        with ro(state_db(mbot)) as cdb:
+            answers = recent_answers(cdb, msid)
+    except sqlite3.Error:
+        return 0
+    items = [(d, ts) for text, ts in answers for d in parse_delegations(text)]
+    if not isinstance(main.get('delegated_refs'), list):
+        refs = []
+        try:
+            with ro(state_db(mbot)) as cdb:
+                for text, _ in recent_answers(cdb, msid, 60):
+                    refs += [delegation_ref(d) for d in parse_delegations(text)]
+        except sqlite3.Error:
+            return 0
+        if not dry:
+            write_project(pj, lambda p: (p.get('main') or {}).setdefault('delegated_refs', list(dict.fromkeys(refs))[-60:]))
+        log('%s: registre des consignes initialisé (%d)' % (pid, len(refs)))
+        return 0
+    done, sent = set(main['delegated_refs']), 0
+    for d, ts in items:
+        ref = delegation_ref(d)
+        if ref in done or (ts is not None and now - ts < settle):
+            continue
+        key = (proj.get('chantiers') or {}).get(project_slug(d['chantier'])) if d['chantier'] else None
+        rec = (proj.get('threads') or {}).get(key) if key else None
+        if not rec or not rec.get('session_id') or rec.get('bot') != d['bot'] or not BOT.match(d['bot']) \
+                or 'resolved' in (rec.get('review'), rec.get('status')):
+            continue                                     # new thread: Desktop opens it
+        try:
+            with ro(state_db(d['bot'])) as tdb:
+                tstate, _ = latest_turn(tdb, rec['session_id'])
+        except sqlite3.Error:
+            continue
+        if tstate == 'running':
+            continue                                     # next pass, once the thread is idle
+        rounds = int(rec.get('auto_rounds') or 0)
+
+        def mark(p, relaunch):
+            m = p.setdefault('main', {})
+            m['delegated_refs'] = list(dict.fromkeys((m.get('delegated_refs') or []) + [ref]))[-60:]
+            if relaunch:
+                r = p['threads'][key]
+                r['report_pending'], r['status'], r['auto_rounds'] = True, 'active', rounds + 1
+                # The relaunched turn is not admitted yet: until a turn ends after this time, the last
+                # finished answer is the OLD one and must not be reported (see candidates()).
+                r['relaunched_at'] = now
+                r['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        if rounds >= MAX_AUTO_ROUNDS:
+            if not dry:
+                write_project(pj, lambda p: mark(p, False))
+            log('%s/%s: aller-retour automatique arrêté (%d relances)' % (pid, key, rounds))
+            continue
+        if dry:
+            log('%s/%s: [dry-run] relance du fil prête (ref=%s)' % (pid, key, ref))
+            continue
+        qdir = data_root() / '.retour-queue'
+        qdir.mkdir(exist_ok=True)
+        qfile = qdir / ('%s-%s.txt' % (key, ref))
+        qfile.write_text(d['task'], encoding='utf-8')
+        write_project(pj, lambda p: mark(p, True))
+        cmd = hermes_cmd() + ['-p', d['bot'], 'chat', '--resume', rec['session_id'], '--query-file', str(qfile), '--oneshot', '-Q']
+        try:
+            # Detached: the thread works in the gateway; this pass does not wait for it.
+            subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            log('%s/%s: relance du fil par le coordinateur (tour %d/%d, ref=%s)' % (pid, key, rounds + 1, MAX_AUTO_ROUNDS, ref))
+            sent += 1
+        except OSError as e:
+            log('%s/%s: relance impossible (%s)' % (pid, key, e))
+        done.add(ref)
+    # Instructions the Desktop queued while a thread was busy (pending_followups): once the thread is
+    # idle, send the oldest one — same relaunch as above, at most one per thread and pass.
+    if not sent:
+        for key, rec in list((proj.get('threads') or {}).items()):
+            q = rec.get('pending_followups') if isinstance(rec, dict) else None
+            if not isinstance(q, list) or not q or not isinstance(q[0], dict) or not isinstance(q[0].get('task'), str) \
+                    or not rec.get('session_id') or not BOT.match(rec.get('bot') or '') or 'resolved' in (rec.get('review'), rec.get('status')):
+                continue
+            try:
+                with ro(state_db(rec['bot'])) as tdb:
+                    tstate, _ = latest_turn(tdb, rec['session_id'])
+            except sqlite3.Error:
+                continue
+            if tstate == 'running':
+                continue
+            rounds, task, ref = int(rec.get('auto_rounds') or 0), q[0]['task'], str(q[0].get('ref') or 'queued')[:16]
+            if dry:
+                log('%s/%s: [dry-run] consigne en attente prête' % (pid, key))
+                continue
+
+            def pop(p, k=key, r0=rounds):
+                r = p['threads'][k]
+                rest = (r.get('pending_followups') or [])[1:]
+                if rest:
+                    r['pending_followups'] = rest
+                else:
+                    r.pop('pending_followups', None)
+                r['report_pending'], r['status'], r['auto_rounds'], r['relaunched_at'] = True, 'active', r0 + 1, now
+                r['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+            qdir = data_root() / '.retour-queue'
+            qdir.mkdir(exist_ok=True)
+            qfile = qdir / ('%s-%s.txt' % (key, re.sub(r'[^0-9a-zA-Z]', '', ref) or 'q'))
+            qfile.write_text(task, encoding='utf-8')
+            write_project(pj, pop)
+            cmd = hermes_cmd() + ['-p', rec['bot'], 'chat', '--resume', rec['session_id'], '--query-file', str(qfile), '--oneshot', '-Q']
+            try:
+                subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                log('%s/%s: consigne en attente envoyée au fil (tour %d)' % (pid, key, rounds + 1))
+                sent += 1
+            except OSError as e:
+                log('%s/%s: consigne en attente non envoyée (%s)' % (pid, key, e))
+    for f in (data_root() / '.retour-queue').glob('*.txt') if (data_root() / '.retour-queue').is_dir() else []:
+        try:
+            if now - f.stat().st_mtime > 86400:
+                f.unlink()
+        except OSError:
+            pass
+    return sent
+
+
+def settle_thread(proj, key, state):
+    """After its report is sent: the thread is no longer « active » nor waiting to report."""
+    r = (proj.get('threads') or {}).get(key)
+    if not isinstance(r, dict):
+        return
+    r.pop('report_pending', None)
+    r.pop('relaunched_at', None)
+    if r.get('status') in ('creating', 'active'):
+        r['status'] = 'error' if state == 'error' else 'idle'
+    r['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+
+
+def already_reported(db, session_id, key, ref):
+    c = cols(db, 'messages')
+    if not c:
+        return False
+    pat = '%[THREAD REPORT thread=' + key + ' %ref=' + ref + '%'
+    return db.execute("SELECT 1 FROM messages WHERE session_id=? AND role='user' AND content LIKE ? LIMIT 1",
+                      (session_id, pat)).fetchone() is not None
+
+
+# ---------- hermes data ----------
+def data_root() -> Path:
+    env = os.environ.get('HERMES_PROJECTS_HOME', '').strip()
+    return Path(env) if env and Path(env).is_absolute() else Path.home() / 'hermes-projects'
+
+
+def hermes_home() -> Path:
+    env = os.environ.get('HERMES_HOME', '').strip()
+    return Path(env) if env and Path(env).is_absolute() else Path.home() / '.hermes'
+
+
+def state_db(bot: str) -> Path:
+    home = hermes_home()
+    return home / 'state.db' if bot in ('', 'default') else home / 'profiles' / bot / 'state.db'
+
+
+def hermes_cmd():
+    env = os.environ.get('HERMES_CLI', '').strip()
+    if env:
+        return shlex.split(env)
+    try:
+        from hermes_cli.chat_launch import hermes_command  # public API of the core, when importable
+        cmd = hermes_command()
+        if cmd:
+            return list(cmd) if isinstance(cmd, (list, tuple)) else shlex.split(str(cmd))
+    except Exception:
+        pass
+    found = shutil.which('hermes') or str(Path.home() / '.local' / 'bin' / 'hermes')
+    return [found]
+
+
+def projects(root: Path):
+    base = root / 'projects'
+    out = []
+    if base.is_dir():
+        for d in sorted(base.iterdir()):
+            if d.is_dir() and PID.match(d.name) and (d / 'project.json').is_file():
+                out.append((d.name, d / 'project.json'))
+    return out
+
+
+def settings(root: Path):
+    try:
+        return json.loads((root / 'settings.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+
+
+def label(bot, conf):
+    labels = conf.get('labels') if isinstance(conf.get('labels'), dict) else {}
+    if bot in labels:
+        return str(labels[bot])
+    return bot[:1].upper() + bot[1:] if bot else ''
+
+
+def candidates(pid, proj, conf, lang, settle, now):
+    """Reports ready to send for one project: list of (main_bot, main_session, envelope)."""
+    main = proj.get('main') or {}
+    msid = main.get('session_id')
+    mbot = coord_bot(proj, conf)
+    if not msid or not BOT.match(mbot):
+        return []
+    chantiers = set(v for v in (proj.get('chantiers') or {}).values() if isinstance(v, str))
+    found = []
+    for key, rec in (proj.get('threads') or {}).items():
+        if not isinstance(rec, dict) or not THREAD_KEY.match(key) or not rec.get('session_id'):
+            continue
+        pending = rec.get('report_pending') is True or (key in chantiers and rec.get('status') in ('creating', 'active'))
+        bot = rec.get('bot') or ''
+        if not pending or not BOT.match(bot) or rec.get('review') == 'resolved':
+            continue
+        path = state_db(bot)
+        if not path.is_file():
+            continue
+        try:
+            with ro(path) as db:
+                state, ended = latest_turn(db, rec['session_id'])
+                if state not in ('done', 'error') or (ended is not None and now - ended < settle):
+                    continue
+                relaunched = rec.get('relaunched_at')
+                if isinstance(relaunched, (int, float)) and (ended is None or ended < relaunched):
+                    continue                             # relaunch not finished yet: old answer
+                # A failed turn has no final answer of its own: report the failure (ref = its end time,
+                # so a later failure of the same thread is reported again).
+                text = last_answer(db, rec['session_id']) if state == 'done' else ''
+        except sqlite3.Error as e:
+            log('%s/%s: lecture impossible (%s)' % (pid, key, e))
+            continue
+        if state == 'done' and not text.strip():
+            continue
+        if state == 'error':
+            text = ('Le tour du fil a échoué' if lang == 'fr' else 'The thread turn failed') + ' (%s).' % time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(ended or now))
+        env = wrap_report(lang, key, bot, label(bot, conf), rec.get('title'), state, text)
+        ref = report_ref(text)
+        found.append((mbot, msid, key, ref, env, state))
+    return found
+
+
+# ---------- bot inbox (same files, lock and envelope as dashboard/plugin_api.py and desktop/plugin.js) ----------
+INBOX_FILE, INBOX_LOCK, INBOX_LIMIT = 'inbox.json', '.inbox.lock', 64 * 1024
+CHANTIER_NOTE = {'fr': '(chantier : {slug})', 'en': '(chantier: {slug})'}
+
+
+def inbox_enabled(root: Path) -> bool:
+    if os.environ.get('HERMES_PROJECTS_INBOX_TOKEN', '').strip():
+        return True
+    p = root / 'inbox.token'
+    try:
+        return not p.is_symlink() and p.is_file() and bool(p.read_text(encoding='utf-8').strip())
+    except OSError:
+        return False
+
+
+def wrap_out_of_band(sender, text):
+    """Same envelope as wrapOutOfBand() in desktop/plugin.js."""
+    return ('[OUT-OF-BAND USER MESSAGE' + (' from=' + sender if BOT.match(str(sender or '')) else '') + ']\n'
+            + str(text) + '\n[/OUT-OF-BAND USER MESSAGE]')
+
+
+def _inbox_rw(pdir: Path, change):
+    """Read-modify-write of inbox.json under the shared flock. change(items) -> (new_items, result)."""
+    d = os.open(str(pdir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        lk = os.open(INBOX_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=d)
+        try:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            try:
+                f = os.open(INBOX_FILE, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=d)
+                with os.fdopen(f, 'rb') as s:
+                    data = json.loads(s.read(INBOX_LIMIT + 1).decode('utf-8') or '{}')
+            except FileNotFoundError:
+                return None
+            data = data if isinstance(data, dict) else {}
+            items = [i for i in data.get('items') or [] if isinstance(i, dict)]
+            new, result = change(items)
+            if new is not items:
+                seq = data.get('seq') if isinstance(data.get('seq'), int) else 0
+                payload = json.dumps({'items': new, 'seq': seq + 1}, ensure_ascii=False, indent=1).encode('utf-8')
+                tmp = '.retour-%d.tmp' % os.getpid()
+                t = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600, dir_fd=d)
+                with os.fdopen(t, 'wb') as s:
+                    s.write(payload)
+                    s.flush()
+                    os.fsync(s.fileno())
+                os.replace(tmp, INBOX_FILE, src_dir_fd=d, dst_dir_fd=d)
+            return result
+        finally:
+            os.close(lk)
+    finally:
+        os.close(d)
+
+
+def inbox_task(pid, pj, proj, conf, lang, settle, now, dry):
+    """Deliver ONE queued bot task to the coordinator while Desktop is closed. Returns 1 sent, 0 none, 4 failure."""
+    main = proj.get('main') or {}
+    msid, mbot = main.get('session_id'), coord_bot(proj, conf)
+    if not msid or not BOT.match(mbot):
+        return 0
+    pdir = pj.parent
+
+    def oldest_ready(items):
+        for i in items:
+            if to_epoch(i.get('at')) is not None and now - to_epoch(i.get('at')) >= settle:
+                return i
+        return None
+
+    try:
+        if _inbox_rw(pdir, lambda items: (items, oldest_ready(items))) is None:
+            return 0
+        with ro(state_db(mbot)) as cdb:
+            cstate, _ = latest_turn(cdb, msid)
+    except (OSError, ValueError, sqlite3.Error) as e:
+        log('%s: boîte d’entrée illisible (%s)' % (pid, e))
+        return 0
+    if cstate == 'running':
+        log('%s: coordinateur occupé, tâche de bot remise au prochain passage' % pid)
+        return 0
+    if dry:
+        log('%s: [dry-run] tâche de bot prête' % pid)
+        return 0
+
+    def claim(items):
+        it = oldest_ready(items)
+        return ([i for i in items if i is not it], it) if it else (items, None)
+    try:
+        item = _inbox_rw(pdir, claim)            # removed under the lock: the Desktop cannot take it too
+    except (OSError, ValueError) as e:
+        log('%s: tâche de bot non retirée (%s)' % (pid, e))
+        return 0
+    if not item:
+        return 0
+    text = str(item.get('text') or '')[:8192]
+    if not text.strip():
+        return 0
+    if item.get('chantier') and BOT.match(str(item['chantier'])):
+        text += '\n\n' + CHANTIER_NOTE.get(lang, CHANTIER_NOTE['fr']).format(slug=item['chantier'])
+    with tempfile.NamedTemporaryFile('w', encoding='utf-8', suffix='.txt', delete=False) as f:
+        f.write(wrap_out_of_band(item.get('from'), text))
+        qpath = f.name
+    cmd = hermes_cmd() + ([] if mbot == 'default' else ['-p', mbot]) + ['chat', '--resume', msid, '--query-file', qpath, '--oneshot', '-Q']
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900, text=True)
+        code, err = r.returncode, (r.stderr or '')[-400:]
+    except (OSError, subprocess.TimeoutExpired) as e:
+        code, err = -1, str(e)
+    finally:
+        try:
+            os.unlink(qpath)
+        except OSError:
+            pass
+    if code in (0, 3):
+        log('%s: tâche de %s (%s) livrée au coordinateur, Desktop fermé (code %s)' % (pid, item.get('from'), item.get('id'), code))
+        return 1
+    try:
+        _inbox_rw(pdir, lambda items: ([item] + items, None))   # back at the head of the queue
+    except (OSError, ValueError) as e:
+        log('%s: tâche %s PERDUE de la file (%s)' % (pid, item.get('id'), e))
+    log('%s: échec de livraison de la tâche %s (code %s) %s' % (pid, item.get('id'), code, err.strip()))
+    return 4
+
+
+LOG = None
+
+
+def log(msg):
+    if LOG is None:
+        return
+    try:
+        with open(LOG, 'a', encoding='utf-8') as f:
+            f.write(time.strftime('%Y-%m-%dT%H:%M:%S ') + msg + '\n')
+    except OSError:
+        pass
+
+
+def main(argv=None):
+    global LOG
+    ap = argparse.ArgumentParser(description='Thread reports to the coordinator (Project Threads).')
+    ap.add_argument('--dry-run', action='store_true')
+    ap.add_argument('--settle', type=float, default=90.0)
+    ap.add_argument('--inbox-settle', type=float, default=60.0)
+    ap.add_argument('--no-inbox', action='store_true')
+    ap.add_argument('--once-project')
+    a = ap.parse_args(argv)
+    root = data_root()
+    LOG = root / 'retour.log'
+    conf = settings(root)
+    lang = os.environ.get('HERMES_PROJECTS_LANG') or conf.get('language') or 'fr'
+    lang = 'en' if str(lang).lower().startswith('en') else 'fr'
+    now = time.time()
+    for pid, pj in projects(root):
+        if a.once_project and pid != a.once_project:
+            continue
+        try:
+            proj = json.loads(pj.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        try:
+            if follow_ups(pid, pj, proj, 60.0, now, a.dry_run, conf):
+                continue                                 # reports of this project: next pass, once the relaunch is admitted
+        except (OSError, ValueError) as e:
+            log('%s: relances non traitées (%s)' % (pid, e))
+        for mbot, msid, key, ref, env, tstate in candidates(pid, proj, conf, lang, a.settle, now):
+            cpath = state_db(mbot)
+            try:
+                with ro(cpath) as cdb:
+                    if already_reported(cdb, msid, key, ref):
+                        continue
+                    cstate, _ = latest_turn(cdb, msid)
+            except sqlite3.Error as e:
+                log('%s: session coordinateur illisible (%s)' % (pid, e))
+                continue
+            if cstate == 'running':
+                log('%s/%s: coordinateur occupé, retour remis au prochain passage' % (pid, key))
+                return 0
+            if a.dry_run:
+                log('%s/%s: [dry-run] retour prêt (ref=%s)' % (pid, key, ref))
+                return 0
+            with tempfile.NamedTemporaryFile('w', encoding='utf-8', suffix='.txt', delete=False) as f:
+                f.write(env)
+                qpath = f.name
+            cmd = hermes_cmd() + ([] if mbot == 'default' else ['-p', mbot]) + ['chat', '--resume', msid, '--query-file', qpath, '--oneshot', '-Q']
+            try:
+                r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900, text=True)
+                code, err = r.returncode, (r.stderr or '')[-400:]
+            except (OSError, subprocess.TimeoutExpired) as e:
+                code, err = -1, str(e)
+            finally:
+                try:
+                    os.unlink(qpath)
+                except OSError:
+                    pass
+            # 3 = the coordinator's turn waits for an approval in Desktop: the report itself was submitted.
+            if code in (0, 3):
+                log('%s/%s: retour envoyé au coordinateur (ref=%s, code %s)' % (pid, key, ref, code))
+                try:
+                    write_project(pj, lambda p, k=key, st=tstate: settle_thread(p, k, st))
+                except (OSError, ValueError) as e:
+                    log('%s/%s: état du fil non mis à jour (%s)' % (pid, key, e))
+                return 0
+            log('%s/%s: échec d’envoi (code %s) %s' % (pid, key, code, err.strip()))
+            return 4
+    # No report this pass: one task a bot queued while Desktop was closed.
+    if a.no_inbox or not inbox_enabled(root):
+        return 0
+    for pid, pj in projects(root):
+        if a.once_project and pid != a.once_project:
+            continue
+        try:
+            proj = json.loads(pj.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        r = inbox_task(pid, pj, proj, conf, lang, a.inbox_settle, now, a.dry_run)
+        if r:
+            return 0 if r == 1 else r
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

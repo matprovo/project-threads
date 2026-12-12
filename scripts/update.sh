@@ -25,7 +25,7 @@ PLUGIN_DIR="${PLUGIN_DIR:-$HOME/.hermes/plugins/hermes-projects}"
 DESKTOP_PLUGIN_DIR="${DESKTOP_PLUGIN_DIR:-$HOME/.hermes/desktop-plugins/hermes-projects}"
 STATUS_URL="${HERMES_STATUS_URL:-http://127.0.0.1:9122/api/plugins/hermes-projects/status}"
 ASSETS="plugin_api.py plugin.js manifest.json plugin.yaml"
-OPTIONAL_ASSETS="project-inbox.py"   # absent des Releases antérieures à 0.6.11
+OPTIONAL_ASSETS="project-inbox.py project-retour.py"   # absents des Releases antérieures à 0.6.11 / 0.6.22
 CHECK_ONLY=0
 [ "${1:-}" = "--check" ] && CHECK_ONLY=1
 
@@ -109,6 +109,11 @@ cp "$tmp/manifest.json" "$PLUGIN_DIR/dashboard/manifest.json"
 cp "$tmp/plugin.yaml"  "$PLUGIN_DIR/plugin.yaml"
 # Outil des bots (boîte d'entrée) : posé s'il fait partie de la Release.
 if [ -f "$tmp/project-inbox.py" ]; then mkdir -p "$PLUGIN_DIR/scripts"; cp "$tmp/project-inbox.py" "$PLUGIN_DIR/scripts/project-inbox.py"; chmod 755 "$PLUGIN_DIR/scripts/project-inbox.py"; fi
+# Retour des fils Desktop fermé : posé avec le plugin ; si la tâche planifiée l'utilise déjà
+# (~/.hermes/scripts/project-retour.py existe), la copie y est rafraîchie. La tâche elle-même n'est
+# JAMAIS créée ici (réglage permanent : cf. docs/RETOUR-FILS.md).
+if [ -f "$tmp/project-retour.py" ]; then mkdir -p "$PLUGIN_DIR/scripts"; cp "$tmp/project-retour.py" "$PLUGIN_DIR/scripts/project-retour.py"; chmod 755 "$PLUGIN_DIR/scripts/project-retour.py"
+  if [ -f "$HOME/.hermes/scripts/project-retour.py" ]; then cp "$tmp/project-retour.py" "$HOME/.hermes/scripts/project-retour.py"; fi; fi
 # JS Desktop : écrire la SOURCE (moitié desktop/ de l'agent), que le reconcile natif republie vers
 # desktop-plugins ; sinon une source périmée écraserait la copie posée au prochain lancement de Desktop.
 # Et poser aussi la copie app-level pour que ce soit actif immédiatement.
