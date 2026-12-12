@@ -8,10 +8,10 @@
 // local stylé avec les variables de thème (--ui-*), au lieu d'un échec de chargement du plugin.
 import * as sdk from '@hermes/plugin-sdk';
 const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTextContent, ModelCatalogMenu, ModelMenuCloseContext, surfaceModelSwitchConfirm} = sdk;
-import {Component, useEffect, useRef, useState} from 'react';
+import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.7.8';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.7.11';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -211,6 +211,21 @@ export const MESSAGES = {
     'report.empty': '(no text in the final answer)',
     'report.row': 'Update from the thread “{title}” ({bot}) · {status}',
     'report.open': 'Open the thread',
+    'media.loading': 'Loading {name}…',
+    'media.enlarge': 'Enlarge',
+    'media.enlargeLabel': 'Enlarge the image {name}',
+    'media.download': 'Download',
+    'media.copyPath': 'Copy the path',
+    'media.copied': 'Copied',
+    'media.file': 'File from the bot',
+    'media.err': 'Image not shown ({reason}).',
+    'media.err.invalid': 'invalid path',
+    'media.err.notImage': 'not an image',
+    'media.err.outside': 'outside the project, Hermes and the folders allowed in settings.json (media_roots)',
+    'media.err.notFound': 'file not found on the machine of the bots',
+    'media.err.noAccess': 'file not readable',
+    'media.err.tooLarge': 'image over 10 MB',
+    'media.err.other': 'read failed: {error}',
     'report.show': 'Show the answer',
     'report.hide': 'Hide the answer',
     'report.meta': '{bot} · {status}',
@@ -798,6 +813,21 @@ export const MESSAGES = {
     'report.empty': '(aucun texte dans la réponse finale)',
     'report.row': 'Retour du fil « {title} » ({bot}) · {status}',
     'report.open': 'Ouvrir le fil',
+    'media.loading': 'Chargement de {name}…',
+    'media.enlarge': 'Agrandir',
+    'media.enlargeLabel': 'Agrandir l’image {name}',
+    'media.download': 'Télécharger',
+    'media.copyPath': 'Copier le chemin',
+    'media.copied': 'Copié',
+    'media.file': 'Fichier du bot',
+    'media.err': 'Image non affichée ({reason}).',
+    'media.err.invalid': 'chemin invalide',
+    'media.err.notImage': 'ce n’est pas une image',
+    'media.err.outside': 'hors du projet, de Hermes et des dossiers permis dans settings.json (media_roots)',
+    'media.err.notFound': 'fichier introuvable sur la machine des bots',
+    'media.err.noAccess': 'fichier illisible',
+    'media.err.tooLarge': 'image de plus de 10 Mo',
+    'media.err.other': 'lecture impossible : {error}',
     'report.show': 'Voir la réponse',
     'report.hide': 'Masquer la réponse',
     'report.meta': '{bot} · {status}',
@@ -1503,7 +1533,7 @@ export function splitPrompt(text) {
 }
 
 export function summarize(text, max = 140) {
-  const line = String(stripDelegations(text)).replace(/```[\s\S]*?```/g, ' ').replace(/[#*_`>|]/g, '').split(/\n+/).map(s => s.trim()).find(Boolean) || '';
+  const line = mediaAsNames(stripDelegations(text)).replace(/```[\s\S]*?```/g, ' ').replace(/[#*_`>|]/g, '').split(/\n+/).map(s => s.trim()).find(Boolean) || '';
   return line.length > max ? line.slice(0, max - 1).trimEnd() + '…' : line;
 }
 
@@ -2626,6 +2656,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       return {stopped: 0, jobs: jobs.length};
     },
     listSchedules: () => rest('/projects/' + projectId + '/schedules'),
+    // Une image qu'un bot a livrée (MEDIA:<chemin>), lue sur la machine des bots par le backend du plugin.
+    readMedia: path => rest('/projects/' + projectId + '/media?path=' + encodeURIComponent(String(path || ''))),
     createSchedule: ({name, schedule, prompt} = {}) => rest('/projects/' + projectId + '/schedules', {method: 'POST',
       body: {name: String(name || '').trim(), schedule: String(schedule || '').trim(), prompt: String(prompt || '').trim()}}),
     scheduleAction: (job, action) => {
@@ -2814,7 +2846,146 @@ class Safe extends Component {
   static getDerivedStateFromError() { return {failed: true}; }
   render() { return this.state.failed ? jsx('div', {style: {whiteSpace: 'pre-wrap'}, children: this.props.text}) : this.props.children; }
 }
-const Markdown = ({text}) => jsx(Safe, {text, children: jsx(MessageTextContent, {text, media: false})});
+const Prose = ({text}) => jsx(Safe, {text, children: jsx(MessageTextContent, {text, media: false})});
+
+// ---------------------------------------------------------------------------
+// Images renvoyées par les bots. Le gateway Hermes livre un fichier par une ligne `MEDIA:<chemin>`
+// (même convention que le chat natif, lib/chat-messages/parts.ts de hermes-agent) ; une réponse peut
+// aussi citer `![légende](/chemin/local.png)`. Le chemin est sur la machine des bots, pas sur celle qui
+// affiche le chat : l'image est lue par le backend du plugin (GET /projects/<id>/media, images seulement,
+// taille bornée, dossiers permis), puis montrée en vignette cliquable. Backend pas encore à jour → rendu
+// MEDIA natif du SDK (MessageTextContent media), qui lit par la connexion active (la même machine, car
+// ctx.rest exige déjà que la connexion active soit celle du projet). Illisible → nom + chemin + copier.
+const MEDIA_IMAGE_EXT = /\.(?:png|jpe?g|gif|webp|bmp)$/i;
+const MEDIA_SPLIT_RE = /!\[([^\]\n]*)\]\(((?:file:\/\/|~\/|\/)[^)\s]+)\)|[`"']?MEDIA:[ \t]*(`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|[^\s`"<>]+)[`"']?/g;
+const mediaPathOk = v => /^(?:file:\/\/|~\/|\/|[A-Za-z]:[\\/])/.test(v) && /[\\/][^\\/]*\S/.test(v);
+function mediaValue(raw) {
+  let v = String(raw || '').trim();
+  const q = v[0];
+  if (q && q === v.at(-1) && v.length > 1 && ['"', "'", '`'].includes(q)) return v.slice(1, -1);
+  while (/[.,;:!?)]$/.test(v) && mediaPathOk(v.slice(0, -1))) v = v.slice(0, -1);
+  return v;
+}
+export const mediaName = path => String(path).split(/[\\/]/).filter(Boolean).pop() || String(path);
+// Découpe un texte de bot en morceaux {type:'text'} et {type:'media', path, image, alt}. Les blocs de
+// code ``` restent du texte (un MEDIA: cité en exemple n'est pas une livraison).
+export function splitMedia(text) {
+  const src = String(text ?? '');
+  const fences = [];
+  for (const m of src.matchAll(/```[\s\S]*?(?:```|$)/g)) fences.push([m.index, m.index + m[0].length]);
+  const out = [];
+  let last = 0;
+  for (const m of src.matchAll(MEDIA_SPLIT_RE)) {
+    if (fences.some(([a, b]) => m.index >= a && m.index < b)) continue;
+    const md = m[2] != null;
+    const raw = md ? m[2] : m[3];
+    let path = md ? raw : mediaValue(raw);
+    let tail = '';
+    if (!md && path.length < String(raw).trim().length && !/^["'`]/.test(String(raw).trim())) tail = String(raw).trim().slice(path.length);
+    if (!mediaPathOk(path)) continue;
+    if (path.startsWith('file://')) path = path.slice(7);
+    if (md && !MEDIA_IMAGE_EXT.test(path)) continue;
+    if (m.index > last) out.push({type: 'text', text: src.slice(last, m.index)});
+    out.push({type: 'media', path, image: MEDIA_IMAGE_EXT.test(path), alt: md ? m[1] : ''});
+    if (tail) out.push({type: 'text', text: tail});
+    last = m.index + m[0].length;
+  }
+  if (!out.length) return [{type: 'text', text: src}];
+  if (last < src.length) out.push({type: 'text', text: src.slice(last)});
+  return out.filter(x => x.type === 'media' || x.text.trim());
+}
+// Résumé d'une ligne (cartes de retour) : un MEDIA: devient le nom du fichier.
+export function mediaAsNames(text) {
+  return splitMedia(text).map(x => x.type === 'text' ? x.text : '[' + mediaName(x.path) + ']').join('');
+}
+
+// Lecteur d'images du projet affiché (fourni par ProjectView) ; cache borné des images déjà lues.
+export const MediaContext = createContext(null);
+const MEDIA_CACHE = new Map();
+const MEDIA_CACHE_MAX = 48;
+export function mediaErrorCode(e) {
+  const raw = [e?.detail, e?.body?.detail, e?.message].filter(x => typeof x === 'string').join(' ');
+  const m = raw.match(/media\.([A-Za-z]+)/);
+  if (m) return m[1];
+  // Route inconnue (backend du GX10 pas encore à jour) : 404/405 génériques de FastAPI.
+  return /\b(?:404|405)\b|Not Found|Method Not Allowed/i.test(raw) ? 'missingRoute' : 'other';
+}
+function loadMedia(reader, key, path) {
+  const k = key + '\n' + path;
+  if (MEDIA_CACHE.has(k)) return MEDIA_CACHE.get(k);
+  const pr = Promise.resolve().then(() => reader(path)).then(out => {
+    if (!out || typeof out.data_url !== 'string' || !/^data:image\/(?:png|jpeg|gif|webp|bmp);base64,/.test(out.data_url)) throw Error('media.notImage');
+    return out;
+  });
+  MEDIA_CACHE.set(k, pr);
+  if (MEDIA_CACHE.size > MEDIA_CACHE_MAX) MEDIA_CACHE.delete(MEDIA_CACHE.keys().next().value);
+  pr.catch(() => MEDIA_CACHE.delete(k));
+  return pr;
+}
+
+function CopyPath({path}) {
+  const [copied, setCopied] = useState(false);
+  return jsx(Ghost, {icon: copied ? 'check' : 'copy', onClick: () => Promise.resolve(navigator.clipboard?.writeText?.(path)).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); }).catch(() => {}),
+    children: t(copied ? 'media.copied' : 'media.copyPath')});
+}
+function MediaFallback({path, reason, image}) {
+  return jsxs('div', {'data-testid': 'media-fallback', style: {margin: '8px 0', padding: '8px 10px', borderRadius: 10, border: '1px dashed var(--ui-stroke-secondary)', ...S.small}, children: [
+    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap'}, children: [
+      jsx(Icon, {name: image ? 'file-media' : 'file'}),
+      jsx('strong', {style: {fontWeight: 500}, children: mediaName(path)}),
+      reason ? jsx('span', {style: S.muted, children: t('media.err', {reason})}) : jsx('span', {style: S.muted, children: t('media.file')}),
+      jsx(CopyPath, {path})]}),
+    jsx('code', {style: {display: 'block', marginTop: 4, wordBreak: 'break-all', ...S.muted}, children: path})]});
+}
+function NativeMedia({path}) {
+  const text = 'MEDIA:' + path;
+  return jsx('div', {'data-testid': 'media-native', children: jsx(Safe, {text, children: jsx(MessageTextContent, {text, media: true})})});
+}
+export function MediaImage({path, alt}) {
+  const media = useContext(MediaContext);
+  const [st, setSt] = useState({phase: 'loading'});
+  const [big, setBig] = useState(false);
+  useEffect(() => {
+    let live = true;
+    if (!media?.read) { setSt({phase: 'native'}); return; }
+    setSt({phase: 'loading'});
+    loadMedia(media.read, media.key || '', path).then(out => { if (live) setSt({phase: 'ok', out}); }, e => {
+      if (!live) return;
+      const code = mediaErrorCode(e);
+      setSt(code === 'missingRoute' ? {phase: 'native'} : {phase: 'error', code, error: e?.message || String(e)});
+    });
+    return () => { live = false; };
+  }, [media, path]);
+  const name = mediaName(path);
+  if (st.phase === 'native') return jsx(NativeMedia, {path});
+  if (st.phase === 'error') {
+    const reason = st.code !== 'other' && MESSAGES.en['media.err.' + st.code] ? t('media.err.' + st.code) : t('media.err.other', {error: st.error.slice(0, 160)});
+    return jsx(MediaFallback, {path, reason, image: true});
+  }
+  if (st.phase === 'loading') return jsxs('div', {role: 'status', 'data-testid': 'media-loading', style: {...S.small, ...S.muted, margin: '8px 0', display: 'flex', gap: 6, alignItems: 'center'}, children: [jsx(Icon, {name: 'loading', spin: true}), t('media.loading', {name})]});
+  const src = st.out.data_url, file = st.out.name || name;
+  const download = jsx('a', {href: src, download: file, ...ND, style: {...NO_DRAG, ...S.small, color: 'var(--ui-text-link, inherit)'}, children: t('media.download')});
+  return jsxs('figure', {'data-testid': 'media-image', 'data-path': path, style: {margin: '10px 0'}, children: [
+    jsx('button', {type: 'button', 'aria-label': t('media.enlargeLabel', {name: file}), title: file, ...ND, onClick: () => setBig(true),
+      style: {...NO_DRAG, display: 'block', padding: 0, border: 0, background: 'none', cursor: 'zoom-in', maxWidth: '100%'},
+      children: jsx('img', {src, alt: alt || file, loading: 'lazy', style: {display: 'block', maxWidth: 'min(100%, 480px)', maxHeight: 300, borderRadius: 10, border: '1px solid var(--ui-stroke-secondary)', objectFit: 'contain'}})}),
+    jsxs('figcaption', {style: {...S.small, ...S.muted, display: 'flex', gap: 8, alignItems: 'center', marginTop: 4, flexWrap: 'wrap'}, children: [
+      jsx('span', {style: {overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 320}, children: alt || file}),
+      jsx(Ghost, {icon: 'screen-full', onClick: () => setBig(true), children: t('media.enlarge')}), download]}),
+    big ? jsx(Modal, {title: file, onClose: () => setBig(false), width: 'min(1200px, 94vw)', height: 'min(860px, 90vh)', children:
+      jsxs('div', {'data-testid': 'media-zoom', style: {...S.col, flex: 1, minHeight: 0, padding: 12, gap: 8}, children: [
+        jsx('div', {style: {flex: 1, minHeight: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'auto'}, children:
+          jsx('img', {src, alt: alt || file, style: {maxWidth: '100%', maxHeight: '100%', objectFit: 'contain'}})}),
+        jsxs('div', {style: {display: 'flex', gap: 10, alignItems: 'center', ...S.small, ...S.muted}, children: [
+          jsx('code', {style: {flex: 1, minWidth: 0, wordBreak: 'break-all'}, children: path}), jsx(CopyPath, {path}), download]})]})}) : null]});
+}
+// Texte d'un bot : Markdown natif, sauf les fichiers livrés (MEDIA:) qui deviennent des images.
+const Markdown = ({text}) => {
+  const parts = splitMedia(text);
+  if (parts.length === 1 && parts[0].type === 'text') return jsx(Prose, {text: parts[0].text});
+  return jsx('div', {children: parts.map((x, i) => x.type === 'text' ? jsx(Prose, {text: x.text}, i)
+    : x.image ? jsx(MediaImage, {path: x.path, alt: x.alt}, i) : jsx(MediaFallback, {path: x.path}, i))});
+};
 
 function Icon({name, spin, size = 14, style}) {
   return jsx(Codicon, {name, size, spinning: spin, 'aria-hidden': true, style});
@@ -4271,7 +4442,8 @@ function ProjectView({ctx, p, onBack}) {
   const master = p.coordinatorLabel;
   const minW = 280, maxW = 690;
   const applyWidth = w => { const c = Math.min(maxW, Math.max(minW, Math.round(w))); setWidth(c); ctx.storage?.set?.('threadsWidth', c); };
-  return jsxs('div', {style: S.page, children: [
+  const mediaReader = useMemo(() => ({read: p.readMedia ? path => p.readMedia(path) : null, key: (host.state?.connectionId?.get?.() || '') + '/' + p.projectId}), [p]);
+  return jsx(MediaContext.Provider, {value: mediaReader, children: jsxs('div', {style: S.page, children: [
     jsxs('div', {'data-testid': 'project-header', style: {...S.bar, paddingRight: WINDOW_CONTROLS_RESERVE}, children: [
       jsxs(Button, {variant: 'ghost', size: 'sm', ...ND, style: {...NO_DRAG, color: 'var(--ui-text-tertiary)'}, onClick: onBack, 'aria-label': t('page.allProjects'), children: [jsx(Icon, {name: 'folder-library'}), t('page.projects'), jsx(Icon, {name: 'chevron-right', size: 12})]}),
       jsx('strong', {style: {fontSize: 13, fontWeight: 600}, children: (st.project?.icon ? st.project.icon + ' ' : '') + (st.project?.name || '')}),
@@ -4338,7 +4510,7 @@ function ProjectView({ctx, p, onBack}) {
     importing ? jsx(ImportSessionDialog, {p, setNotice, onClose: () => setImporting(false)}) : null,
     settingsOpen ? jsx(Modal, {title: t('settings.title'), onClose: () => setSettingsOpen(false),
       children: jsx(Settings, {ctx, p, setNotice, attachments, onAttach: toggleAttach, onLeave: note => { setSettingsOpen(false); onBack(note); }})}) : null
-  ]});
+  ]})});
 }
 
 export function projectSlug(name) {
