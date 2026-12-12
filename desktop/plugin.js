@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.7.6';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.7.7';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -157,6 +157,9 @@ export const MESSAGES = {
     'prompt.botPlaceholder': 'bot-name',
     'prompt.noneYet': 'none yet',
     'prompt.emptyContext': '(empty context)',
+    'prompt.threadsOpen': '[Project threads — most recent first; reuse a thread’s “chantier” for a follow-up]',
+    'prompt.threadsClose': '[/Threads]',
+    'prompt.chantier': 'chantier {slug}',
     // time
     'ago.now': 'just now',
     'ago.min': '{n} min',
@@ -410,6 +413,11 @@ export const MESSAGES = {
     'wd.backendOld': 'This backend cannot change the folder yet: update the plugin on the machine that runs Hermes.',
     // archive / delete (Settings → General → Danger zone; gallery → Archived)
     'danger.title': 'Danger zone',
+    'restart.title': 'Restart the coordinator',
+    'restart.hint': 'When {name} stops answering or goes in circles: stops its current turn and starts a NEW {name} conversation for this project. It gets the instructions and the list of threads again; the threads keep running. The old conversation is not deleted (it stays in Hermes Chats).',
+    'restart.do': 'Restart {name}',
+    'restart.confirm': 'Confirm the restart',
+    'restart.done': 'New {name} conversation started. The threads were not touched.',
     'pause.title': 'Pause',
     'pause.hint': 'Pausing stops the {name} conversation and every running thread, pauses this project’s scheduled tasks, and holds new threads, thread reports and bot tasks until you resume. Nothing is deleted.',
     'pause.do': 'Pause the project',
@@ -714,6 +722,9 @@ export const MESSAGES = {
     'prompt.botPlaceholder': 'nom-du-bot',
     'prompt.noneYet': 'aucun pour l’instant',
     'prompt.emptyContext': '(contexte vide)',
+    'prompt.threadsOpen': '[Fils du projet — du plus récent au plus ancien ; réutilise le « chantier » d’un fil pour un suivi]',
+    'prompt.threadsClose': '[/Fils]',
+    'prompt.chantier': 'chantier {slug}',
     'ago.now': 'à l’instant',
     'ago.min': '{n} min',
     'ago.h': '{n} h',
@@ -960,6 +971,11 @@ export const MESSAGES = {
     'wd.pilotLocked': 'Le projet d’origine garde son dossier : il ne peut pas être déplacé.',
     'wd.backendOld': 'Ce backend ne sait pas encore changer de dossier : mets à jour le plugin sur la machine qui fait tourner Hermes.',
     'danger.title': 'Zone de danger',
+    'restart.title': 'Redémarrer le coordinateur',
+    'restart.hint': 'Quand {name} ne répond plus ou tourne en rond : arrête son tour en cours et démarre une NOUVELLE conversation {name} pour ce projet. Elle reçoit à nouveau les instructions et la liste des fils ; les fils continuent. L’ancienne conversation n’est pas supprimée (elle reste dans les Chats de Hermes).',
+    'restart.do': 'Redémarrer {name}',
+    'restart.confirm': 'Confirmer le redémarrage',
+    'restart.done': 'Nouvelle conversation {name} démarrée. Les fils n’ont pas été touchés.',
     'pause.title': 'Pause',
     'pause.hint': 'Mettre en pause arrête la conversation {name} et tous les fils en cours, met en pause les tâches planifiées de ce projet, et retient les nouveaux fils, les retours de fil et les tâches des bots jusqu’à la reprise. Rien n’est supprimé.',
     'pause.do': 'Mettre le projet en pause',
@@ -1395,6 +1411,13 @@ export function splitPrompt(text) {
     const end = body.indexOf(ctxClose[ci]);
     if (end >= 0) { body = body.slice(end + ctxClose[ci].length).replace(/^\s+/, ''); context = true; }
   }
+  // Threads snapshot sent with the coordinator's context (threadsSnapshot): hidden like the context.
+  const thOpen = MARK('prompt.threadsOpen'), thClose = MARK('prompt.threadsClose');
+  const ti = thOpen.findIndex(m => body.startsWith(m));
+  if (ti >= 0) {
+    const end = body.indexOf(thClose[ti]);
+    if (end >= 0) { body = body.slice(end + thClose[ti].length).replace(/^\s+/, ''); context = true; }
+  }
   for (let fi; (fi = fileOpen.findIndex(m => body.startsWith(m))) >= 0;) {
     const nameEnd = body.indexOf(']'), end = body.indexOf(fileClose[fi]);
     if (nameEnd < 0 || end < 0) break;
@@ -1699,6 +1722,19 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     }
     return t('prompt.ctxOpen') + projectName + ' — CONTEXT.md]\n' + role + extra + '\n\n' + (text || t('prompt.emptyContext')) + '\n' + t('prompt.ctxClose') + '\n\n';
   }
+  // What the coordinator knows of the threads when its context is (re)sent — a new or restarted
+  // coordinator conversation picks the work up from here. Not part of the context hash: a thread
+  // changing state does not re-send the whole context.
+  function threadsSnapshot() {
+    const rows = Object.entries(state.project?.threads || {}).filter(([, r]) => r && r.session_id)
+      .sort((a, b) => String(b[1].updated_at || '').localeCompare(String(a[1].updated_at || ''))).slice(0, 20);
+    if (!rows.length) return '';
+    const chantiers = Object.entries(state.project?.chantiers || {});
+    return t('prompt.threadsOpen') + '\n' + rows.map(([k, r]) => {
+      const slug = (chantiers.find(([, key]) => key === k) || [])[0];
+      return '- ' + [(r.title || k), botLabel(r.bot), slug ? t('prompt.chantier', {slug}) : '', bucketLabel(threadBucket(r))].filter(Boolean).join(' · ') + (r.summary ? ' — ' + r.summary : '');
+    }).join('\n') + '\n' + t('prompt.threadsClose') + '\n\n';
+  }
   async function compose(key, text, attachments) {
     const rec = record(key), block = contextBlock(key === 'main');
     // The context goes again when CONTEXT.md, the role/roster or the coordinator rules change (a new
@@ -1707,7 +1743,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     const sha = (state.files['CONTEXT.md']?.sha256 || 'empty') + ':' + reportRef(block);
     let out = '';
     const due = key === 'main' && (rec.ctx_turns || 0) >= CONTEXT_EVERY;
-    if (rec.context_sha !== sha || due) out += block;
+    if (rec.context_sha !== sha || due) out += block + (key === 'main' ? threadsSnapshot() : '');
     for (const a of attachments || []) {
       const r = await ctx.files.readText(a.folder, a.path);
       if (!r?.ok) throw Error(t('err.fileUnreadable', {path: a.path, reason: r?.message || r?.error}));
@@ -2133,6 +2169,16 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       } catch (e) { state.mainError = e?.message || String(e); throw e; }
     }),
     recreateMain: () => guard('main', async () => createSession('main', coordinatorBot(), coordinatorLabel())),
+    // Restart (Claude Projects → Project settings → Advanced → Restart Claude): stop the coordinator's
+    // turn, then a NEW coordinator conversation; the old one is detached (kept in previous_mains and in
+    // Hermes Chats), threads are untouched. Its first turn gets the context and the threads snapshot.
+    async restartMain() {
+      if (state.project?.main?.session_id && state.views.main?.running) { try { await api.interrupt('main'); } catch { /* already ended */ } }
+      for (let i = 0; state.busy.main && i < 30; i++) await new Promise(r => setTimeout(r, 100));
+      await api.recreateMain();
+      emit();
+      return state.project?.main?.session_id || '';
+    },
     openThread: key => guard(key, async () => {
       const v = await refresh(key);
       if (record(key)?.unread) await update(p => { p.threads[key].unread = false; });
@@ -3418,8 +3464,27 @@ function SettingsGeneral({ctx, p, setNotice, isPilot, onLeave}) {
     jsx(LanguagePicker, {ctx}),
     jsx(KitNote, {}),
     jsx('div', {children: jsx(Button, {size: 'sm', disabled: !dirty, onClick: async () => { try { await p.saveGeneral({name, icon, goal}); setSaved(t('saved')); } catch (e) { setNotice(e?.status === 409 ? t('conflict') : (e.message || String(e))); } }, children: t('save')})}),
+    jsx(RestartSection, {p, setNotice}),
     jsx(PauseSection, {p, setNotice}),
     jsx(DangerZone, {ctx, p, setNotice, onLeave})
+  ]});
+}
+
+function RestartSection({p, setNotice}) {
+  const [busy, setBusy] = useState(false), [confirm, setConfirm] = useState(false);
+  const name = p.coordinatorLabel;
+  const run = async () => {
+    setBusy(true);
+    try { await p.restartMain(); setNotice(t('restart.done', {name})); setConfirm(false); }
+    catch (e) { setNotice(e.message || String(e)); }
+    finally { setBusy(false); }
+  };
+  return jsxs('section', {'aria-label': t('restart.title'), style: {...S.col, gap: 8, paddingTop: 8, borderTop: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
+    jsx('h2', {style: S.h2, children: t('restart.title')}),
+    jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('restart.hint', {name})}),
+    jsx('div', {style: {display: 'flex', gap: 8}, children: confirm
+      ? [jsx(Button, {size: 'sm', disabled: busy || !!p.state.project?.paused, onClick: run, children: t('restart.confirm')}, 'c'), jsx(Button, {size: 'sm', variant: 'ghost', disabled: busy, onClick: () => setConfirm(false), children: t('cancel')}, 'x')]
+      : jsx(Button, {size: 'sm', variant: 'outline', disabled: busy || !!p.state.project?.paused, onClick: () => setConfirm(true), children: t('restart.do', {name})})})
   ]});
 }
 
