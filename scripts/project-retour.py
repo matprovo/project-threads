@@ -19,6 +19,10 @@ Each pass, read-only on the Hermes databases:
     answers (its summary) like for a message the person typed.
 At most ONE report per pass, so several threads ending together do not wake the coordinator in a loop.
 
+Hermes runs scripts from ~/.hermes/scripts, so the job runs a copy of this file. That copy immediately
+re-executes the plugin's own scripts/project-retour.py when it exists: after one copy, `hermes plugins
+update hermes-projects` alone keeps the job up to date.
+
 Bot inbox (scripts/project-inbox.py) while Desktop is closed: when no report was sent in a pass, the
 oldest task a bot queued in a project's inbox.json more than --inbox-settle seconds ago (default 60,
 well past the Desktop's 15 s poll, so an open Desktop always takes it first) is claimed under the
@@ -48,6 +52,28 @@ import subprocess
 import sys
 import tempfile
 import time
+
+
+def _run_installed_copy():
+    """The cron job runs a COPY of this file (~/.hermes/scripts/project-retour.py: Hermes scripts must live
+    there). So that `hermes plugins update` is enough, a copy hands over at once to the plugin's own,
+    always up-to-date script; it only runs itself when the plugin's script is missing."""
+    if os.environ.get('HERMES_PROJECTS_RETOUR_DELEGATED') == '1':
+        return
+    home = os.environ.get('HERMES_HOME', '').strip()
+    home = Path(home) if home and Path(home).is_absolute() else Path.home() / '.hermes'
+    target = home / 'plugins' / 'hermes-projects' / 'scripts' / 'project-retour.py'
+    try:
+        if not target.is_file() or os.path.realpath(target) == os.path.realpath(__file__):
+            return
+    except OSError:
+        return
+    os.environ['HERMES_PROJECTS_RETOUR_DELEGATED'] = '1'
+    os.execv(sys.executable, [sys.executable, str(target)] + sys.argv[1:])
+
+
+if __name__ == '__main__':
+    _run_installed_copy()
 
 THREAD_KEY = re.compile(r'^thread-[a-zA-Z0-9-]{8,80}$')
 BOT = re.compile(r'^[a-z0-9][a-z0-9_-]{0,62}$')
