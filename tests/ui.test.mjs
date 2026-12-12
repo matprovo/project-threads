@@ -136,7 +136,7 @@ test('Claude-like journey: cards → project, Agent principal centre, thread rig
   await waitFor(()=>assert.equal(JSON.parse(f.files['project.json'].text).threads[key].summary,'un deux trois'));
   // the delegated thread ended → its report reaches the coordinator (real session), shown as « Retour du fil »
   await waitFor(()=>assert.equal(f.sessions[mainId].messages.length,1));
-  assert.match(f.sessions[mainId].messages[0].content,/\[THREAD REPORT thread=[^ ]+ bot=alice status=done title=Liste trois mots\.\][\s\S]*un deux trois/);
+  assert.match(f.sessions[mainId].messages[0].content,/\[THREAD REPORT thread=[^ ]+ bot=alice status=done ref=[0-9a-f]{8} title=Liste trois mots\.\][\s\S]*un deux trois/);
   await waitFor(()=>within(main).getByTestId('thread-report'));
   // the coordinator answers that report (its summary) → its turn ends
   f.sessions[mainId].messages.push({role:'assistant',content:'Alice a listé trois mots : voir le fil.'});
@@ -1771,7 +1771,7 @@ test('thread report: a delegated thread that ends reports back to the coordinato
   f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:1,payload:{text:'Export corrigé, 3 tests verts.\n\nDétails…'}});
   await until(()=>mainSess.messages.length===before+1);
   const sent=mainSess.messages.at(-1).content;
-  assert.match(sent,/\[THREAD REPORT thread=thread-reportkey-\S+ bot=alice status=done title=Export CSV\]/);
+  assert.match(sent,/\[THREAD REPORT thread=thread-reportkey-\S+ bot=alice status=done ref=[0-9a-f]{8} title=Export CSV\]/);
   assert.match(sent,/Export corrigé, 3 tests verts\./);assert.match(sent,/« Export CSV »/);
   const parts=mod.splitPrompt(sent);
   assert.deepEqual(parts.report,{key,bot:'alice',status:'done',title:'Export CSV'});
@@ -1829,4 +1829,24 @@ test('thread report row: the coordinator chat shows « Retour du fil » with a b
   fireEvent.click(within(row).getByRole('button',{name:'Ouvrir le fil'}));
   await waitFor(()=>v.getByRole('button',{name:'Retour aux fils'}));
   v.unmount();pc.dispose();
+});
+
+test('thread report ref: same hash as scripts/project-retour.py; a report already posted (Desktop closed) is not posted again',async()=>{
+  assert.equal(mod.reportRef('Les deux correctifs sont faits.'),'bfaf7692');
+  assert.equal(mod.reportRef('  Éé — ok\r\n'),'81b9b0b3');
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const done=mod.wrapThreadReport({key:'thread-cccc3333',bot:'alice',title:'Correctifs',status:'done',text:'Les deux correctifs sont faits.'});
+  assert.match(done,/ ref=bfaf7692 /);
+  f.sessions['stored-main']={rt:'rt-main',profile:'default',messages:[{role:'user',content:done},{role:'assistant',content:'Résumé.'}],title:'Coordinateur'};
+  f.sessions['stored-th']={rt:'rt-th',profile:'alice',messages:[{role:'user',content:'Corrige.'},{role:'assistant',content:'Les deux correctifs sont faits.'}],title:'Correctifs'};
+  f.files['project.json'].text=JSON.stringify({id:'test',fixture_id:'c58082f6-b4b6',name:'Test Lot 0',bots:['alice','bob'],default_bot:'alice',
+    main:{session_id:'stored-main',bot:'default',route:{connectionId:'local',profile:'default',targetProfile:'default'},status:'idle',title:'Coordinateur',cwd:'/srv/hermes-projects/test'},
+    threads:{'thread-cccc3333':{session_id:'stored-th',bot:'alice',route:{connectionId:'local',profile:'alice',targetProfile:'alice'},status:'active',report_pending:true,title:'Correctifs',summary:'',cwd:'/srv/hermes-projects/test'}},
+    chantiers:{correctifs:'thread-cccc3333'}});
+  const p=mod.createProjects(sdk.host,f.ctx,()=>'z'+Math.random().toString(16).slice(2,10));
+  await p.load();await p.openMain();
+  await until(()=>p.record('thread-cccc3333').status==='idle'&&!p.record('thread-cccc3333').report_pending);
+  await p.drainReports();await new Promise(z=>setTimeout(z,30));await p.drainReports();
+  assert.equal(f.sessions['stored-main'].messages.filter(m=>/THREAD REPORT/.test(m.content)).length,1,'not posted twice');
+  p.dispose();
 });

@@ -1,4 +1,4 @@
-# Retour des fils au coordinateur (0.6.21)
+# Retour des fils au coordinateur (0.6.21, Desktop fermé : 0.6.22)
 
 Comme dans Claude Projects : quand un fil que le coordinateur a délégué termine (ou échoue), le
 coordinateur en est prévenu et résume le résultat dans le chat principal, avec un lien vers le fil.
@@ -25,9 +25,42 @@ coordinateur en est prévenu et résume le résultat dans le chat principal, ave
    est relu ; s'il a fini pendant que Desktop était fermé, son état réel est enregistré et, si c'était un
    fil délégué (marqué, ou rattaché à un chantier), le retour est envoyé.
 
+## Desktop fermé (0.6.22) : `scripts/project-retour.py` en tâche planifiée native
+Vérifié en lecture seule dans le cœur installé sur le GX10 (hermes-agent 750c82d8c6) :
+- Le gateway est le seul propriétaire des sessions. `hermes chat --resume <session> --query-file f --oneshot`
+  passe par le gateway canonique (`hermes_cli/gateway_chat.py`) : session.resume puis prompt.submit, le tour
+  tourne DANS le gateway (pas de second écrivain). Auth = socket unix `~/.hermes/gateway.sock` (même utilisateur),
+  ticket à usage unique ; les sessions Desktop et CLI portent le même propriétaire (uid), la garde passe.
+- `hermes cron --deliver` ne sait pas viser une session (`session:<id>` n'existe pas) ; mais un job
+  `--no-agent --script` exécute un script de `~/.hermes/scripts/` dans le gateway, Desktop ouvert ou fermé.
+- Fin de tour fiable, lisible en sqlite `mode=ro` : `session_admissions` (status `terminal`, outcome
+  completed/failed/interrupted…) dans `~/.hermes/profiles/<bot>/state.db` ; texte = dernier message
+  assistant `finish_reason='stop'`.
+
+Ce que fait le script à chaque passage (rien sur stdout, journal `~/hermes-projects/retour.log`) :
+1. fils délégués (`report_pending`, ou rattachés à un chantier et encore `active`) dont le dernier tour est
+   terminé (ou échoué) depuis plus de 90 s (Desktop ouvert le rapporte lui-même en direct) ;
+2. saute si la session du coordinateur contient déjà ce retour (même fil, même `ref` = hash FNV-1a de la
+   réponse, calculé pareil dans plugin.js) et saute si le coordinateur est en plein tour ;
+3. sinon `hermes [-p bot] chat --resume <session coordinateur> --query-file … --oneshot -Q` ;
+4. un seul retour par passage.
+Desktop, à la réouverture, ne reposte pas un retour déjà présent (même `ref`).
+
+### Mise en place sur la machine Hermes (une fois, par la personne)
+```bash
+mkdir -p ~/.hermes/scripts
+cp ~/.hermes/plugins/hermes-projects/scripts/project-retour.py ~/.hermes/scripts/
+python3 ~/.hermes/scripts/project-retour.py --dry-run; tail -n 5 ~/hermes-projects/retour.log   # n'envoie rien
+hermes cron create "every 2m" --no-agent --script project-retour.py --deliver local --name hermes-projects-retour
+hermes cron list            # noter l'id ; `hermes cron pause <id>` / `hermes cron remove <id>` pour arrêter
+```
+Aucun redémarrage (ni gateway, ni :9122/:9135), aucune permission ni config de profil modifiée.
+`scripts/update.sh` rafraîchit la copie de `~/.hermes/scripts/` si elle existe ; il ne crée jamais la tâche.
+
 ## Limites
-- Le plugin ne tourne que Desktop ouvert : un fil qui finit Desktop fermé est rattrapé à la réouverture,
-  pas en direct (même limite que la boîte d'entrée des bots, option A).
+- Sans la tâche planifiée, un fil qui finit Desktop fermé est rattrapé à la réouverture, pas en direct.
+- Avec `display.busy_input_mode: steer`, un retour soumis pendant un tour du coordinateur pourrait être
+  glissé dans ce tour : le script attend donc que le coordinateur soit inactif (à confirmer en recette).
 - « Attend ta réponse » n'est pas détecté automatiquement : le gateway n'expose pas d'événement
   d'attente fiable au plugin ; l'état reste réglable à la main dans le fil.
 - Un tour arrêté par la personne (interruption) n'est pas rapporté.
