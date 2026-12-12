@@ -1785,7 +1785,7 @@ test('thread report: a delegated thread that ends reports back to the coordinato
   assert.match(sent,/\[THREAD REPORT thread=thread-reportkey-\S+ bot=alice status=done ref=[0-9a-f]{8} title=Export CSV\]/);
   assert.match(sent,/Export corrigé, 3 tests verts\./);assert.match(sent,/« Export CSV »/);
   const parts=mod.splitPrompt(sent);
-  assert.deepEqual(parts.report,{key,bot:'alice',status:'done',title:'Export CSV'});
+  assert.deepEqual(parts.report,{key,bot:'alice',status:'done',title:'Export CSV',answer:'Export corrigé, 3 tests verts.\n\nDétails…'});
   await until(()=>!p.record(key).report_pending&&p.record(key).status==='idle');
   assert.match(p.record(key).summary,/Export corrigé/);
   // a turn the person types in the thread is NOT reported
@@ -1835,11 +1835,29 @@ test('thread report row: the coordinator chat shows « Retour du fil » with a b
   await waitFor(()=>v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
   fireEvent.click(v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
   const row=await waitFor(()=>v.getByTestId('thread-report'));
-  assert.match(row.textContent,/Retour du fil « Export CSV » \(Alice\) · terminé/);
+  assert.equal(row.getAttribute('aria-label'),'Retour du fil « Export CSV » (Alice) · terminé');
+  assert.equal(within(row).getByTestId('report-title').textContent,'Export CSV');
+  assert.match(within(row).getByTestId('report-gist').textContent,/^Alice · terminé — Export corrigé\.$/);
+  assert.equal(within(row).queryByTestId('report-answer'),null,'answer folded by default');
+  assert.ok(!/THREAD REPORT|Réponse finale du fil/.test(row.textContent),'no raw envelope');
+  fireEvent.click(within(row).getByRole('button',{name:'Voir la réponse'}));
+  assert.match(within(row).getByTestId('report-answer').textContent,/Export corrigé\./);
+  fireEvent.click(within(row).getByRole('button',{name:'Masquer la réponse'}));
+  assert.equal(within(row).queryByTestId('report-answer'),null);
   assert.ok(!/Dis à la personne/.test(v.getByRole('region',{name:'Agent principal'}).textContent),'the instruction to the coordinator is not shown as a user bubble');
   fireEvent.click(within(row).getByRole('button',{name:'Ouvrir le fil'}));
   await waitFor(()=>v.getByRole('button',{name:'Retour aux fils'}));
   v.unmount();pc.dispose();
+});
+
+test('thread report: envelope from the Desktop-closed script (other language, leading blank, long answer) is recognized', () => {
+  const env='\n[THREAD REPORT thread=thread-dddd4444 bot=luc status=error ref=0a1b2c3d title=Recette B]\nThe thread “Recette B” (Luc) you delegated has failed.\n\nFinal answer of the thread:\nLigne 1\n- point **gras**\n[/THREAD REPORT]\n';
+  const r=mod.splitPrompt(env).report;
+  assert.ok(r,'recognized');
+  assert.deepEqual([r.key,r.bot,r.status,r.title,r.answer],['thread-dddd4444','luc','error','Recette B','Ligne 1\n- point **gras**']);
+  const own=mod.unwrapThreadReport(mod.wrapThreadReport({key:'thread-eeee5555',bot:'alice',title:'T',status:'done',text:'Fait.\n```hermes-delegate\n{}\n```'}));
+  assert.equal(own.answer,'Fait.');
+  assert.equal(mod.unwrapThreadReport('Bonjour [THREAD REPORT thread=x bot=y status=done title=z]\nfoo\n[/THREAD REPORT]'),null,'only at the start of the message');
 });
 
 test('thread report ref: same hash as scripts/project-retour.py; a report already posted (Desktop closed) is not posted again',async()=>{

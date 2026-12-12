@@ -174,10 +174,32 @@ class AllerRetour(Base):
         time.sleep(0.2)
         self.assertEqual(len(self.sent()), 1, 'never twice')
         # the thread finishes that turn → its report goes back to the coordinator (the loop closes)
-        self.turn(self.alice, 'th-1', text='Test ajouté.')
-        self.run_script()
+        self.turn(self.alice, 'th-1', text='Test ajouté.', age=0)
+        self.run_script('--settle', '0')
         self.wait_sent(2)
         self.assertIn('[THREAD REPORT thread=thread-aaaa1111', self.sent()[1]['text'])
+        rec = self.pj()['threads']['thread-aaaa1111']
+        self.assertEqual(rec['status'], 'idle', 'no longer « active » once reported')
+        self.assertNotIn('report_pending', rec)
+        self.assertNotIn('relaunched_at', rec)
+
+    def test_relaunch_never_reports_the_previous_answer(self):
+        # GX10 recette 2026-12-12: the relaunch and the old « FIL B — prêt » answer were sent in one pass.
+        self.turn(self.alice, 'th-1', text='Ancien rapport.')
+        self.answer('rien')
+        self.run_script()                                                  # ledger seeded
+        self.answer('```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Refais."}\n```')
+        self.run_script()
+        self.wait_sent(1)
+        time.sleep(0.2)
+        self.assertEqual(len(self.sent()), 1, 'relaunch only, no report in the same pass')
+        self.run_script()                                                  # new turn not admitted yet
+        time.sleep(0.2)
+        self.assertFalse(any('Ancien rapport' in x['text'] for x in self.sent()), 'old answer never relayed')
+        self.turn(self.alice, 'th-1', text='Nouveau rapport.', age=0)
+        self.run_script('--settle', '0')
+        self.wait_sent(2)
+        self.assertIn('Nouveau rapport.', self.sent()[1]['text'])
 
     def test_limit_new_threads_running_threads_and_recent_answers(self):
         self.answer('rien')
