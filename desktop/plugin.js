@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, useEffect, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.7.7';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.7.8';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -117,6 +117,7 @@ export const MESSAGES = {
     'err.emptyInstruction': 'Empty instruction.',
     'err.steerRefused': 'Instruction refused by Hermes ({status}). No automatic fallback.',
     'err.badReview': 'Invalid follow-up state.',
+    'err.badSession': 'Invalid session id.',
     'err.threadMissing': 'Thread missing.',
     'err.oneBot': 'At least one bot is required.',
     'err.pilotCoord': 'The original project keeps its coordinator ({bot}).',
@@ -361,6 +362,23 @@ export const MESSAGES = {
     'general.iconAria': 'Project icon',
     'general.goal': 'Goal',
     'general.goalAria': 'Project goal',
+    'import.button': 'Import a session',
+    'import.title': 'Bring an existing Hermes session into this project',
+    'import.hint': '{name} reads the session, sums up where it stands and proposes what to keep (instructions, memory) and which threads to start. The session itself is not moved nor changed.',
+    'import.search': 'Search sessions',
+    'import.loading': 'Loading the sessions…',
+    'import.none': 'No session found.',
+    'import.unsupported': 'This Hermes does not list its sessions to plugins ({reason}). Paste the session id instead.',
+    'import.manual': 'Session id',
+    'import.do': 'Import',
+    'import.meta': '{n} messages · {when}',
+    'import.done': '{title} sent to {name}: it reads it and proposes the next steps.',
+    'import.already': 'This session was already imported into this project.',
+    'import.own': 'This session already belongs to this project.',
+    'import.empty': 'This session has no message to bring.',
+    'import.shown': 'Imported session: {title} ({n} messages)',
+    'import.prompt': 'The person brings the work of an existing Hermes session into this project: « {title} » ({n} messages, transcript below, most recent last). Pick up where it left off: sum up in 3 to 5 lines where it stands, then give setup recommendations — what to keep in the project instructions or memory (hermes-memory blocks) and the threads to start, as hermes-suggest blocks. Do not start a thread before the person agrees.',
+    'import.withSession': 'Then bring in an existing Hermes session',
     'limit.title': 'Usage limits',
     'limit.auto': 'Continue automatically when a usage limit resets',
     'limit.hint': 'A turn stopped by a usage or rate limit (coordinator or thread) is continued in the same session after 15 min, then 30 min, 1 h, 2 h… (8 tries at most), while this project is open in Desktop and not paused.',
@@ -690,6 +708,7 @@ export const MESSAGES = {
     'err.emptyInstruction': 'Consigne vide.',
     'err.steerRefused': 'Consigne refusée par Hermes ({status}). Aucun repli automatique.',
     'err.badReview': 'État de suivi invalide.',
+    'err.badSession': 'Identifiant de session invalide.',
     'err.threadMissing': 'Fil absent.',
     'err.oneBot': 'Au moins un bot est requis.',
     'err.pilotCoord': 'Le projet pilote garde son coordinateur ({bot}).',
@@ -927,6 +946,23 @@ export const MESSAGES = {
     'general.iconAria': 'Icône du projet',
     'general.goal': 'Objectif',
     'general.goalAria': 'Objectif du projet',
+    'import.button': 'Importer une session',
+    'import.title': 'Amener une session Hermes existante dans ce projet',
+    'import.hint': '{name} lit la session, résume où elle en est et propose quoi garder (instructions, mémoire) et quels fils lancer. La session elle-même n’est ni déplacée ni modifiée.',
+    'import.search': 'Rechercher une session',
+    'import.loading': 'Chargement des sessions…',
+    'import.none': 'Aucune session trouvée.',
+    'import.unsupported': 'Ce Hermes ne liste pas ses sessions aux plugins ({reason}). Colle plutôt l’identifiant de la session.',
+    'import.manual': 'Identifiant de session',
+    'import.do': 'Importer',
+    'import.meta': '{n} messages · {when}',
+    'import.done': '{title} envoyée à {name} : il la lit et propose la suite.',
+    'import.already': 'Cette session a déjà été importée dans ce projet.',
+    'import.own': 'Cette session appartient déjà à ce projet.',
+    'import.empty': 'Cette session n’a aucun message à reprendre.',
+    'import.shown': 'Session importée : {title} ({n} messages)',
+    'import.prompt': 'La personne amène dans ce projet le travail d’une session Hermes existante : « {title} » ({n} messages, transcription ci-dessous, la plus récente en dernier). Reprends là où elle s’est arrêtée : résume en 3 à 5 lignes où elle en est, puis donne des recommandations de mise en place — ce qu’il faut garder dans les instructions ou la mémoire du projet (blocs hermes-memory) et les fils à lancer, en blocs hermes-suggest. Ne lance aucun fil avant l’accord de la personne.',
+    'import.withSession': 'Puis y amener une session Hermes existante',
     'limit.title': 'Limites d’usage',
     'limit.auto': 'Continuer automatiquement quand une limite d’usage se lève',
     'limit.hint': 'Un tour arrêté par une limite d’usage ou de débit (coordinateur ou fil) reprend dans la même session après 15 min, puis 30 min, 1 h, 2 h… (8 essais au plus), tant que ce projet est ouvert dans Desktop et pas en pause.',
@@ -1390,6 +1426,25 @@ export function reportRef(text) {
 // One coordinator directive = one ref (same formula in scripts/project-retour.py): a directive is
 // executed once, whether Desktop (live, or catching up on open) or the Desktop-closed job runs it.
 export const delegationRef = d => reportRef(String(d?.bot || '') + '\n' + String(d?.chantier || '') + '\n' + String(d?.task || '').trim());
+// Imported session (Claude Projects « Continue in project »): the transcript goes to the coordinator in
+// one envelope, shown in the chat as a one-line card.
+const IMPORT_RE = /^\[SESSION IMPORT session=(\S+) n=(\d+) title=([^\]\n]*)\]\n[\s\S]*\[\/SESSION IMPORT\]\s*$/;
+export const IMPORT_MAX_CHARS = 24000, IMPORT_MAX_MESSAGES = 40;
+export function sessionTranscript(messages) {
+  const rows = (messages || []).filter(m => (m.role === 'user' || m.role === 'assistant') && textOf(m).trim()).slice(-IMPORT_MAX_MESSAGES)
+    .map(m => (m.role === 'user' ? '## User\n' : '## Assistant\n') + (m.role === 'user' ? splitPrompt(textOf(m)).body : stripDelegations(textOf(m))).trim().slice(0, 2000));
+  let out = rows.join('\n\n');
+  if (out.length > IMPORT_MAX_CHARS) out = '…\n' + out.slice(-IMPORT_MAX_CHARS);
+  return {text: out, count: rows.length};
+}
+export function wrapImport({session, title, count, text}) {
+  const name = String(title || session).replace(/[\]\n]/g, ' ').slice(0, 120);
+  return '[SESSION IMPORT session=' + session + ' n=' + count + ' title=' + name + ']\n' + t('import.prompt', {title: name, n: count}) + '\n\n' + text + '\n[/SESSION IMPORT]';
+}
+export function unwrapImport(text) {
+  const m = String(text || '').match(IMPORT_RE);
+  return m ? {session: m[1], count: Number(m[2]), title: m[3]} : null;
+}
 export const MAX_AUTO_ROUNDS = 6;   // coordinator follow-ups to one thread before the person must step in
 export function wrapThreadReport({key, bot, title, status, text}) {
   const st = REPORT_STATUS.includes(status) ? status : 'done';
@@ -1441,6 +1496,8 @@ export function splitPrompt(text) {
   // The coordinator path prefixes context/files BEFORE the wrapped task: unwrap after stripping them.
   const late = !early && unwrapOutOfBand(body);
   if (late) ({body, via} = late);
+  const imported = unwrapImport(body);
+  if (imported) return {body: t('import.shown', {title: imported.title, n: imported.count}), context, files, via, imported};
   const report = unwrapThreadReport(body);
   return report ? {body, context, files, via, report} : {body, context, files, via};
 }
@@ -1953,6 +2010,10 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       }
     }
   }
+  function ownSessions() {
+    const p = state.project || {};
+    return new Set([p.main?.session_id, ...Object.values(p.threads || {}).map(r => r?.session_id), ...(p.previous_mains || []).map(x => x?.session_id)].filter(Boolean));
+  }
   function noteDelegation(entry) {
     state.delegations = [...(state.delegations || []), {at: now(), ...entry}].slice(-8);
     if (entry.key) state.lastDelegationOpen = entry.key;
@@ -2359,6 +2420,36 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       return 0;
     },
     async setAutoResume(on) { await update(p => { if (on) delete p.auto_resume; else { p.auto_resume = false; for (const r of [p.main, ...Object.values(p.threads || {})]) if (r) delete r.limit; } }); emit(); },
+    // Hermes sessions the person can bring in (native session.list, stored scope), minus this project's own.
+    async listSessions(query = '') {
+      const route = await routeFor(coordinatorBot());
+      const q = String(query || '').trim();
+      let res;
+      try { res = await rpc(route, 'session.list', {scope: 'stored', limit: 50, picker: true, ...(q ? {query: q} : {})}); }
+      catch (e) {
+        if (!/invalid[_ ]params|unknown|not (?:found|supported)|unexpected/i.test(String(e?.message || e))) throw e;
+        res = await rpc(route, 'session.list', {limit: 50});      // older gateway: live sessions only
+      }
+      const own = ownSessions();
+      return (res?.sessions || []).filter(x => x && (x.session_id || x.id) && !own.has(x.id) && !own.has(x.session_id))
+        .filter(x => !q || (String(x.title || '') + ' ' + (x.id || x.session_id)).toLowerCase().includes(q.toLowerCase()));
+    },
+    async importSession({session_id, title} = {}) {
+      if (state.project?.paused) throw Error(t('err.paused'));
+      const sid = String(session_id || '').trim();
+      if (!/^[A-Za-z0-9][A-Za-z0-9_.:-]{2,127}$/.test(sid)) throw Error(t('err.badSession'));
+      if (ownSessions().has(sid)) throw Error(t('import.own'));
+      if ((state.project?.imports || []).some(x => x.session_id === sid)) throw Error(t('import.already'));
+      const route = await routeFor(coordinatorBot());
+      const snap = await rpc(route, 'session.resume', {session_id: sid});
+      const {text, count} = sessionTranscript(snap?.messages);
+      if (!count) throw Error(t('import.empty'));
+      const name = String(title || snap?.info?.title || sid);
+      await api.send('main', wrapImport({session: sid, title: name, count, text}), [], []);
+      await update(p => { p.imports = [...(Array.isArray(p.imports) ? p.imports : []), {session_id: sid, title: name.slice(0, 120), at: now()}].slice(-50); });
+      emit();
+      return {title: name, count};
+    },
     memory: () => memoryItems(state.files['MEMORY.md']?.text),
     rememberNote: text => applyMemory([{op: 'remember', text}]),
     forgetNote: text => applyMemory([], renderMemory(memoryItems(state.files['MEMORY.md']?.text).filter(i => i !== text))),
@@ -3492,6 +3583,39 @@ function SettingsGeneral({ctx, p, setNotice, isPilot, onLeave}) {
   ]});
 }
 
+function ImportSessionDialog({p, onClose, setNotice}) {
+  const [q, setQ] = useState(''), [list, setList] = useState(null), [err, setErr] = useState(''), [manual, setManual] = useState(''), [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let live = true;
+    const h = setTimeout(() => { p.listSessions(q).then(l => { if (live) { setList(l); setErr(''); } }).catch(e => { if (live) { setList([]); setErr(e.message || String(e)); } }); }, q ? 250 : 0);
+    return () => { live = false; clearTimeout(h); };
+  }, [q]);
+  const go = async (session_id, title) => {
+    setBusy(true);
+    try { const r = await p.importSession({session_id, title}); setNotice(t('import.done', {title: r.title, name: p.coordinatorLabel})); onClose(); }
+    catch (e) { setErr(e.message || String(e)); }
+    finally { setBusy(false); }
+  };
+  return jsx(Modal, {title: t('import.title'), onClose, width: 560, height: 'min(560px, 88vh)', children: jsxs('div', {style: {...S.col, gap: 10, padding: 16, flex: 1, minHeight: 0}, children: [
+    jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('import.hint', {name: p.coordinatorLabel})}),
+    jsx(Field, {'aria-label': t('import.search'), placeholder: t('import.search'), value: q, onChange: e => setQ(e.target.value), style: {width: '100%'}}),
+    err ? jsx('p', {role: 'alert', style: {...S.small, margin: 0, color: 'var(--ui-text-secondary)'}, children: list && !list.length && !q ? t('import.unsupported', {reason: err}) : err}) : null,
+    jsx('div', {role: 'list', 'aria-label': t('import.title'), style: {...S.col, gap: 2, flex: 1, minHeight: 80, overflowY: 'auto'}, children: list === null
+      ? jsx('span', {style: {...S.small, ...S.muted}, children: t('import.loading')})
+      : list.length ? list.map(x => { const sid = x.session_id || x.id; return jsxs('div', {role: 'listitem', style: {display: 'flex', alignItems: 'center', gap: 8, padding: '6px 4px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
+          jsxs('span', {style: {...S.col, flex: 1, minWidth: 0, gap: 1}, children: [
+            jsx('span', {style: {fontSize: 13, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: x.title || sid}),
+            jsx('span', {style: {...S.small, ...S.muted}, children: t('import.meta', {n: x.message_count || 0, when: x.started_at ? ago(typeof x.started_at === 'number' ? new Date(x.started_at * 1000).toISOString() : x.started_at) : '—'}) + (x.model ? ' · ' + x.model : '')})]}),
+          jsx(Button, {size: 'xs', variant: 'outline', disabled: busy, 'aria-label': t('import.do') + ' — ' + (x.title || sid), onClick: () => go(sid, x.title), children: t('import.do')})
+        ]}, sid); })
+        : err ? null : jsx('span', {style: {...S.small, ...S.muted}, children: t('import.none')})}),
+    jsxs('div', {style: {display: 'flex', gap: 6, alignItems: 'center'}, children: [
+      jsx(Field, {'aria-label': t('import.manual'), placeholder: t('import.manual'), value: manual, onChange: e => setManual(e.target.value), style: {flex: 1, minWidth: 0}}),
+      jsx(Button, {size: 'sm', disabled: busy || !manual.trim(), onClick: () => go(manual.trim()), children: t('import.do')})
+    ]})
+  ]})});
+}
+
 function LimitSection({p, setNotice}) {
   const on = p.state.project?.auto_resume !== false;
   return jsxs('section', {'aria-label': t('limit.title'), style: {...S.col, gap: 6, paddingTop: 8, borderTop: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
@@ -4108,11 +4232,14 @@ function ProjectView({ctx, p, onBack}) {
   const [attachments, setAttachments] = useState([]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [reply, setReply] = useState(null);
+  const [importing, setImporting] = useState(false);
   useEffect(() => p.subscribe(() => paint(x => x + 1)), [p]);
   useEffect(() => onPinsChange(() => paint(x => x + 1)), []);
   const pid = p.projectId, mainSession = p.state.project?.main?.session_id || '', pname = p.state.project?.name || pid;
   // A coordinator conversation created (or recreated on another bot) after the pin moves the pin to it.
   useEffect(() => { if (pid && mainSession) syncProjectPin(ctx, host, {id: pid, name: pname, session: mainSession}); }, [pid, mainSession, pname]);
+  // « Then bring in an existing session » ticked at creation: the import dialog opens once.
+  useEffect(() => { if (p.state.views.main && pid && ctx.storage?.get?.('openImport:' + pid, false)) { ctx.storage?.remove?.('openImport:' + pid); ctx.storage?.set?.('openImport:' + pid, false); setImporting(true); } }, [!!p.state.views.main, pid]);
   const openMain = () => p.openMain().then(async () => { if (p.state.coordNotice) setNotice(p.state.coordNotice); await p.catchUpDelegations?.(); const n = await p.drainReports?.(); return n ? 0 : p.drainInbox?.(); }).catch(e => setNotice(e.message || String(e)));
   useEffect(() => { openMain(); }, [p]);
   // Bot inbox: while the project is open, keep moving queued bot tasks into the coordinator.
@@ -4153,6 +4280,7 @@ function ProjectView({ctx, p, onBack}) {
       pid ? (() => { const on = isProjectPinned(ctx, pid); return jsx(Ghost, {icon: on ? 'pinned' : 'pin', 'aria-pressed': on, label: t(on ? 'pin.unpin' : 'pin.pin', {name: pname}),
         onClick: () => { const r = setProjectPinned(ctx, host, {id: pid, name: pname, session: mainSession}, !on); setNotice(r === 'pending' ? t('pin.pending', {coord: p.coordinatorLabel}) : r === 'unsupported' ? t('pin.unsupported') : ''); }}); })() : null,
       jsx('span', {style: {flex: 1}}),
+      main && !st.project?.paused ? jsx(Ghost, {icon: 'cloud-download', label: t('import.button'), onClick: () => setImporting(true), children: t('import.button')}) : null,
       main || st.mainError ? jsx(CoordinatorBotPicker, {p, setNotice}) : null,
       panel ? null : jsx(Ghost, {icon: 'layout-sidebar-right', onClick: () => showPanel(true), children: [t('page.threadsContext'), waiting ? jsx(Tag, {variant: 'solid', children: waiting}) : null]})
     ]}),
@@ -4207,6 +4335,7 @@ function ProjectView({ctx, p, onBack}) {
               jsx(ThreadList, {p, onOpen: openThread, view: currentView})
       ]}) : null
     ]}),
+    importing ? jsx(ImportSessionDialog, {p, setNotice, onClose: () => setImporting(false)}) : null,
     settingsOpen ? jsx(Modal, {title: t('settings.title'), onClose: () => setSettingsOpen(false),
       children: jsx(Settings, {ctx, p, setNotice, attachments, onAttach: toggleAttach, onLeave: note => { setSettingsOpen(false); onBack(note); }})}) : null
   ]});
@@ -4281,6 +4410,7 @@ export function ProjectsPage({ctx, controller}) {
   const [opened, setOpened] = useState(null), [rows, setRows] = useState(null), [error, setError] = useState('');
   const [newName, setName] = useState(''), [creating, setCreating] = useState(false), [form, setForm] = useState(false);
   const [newFolder, setFolder] = useState('');
+  const [withSession, setWithSession] = useState(false);
   const [, repin] = useState(0), [pinNote, setPinNote] = useState('');
   const [wanted, setWanted] = useState(() => requestedProject());
   const [showArchived, setShowArchived] = useState(false), [reload, setReload] = useState(0);
@@ -4323,7 +4453,7 @@ export function ProjectsPage({ctx, controller}) {
     e.preventDefault();
     if (busy.current) return;
     busy.current = true; setCreating(true); setError('');
-    try { const entry = await createProject(ctx, newName, rows?.workdir ? newFolder : ''); setName(''); setFolder(''); setForm(false); setOpened(entry); }
+    try { const entry = await createProject(ctx, newName, rows?.workdir ? newFolder : ''); if (withSession) ctx.storage?.set?.('openImport:' + entry.id, true); setName(''); setFolder(''); setWithSession(false); setForm(false); setOpened(entry); }
     catch (err) { setError(err?.status === 409 ? t('err.projectExists') : workdirError(err)); }
     finally { busy.current = false; setCreating(false); }
   };
@@ -4388,6 +4518,7 @@ export function ProjectsPage({ctx, controller}) {
         jsxs('label', {style: S.field, children: [t('gallery.projectName'), jsx(Field, {'aria-label': t('gallery.projectName'), autoFocus: true, required: true, maxLength: 120, value: newName, onChange: e => setName(e.target.value)})]}),
         rows.workdir ? jsxs('label', {style: S.field, children: [t('gallery.folder'), jsx(FolderField, {ctx, value: newFolder, onChange: setFolder, label: t('gallery.folderAria'), disabled: creating})]}) : null,
         rows.workdir ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('gallery.folderHint', {machine: rows.machine || t('wd.thisHost')})}) : null,
+        jsxs('label', {style: {display: 'flex', alignItems: 'center', gap: 8, ...S.small}, children: [jsx(Check, {label: t('import.withSession'), checked: withSession, onChange: () => setWithSession(v => !v), disabled: creating}), t('import.withSession')]}),
         error ? jsx('p', {role: 'alert', style: {margin: 0, color: 'var(--ui-red)', ...S.small}, children: error}) : null,
         jsxs('div', {style: {display: 'flex', gap: 8, justifyContent: 'flex-end'}, children: [
           jsx(Ghost, {disabled: creating, onClick: closeForm, children: t('cancel')}),
