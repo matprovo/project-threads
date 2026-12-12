@@ -64,7 +64,7 @@ jobs:
         if: steps.v.outputs.publish == '1'
         run: |
           set -euo pipefail
-          for f in dashboard/plugin_api.py desktop/plugin.js dashboard/manifest.json plugin.yaml scripts/project-inbox.py; do
+          for f in dashboard/plugin_api.py desktop/plugin.js dashboard/manifest.json plugin.yaml scripts/project-inbox.py scripts/project-retour.py; do
             test -f "$f" || { echo "::error::Livrable manquant : $f"; exit 1; }
           done
 
@@ -83,9 +83,10 @@ jobs:
             dashboard/manifest.json \
             plugin.yaml \
             scripts/project-inbox.py \
+            scripts/project-retour.py \
             --target "$GITHUB_SHA" \
             --latest \
             --title "Project Threads $TAG" \
             --notes "Release automatique de Project Threads $TAG (commit $GITHUB_SHA).
-          Livrables : plugin_api.py (backend), plugin.js (Desktop), manifest.json, plugin.yaml, project-inbox.py (boîte d'entrée des bots).
+          Livrables : plugin_api.py (backend), plugin.js (Desktop), manifest.json, plugin.yaml, project-inbox.py (boîte d'entrée des bots), project-retour.py (retour des fils Desktop fermé).
           Installer depuis Git dans Hermes. Voir README.md pour le suivi automatique."

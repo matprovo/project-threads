@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, useEffect, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.6.20';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.6.22';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -184,6 +184,17 @@ export const MESSAGES = {
     'inbox.cmdAria': 'Command a bot runs to drop a task here',
     'inbox.limit': 'Limit: a task reaches {name} only while this project is open in Hermes Desktop (checked on open, after each reply and every 15 s). When Desktop is closed, tasks wait in the queue.',
     'inbox.chantier': '(chantier: {slug})',
+    // thread → coordinator report (the coordinator summarizes delegated work in the main chat)
+    'report.status.done': 'finished',
+    'report.status.error': 'failed',
+    'report.prompt': 'The thread “{title}” ({bot}) you delegated has {status}. Its final answer is below. '
+      + 'Tell the person in 2 to 4 short sentences what was done, what is left or what they need to decide, '
+      + 'and name the thread “{title}” so they can open it. Do not repeat the whole answer and do not delegate again unless a next step is clearly needed.',
+    'report.answer': 'Final answer of the thread:',
+    'report.empty': '(no text in the final answer)',
+    'report.row': 'Update from the thread “{title}” ({bot}) · {status}',
+    'report.open': 'Open the thread',
+    'err.reportSend': 'Thread update to the coordinator not confirmed; it will be retried. {reason}',
     'err.inboxSend': 'Bot inbox: send not confirmed, the task stays queued. {reason}',
     'err.inboxAck': 'Bot inbox: task delivered but not acknowledged ({reason}).',
     'tr.working': '{name} is working…',
@@ -648,6 +659,17 @@ export const MESSAGES = {
     'inbox.cmdAria': 'Commande qu’un bot lance pour déposer une tâche ici',
     'inbox.limit': 'Limite : une tâche n’atteint {name} que lorsque ce projet est ouvert dans Hermes Desktop (vérifié à l’ouverture, après chaque réponse et toutes les 15 s). Desktop fermé, les tâches attendent dans la file.',
     'inbox.chantier': '(chantier : {slug})',
+    // retour fil → coordinateur (le coordinateur résume le travail délégué dans le chat principal)
+    'report.status.done': 'terminé',
+    'report.status.error': 'échoué',
+    'report.prompt': 'Le fil « {title} » ({bot}) que tu as délégué a {status}. Sa réponse finale est ci-dessous. '
+      + 'Dis à la personne en 2 à 4 phrases courtes ce qui a été fait, ce qui reste ou ce qu’elle doit décider, '
+      + 'et nomme le fil « {title} » pour qu’elle puisse l’ouvrir. Ne recopie pas toute la réponse et ne redélègue pas sauf si une suite est clairement nécessaire.',
+    'report.answer': 'Réponse finale du fil :',
+    'report.empty': '(aucun texte dans la réponse finale)',
+    'report.row': 'Retour du fil « {title} » ({bot}) · {status}',
+    'report.open': 'Ouvrir le fil',
+    'err.reportSend': 'Retour du fil au coordinateur non confirmé ; nouvel essai plus tard. {reason}',
     'err.inboxSend': 'Boîte d’entrée : envoi non confirmé, la tâche reste en file. {reason}',
     'err.inboxAck': 'Boîte d’entrée : tâche livrée mais non acquittée ({reason}).',
     'tr.working': '{name} travaille…',
@@ -1162,6 +1184,34 @@ const unwrapOutOfBand = body => {
   const from = m[1].match(/\bfrom=([a-z0-9][a-z0-9_-]{0,62})\b/);
   return {body: m[2], via: from ? from[1] : ''};
 };
+// Thread → coordinator report. When a turn the coordinator delegated ends, the plugin writes this
+// envelope into the coordinator conversation (a real message in the real session) so the coordinator
+// summarizes the result in the main chat. splitPrompt recognizes it and the transcript shows a compact
+// « update from the thread » row with a button that opens the thread, instead of a user bubble.
+const REPORT_STATUS = ['done', 'error'];
+// Same hash as scripts/project-retour.py (the Desktop-closed path): FNV-1a 32-bit over the UTF-8 bytes
+// of the trimmed final answer. Used to never post the same report twice from both paths.
+export function reportRef(text) {
+  let h = 0x811c9dc5;
+  for (const b of new TextEncoder().encode(String(text || '').replace(/\r\n/g, '\n').trim())) { h ^= b; h = Math.imul(h, 0x01000193) >>> 0; }
+  return h.toString(16).padStart(8, '0');
+}
+export function wrapThreadReport({key, bot, title, status, text}) {
+  const st = REPORT_STATUS.includes(status) ? status : 'done';
+  const k = THREAD_KEY.test(String(key || '')) ? key : '';
+  const b = OOB_FROM.test(String(bot || '')) ? bot : '';
+  const name = String(title || '').replace(/[\]\r\n]/g, ' ').trim().slice(0, 80) || t('thread.newTitle');
+  const answer = String(stripDelegations(text || '')).trim();
+  const body = t('report.prompt', {title: name, bot: botLabel(b), status: t('report.status.' + st)})
+    + '\n\n' + t('report.answer') + '\n' + (answer ? (answer.length > REPORT_MAX ? answer.slice(0, REPORT_MAX) + '…' : answer) : t('report.empty'));
+  return '[THREAD REPORT thread=' + k + ' bot=' + b + ' status=' + st + ' ref=' + reportRef(text) + ' title=' + name + ']\n' + body + '\n[/THREAD REPORT]';
+}
+const REPORT_MAX = 4000;
+export function unwrapThreadReport(text) {
+  const m = String(text || '').match(/^\[THREAD REPORT thread=([^ \]]*) bot=([^ \]]*) status=([a-z]+)(?: ref=([0-9a-f]{8}))? title=([^\]\n]*)\][ \t]*\r?\n[\s\S]*\[\/THREAD REPORT\]\s*$/);
+  if (!m) return null;
+  return {key: THREAD_KEY.test(m[1]) ? m[1] : '', bot: OOB_FROM.test(m[2]) ? m[2] : '', status: REPORT_STATUS.includes(m[3]) ? m[3] : 'done', title: m[5].trim()};
+}
 export function splitPrompt(text) {
   let body = String(text || ''), context = false, via = '';
   const early = unwrapOutOfBand(body);
@@ -1182,7 +1232,8 @@ export function splitPrompt(text) {
   // The coordinator path prefixes context/files BEFORE the wrapped task: unwrap after stripping them.
   const late = !early && unwrapOutOfBand(body);
   if (late) ({body, via} = late);
-  return {body, context, files, via};
+  const report = unwrapThreadReport(body);
+  return report ? {body, context, files, via, report} : {body, context, files, via};
 }
 
 export function summarize(text, max = 140) {
@@ -1562,6 +1613,38 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     return v.receipt;
   }
 
+  // Pending thread reports, kept in the plugin's storage per project so a reload does not lose them.
+  const reportsKey = () => 'reports:' + projectId;
+  let reportsMem = null;
+  const loadReports = () => {
+    if (!reportsMem) { const r = ctx.storage?.get?.(reportsKey(), []); reportsMem = Array.isArray(r) ? r : []; }
+    return reportsMem.slice();
+  };
+  const saveReports = list => { reportsMem = list.slice(-10); ctx.storage?.set?.(reportsKey(), reportsMem); };
+  function queueReport(entry) {
+    saveReports([...loadReports().filter(r => !(r.key === entry.key && r.text === entry.text)), {...entry, text: String(entry.text || '').slice(0, REPORT_MAX + 200), at: now()}]);
+    state.reportsPending = loadReports().length;
+  }
+  const markReportPending = key => update(p => { const r = p.threads[key]; if (r) r.report_pending = true; });
+  // Catch-up on open: a thread still marked running (or awaiting a report) whose session has ended
+  // while this project was not on screen — Desktop closed, another page — gets its real final state
+  // and, if the coordinator delegated that turn, its report. Read-only on the sessions.
+  async function reconcileThreads() {
+    const keys = Object.entries(state.project?.threads || {}).filter(([, r]) => r && r.session_id && (r.report_pending || ['creating', 'active'].includes(r.status))).map(([k]) => k);
+    for (const key of keys) {
+      if (disposed) return;
+      let v;
+      try { v = await refresh(key, true); } catch { continue; }
+      if (!v || v.running) continue;
+      const last = [...(v.messages || [])].reverse().find(m => m.role === 'assistant' && textOf(m).trim());
+      const rec = record(key);
+      const finalText = last ? textOf(last) : '';
+      await update(p => { const r = p.threads[key]; if (!r) return; if (['creating', 'active'].includes(r.status)) r.status = 'idle'; if (finalText) r.summary = summarize(finalText); r.updated_at = now(); r.unread = !v.focused; delete r.report_pending; }).catch(() => {});
+      const delegated = rec?.report_pending || Object.values(state.project?.chantiers || {}).includes(key);
+      if (delegated && (rec?.report_pending || ['creating', 'active'].includes(rec?.status)) && finalText) queueReport({key, bot: rec.bot || '', title: rec.title || '', status: 'done', text: finalText});
+    }
+    emit();
+  }
   function noteDelegation(entry) {
     state.delegations = [...(state.delegations || []), {at: now(), ...entry}].slice(-8);
     if (entry.key) state.lastDelegationOpen = entry.key;
@@ -1574,12 +1657,12 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     const existingKey = slug ? state.project.chantiers?.[slug] : '';
     const existing = existingKey && record(existingKey);
     if (existing && existing.session_id && existing.review !== 'resolved' && existing.status !== 'resolved') {
-      await api.send(existingKey, d.task, []);                 // follow-up to the thread already on this chantier
+      await api.send(existingKey, d.task, [], [], {fromCoordinator: true}); // follow-up to the thread already on this chantier
       noteDelegation({key: existingKey, bot: existing.bot, title: existing.title, chantier: slug, reused: true});
       return;
     }
     if (!(state.project.bots || []).includes(d.bot)) throw Error(t('err.botNotAllowed', {bot: botLabel(d.bot)}));
-    const key = await api.newThread(d.bot, d.title, d.task, []); // real session.create via host.requestProfile
+    const key = await api.newThread(d.bot, d.title, d.task, [], {fromCoordinator: true}); // real session.create via host.requestProfile
     if (slug) await update(p => { if (!p.chantiers || typeof p.chantiers !== 'object') p.chantiers = {}; p.chantiers[slug] = key; });
     noteDelegation({key, bot: d.bot, title: d.title || record(key)?.title || '', chantier: slug, reused: false});
   }
@@ -1630,11 +1713,15 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       v.error = interrupted ? t('msg.interrupted') : failed ? t('msg.failed', {reason: String(p.error || t('msg.hermesError'))}) : '';
       v.completions = (v.completions || 0) + 1;
       const status = failed ? 'error' : interrupted ? 'interrupted' : 'idle';
-      update(r => { const t = key === 'main' ? r.main : r.threads[key]; if (!t) return; t.status = status; t.updated_at = now(); if (key !== 'main') t.unread = !v.focused; if (finalText) t.summary = summarize(finalText); })
+      update(r => { const t = key === 'main' ? r.main : r.threads[key]; if (!t) return; t.status = status; t.updated_at = now(); if (key !== 'main') t.unread = !v.focused; if (finalText) t.summary = summarize(finalText); if (!interrupted) delete t.report_pending; })
         .catch(e => { state.error = t('err.statusNotSaved', {reason: e.message || e}); emit(); });
       // Coordinator reply may carry hermes-delegate blocks → open/continue real threads.
       if (key === 'main' && !failed && !interrupted && finalText) runDelegations(finalText);
-      refresh(key).then(() => { v.live = ''; emit(); if (key === 'main') api.drainInbox().catch(() => {}); }).catch(e => { state.error = e.message || String(e); emit(); });
+      // A delegated turn that ended (or failed) goes back to the coordinator, which summarizes it in
+      // the main chat. A turn the person stopped is not reported.
+      if (key !== 'main' && rec?.report_pending && !interrupted)
+        queueReport({key, bot: rec.bot || '', title: rec.title || '', status: failed ? 'error' : 'done', text: failed ? (v.error || finalText) : finalText});
+      refresh(key).then(() => { v.live = ''; emit(); if (key === 'main') api.drainReports().then(n => n ? 0 : api.drainInbox()).catch(() => {}); else api.drainReports().catch(() => {}); }).catch(e => { state.error = e.message || String(e); emit(); });
     }
     emit();
   });
@@ -1779,6 +1866,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
           await recomputeBots();
         }
         state.phase = 'ready';
+        // Rattrapage : fils terminés pendant que ce projet n'était pas affiché → état réel + retour au coordinateur.
+        reconcileThreads().then(() => api.drainReports()).catch(() => {});
       } catch (e) { state.phase = 'error'; state.error = e.message || String(e); throw e; }
       finally { emit(); }
     },
@@ -1820,7 +1909,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       return v;
     }),
     closeThread() { for (const k of Object.keys(state.views)) state.views[k].focused = false; emit(); },
-    newThread: (bot, title, text, attachments) => guard('new', async () => {
+    newThread: (bot, title, text, attachments, opts) => guard('new', async () => {
       if (!state.project.bots.includes(bot)) throw Error(t('err.threadBotNotAllowed'));
       if (Object.values(state.project.threads).filter(Boolean).length >= MAX_THREADS) throw Error(t('err.threadLimit', {n: MAX_THREADS}));
       const key = 'thread-' + id();
@@ -1828,13 +1917,17 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const name = (title || summarize(text, 60) || t('thread.newTitle')).trim();
       await createSession(key, bot, name);
       state.views[key].focused = true;
+      if (opts?.fromCoordinator) await markReportPending(key);
       if (text.trim()) await submit(key, text, attachments);
       return key;
     }),
-    send: (key, text, attachments, uploads) => guard(key, async () => {
+    send: (key, text, attachments, uploads, opts) => guard(key, async () => {
       const ups = Array.isArray(uploads) ? uploads : [];
       if (!text.trim() && !ups.length) throw Error(t('err.emptyMessage'));
       if (ups.length > UPLOAD_MAX_COUNT) throw Error(t('composer.tooMany', {n: UPLOAD_MAX_COUNT}));
+      // A turn the coordinator asked for is reported back to it when it ends (flag kept in project.json,
+      // so a Desktop closed during the work still reports on the next open).
+      if (key !== 'main' && opts?.fromCoordinator) await markReportPending(key);
       return submit(key, text, attachments, ups);
     }),
     // Instruction to one open thread: native steer on an active turn, otherwise a new turn in the same thread.
@@ -1884,6 +1977,29 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     // coordinator's turn to end), through the normal submit path (real session, context attached like
     // a typed message), wrapped so it shows as the person's message with the relaying bot. Acked once
     // sent; on a failed send it stays queued and is retried on the next pass. Returns 1 when moved.
+    // Thread reports: ONE pending update goes into the coordinator conversation when it is idle (the
+    // next waits for the coordinator's turn to end). Removed once sent; kept on a failed send.
+    async drainReports() {
+      if (disposed || !state.project) return 0;
+      const main = state.views.main;
+      if (!state.project.main?.session_id || !main || main.running || state.busy.main) return 0;
+      const list = loadReports();
+      const item = list[0];
+      if (!item) { state.reportsPending = 0; return 0; }
+      // Already posted (by the Desktop-closed job, or before a reload)? Same thread + same ref → drop it.
+      const marker = '[THREAD REPORT thread=' + item.key + ' ', ref = ' ref=' + reportRef(item.text) + ' ';
+      if ((main.messages || []).some(m => m.role === 'user' && textOf(m).includes(marker) && textOf(m).includes(ref))) {
+        saveReports(loadReports().filter(r => !(r.key === item.key && r.at === item.at)));
+        state.reportsPending = loadReports().length; emit();
+        return 0;
+      }
+      try { await api.send('main', wrapThreadReport(item), []); }
+      catch (e) { state.error = t('err.reportSend', {reason: e.message || e}); emit(); return 0; }
+      saveReports(loadReports().filter(r => !(r.key === item.key && r.at === item.at)));
+      state.reportsPending = loadReports().length;
+      emit();
+      return 1;
+    },
     async drainInbox() {
       if (disposed || !state.project || !state.backend?.inbox_enabled) return 0;
       const main = state.views.main;
@@ -2269,7 +2385,7 @@ function Asides({items, name, onDismiss}) {
   ]}, a.id))});
 }
 
-function Transcript({view, name, empty, onReact, onReply, storage, asides, onDismissAside}) {
+function Transcript({view, name, empty, onReact, onReply, storage, asides, onDismissAside, onOpenThread}) {
   const end = useRef(null);
   const count = (view?.messages?.length || 0) + (view?.live?.length || 0);
   useEffect(() => { end.current?.scrollIntoView?.({block: 'end'}); }, [count, asides?.length]);
@@ -2278,7 +2394,11 @@ function Transcript({view, name, empty, onReact, onReply, storage, asides, onDis
   const rows = (view?.messages || []).flatMap((m, i) => {
     const divider = mark != null && mark > 0 && mark < total && i === mark ? [jsx(NewDivider, {}, 'new')] : [];
     if (m.role === 'user') {
-      const {body: full, context, files, via} = splitPrompt(textOf(m));
+      const {body: full, context, files, via, report} = splitPrompt(textOf(m));
+      if (report) return [...divider, jsxs('div', {'data-testid': 'thread-report', 'data-thread': report.key, style: {...S.small, ...S.muted, display: 'flex', alignItems: 'center', gap: 8, margin: '14px 0 6px', padding: '6px 10px', borderLeft: '2px solid ' + (report.status === 'error' ? TONE_COLOR.bad : TONE_COLOR.good)}, children: [
+        jsx('span', {style: {flex: 1}, children: '↩ ' + t('report.row', {title: report.title, bot: botLabel(report.bot), status: t('report.status.' + report.status)})}),
+        report.key && onOpenThread ? jsx(Ghost, {icon: 'link-external', onClick: () => onOpenThread(report.key), children: t('report.open')}) : null
+      ]}, i)];
       const {quote, rest: body} = splitQuote(full);
       return [...divider, jsxs(MessageRow, {m, align: 'end', onReact, onReply, children: [
         quote ? jsx('div', {'data-testid': 'message-quote', style: {...S.small, ...S.muted, borderLeft: '2px solid var(--ui-stroke-secondary)', padding: '2px 0 2px 8px', marginBottom: 4, maxWidth: '85%', whiteSpace: 'pre-wrap'}, children: quote}) : null,
@@ -3373,13 +3493,13 @@ function ProjectView({ctx, p, onBack}) {
   const pid = p.projectId, mainSession = p.state.project?.main?.session_id || '', pname = p.state.project?.name || pid;
   // A coordinator conversation created (or recreated on another bot) after the pin moves the pin to it.
   useEffect(() => { if (pid && mainSession) syncProjectPin(ctx, host, {id: pid, name: pname, session: mainSession}); }, [pid, mainSession, pname]);
-  const openMain = () => p.openMain().then(() => { if (p.state.coordNotice) setNotice(p.state.coordNotice); return p.drainInbox?.(); }).catch(e => setNotice(e.message || String(e)));
+  const openMain = () => p.openMain().then(async () => { if (p.state.coordNotice) setNotice(p.state.coordNotice); const n = await p.drainReports?.(); return n ? 0 : p.drainInbox?.(); }).catch(e => setNotice(e.message || String(e)));
   useEffect(() => { openMain(); }, [p]);
   // Bot inbox: while the project is open, keep moving queued bot tasks into the coordinator.
   const inboxOn = !!p.state.backend?.inbox_enabled;
   useEffect(() => {
     if (!inboxOn) return;
-    const h = setInterval(() => { p.drainInbox().catch(() => {}); }, 15000);
+    const h = setInterval(() => { Promise.resolve(p.drainReports?.()).then(n => n ? 0 : p.drainInbox()).catch(() => {}); }, 15000);
     return () => clearInterval(h);
   }, [p, inboxOn]);
   const st = p.state, main = st.views.main;
@@ -3417,7 +3537,7 @@ function ProjectView({ctx, p, onBack}) {
     jsxs('div', {style: {display: 'flex', flex: 1, minHeight: 0}, children: [
       jsxs('section', {'aria-label': master, style: {...S.col, flex: 1, minWidth: 0}, children: [
         Object.keys(st.project?.threads || {}).length ? jsx(ProjectOverview,{p,onOpen:openThread}) : null,
-        jsx(Transcript, {view: main, name: master, empty: main ? t('page.mainEmpty') : st.mainError ? t('page.mainBlocked', {name: master}) : t('page.opening', {name: master}),
+        jsx(Transcript, {view: main, name: master, onOpenThread: openThread, empty: main ? t('page.mainEmpty') : st.mainError ? t('page.mainBlocked', {name: master}) : t('page.opening', {name: master}),
           storage: ctx.storage, asides: main ? p.asides('main') : [], onDismissAside: idv => p.dismissAside('main', idv),
           onReact: main ? (m, e) => p.react('main', m, e).catch(err => setNotice(err.message || String(err))) : null,
           onReply: main ? m => setReply({key: Date.now(), snippet: snippetOf(m), name: m.role === 'user' ? t('reply.you') : master, mode: 'quote'}) : null}),
