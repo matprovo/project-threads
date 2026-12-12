@@ -1584,6 +1584,7 @@ test('coordinator composer: paste an image + drop a file → preview, then nativ
   assert.match(img.filename, /^pasted-.*\.png$/);
   assert.equal(file.name, 'plan.md'); assert.match(file.data_url, /^data:text\/markdown;base64,/);
   assert.match(sub.text, /@file:\.hermes\/attachments\/plan\.md$/, 'la référence @file: est dans le message');
+  assert.deepEqual(sub.attachments, [{path: '/home/h/.hermes/images/upload_1.png', mime: 'image/png'}], 'gateway ≥1.0 : l’image est NOMMÉE dans prompt.submit (sinon un client desktop ne la joint pas)');
   assert.equal(Object.keys(f.sessions).length, 1, 'aucune session recréée');
   // Composer vidé, l'image s'affiche dans la conversation.
   await waitFor(() => assert.equal(within(composer).queryByTestId('composer-uploads'), null));
@@ -1622,5 +1623,128 @@ test('an image alone gets the native default question; a refused attach sends no
   assert.equal(f.calls.filter(c => c[1] === 'prompt.submit').length, 0, 'aucun tour envoyé');
   assert.ok(within(composer).getByTestId('upload-image'), 'l’aperçu reste pour réessayer');
   assert.equal(field.value, 'regarde ça', 'le texte reste aussi');
+  v.unmount();
+});
+
+// ── Détails du chat : « Nouveau », réactions, répondre (citation / question à côté), Ctrl+V hors champ ──
+test('quote helpers and reactions read from display_metadata', () => {
+  assert.equal(mod.quoteBlock('a\nb'), '> a\n> b');
+  assert.deepEqual(mod.splitQuote('> a\n> b\n\nsuite'), {quote: 'a\nb', rest: 'suite'});
+  assert.deepEqual(mod.splitQuote('rien'), {quote: '', rest: 'rien'});
+  assert.deepEqual(mod.messageReactions({display_metadata: JSON.stringify({reactions: [{emoji: '👍', author: 'user'}]})}), [{emoji: '👍', author: 'user'}]);
+  assert.deepEqual(mod.messageReactions({reactions: [{emoji: '❤️', author: 'agent'}]}), [{emoji: '❤️', author: 'agent'}]);
+  assert.deepEqual(mod.messageReactions({}), []);
+  const prior = [{role: 'user', content: 'x', images: [{name: 'a.png', src: 'data:'}]}];
+  assert.deepEqual(mod.keepLocalImages(prior, [{role: 'user', text: 'x'}])[0].images, [{name: 'a.png', src: 'data:'}]);
+});
+
+function chatHost(f, extra = {}) {
+  const base = f.h.requestProfile;
+  return {...f.h, requestProfile: async (r, m, p) => {
+    if (m === 'message.react') { f.calls.push([r.targetProfile, m, p]); return {row_id: p.row_id ?? 7, reactions: p.emoji ? [{emoji: p.emoji, author: 'user', at: 1}] : []}; }
+    if (m === 'prompt.btw') { f.calls.push([r.targetProfile, m, p]); return {task_id: 'btw_1'}; }
+    if (extra[m]) return extra[m](r, m, p);
+    const out = await base(r, m, p);
+    if (out?.messages) out.messages = out.messages.map((x, i) => ({...x, row_id: i + 1}));
+    return out;
+  }};
+}
+async function openPilot(f) {
+  const v = render(React.createElement(mod.ProjectsPage, {ctx: f.ctx}));
+  await waitFor(() => v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  const field = await waitFor(() => { const b = v.getByRole('textbox', {name: 'Écrire à Agent principal…'}); assert.ok(!b.disabled); return b; });
+  return {v, field, composer: field.closest('[data-plugin-composer]')};
+}
+
+test('coordinator chat: react with an emoji (native message.react), reply with a quote, side question (prompt.btw) outside history', async () => {
+  const f = fixture(); Object.assign(sdk.host, chatHost(f));
+  const store = new Map(); f.ctx.storage = {get: (k, d) => store.has(k) ? store.get(k) : d, set: (k, v) => store.set(k, v)};
+  const {v, field, composer} = await openPilot(f);
+  fireEvent.change(field, {target: {value: 'Premier message'}});
+  await React.act(async () => { fireEvent.click(within(composer).getByRole('button', {name: 'Envoyer'})); });
+  const sid = Object.keys(f.sessions)[0], rt = f.sessions[sid].rt;
+  const done = async txt => { await React.act(async () => { f.sessions[sid].messages.push({role: 'assistant', content: txt}); f.emit({type: 'message.complete', session_id: rt, payload: {text: txt}}); }); await waitFor(() => assert.ok(!field.disabled)); };
+  await done('Bien reçu.');
+  const row = await waitFor(() => v.getAllByTestId('message-actions')[0]);
+  // Réaction rapide → RPC natif sur la même session, chip affichée.
+  fireEvent.click(within(row).getByRole('button', {name: 'Ajouter une réaction'}));
+  await React.act(async () => { fireEvent.click(within(row).getByRole('menuitem', {name: 'Réagir 👍'})); });
+  const react = await waitFor(() => f.calls.find(c => c[1] === 'message.react'));
+  assert.equal(react[2].session_id, rt); assert.equal(react[2].emoji, '👍'); assert.equal(react[2].author, 'user'); assert.ok(react[2].row_id === 1 || react[2].newest_role === 'user', 'ligne visée (row_id ou plus récente)');
+  await waitFor(() => assert.match(v.getByTestId('message-reactions').textContent, /👍/));
+  // Re-taper la même retire (emoji null).
+  await React.act(async () => { fireEvent.click(within(v.getByTestId('message-reactions')).getByRole('button')); });
+  await waitFor(() => assert.equal(f.calls.filter(c => c[1] === 'message.react').at(-1)[2].emoji, null));
+  // Répondre dans la conversation : bandeau, puis message envoyé avec la citation « > ».
+  fireEvent.click(within(v.getAllByTestId('message-actions')[0]).getByRole('button', {name: 'Répondre à ce message'}));
+  const banner = await waitFor(() => within(composer).getByTestId('composer-reply'));
+  assert.match(banner.textContent, /Premier message/);
+  fireEvent.change(field, {target: {value: 'précision'}});
+  await React.act(async () => { fireEvent.click(within(composer).getByRole('button', {name: 'Envoyer'})); });
+  await waitFor(() => assert.equal(f.calls.filter(c => c[1] === 'prompt.submit').length, 2));
+  assert.match(f.calls.filter(c => c[1] === 'prompt.submit').at(-1)[2].text, /> Premier message\n\nprécision$/);
+  await waitFor(() => assert.equal(within(composer).queryByTestId('composer-reply'), null));
+  await waitFor(() => assert.ok(v.getAllByTestId('message-quote').length));
+  await done('Noté.');
+  // Question à côté : prompt.btw, PAS de prompt.submit, réponse via btw.complete.
+  fireEvent.click(within(v.getAllByTestId('message-actions')[0]).getByRole('button', {name: 'Répondre à ce message'}));
+  fireEvent.click(within(composer).getByRole('radio', {name: 'Question à côté'}));
+  fireEvent.change(field, {target: {value: 'c’est quoi déjà ?'}});
+  await React.act(async () => { fireEvent.click(within(composer).getByRole('button', {name: 'Envoyer'})); });
+  const btw = await waitFor(() => f.calls.find(c => c[1] === 'prompt.btw'));
+  assert.equal(btw[2].session_id, rt); assert.match(btw[2].text, /^> Premier message\n\nc’est quoi déjà \?$/);
+  assert.equal(f.calls.filter(c => c[1] === 'prompt.submit').length, 2, 'rien dans l’historique');
+  await waitFor(() => assert.match(v.getByTestId('aside').textContent, /répond à côté/));
+  await React.act(async () => { f.emit({type: 'btw.complete', session_id: rt, payload: {task_id: 'btw_1', question: 'x', text: 'Réponse à côté.'}}); });
+  await waitFor(() => assert.match(v.getByTestId('aside').textContent, /Réponse à côté\./));
+  assert.equal(store.get('asides:' + sid).length, 1, 'gardée pour la réouverture');
+  v.unmount();
+});
+
+test('« Nouveau » marks the first unseen message on reopen; Ctrl+V outside the field lands in the coordinator composer', async () => {
+  const f = fixture(); Object.assign(sdk.host, chatHost(f));
+  const store = new Map(); f.ctx.storage = {get: (k, d) => store.has(k) ? store.get(k) : d, set: (k, v) => store.set(k, v)};
+  let {v, field, composer} = await openPilot(f);
+  fireEvent.change(field, {target: {value: 'un'}});
+  await React.act(async () => { fireEvent.click(within(composer).getByRole('button', {name: 'Envoyer'})); });
+  const sid = Object.keys(f.sessions)[0];
+  await waitFor(() => assert.equal(store.get('seen:' + sid), 1));
+  assert.equal(v.queryByTestId('new-divider'), null, 'rien de nouveau pendant qu’on regarde');
+  v.unmount();
+  // Pendant l'absence : une réponse arrive.
+  f.sessions[sid].messages.push({role: 'assistant', content: 'réponse arrivée'});
+  ({v, field, composer} = await openPilot(f));
+  const div = await waitFor(() => v.getByTestId('new-divider'));
+  assert.equal(div.textContent, 'Nouveau');
+  // Coller une capture alors que le curseur est sur la conversation (pas dans le champ).
+  const W = globalThis.window;
+  const png = new W.File([new Uint8Array([1, 2])], 'image.png', {type: 'image/png'});
+  const ev = new W.Event('paste', {bubbles: true, cancelable: true});
+  ev.clipboardData = {files: [png], items: [], types: ['Files']};
+  let nativeGotIt = false; const native = () => { nativeGotIt = true; };
+  W.addEventListener('paste', native);
+  await React.act(async () => { document.body.dispatchEvent(ev); });
+  W.removeEventListener('paste', native);
+  await waitFor(() => within(composer).getByTestId('upload-image'));
+  assert.ok(ev.defaultPrevented); assert.equal(nativeGotIt, false, 'le composer natif de Hermes ne la reçoit pas');
+  v.unmount();
+});
+
+test('an older gateway that refuses `attachments` gets the same turn without it (staged images are consumed there)', async () => {
+  const f = fixture(); const W = globalThis.window;
+  const up = uploadHost(f);
+  const base = up.requestProfile; let refused = 0;
+  Object.assign(sdk.host, {...up, requestProfile: async (r, m, p) => {
+    if (m === 'prompt.submit' && 'attachments' in p) { refused++; throw Error('invalid params for prompt.submit: attachments: Extra inputs are not permitted'); }
+    return base(r, m, p);
+  }});
+  const {v, composer} = await openPilot(f);
+  await React.act(async () => { fireEvent.change(within(composer).getByTestId('composer-file-input'), {target: {files: [new W.File([new Uint8Array([1])], 'a.png', {type: 'image/png'})]}}); });
+  await waitFor(() => within(composer).getByTestId('upload-image'));
+  await React.act(async () => { fireEvent.click(within(composer).getByRole('button', {name: 'Envoyer'})); });
+  await waitFor(() => assert.equal(f.calls.filter(c => c[1] === 'prompt.submit').length, 1));
+  assert.equal(refused, 1);
+  assert.equal(f.calls.filter(c => c[1] === 'image.detach').length, 0, 'image gardée en file pour le tour');
   v.unmount();
 });
