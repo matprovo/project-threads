@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, useEffect, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.6.26';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.7.1';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -539,8 +539,41 @@ export const MESSAGES = {
     'gallery.folder': 'Working folder (optional)',
     'gallery.folderAria': 'Working folder of the new project',
     'gallery.folderHint': 'Empty = a folder managed by the plugin. Or give an existing folder (e.g. a repository you already have) checked on {machine}: the plugin writes nothing in it.',
-    'gallery.newProject': '+ New project',
+    'gallery.newProject': 'New project',
     'gallery.open': 'Open {name}',
+    'gallery.title': 'Projects',
+    'gallery.search': 'Search projects',
+    'gallery.sort': 'Sort projects',
+    'gallery.sort.recent': 'Recent activity',
+    'gallery.sort.name': 'Name',
+    'gallery.pinned': 'Pinned',
+    'gallery.all': 'All projects',
+    'gallery.count': '{n} projects',
+    'gallery.count1': '1 project',
+    'gallery.noMatch': 'No project matches « {q} ».',
+    'gallery.empty': 'No project yet',
+    'gallery.emptyHint': 'A project gathers a coordinator chat, its context and the threads it delegates to your bots.',
+    'gallery.emptyCta': 'Create a project',
+    'gallery.noGoal': 'No description yet. Add a goal in the project settings.',
+    'gallery.threads': '{n} threads',
+    'gallery.threads1': '1 thread',
+    'gallery.noThreads': 'No thread yet',
+    'gallery.updated': 'Active {ago} ago',
+    'gallery.updatedNow': 'Active just now',
+    'gallery.newResults': '{n} new results',
+    'gallery.newResult1': '1 new result',
+    'gallery.coordinator': 'Coordinator: {bot}',
+    'gallery.repo': 'Repository {repo}',
+    'gallery.folderOf': 'Folder {path}',
+    'gallery.createHint': 'The project gets its own coordinator chat, context and threads.',
+    'gallery.st.running': '{n} running',
+    'gallery.st.waiting': '{n} waiting for you',
+    'gallery.st.blocked': '{n} blocked',
+    'gallery.st.review': '{n} to review',
+    'gallery.st.running.n': '{n} running',
+    'gallery.st.waiting.n': '{n} waiting for you',
+    'gallery.st.blocked.n': '{n} blocked',
+    'gallery.st.review.n': '{n} to review',
     'pin.pin': 'Pin {name} to Chats',
     'pin.unpin': 'Unpin {name} from Chats',
     'pin.pinned': 'Pinned',
@@ -1017,8 +1050,41 @@ export const MESSAGES = {
     'gallery.folder': 'Dossier de travail (facultatif)',
     'gallery.folderAria': 'Dossier de travail du nouveau projet',
     'gallery.folderHint': 'Vide = un dossier géré par le plugin. Ou donne un dossier existant (p.ex. un dépôt que tu as déjà), vérifié sur {machine} : le plugin n’y écrit rien.',
-    'gallery.newProject': '+ Nouveau projet',
+    'gallery.newProject': 'Nouveau projet',
     'gallery.open': 'Ouvrir {name}',
+    'gallery.title': 'Projets',
+    'gallery.search': 'Rechercher un projet',
+    'gallery.sort': 'Trier les projets',
+    'gallery.sort.recent': 'Activité récente',
+    'gallery.sort.name': 'Nom',
+    'gallery.pinned': 'Épinglés',
+    'gallery.all': 'Tous les projets',
+    'gallery.count': '{n} projets',
+    'gallery.count1': '1 projet',
+    'gallery.noMatch': 'Aucun projet ne correspond à « {q} ».',
+    'gallery.empty': 'Aucun projet pour l’instant',
+    'gallery.emptyHint': 'Un projet réunit un chat coordinateur, son contexte et les fils qu’il délègue à tes bots.',
+    'gallery.emptyCta': 'Créer un projet',
+    'gallery.noGoal': 'Pas encore de description. Ajoute un objectif dans les réglages du projet.',
+    'gallery.threads': '{n} fils',
+    'gallery.threads1': '1 fil',
+    'gallery.noThreads': 'Aucun fil pour l’instant',
+    'gallery.updated': 'Actif il y a {ago}',
+    'gallery.updatedNow': 'Actif à l’instant',
+    'gallery.newResults': '{n} nouveaux retours',
+    'gallery.newResult1': '1 nouveau retour',
+    'gallery.coordinator': 'Coordinateur : {bot}',
+    'gallery.repo': 'Dépôt {repo}',
+    'gallery.folderOf': 'Dossier {path}',
+    'gallery.createHint': 'Le projet aura son propre chat coordinateur, son contexte et ses fils.',
+    'gallery.st.running': '{n} en cours',
+    'gallery.st.waiting': '{n} attend ta réponse',
+    'gallery.st.waiting.n': '{n} attendent ta réponse',
+    'gallery.st.blocked': '{n} bloqué',
+    'gallery.st.blocked.n': '{n} bloqués',
+    'gallery.st.review': '{n} à réviser',
+    'gallery.st.running.n': '{n} en cours',
+    'gallery.st.review.n': '{n} à réviser',
     'pin.pin': 'Épingler {name} dans Chats',
     'pin.unpin': 'Désépingler {name} de Chats',
     'pin.pinned': 'Épinglé',
@@ -2996,12 +3062,12 @@ async function readDroppedTextFiles(dt, max = 200000) {
 
 // Fenêtre modale des réglages. Si le SDK exporte Dialog/DialogContent/DialogTitle, c'est LE dialogue
 // natif de Hermes (portail, fond, Échap, clic extérieur, focus piégé). Sinon, repli en ligne.
-function Modal({title, onClose, children, width = 680}) {
+function Modal({title, onClose, children, width = 680, height = 'min(640px, 88vh)'}) {
   const header = (T) => jsxs('div', {style: {...S.bar, flexShrink: 0, padding: '0 8px 0 16px', minHeight: 44}, children: [
     jsx(T, {style: {flex: 1, fontSize: 14, fontWeight: 600, margin: 0}, children: title}),
     jsx(Ghost, {icon: 'close', label: t('settings.close'), onClick: onClose})
   ]});
-  const box = {...S.col, width, maxWidth: '94vw', maxHeight: '88vh', height: 'min(640px, 88vh)'};
+  const box = {...S.col, width, maxWidth: '94vw', maxHeight: '88vh', height};
   if (sdk.Dialog && sdk.DialogContent && sdk.DialogTitle) {
     return jsx(sdk.Dialog, {open: true, onOpenChange: o => { if (!o) onClose(); }, children: jsxs(sdk.DialogContent, {
       showCloseButton: false, 'aria-describedby': undefined, 'aria-label': title, fitContent: true,
@@ -3759,6 +3825,7 @@ export function ProjectsPage({ctx, controller}) {
   const [, repin] = useState(0), [pinNote, setPinNote] = useState('');
   const [wanted, setWanted] = useState(() => requestedProject());
   const [showArchived, setShowArchived] = useState(false), [reload, setReload] = useState(0);
+  const [query, setQuery] = useState(''), [sortBy, setSortBy] = useState('recent');
   const busy = useRef(false);
   useEffect(() => onPinsChange(() => repin(x => x + 1)), []);
   useEffect(() => {
@@ -3809,66 +3876,154 @@ export function ProjectsPage({ctx, controller}) {
   const back = note => { setOpened(null); setPinNote(typeof note === 'string' ? note : ''); };
   if (opened) return jsx(OpenProject, {ctx, entry: opened, controller, onBack: back}, opened.id);
   const archivedRows = rows ? rows.projects.filter(e => e.archived && e.id !== PROJECT_ID) : [];
-  const visible = rows ? (showArchived ? archivedRows : rows.projects.filter(e => !e.archived || e.id === PROJECT_ID)) : [];
-  // Galerie : en-tête et cartes aux jetons de Hermes (carte --ui-bg-card, bord, survol des lignes).
+  const activeRows = rows ? rows.projects.filter(e => !e.archived || e.id === PROJECT_ID) : [];
+  const needle = query.trim().toLowerCase();
+  const matches = e => !needle || [e.name, e.goal, e.repo_url, e.workdir, cardCoordinator(e)].some(x => typeof x === 'string' && x.toLowerCase().includes(needle));
+  const pool = (showArchived ? archivedRows : activeRows).filter(matches);
+  const sorted = sortProjects(pool, sortBy);
+  const pins = showArchived ? [] : order(sorted).filter(e => isProjectPinned(ctx, e.id));
+  const rest = sorted.filter(e => !pins.includes(e));
+  const openForm = () => { setError(''); setForm(true); };
+  const closeForm = () => { if (!creating) { setForm(false); setName(''); setFolder(''); } };
+  const card = entry => showArchived
+    ? jsx(ArchivedCard, {entry, onRestore: () => restore(entry)}, entry.id)
+    : jsx(ProjectCard, {entry, pinned: isProjectPinned(ctx, entry.id), onPin: () => togglePin(entry), onOpen: () => setOpened(entry)}, entry.id);
+  const grid = (list, label) => jsxs('section', {'aria-label': label, style: {display: 'flex', flexDirection: 'column', gap: 10}, children: [
+    jsx('h2', {style: {margin: 0, fontSize: 11, fontWeight: 500, textTransform: 'uppercase', letterSpacing: '.06em', color: 'var(--ui-text-tertiary)'}, children: label}),
+    jsx('div', {'data-testid': 'project-grid', style: {display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 300px), 1fr))', gap: 14}, children: list.map(card)})]});
+  const empty = rows && !showArchived && !activeRows.length;
+  // Galerie façon Claude Projects : titre + « Nouveau projet » en tête, recherche et tri, épinglés
+  // d'abord, cartes riches (objectif, dossier/dépôt, coordinateur, états des fils, activité).
   return jsxs('div', {style: {...S.page, overflowY: 'auto'}, children: [
-    jsx('div', {style: S.bar, children: jsxs('div', {style: {display: 'flex', alignItems: 'baseline', gap: 8}, children: [jsx('strong', {style: {fontSize: 13, fontWeight: 600}, children: DISPLAY_NAME}), jsx('span', {style: {...S.small, ...S.muted}, children: t('gallery.tagline')})]})}),
-    jsxs('div', {style: {padding: '24px 24px 40px', width: '100%', maxWidth: 'var(--page-content-max-width, 1000px)', margin: '0 auto', boxSizing: 'border-box'}, children: [
-      error ? jsx('p', {role: 'alert', style: {color: 'var(--ui-red)', ...S.small}, children: error}) : null,
-      pinNote ? jsx('p', {role: 'status', style: {...S.small, ...S.muted, margin: '0 0 12px'}, children: pinNote}) : null,
-      rows && (archivedRows.length || showArchived) ? jsx('div', {style: {display: 'flex', gap: 4, marginBottom: 12}, children: jsx(TabBar, {value: showArchived ? 'archived' : 'active', onChange: v => setShowArchived(v === 'archived'), label: t('gallery.active'), children: [
-        jsx(Tab, {value: 'active', current: showArchived ? 'archived' : 'active', onChange: v => setShowArchived(v === 'archived'), icon: 'folder-library', children: t('gallery.active')}, 'active'),
-        jsx(Tab, {value: 'archived', current: showArchived ? 'archived' : 'active', onChange: v => setShowArchived(v === 'archived'), icon: 'archive', children: t('gallery.archived', {n: archivedRows.length})}, 'archived')
-      ]})}) : null,
-      rows && showArchived && !archivedRows.length ? jsx('p', {style: {...S.small, ...S.muted}, children: t('gallery.noArchived')}) : null,
-      rows ? jsxs('div', {style: {display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(230px, 1fr))', gap: 12}, children: [
-        ...order(visible).map(entry => showArchived
-          ? jsx(ArchivedCard, {entry, onRestore: () => restore(entry)}, entry.id)
-          : jsx(ProjectCard, {entry, pinned: isProjectPinned(ctx, entry.id), onPin: () => togglePin(entry), onOpen: () => setOpened(entry)}, entry.id)),
-        rows.canCreate && !showArchived ? jsx(ProjectCard, {dashed: true, onOpen: () => setForm(true)}) : null
-      ]}) : !error ? jsx('p', {role: 'status', style: {...S.small, ...S.muted}, children: t('loading')}) : null,
-      form && rows?.canCreate ? jsxs('form', {onSubmit: submit, style: {display: 'flex', flexDirection: 'column', gap: 8, marginTop: 16, maxWidth: 560}, children: [
-        jsxs('label', {style: {...S.field, minWidth: 260}, children: [t('gallery.projectName'), jsx(Field, {'aria-label': t('gallery.projectName'), autoFocus: true, required: true, maxLength: 120, value: newName, onChange: e => setName(e.target.value)})]}),
+    jsx('div', {style: S.bar, children: jsx('strong', {style: {fontSize: 13, fontWeight: 600}, children: DISPLAY_NAME})}),
+    jsxs('div', {style: {padding: '32px 32px 48px', width: '100%', maxWidth: 1240, margin: '0 auto', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', gap: 20}, children: [
+      jsxs('header', {'data-testid': 'gallery-header', style: {display: 'flex', alignItems: 'flex-end', gap: 16, flexWrap: 'wrap'}, children: [
+        jsxs('div', {style: {flex: 1, minWidth: 220, display: 'flex', flexDirection: 'column', gap: 4}, children: [
+          jsx('h1', {style: {margin: 0, fontSize: 24, fontWeight: 600, letterSpacing: '-.01em'}, children: t('gallery.title')}),
+          jsx('p', {style: {margin: 0, fontSize: 13, color: 'var(--ui-text-secondary)'}, children: t('gallery.tagline')})]}),
+        rows?.canCreate ? jsxs(Button, {...ND, style: NO_DRAG, onClick: openForm, children: [jsx(Icon, {name: 'add'}), jsx('span', {children: t('gallery.newProject')})]}) : null
+      ]}),
+      rows && !empty ? jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap'}, children: [
+        jsx('div', {style: {flex: '1 1 260px', maxWidth: 420}, children: sdk.SearchField
+          ? jsx(sdk.SearchField, {'aria-label': t('gallery.search'), placeholder: t('gallery.search'), value: query, onChange: setQuery})
+          : jsx(Field, {type: 'search', 'aria-label': t('gallery.search'), placeholder: t('gallery.search'), value: query, onChange: e => setQuery(e.target.value), style: {width: '100%'}})}),
+        jsx(Choice, {'aria-label': t('gallery.sort'), value: sortBy, onChange: e => setSortBy(e.target.value), style: {width: 'auto'}, children: [
+          jsx('option', {value: 'recent', children: t('gallery.sort.recent')}, 'recent'), jsx('option', {value: 'name', children: t('gallery.sort.name')}, 'name')]}),
+        jsx('span', {style: {flex: 1}}),
+        archivedRows.length || showArchived ? jsx(TabBar, {value: showArchived ? 'archived' : 'active', onChange: v => setShowArchived(v === 'archived'), label: t('gallery.active'), children: [
+          jsx(Tab, {value: 'active', current: showArchived ? 'archived' : 'active', onChange: v => setShowArchived(v === 'archived'), icon: 'folder-library', children: t('gallery.active')}, 'active'),
+          jsx(Tab, {value: 'archived', current: showArchived ? 'archived' : 'active', onChange: v => setShowArchived(v === 'archived'), icon: 'archive', children: t('gallery.archived', {n: archivedRows.length})}, 'archived')
+        ]}) : null
+      ]}) : null,
+      error && !form ? jsx('p', {role: 'alert', style: {margin: 0, color: 'var(--ui-red)', ...S.small}, children: error}) : null,
+      pinNote ? jsx('p', {role: 'status', style: {...S.small, ...S.muted, margin: 0}, children: pinNote}) : null,
+      !rows ? (!error ? jsx('p', {role: 'status', style: {...S.small, ...S.muted}, children: t('loading')}) : null)
+        : empty ? jsx(GalleryEmpty, {canCreate: rows.canCreate, onCreate: openForm})
+        : showArchived && !archivedRows.length ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('gallery.noArchived')})
+        : !pool.length ? jsx('p', {role: 'status', style: {...S.small, ...S.muted, margin: 0}, children: t('gallery.noMatch', {q: query.trim()})})
+        : jsxs('div', {style: {display: 'flex', flexDirection: 'column', gap: 28}, children: [
+          pins.length ? grid(pins, t('gallery.pinned')) : null,
+          rest.length ? grid(rest, showArchived ? t('gallery.archived', {n: archivedRows.length}) : pins.length ? t('gallery.all') : (pool.length === 1 ? t('gallery.count1') : t('gallery.count', {n: pool.length}))) : null]}),
+      form && rows?.canCreate ? jsx(Modal, {title: t('gallery.newProject'), onClose: closeForm, width: 520, height: 'auto', children: jsxs('form', {onSubmit: submit, style: {display: 'flex', flexDirection: 'column', gap: 12, padding: 16}, children: [
+        jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('gallery.createHint')}),
+        jsxs('label', {style: S.field, children: [t('gallery.projectName'), jsx(Field, {'aria-label': t('gallery.projectName'), autoFocus: true, required: true, maxLength: 120, value: newName, onChange: e => setName(e.target.value)})]}),
         rows.workdir ? jsxs('label', {style: S.field, children: [t('gallery.folder'), jsx(FolderField, {ctx, value: newFolder, onChange: setFolder, label: t('gallery.folderAria'), disabled: creating})]}) : null,
         rows.workdir ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('gallery.folderHint', {machine: rows.machine || t('wd.thisHost')})}) : null,
-        jsxs('div', {style: {display: 'flex', gap: 8}, children: [
-          jsx(Button, {type: 'submit', size: 'sm', disabled: creating || !projectSlug(newName), children: creating ? t('gallery.creating') : t('gallery.create')}),
-          jsx(Ghost, {disabled: creating, onClick: () => setForm(false), children: t('cancel')})
+        error ? jsx('p', {role: 'alert', style: {margin: 0, color: 'var(--ui-red)', ...S.small}, children: error}) : null,
+        jsxs('div', {style: {display: 'flex', gap: 8, justifyContent: 'flex-end'}, children: [
+          jsx(Ghost, {disabled: creating, onClick: closeForm, children: t('cancel')}),
+          jsx(Button, {type: 'submit', size: 'sm', ...ND, style: NO_DRAG, disabled: creating || !projectSlug(newName), children: creating ? t('gallery.creating') : t('gallery.create')})
         ]})
-      ]}) : null
+      ]})}) : null
     ]})
+  ]});
+}
+
+// Coordinator shown on a card: the pilot's is fixed; otherwise the project's own bot (from its
+// project.json), else this install's coordinator label. Labels come from settings.json.
+const cardCoordinator = e => e.id === PROJECT_ID ? botLabel(COORDINATOR) : e.coordinator_bot ? botLabel(e.coordinator_bot) : coordinatorName();
+const stamp = e => Date.parse(e.updated_at || '') || 0;
+export function sortProjects(list, by = 'recent') {
+  const byName = (a, b) => String(a.name).localeCompare(String(b.name), undefined, {sensitivity: 'base'});
+  return list.slice().sort(by === 'name' ? byName : (a, b) => (stamp(b) - stamp(a)) || byName(a, b));
+}
+// Thread states of a project, counted with the same buckets as its thread list.
+export function projectThreadStats(entry) {
+  const rows = Array.isArray(entry?.threads) ? entry.threads.filter(r => r && typeof r === 'object') : [];
+  const counts = Object.fromEntries(GROUPS.map(g => [g, 0]));
+  for (const r of rows) counts[threadBucket(r)]++;
+  return {total: rows.length, unread: rows.filter(r => r.unread === true).length, counts};
+}
+const BUCKET_TONE = {running: 'good', waiting: 'warn', blocked: 'bad', review: 'good'};
+// « 1 bloqué » / « 3 bloqués » : singular and plural keys per state.
+const bucketCount = (g, n) => t('gallery.st.' + g + (n > 1 ? '.n' : ''), {n});
+const shortRepo = url => { const m = String(url || '').match(/[/:]([^/:]+\/[^/]+?)(?:\.git)?\/?$/); return m ? m[1] : String(url || ''); };
+const shortPath = p => { const parts = String(p || '').split(/[\\/]/).filter(Boolean); return parts.length > 2 ? '…/' + parts.slice(-2).join('/') : String(p || ''); };
+
+function GalleryEmpty({canCreate, onCreate}) {
+  return jsxs('div', {'data-testid': 'gallery-empty', style: {display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', gap: 10, padding: '64px 24px', borderRadius: 'var(--portal-radius-card, 12px)', border: '1px dashed var(--ui-stroke-secondary)'}, children: [
+    jsx('span', {style: {display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 44, height: 44, borderRadius: 12, background: 'var(--ui-bg-elevated, var(--ui-bg-card))', color: 'var(--ui-text-secondary)'}, children: jsx(Icon, {name: 'folder-library', size: 20})}),
+    jsx('p', {style: {margin: 0, fontSize: 15, fontWeight: 600}, children: t('gallery.empty')}),
+    jsx('p', {style: {margin: 0, ...S.small, ...S.muted, maxWidth: 420}, children: t('gallery.emptyHint')}),
+    canCreate ? jsxs(Button, {size: 'sm', ...ND, style: NO_DRAG, onClick: onCreate, children: [jsx(Icon, {name: 'add'}), jsx('span', {children: t('gallery.emptyCta')})]}) : null
   ]});
 }
 
 // Archived project: not openable from here (restore first), nothing else to do on it.
 function ArchivedCard({entry, onRestore}) {
-  return jsxs('div', {'data-testid': 'archived-card', style: {display: 'flex', flexDirection: 'column', gap: 8, padding: 16, minHeight: 84, boxSizing: 'border-box', borderRadius: 'var(--portal-radius-card, 10px)', border: '1px dashed var(--ui-stroke-secondary)', color: 'var(--ui-text-secondary)'}, children: [
-    jsxs('strong', {style: {fontSize: 13, fontWeight: 600, display: 'flex', gap: 6, alignItems: 'center'}, children: [jsx(Icon, {name: 'archive', style: S.muted}), entry.name]}),
+  return jsxs('div', {'data-testid': 'archived-card', style: {display: 'flex', flexDirection: 'column', gap: 10, padding: 16, minHeight: 120, boxSizing: 'border-box', borderRadius: 'var(--portal-radius-card, 12px)', border: '1px dashed var(--ui-stroke-secondary)', color: 'var(--ui-text-secondary)'}, children: [
+    jsxs('strong', {style: {fontSize: 14, fontWeight: 600, display: 'flex', gap: 8, alignItems: 'center'}, children: [jsx(Icon, {name: 'archive', style: S.muted}), entry.name]}),
+    entry.goal ? jsx('span', {style: {...S.small, ...S.muted, ...CLAMP2}, children: entry.goal}) : null,
+    jsx('span', {style: {flex: 1}}),
     jsx('div', {children: jsx(Button, {size: 'sm', variant: 'outline', ...ND, style: NO_DRAG, 'aria-label': t('gallery.restore', {name: entry.name}), onClick: onRestore, children: t('gallery.restore', {name: entry.name})})})
   ]});
 }
+const CLAMP2 = {overflow: 'hidden', textOverflow: 'ellipsis', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical'};
 
-function ProjectCard({entry, dashed, onOpen, pinned, onPin}) {
-  const card = jsx(ProjectCardButton, {entry, dashed, onOpen, pinned});
-  if (dashed || !onPin) return card;
+function ProjectCard({entry, onOpen, pinned, onPin}) {
+  const card = jsx(ProjectCardButton, {entry, onOpen, pinned});
+  if (!onPin) return card;
   // The pin is a sibling of the card button (never a button inside a button).
-  return jsxs('div', {style: {position: 'relative', display: 'flex'}, children: [card,
+  return jsxs('div', {'data-testid': 'project-card', style: {position: 'relative', display: 'flex'}, children: [card,
     jsx(Ghost, {icon: pinned ? 'pinned' : 'pin', label: t(pinned ? 'pin.unpin' : 'pin.pin', {name: entry.name}), 'aria-pressed': !!pinned, onClick: onPin,
-      style: {position: 'absolute', top: 8, right: 8, color: pinned ? 'var(--ui-text-primary)' : 'var(--ui-text-tertiary)'}})]});
+      style: {position: 'absolute', top: 12, right: 12, color: pinned ? 'var(--ui-text-primary)' : 'var(--ui-text-tertiary)'}})]});
 }
 
-function ProjectCardButton({entry, dashed, onOpen, pinned}) {
+function ProjectCardButton({entry, onOpen, pinned}) {
   const [hover, setHover] = useState(false);
-  const label = dashed ? t('gallery.newProject') : t('gallery.open', {name: entry.name});
-  return jsxs('button', {type: 'button', 'aria-label': dashed ? undefined : label, onClick: onOpen, ...ND, onMouseEnter: () => setHover(true), onMouseLeave: () => setHover(false),
-    style: {all: 'unset', ...NO_DRAG, boxSizing: 'border-box', flex: 1, cursor: 'pointer', display: 'flex', flexDirection: 'column', gap: 4, padding: dashed ? 16 : '16px 40px 16px 16px', minHeight: 84, borderRadius: 'var(--portal-radius-card, 10px)',
-      background: dashed ? 'transparent' : (hover ? 'var(--ui-row-hover-background, var(--ui-bg-elevated))' : 'var(--ui-bg-card, var(--ui-bg-elevated))'),
-      border: (dashed ? '1px dashed ' : '1px solid ') + 'var(--ui-stroke-secondary)', color: dashed ? 'var(--ui-text-secondary)' : 'var(--ui-text-primary)',
-      ...(dashed ? {alignItems: 'center', justifyContent: 'center'} : null)},
-    children: dashed ? [jsx(Icon, {name: 'add'}), jsx('span', {style: {fontSize: 13}, children: t('gallery.newProject')})] : [
-      jsxs('strong', {style: {fontSize: 13, fontWeight: 600, display: 'flex', gap: 6, alignItems: 'center'}, children: [jsx(Icon, {name: 'folder', style: S.muted}), entry.name]}),
-      jsxs('span', {style: {...S.small, ...S.muted, display: 'flex', gap: 6, alignItems: 'center'}, children: [entry.id === PROJECT_ID ? botLabel(COORDINATOR) : coordinatorName(), pinned ? jsx(Tag, {variant: 'muted', children: t('pin.pinned')}) : null]})]});
+  const stats = projectThreadStats(entry);
+  const meta = [];
+  meta.push(jsxs('span', {title: t('gallery.coordinator', {bot: cardCoordinator(entry)}), style: META, children: [jsx(Icon, {name: 'hubot', size: 12}), cardCoordinator(entry)]}));
+  if (entry.repo_url) meta.push(jsxs('span', {title: t('gallery.repo', {repo: entry.repo_url}), style: META, children: [jsx(Icon, {name: 'github', size: 12}), shortRepo(entry.repo_url) + (entry.repo_branch ? ' · ' + entry.repo_branch : '')]}));
+  else if (entry.workdir) meta.push(jsxs('span', {title: t('gallery.folderOf', {path: entry.workdir}), style: META, children: [jsx(Icon, {name: 'folder-opened', size: 12}), shortPath(entry.workdir)]}));
+  const when = entry.updated_at ? ago(entry.updated_at) : '';
+  const states = GROUPS.filter(g => BUCKET_TONE[g] && stats.counts[g]);
+  return jsxs('button', {type: 'button', 'aria-label': t('gallery.open', {name: entry.name}), onClick: onOpen, ...ND, onMouseEnter: () => setHover(true), onMouseLeave: () => setHover(false),
+    style: {all: 'unset', ...NO_DRAG, boxSizing: 'border-box', flex: 1, minWidth: 0, cursor: 'pointer', display: 'flex', flexDirection: 'column', gap: 10, padding: 16, minHeight: 168,
+      borderRadius: 'var(--portal-radius-card, 12px)', transition: 'background .12s, border-color .12s',
+      background: hover ? 'var(--ui-row-hover-background, var(--ui-bg-elevated))' : 'var(--ui-bg-card, var(--ui-bg-elevated))',
+      border: '1px solid ' + (hover ? 'var(--ui-stroke-primary, var(--ui-stroke-secondary))' : 'var(--ui-stroke-secondary)'), color: 'var(--ui-text-primary)'},
+    children: [
+      jsxs('span', {style: {display: 'flex', alignItems: 'center', gap: 10, paddingRight: 32, minWidth: 0}, children: [
+        jsx('span', {'aria-hidden': true, style: {display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, width: 32, height: 32, borderRadius: 8, fontSize: 16,
+          background: 'var(--ui-bg-elevated, var(--ui-control-active-background))', border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', color: 'var(--ui-text-secondary)'},
+          children: entry.icon ? entry.icon : jsx(Icon, {name: 'folder', size: 16})}),
+        jsx('strong', {style: {fontSize: 15, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: entry.name}),
+      ]}),
+      jsx('span', {'data-testid': 'card-goal', style: {fontSize: 13, lineHeight: 1.45, minHeight: 38, color: entry.goal ? 'var(--ui-text-secondary)' : 'var(--ui-text-quaternary)', ...CLAMP2}, children: entry.goal || t('gallery.noGoal')}),
+      jsxs('span', {style: {display: 'flex', gap: 12, flexWrap: 'wrap', minWidth: 0}, children: meta}),
+      jsx('span', {style: {flex: 1}}),
+      jsxs('span', {style: {display: 'flex', alignItems: 'center', gap: 10, paddingTop: 10, borderTop: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', fontSize: 12, color: 'var(--ui-text-tertiary)', minWidth: 0}, children: [
+        jsxs('span', {'data-testid': 'card-threads', style: {display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', flex: 1, minWidth: 0}, children: [
+          jsx('span', {children: stats.total ? (stats.total === 1 ? t('gallery.threads1') : t('gallery.threads', {n: stats.total})) : t('gallery.noThreads')}),
+          ...states.map(g => jsxs('span', {'data-bucket': g, title: bucketLabel(g), style: {display: 'inline-flex', alignItems: 'center', gap: 2}, children: [jsx(Dot, {tone: BUCKET_TONE[g], title: bucketLabel(g)}), bucketCount(g, stats.counts[g])]}, g)),
+          stats.unread ? jsxs('span', {'data-testid': 'card-unread', style: {display: 'inline-flex', alignItems: 'center', gap: 2, color: 'var(--ui-accent)'}, children: [jsx(Dot, {tone: 'good'}), stats.unread === 1 ? t('gallery.newResult1') : t('gallery.newResults', {n: stats.unread})]}) : null
+        ]}),
+        when ? jsx('span', {style: {flexShrink: 0, fontVariantNumeric: 'tabular-nums'}, children: when === t('ago.now') ? t('gallery.updatedNow') : t('gallery.updated', {ago: when})}) : null
+      ]})
+    ]});
 }
+const META = {display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: 'var(--ui-text-tertiary)', minWidth: 0, maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'};
 
 export function ProjectRowBadge({ctx, sessionId}) {
   const [, tick] = useState(0);
