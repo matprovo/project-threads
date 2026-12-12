@@ -225,12 +225,23 @@ def write_project(path: Path, change):
     return proj
 
 
-def follow_ups(pid, pj, proj, settle, now, dry):
+def coord_bot(proj, conf=None):
+    """Coordinator profile, never a fixed name: project's main bot, then the project's coordinator_bot,
+    then settings.json default_coordinator_bot, and only then Hermes' own root profile (`default`)."""
+    main = proj.get('main') or {}
+    conf = conf if isinstance(conf, dict) else {}
+    for v in (main.get('bot'), proj.get('coordinator_bot'), conf.get('default_coordinator_bot')):
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return 'default'
+
+
+def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
     """Back-and-forth while Desktop is closed: the coordinator's answer relaunches a thread it already
     has (same « chantier ») → the instruction is sent to that thread, which reports back when done.
     New threads are left to Desktop (it runs them when the project is opened)."""
     main = proj.get('main') or {}
-    msid, mbot = main.get('session_id'), main.get('bot') or proj.get('coordinator_bot') or 'default'
+    msid, mbot = main.get('session_id'), coord_bot(proj, conf)
     if not msid or not BOT.match(mbot):
         return 0
     try:
@@ -276,6 +287,9 @@ def follow_ups(pid, pj, proj, settle, now, dry):
             if relaunch:
                 r = p['threads'][key]
                 r['report_pending'], r['status'], r['auto_rounds'] = True, 'active', rounds + 1
+                # The relaunched turn is not admitted yet: until a turn ends after this time, the last
+                # finished answer is the OLD one and must not be reported (see candidates()).
+                r['relaunched_at'] = now
                 r['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
         if rounds >= MAX_AUTO_ROUNDS:
             if not dry:
@@ -306,6 +320,18 @@ def follow_ups(pid, pj, proj, settle, now, dry):
         except OSError:
             pass
     return sent
+
+
+def settle_thread(proj, key, state):
+    """After its report is sent: the thread is no longer « active » nor waiting to report."""
+    r = (proj.get('threads') or {}).get(key)
+    if not isinstance(r, dict):
+        return
+    r.pop('report_pending', None)
+    r.pop('relaunched_at', None)
+    if r.get('status') in ('creating', 'active'):
+        r['status'] = 'error' if state == 'error' else 'idle'
+    r['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
 
 
 def already_reported(db, session_id, key, ref):
@@ -376,7 +402,7 @@ def candidates(pid, proj, conf, lang, settle, now):
     """Reports ready to send for one project: list of (main_bot, main_session, envelope)."""
     main = proj.get('main') or {}
     msid = main.get('session_id')
-    mbot = main.get('bot') or proj.get('coordinator_bot') or 'default'
+    mbot = coord_bot(proj, conf)
     if not msid or not BOT.match(mbot):
         return []
     chantiers = set(v for v in (proj.get('chantiers') or {}).values() if isinstance(v, str))
@@ -396,6 +422,9 @@ def candidates(pid, proj, conf, lang, settle, now):
                 state, ended = latest_turn(db, rec['session_id'])
                 if state not in ('done', 'error') or (ended is not None and now - ended < settle):
                     continue
+                relaunched = rec.get('relaunched_at')
+                if isinstance(relaunched, (int, float)) and (ended is None or ended < relaunched):
+                    continue                             # relaunch not finished yet: old answer
                 # A failed turn has no final answer of its own: report the failure (ref = its end time,
                 # so a later failure of the same thread is reported again).
                 text = last_answer(db, rec['session_id']) if state == 'done' else ''
@@ -408,7 +437,7 @@ def candidates(pid, proj, conf, lang, settle, now):
             text = ('Le tour du fil a échoué' if lang == 'fr' else 'The thread turn failed') + ' (%s).' % time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(ended or now))
         env = wrap_report(lang, key, bot, label(bot, conf), rec.get('title'), state, text)
         ref = report_ref(text)
-        found.append((mbot, msid, key, ref, env))
+        found.append((mbot, msid, key, ref, env, state))
     return found
 
 
@@ -446,11 +475,11 @@ def main(argv=None):
         except (OSError, ValueError):
             continue
         try:
-            if follow_ups(pid, pj, proj, 60.0, now, a.dry_run):
-                proj = json.loads(pj.read_text(encoding='utf-8'))
+            if follow_ups(pid, pj, proj, 60.0, now, a.dry_run, conf):
+                continue                                 # reports of this project: next pass, once the relaunch is admitted
         except (OSError, ValueError) as e:
             log('%s: relances non traitées (%s)' % (pid, e))
-        for mbot, msid, key, ref, env in candidates(pid, proj, conf, lang, a.settle, now):
+        for mbot, msid, key, ref, env, tstate in candidates(pid, proj, conf, lang, a.settle, now):
             cpath = state_db(mbot)
             try:
                 with ro(cpath) as cdb:
@@ -483,6 +512,10 @@ def main(argv=None):
             # 3 = the coordinator's turn waits for an approval in Desktop: the report itself was submitted.
             if code in (0, 3):
                 log('%s/%s: retour envoyé au coordinateur (ref=%s, code %s)' % (pid, key, ref, code))
+                try:
+                    write_project(pj, lambda p, k=key, st=tstate: settle_thread(p, k, st))
+                except (OSError, ValueError) as e:
+                    log('%s/%s: état du fil non mis à jour (%s)' % (pid, key, e))
                 return 0
             log('%s/%s: échec d’envoi (code %s) %s' % (pid, key, code, err.strip()))
             return 4

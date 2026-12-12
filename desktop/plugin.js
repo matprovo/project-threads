@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, useEffect, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.6.24';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.6.25';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -32,6 +32,9 @@ export function applySettings(raw) {
   return SETTINGS;
 }
 export const settings = () => SETTINGS;
+// Coordinator profile when a project names none: this install's settings.json default_coordinator_bot,
+// else Hermes' own root profile (`default`). No bot or model name is fixed in the plugin.
+export const fallbackCoordinator = () => SETTINGS.default_coordinator_bot || COORDINATOR;
 export const botLabel = bot => SETTINGS.labels[bot] || (bot === COORDINATOR ? t('bot.main') : bot ? bot[0].toUpperCase() + bot.slice(1) : '');
 const coordinatorName = () => SETTINGS.coordinator_label || t('coordinator');
 const pilotName = () => SETTINGS.pilot_name || t('pilot');
@@ -200,6 +203,9 @@ export const MESSAGES = {
     'report.empty': '(no text in the final answer)',
     'report.row': 'Update from the thread “{title}” ({bot}) · {status}',
     'report.open': 'Open the thread',
+    'report.show': 'Show the answer',
+    'report.hide': 'Hide the answer',
+    'report.meta': '{bot} · {status}',
     'deleg.limit': 'Automatic back-and-forth stopped after {n} relaunches: write to the coordinator or in the thread to continue.',
     'err.reportSend': 'Thread update to the coordinator not confirmed; it will be retried. {reason}',
     'err.inboxSend': 'Bot inbox: send not confirmed, the task stays queued. {reason}',
@@ -682,6 +688,9 @@ export const MESSAGES = {
     'report.empty': '(aucun texte dans la réponse finale)',
     'report.row': 'Retour du fil « {title} » ({bot}) · {status}',
     'report.open': 'Ouvrir le fil',
+    'report.show': 'Voir la réponse',
+    'report.hide': 'Masquer la réponse',
+    'report.meta': '{bot} · {status}',
     'deleg.limit': 'Aller-retour automatique arrêté après {n} relances : écris au coordinateur ou dans le fil pour continuer.',
     'err.reportSend': 'Retour du fil au coordinateur non confirmé ; nouvel essai plus tard. {reason}',
     'err.inboxSend': 'Boîte d’entrée : envoi non confirmé, la tâche reste en file. {reason}',
@@ -1226,10 +1235,16 @@ export function wrapThreadReport({key, bot, title, status, text}) {
 }
 const REPORT_MAX = 4000;
 const CONTEXT_EVERY = 12;   // coordinator turns between two re-sends of the project context + rules
+// The thread's own answer inside a report (both languages: the Desktop-closed script may write either).
+const REPORT_EMPTY = /^\((?:aucun texte dans la réponse finale|no text in the final answer)\)$/;
+const REPORT_ANSWER = /(?:^|\n)(?:Réponse finale du fil :|Final answer of the thread:)[ \t]*\r?\n/;
 export function unwrapThreadReport(text) {
-  const m = String(text || '').match(/^\[THREAD REPORT thread=([^ \]]*) bot=([^ \]]*) status=([a-z]+)(?: ref=([0-9a-f]{8}))? title=([^\]\n]*)\][ \t]*\r?\n[\s\S]*\[\/THREAD REPORT\]\s*$/);
+  const m = String(text || '').match(/^\s*\[THREAD REPORT thread=([^ \]]*) bot=([^ \]]*) status=([a-z]+)(?: ref=([0-9a-f]{8}))? title=([^\]\n]*)\][ \t]*\r?\n([\s\S]*?)\r?\n?\[\/THREAD REPORT\]/);
   if (!m) return null;
-  return {key: THREAD_KEY.test(m[1]) ? m[1] : '', bot: OOB_FROM.test(m[2]) ? m[2] : '', status: REPORT_STATUS.includes(m[3]) ? m[3] : 'done', title: m[5].trim()};
+  const at = m[6].search(REPORT_ANSWER);
+  const raw = at >= 0 ? m[6].slice(at).replace(REPORT_ANSWER, '').trim() : '';
+  const answer = REPORT_EMPTY.test(raw) ? '' : raw;
+  return {key: THREAD_KEY.test(m[1]) ? m[1] : '', bot: OOB_FROM.test(m[2]) ? m[2] : '', status: REPORT_STATUS.includes(m[3]) ? m[3] : 'done', title: m[5].trim(), answer};
 }
 export function splitPrompt(text) {
   let body = String(text || ''), context = false, via = '';
@@ -1310,7 +1325,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   // configurable par projet via `coordinator_bot` : sur une connexion où `default` n'est pas routé
   // (p.ex. un pont distant qui n'expose que certains profils), on choisit un bot réellement exposé.
   // Le projet d'origine (dossier `test` d'une install antérieure) reste verrouillé sur `default`.
-  const coordinatorBot = () => isPilot ? COORDINATOR : (state.project?.coordinator_bot || COORDINATOR);
+  const coordinatorBot = () => isPilot ? COORDINATOR : (state.project?.coordinator_bot || fallbackCoordinator());
   const coordinatorLabel = () => isPilot ? botLabel(COORDINATOR) : coordinatorName();
   // Profil Hermes actif au moment d'ouvrir le projet. Il ne choisit RIEN côté sessions : le
   // coordinateur et les fils passent par des routes explicites (host.requestProfile vers
@@ -1369,7 +1384,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     // Chosen working folder: optional key, never added when absent (the pilot's project.json is not
     // rewritten for it) and ignored on the pilot.
     if ('workdir' in out && (typeof out.workdir !== 'string' || projectId === PROJECT_ID)) delete out.workdir;
-    const coord = projectId === PROJECT_ID ? COORDINATOR : (typeof out.coordinator_bot === 'string' && out.coordinator_bot.trim() ? out.coordinator_bot.trim() : COORDINATOR);
+    const coord = projectId === PROJECT_ID ? COORDINATOR : (typeof out.coordinator_bot === 'string' && out.coordinator_bot.trim() ? out.coordinator_bot.trim() : fallbackCoordinator());
     out.coordinator_bot = coord;
     if (!Array.isArray(out.bots) || !out.bots.length) out.bots = SETTINGS.default_bots.slice();
     out.bots = out.bots.filter(b => typeof b === 'string' && b !== coord && !hidden(b));
@@ -1664,7 +1679,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const last = [...(v.messages || [])].reverse().find(m => m.role === 'assistant' && textOf(m).trim());
       const rec = record(key);
       const finalText = last ? textOf(last) : '';
-      await update(p => { const r = p.threads[key]; if (!r) return; if (['creating', 'active'].includes(r.status)) r.status = 'idle'; if (finalText) r.summary = summarize(finalText); r.updated_at = now(); r.unread = !v.focused; delete r.report_pending; }).catch(() => {});
+      await update(p => { const r = p.threads[key]; if (!r) return; if (['creating', 'active'].includes(r.status)) r.status = 'idle'; if (finalText) r.summary = summarize(finalText); r.updated_at = now(); r.unread = !v.focused; delete r.report_pending; delete r.relaunched_at; }).catch(() => {});
       const delegated = rec?.report_pending || Object.values(state.project?.chantiers || {}).includes(key);
       if (delegated && (rec?.report_pending || ['creating', 'active'].includes(rec?.status)) && finalText) queueReport({key, bot: rec.bot || '', title: rec.title || '', status: 'done', text: finalText});
     }
@@ -2103,7 +2118,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const b = String(bot || '').trim();
       if (!b || hidden(b)) throw Error(t('err.pickCoord'));
       await routeFor(b);                                       // refuse un bot non routable sur cette connexion
-      const changed = (state.project?.coordinator_bot || COORDINATOR) !== b;
+      const changed = (state.project?.coordinator_bot || fallbackCoordinator()) !== b;
       await update(p => {
         p.coordinator_bot = b;
         p.bots = (p.bots || []).filter(x => x !== b);           // le coordinateur n'est pas aussi un bot délégué
@@ -2447,6 +2462,24 @@ function Asides({items, name, onDismiss}) {
   ]}, a.id))});
 }
 
+// A thread's report in the coordinator chat: a compact card (status, title, one-line summary), the
+// full answer folded away. The envelope itself stays the coordinator's real input, never shown raw.
+export function ReportCard({report, onOpenThread, defaultOpen = false}) {
+  const [open, setOpen] = useState(!!defaultOpen);
+  const failed = report.status === 'error';
+  const gist = report.answer ? summarize(report.answer, 160) : t('report.empty');
+  return jsxs('div', {'data-testid': 'thread-report', 'data-thread': report.key, role: 'group', 'aria-label': t('report.row', {title: report.title, bot: botLabel(report.bot), status: t('report.status.' + report.status)}),
+    style: {margin: '14px 0 8px', padding: '10px 12px', borderRadius: 10, border: '1px solid var(--ui-stroke-secondary)', background: 'var(--ui-bg-elevated)', display: 'flex', gap: 10, alignItems: 'flex-start'}, children: [
+      jsx(Icon, {name: failed ? 'error' : 'pass-filled', size: 16, style: {color: failed ? TONE_COLOR.bad : TONE_COLOR.good, marginTop: 2, flexShrink: 0}}),
+      jsxs('div', {style: {flex: 1, minWidth: 0}, children: [
+        jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [
+          jsx('span', {'data-testid': 'report-title', style: {flex: 1, minWidth: 0, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: report.title}),
+          report.key && onOpenThread ? jsx(Ghost, {icon: 'link-external', onClick: () => onOpenThread(report.key), children: t('report.open')}) : null]}),
+        jsx('div', {'data-testid': 'report-gist', style: {...S.small, ...S.muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: t('report.meta', {bot: botLabel(report.bot), status: t('report.status.' + report.status)}) + ' — ' + gist}),
+        report.answer ? jsx(Ghost, {icon: open ? 'chevron-down' : 'chevron-right', 'aria-expanded': open, onClick: () => setOpen(v => !v), style: {marginTop: 4}, children: t(open ? 'report.hide' : 'report.show')}) : null,
+        open ? jsx('div', {'data-testid': 'report-answer', style: {marginTop: 6, maxHeight: 320, overflow: 'auto', ...S.small}, children: jsx(Markdown, {text: report.answer})}) : null]})]});
+}
+
 function Transcript({view, name, empty, onReact, onReply, storage, asides, onDismissAside, onOpenThread}) {
   const end = useRef(null);
   const count = (view?.messages?.length || 0) + (view?.live?.length || 0);
@@ -2457,10 +2490,7 @@ function Transcript({view, name, empty, onReact, onReply, storage, asides, onDis
     const divider = mark != null && mark > 0 && mark < total && i === mark ? [jsx(NewDivider, {}, 'new')] : [];
     if (m.role === 'user') {
       const {body: full, context, files, via, report} = splitPrompt(textOf(m));
-      if (report) return [...divider, jsxs('div', {'data-testid': 'thread-report', 'data-thread': report.key, style: {...S.small, ...S.muted, display: 'flex', alignItems: 'center', gap: 8, margin: '14px 0 6px', padding: '6px 10px', borderLeft: '2px solid ' + (report.status === 'error' ? TONE_COLOR.bad : TONE_COLOR.good)}, children: [
-        jsx('span', {style: {flex: 1}, children: '↩ ' + t('report.row', {title: report.title, bot: botLabel(report.bot), status: t('report.status.' + report.status)})}),
-        report.key && onOpenThread ? jsx(Ghost, {icon: 'link-external', onClick: () => onOpenThread(report.key), children: t('report.open')}) : null
-      ]}, i)];
+      if (report) return [...divider, jsx(ReportCard, {report, onOpenThread}, i)];
       const {quote, rest: body} = splitQuote(full);
       return [...divider, jsxs(MessageRow, {m, align: 'end', onReact, onReply, children: [
         quote ? jsx('div', {'data-testid': 'message-quote', style: {...S.small, ...S.muted, borderLeft: '2px solid var(--ui-stroke-secondary)', padding: '2px 0 2px 8px', marginBottom: 4, maxWidth: '85%', whiteSpace: 'pre-wrap'}, children: quote}) : null,
@@ -3144,7 +3174,7 @@ function SettingsAgents({p, setNotice}) {
   const [tmodel, setTModel] = useState(project.thread_model || '');
   const [tmodelP, setTModelP] = useState(project.thread_provider || '');
   const [msaved, setMSaved] = useState('');
-  const cbot = project.coordinator_bot || COORDINATOR;
+  const cbot = project.coordinator_bot || fallbackCoordinator();
   const cchoices = [...new Set([...(p.state.coordinatorChoices || []), cbot])].sort();
   const mdirty = coord !== (project.coordinator_model || '') || tmodel !== (project.thread_model || '')
     || coordP !== (project.coordinator_provider || '') || tmodelP !== (project.thread_provider || '');
@@ -3353,7 +3383,7 @@ function Pill({label, aria, disabled, onClick, testid, expanded}) {
   ]});
 }
 
-// Barre « modèle + réflexion » DANS le composer, comme le vrai chat Hermes (« GPT-x · Med ⌄ »).
+// Barre « modèle + réflexion » DANS le composer, comme le vrai chat Hermes (« modèle · effort ⌄ »).
 // Modèle → le ModelCatalogMenu natif (recherche, groupes fournisseurs, sous-menu réflexion) ;
 // Réflexion → la liste des niveaux Hermes (Off + REASONING_EFFORTS). Même session_id conservé.
 // Voix d'un composer (coordinateur ou fil) : dictée sur la session de CE composer, conversation vocale
@@ -3425,7 +3455,7 @@ function ResizeHandle({width, min, max, onResize}) {
 // conversation coordinateur, agent différent). Masqué pour le pilote (verrouillé sur son coordinateur).
 export function CoordinatorBotPicker({p, setNotice}) {
   if (p.isPilot) return null;
-  const current = p.state.project?.coordinator_bot || COORDINATOR;
+  const current = p.state.project?.coordinator_bot || fallbackCoordinator();
   const choices = [...new Set([...(p.state.coordinatorChoices || []), current])].sort();
   const busy = !!p.state.busy.main;
   // Marqué « no-drag » : ce sélecteur vit au coin supérieur droit, là où la barre de titre native

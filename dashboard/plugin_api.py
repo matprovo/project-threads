@@ -969,7 +969,7 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                     os.close(pfd)
             finally:
                 os.close(fd)
-        bot = 'default' if pid == 'test' else (_clean_profile(raw.get('coordinator_bot')) or 'default')
+        bot = 'default' if pid == 'test' else (_clean_profile(raw.get('coordinator_bot')) or settings()['default_coordinator_bot'] or 'default')
         workdir = str(pilot) if pid == 'test' and has_pilot() else str(base / pid)
         chosen = raw.get('workdir') if pid != 'test' else None
         if isinstance(chosen, str) and chosen:
