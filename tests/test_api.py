@@ -533,3 +533,73 @@ class ProjectLifecycle(unittest.TestCase):
         r = self.c.post('/projects/demo/delete', json={'confirm_name': 'Demo CRM', 'allow_running': True})
         self.assertEqual((r.status_code, r.json()['detail']), (503, 'project.cronUnreadable'))
         self.assertTrue((self.root / 'projects' / 'demo').is_dir())
+
+
+class BotImages(unittest.TestCase):
+    """GET /projects/<id>/media : images livrées par les bots (MEDIA:<chemin>), lecture bornée."""
+    PNG = b'\x89PNG\r\n\x1a\n' + b'\x00' * 24
+
+    def _client(self, home, settings=None):
+        import json
+        from dashboard.plugin_api import CronBridge
+        if settings is not None:
+            (home / 'settings.json').write_text(json.dumps(settings))
+        app = FastAPI()
+        app.include_router(make_router(home / 'projects', bootstrap_from=home, home=home,
+                                       cron=CronBridge(env={}, home=home / '.hermes')))
+        c = TestClient(app)
+        self.assertEqual(c.post('/projects', json={'id': 'proj', 'name': 'Proj'}).status_code, 200)
+        return c
+
+    def test_image_in_project_hermes_home_and_settings_roots_is_read_as_data_url(self):
+        import base64
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            extra = home / 'shots'
+            extra.mkdir()
+            c = self._client(home, {'media_roots': [str(extra), 'relative/no', '/x/../y']})
+            self.assertTrue(c.get('/status').json()['media'])
+            self.assertEqual(c.get('/status').json()['settings']['media_roots'], [str(extra)])
+            work = home / 'projects' / 'proj' / 'work'
+            work.mkdir()
+            (work / 'capture.png').write_bytes(self.PNG)
+            (home / '.hermes' / 'cache').mkdir(parents=True)
+            (home / '.hermes' / 'cache' / 'shot.png').write_bytes(self.PNG)
+            (extra / 'graph.png').write_bytes(self.PNG)
+            for p in (work / 'capture.png', home / '.hermes' / 'cache' / 'shot.png', extra / 'graph.png'):
+                r = c.get('/projects/proj/media', params={'path': str(p)})
+                self.assertEqual(r.status_code, 200, r.text)
+                body = r.json()
+                self.assertEqual(body['mime'], 'image/png')
+                self.assertEqual(base64.b64decode(body['data_url'].split(',', 1)[1]), self.PNG)
+
+    def test_refuses_outside_roots_non_images_disguised_files_symlinks_out_and_too_large(self):
+        from dashboard import plugin_api
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            c = self._client(home)
+            work = home / 'projects' / 'proj'
+            outside = home / 'elsewhere'
+            outside.mkdir()
+            (outside / 'x.png').write_bytes(self.PNG)
+            (work / 'notes.txt').write_text('secret')
+            (work / 'fake.png').write_text('API_KEY=abc')
+            (work / 'link.png').symlink_to(outside / 'x.png')
+            cases = {
+                str(outside / 'x.png'): (403, 'media.outside'),
+                str(work / 'notes.txt'): (415, 'media.notImage'),
+                str(work / 'fake.png'): (415, 'media.notImage'),
+                str(work / 'link.png'): (403, 'media.outside'),
+                str(work / 'missing.png'): (404, 'media.notFound'),
+                'relative/a.png': (422, 'media.invalid'),
+                str(work) + '/../elsewhere/x.png': (422, 'media.invalid'),
+                '/etc/passwd': (415, 'media.notImage'),
+            }
+            for path, (code, detail) in cases.items():
+                r = c.get('/projects/proj/media', params={'path': path})
+                self.assertEqual((r.status_code, r.json()['detail']), (code, detail), path)
+            big = work / 'big.png'
+            big.write_bytes(self.PNG + b'\x00' * (plugin_api.MEDIA_LIMIT + 1))
+            r = c.get('/projects/proj/media', params={'path': str(big)})
+            self.assertEqual((r.status_code, r.json()['detail']), (413, 'media.tooLarge'))
+            self.assertEqual(c.get('/projects/nope/media', params={'path': str(work / 'x.png')}).status_code, 404)

@@ -2245,3 +2245,79 @@ test('thread composer: the same « / » list and execution run on the THREAD ses
   assert.notEqual(trt, mainRt);
   v.unmount(); pc.dispose();
 });
+
+// ---------------------------------------------------------------------------
+// Images livrées par les bots (MEDIA:<chemin>) : vignette en ligne, agrandissement, repli.
+const PNG='data:image/png;base64,iVBORw0KGgo=';
+test('splitMedia : MEDIA:, ![](chemin local), ponctuation, blocs de code ignorés',()=>{
+  const parts=mod.splitMedia('Capture du test :\nMEDIA:/home/u/p/work/capture_ecran.png\nFin.');
+  assert.deepEqual(parts.map(x=>x.type),['text','media','text']);
+  assert.equal(parts[1].path,'/home/u/p/work/capture_ecran.png');assert.equal(parts[1].image,true);
+  assert.equal(mod.splitMedia('voir MEDIA:/tmp/a.png.')[1].path,'/tmp/a.png');
+  assert.equal(mod.splitMedia('MEDIA:"/tmp/mon fichier.jpg"')[0].path,'/tmp/mon fichier.jpg');
+  assert.equal(mod.splitMedia('`MEDIA:/tmp/b.webp`')[0].path,'/tmp/b.webp');
+  const md=mod.splitMedia('Voici ![schéma](/srv/x/schema.png) ok');assert.equal(md[1].path,'/srv/x/schema.png');assert.equal(md[1].alt,'schéma');
+  assert.equal(mod.splitMedia('![web](https://ex.com/a.png)').length,1,'image web : laissée au Markdown');
+  assert.equal(mod.splitMedia('```\nMEDIA:/tmp/a.png\n```')[0].type,'text','exemple dans un bloc de code');
+  assert.equal(mod.splitMedia('MEDIA:rapport').length,1,'pas un chemin');
+  const pdf=mod.splitMedia('MEDIA:/tmp/rapport.pdf');assert.equal(pdf[0].image,false);
+  assert.equal(mod.mediaAsNames('Capture :\nMEDIA:/a/b/c.png'),'Capture :\n[c.png]');
+  assert.equal(mod.summarize('MEDIA:/a/b/c.png\nsuite'),'[c.png]');
+  assert.equal(mod.mediaErrorCode(Error('403: media.outside')),'outside');
+  assert.equal(mod.mediaErrorCode(Error('404 Not Found')),'missingRoute');
+});
+
+test('carte de retour : MEDIA: devient une vignette cliquable qui s’agrandit, lue par le backend du projet',async()=>{
+  const asked=[];const read=async p=>{asked.push(p);return {name:'cap.png',mime:'image/png',bytes:8,data_url:PNG};};
+  const report={key:'thread-x',bot:'alice',title:'Pilote',status:'done',answer:'Capture du test :\nMEDIA:/home/u/projets/p/work/cap.png'};
+  const v=render(React.createElement(mod.MediaContext.Provider,{value:{read,key:'k1'}},React.createElement(mod.ReportCard,{report,defaultOpen:true})));
+  const fig=await waitFor(()=>v.getByTestId('media-image'));
+  assert.deepEqual(asked,['/home/u/projets/p/work/cap.png']);
+  assert.equal(fig.querySelector('img').getAttribute('src'),PNG);
+  assert.ok(!/MEDIA:/.test(v.container.textContent),'plus de chemin brut');
+  assert.ok(!/MEDIA:/.test(v.getByTestId('report-gist').textContent));
+  fireEvent.click(v.getByRole('button',{name:'Agrandir l’image cap.png'}));
+  const zoom=await waitFor(()=>v.getByTestId('media-zoom'));
+  assert.equal(zoom.querySelector('img').getAttribute('src'),PNG);
+  assert.equal(within(zoom).getByText('Télécharger').getAttribute('download'),'cap.png');
+  v.unmount();
+});
+
+test('image refusée par le backend → nom, raison et chemin ; route absente → rendu MEDIA natif ; jamais un faux data:',async()=>{
+  const refuse=async()=>{const e=Error('media.outside');e.status=403;throw e;};
+  const a=render(React.createElement(mod.MediaContext.Provider,{value:{read:refuse,key:'k2'}},React.createElement(mod.MediaImage,{path:'/etc/x/secret.png'})));
+  const fb=await waitFor(()=>a.getByTestId('media-fallback'));
+  assert.match(fb.textContent,/secret\.png/);assert.match(fb.textContent,/hors du projet/);assert.match(fb.textContent,/\/etc\/x\/secret\.png/);
+  a.unmount();
+  const old=async()=>{const e=Error('404: Not Found');e.status=404;throw e;};
+  const b=render(React.createElement(mod.MediaContext.Provider,{value:{read:old,key:'k3'}},React.createElement(mod.MediaImage,{path:'/srv/p/old.png'})));
+  const nat=await waitFor(()=>b.getByTestId('media-native'));
+  assert.match(nat.textContent,/MEDIA:\/srv\/p\/old\.png/,'le SDK reçoit la directive MEDIA native');
+  b.unmount();
+  const fake=async()=>({data_url:'data:text/html;base64,PHNjcmlwdD4='});
+  const c=render(React.createElement(mod.MediaContext.Provider,{value:{read:fake,key:'k4'}},React.createElement(mod.MediaImage,{path:'/srv/p/fake.png'})));
+  await waitFor(()=>c.getByTestId('media-fallback'));assert.equal(c.container.querySelector('img'),null);
+  c.unmount();
+});
+
+test('chat de Jarvis : une réponse avec MEDIA: affiche l’image via GET /projects/<id>/media',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const base=f.ctx.rest;f.ctx.rest=async(path,o)=>{
+    if(path.startsWith('/projects/test/media?')){f.calls.push(['rest','GET',path]);return {name:'capture.png',mime:'image/png',bytes:8,data_url:PNG};}
+    return base(path,o);};
+  const pc=mod.createProjects(sdk.host,f.ctx,()=>'mediakey-'+Math.random().toString(16).slice(2,10));
+  const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx,controller:pc}));
+  fireEvent.click(await waitFor(()=>v.getByRole('button',{name:'Ouvrir Projet d’origine'})));
+  await waitFor(()=>assert.ok(JSON.parse(f.files['project.json'].text).main?.session_id));
+  const mainId=JSON.parse(f.files['project.json'].text).main.session_id;
+  await until(()=>pc.state.views.main?.runtime);
+  const mainRt=pc.state.views.main.runtime;
+  const txt='Capture du test :\nMEDIA:/srv/hermes-projects/test/work/capture.png';
+  f.sessions[mainId].messages.push({role:'assistant',content:txt});
+  f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:10,payload:{text:txt}});
+  const main=v.getByRole('region',{name:'Agent principal'});
+  const fig=await waitFor(()=>within(main).getByTestId('media-image'));
+  assert.equal(fig.querySelector('img').getAttribute('src'),PNG);
+  assert.ok(f.calls.some(c=>c[0]==='rest'&&c[2]==='/projects/test/media?path='+encodeURIComponent('/srv/hermes-projects/test/work/capture.png')));
+  v.unmount();pc.dispose();
+});
