@@ -250,15 +250,22 @@ def recent_answers(db, session_id, n=3):
     return list(reversed(out))
 
 
-def write_project(path: Path, change):
-    """Read-modify-write of project.json (atomic replace). The Desktop plugin writes through the
-    backend with a compare-and-swap: a concurrent change there re-reads and re-applies."""
-    proj = json.loads(path.read_text(encoding='utf-8'))
-    change(proj)
-    tmp = path.with_name('.project.json.retour')
-    tmp.write_text(json.dumps(proj, ensure_ascii=False, indent=2), encoding='utf-8')
-    os.replace(tmp, path)
-    return proj
+def write_project(path: Path, change, tries=5):
+    """Read-modify-write of project.json (atomic replace). If the file changed while the change was
+    prepared (the Desktop plugin writes it too, through the backend's compare-and-swap), re-read and
+    re-apply instead of overwriting the other write. The Desktop side re-reads on its own conflicts."""
+    for attempt in range(tries):
+        before = path.read_bytes()
+        proj = json.loads(before.decode('utf-8'))
+        change(proj)
+        tmp = path.with_name('.project.json.retour')
+        tmp.write_text(json.dumps(proj, ensure_ascii=False, indent=2), encoding='utf-8')
+        if path.read_bytes() == before:
+            os.replace(tmp, path)
+            return proj
+        tmp.unlink(missing_ok=True)
+        time.sleep(0.05 * (attempt + 1))
+    raise OSError('project.json changed during %d attempts' % tries)
 
 
 def coord_bot(proj, conf=None):
@@ -349,6 +356,47 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
         except OSError as e:
             log('%s/%s: relance impossible (%s)' % (pid, key, e))
         done.add(ref)
+    # Instructions the Desktop queued while a thread was busy (pending_followups): once the thread is
+    # idle, send the oldest one — same relaunch as above, at most one per thread and pass.
+    if not sent:
+        for key, rec in list((proj.get('threads') or {}).items()):
+            q = rec.get('pending_followups') if isinstance(rec, dict) else None
+            if not isinstance(q, list) or not q or not isinstance(q[0], dict) or not isinstance(q[0].get('task'), str) \
+                    or not rec.get('session_id') or not BOT.match(rec.get('bot') or '') or 'resolved' in (rec.get('review'), rec.get('status')):
+                continue
+            try:
+                with ro(state_db(rec['bot'])) as tdb:
+                    tstate, _ = latest_turn(tdb, rec['session_id'])
+            except sqlite3.Error:
+                continue
+            if tstate == 'running':
+                continue
+            rounds, task, ref = int(rec.get('auto_rounds') or 0), q[0]['task'], str(q[0].get('ref') or 'queued')[:16]
+            if dry:
+                log('%s/%s: [dry-run] consigne en attente prête' % (pid, key))
+                continue
+
+            def pop(p, k=key, r0=rounds):
+                r = p['threads'][k]
+                rest = (r.get('pending_followups') or [])[1:]
+                if rest:
+                    r['pending_followups'] = rest
+                else:
+                    r.pop('pending_followups', None)
+                r['report_pending'], r['status'], r['auto_rounds'], r['relaunched_at'] = True, 'active', r0 + 1, now
+                r['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+            qdir = data_root() / '.retour-queue'
+            qdir.mkdir(exist_ok=True)
+            qfile = qdir / ('%s-%s.txt' % (key, re.sub(r'[^0-9a-zA-Z]', '', ref) or 'q'))
+            qfile.write_text(task, encoding='utf-8')
+            write_project(pj, pop)
+            cmd = hermes_cmd() + ['-p', rec['bot'], 'chat', '--resume', rec['session_id'], '--query-file', str(qfile), '--oneshot', '-Q']
+            try:
+                subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                log('%s/%s: consigne en attente envoyée au fil (tour %d)' % (pid, key, rounds + 1))
+                sent += 1
+            except OSError as e:
+                log('%s/%s: consigne en attente non envoyée (%s)' % (pid, key, e))
     for f in (data_root() / '.retour-queue').glob('*.txt') if (data_root() / '.retour-queue').is_dir() else []:
         try:
             if now - f.stat().st_mtime > 86400:
