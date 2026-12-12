@@ -77,3 +77,19 @@ n'était envoyée qu'au premier message (150 messages plus tôt), et le retour d
 - Retour de fil : « ne refais pas le travail du fil » + « enchaîne l'étape suivante sans redemander ».
 - Le contexte (avec ces règles) repart quand les règles ou la liste de bots changent (une nouvelle version les
   renvoie donc une fois) et toutes les 12 réponses du coordinateur.
+
+## Aller-retour automatique Jarvis ↔ fil (0.6.24)
+Le retour remontait, mais la relance de Jarvis vers le fil n'était exécutée que par Desktop ouvert : Desktop
+fermé, la boucle s'arrêtait après le premier retour.
+- **Desktop fermé** : à chaque passage, `project-retour.py` lit les 3 dernières réponses du coordinateur ; une
+  consigne `hermes-delegate` vers un chantier qui a DÉJÀ son fil (même bot, fil non clos, fil au repos,
+  réponse vieille de plus de 60 s) est envoyée à ce fil (`hermes -p <bot> chat --resume <fil> --oneshot`,
+  détaché : le passage n'attend pas). Le fil est marqué `report_pending`, donc son retour remonte au
+  coordinateur au passage suivant → la boucle se ferme toute seule. Un NOUVEAU chantier reste pour Desktop.
+- **Desktop ouvert / à l'ouverture** : les consignes écrites pendant la fermeture sont exécutées une fois.
+- **Une seule exécution** : registre `main.delegated_refs` (hash de bot+chantier+tâche, même calcul JS/Python).
+  Au premier passage, l'historique existant est seulement enregistré, jamais rejoué.
+- **Garde-fou** : au plus 6 relances automatiques d'affilée par fil (`threads[k].auto_rounds`) ; au-delà, la
+  relance n'est pas envoyée et Desktop affiche pourquoi.
+- **Tu reprends la main** : un message de ta part au coordinateur ou dans le fil remet le compteur à zéro, et
+  un tour que tu tapes dans le fil n'est pas renvoyé au coordinateur.

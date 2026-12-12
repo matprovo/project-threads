@@ -1865,3 +1865,67 @@ test('coordinator autonomy: rules say delegate without waiting for a go; context
   assert.deepEqual(withCtx,[0,13],'context at the first turn, then again after 12 turns without it');
   p.dispose();
 });
+
+test('back-and-forth: coordinator relaunches the same thread automatically, at most MAX_AUTO_ROUNDS times; the person stepping in resets it; a directive never runs twice',async()=>{
+  assert.equal(mod.delegationRef({bot:'alice',chantier:'export',task:' Ajoute un test. '}),'1d541752','same ref as scripts/project-retour.py');
+  const f=fixture();Object.assign(sdk.host,f.h);
+  let n=0;const p=mod.createProjects(sdk.host,f.ctx,()=>'loopkey-'+(++n));
+  await p.load();await p.openMain();
+  await p.send('main','Corrige l’export');
+  const mainRt=p.state.views.main.runtime;let seq=10;
+  const coord=async txt=>{f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:++seq,payload:{text:txt}});};
+  await coord('```hermes-delegate\n{"bot":"alice","chantier":"export","title":"Export","task":"Corrige."}\n```');
+  const key=await until(()=>{const t=Object.keys(p.state.project.threads);return t.length===1&&p.record(t[0]).session_id&&t[0];});
+  const th=f.sessions[p.record(key).session_id];const thRt=p.state.views[key].runtime;let tseq=0;
+  await until(()=>!p.state.busy[key]&&!p.state.busy.new);
+  // the thread ends → report → the coordinator relaunches the same thread, again and again
+  for(let i=1;i<=mod.MAX_AUTO_ROUNDS;i++){
+    f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:++tseq,payload:{text:'Étape '+i+' faite.'}});
+    await until(()=>p.state.views.main.running===true);
+    await coord('Suite.\n```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Étape '+(i+1)+'."}\n```');
+    await until(()=>th.messages.some(m=>m.content.includes('Étape '+(i+1)+'.')));
+    await until(()=>p.record(key).auto_rounds===i&&!p.state.busy[key]);
+  }
+  // limit reached: the next relaunch is not sent, a notice says why
+  f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:++tseq,payload:{text:'Encore.'}});
+  await until(()=>p.state.views.main.running===true);
+  const before=th.messages.length;
+  await coord('```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Étape de trop."}\n```');
+  await until(()=>p.state.delegations.some(d=>d.error&&/arrêté après 6 relances/.test(d.error)));
+  assert.equal(th.messages.length,before,'no 7th relaunch');
+  // the same directive replayed (reload, catch-up) never runs twice
+  await coord('Suite.\n```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Étape 2."}\n```');
+  await new Promise(z=>setTimeout(z,50));
+  assert.equal(th.messages.filter(m=>m.content.includes('Étape 2.')).length,1);
+  // the person writes to the coordinator → counters back to zero
+  await until(()=>p.state.views.main.running===false&&!p.state.busy.main);
+  await p.send('main','Continue encore un peu');
+  await until(()=>p.record(key).auto_rounds===0);
+  p.dispose();
+});
+
+test('catch-up on open: a relaunch the coordinator wrote while Desktop was closed runs once; old history is only recorded',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const old='```hermes-delegate\n{"bot":"alice","chantier":"correctifs","task":"Ancienne consigne."}\n```';
+  f.sessions['stored-main']={rt:'rt-main',profile:'default',messages:[{role:'user',content:'go'},{role:'assistant',content:old}],title:'Coordinateur'};
+  f.sessions['stored-th']={rt:'rt-th',profile:'alice',messages:[{role:'user',content:'Ancienne consigne.'},{role:'assistant',content:'Fait.'}],title:'Correctifs'};
+  const pj={id:'test',fixture_id:'c58082f6-b4b6',name:'Test Lot 0',bots:['alice','bob'],default_bot:'alice',
+    main:{session_id:'stored-main',bot:'default',route:{connectionId:'local',profile:'default',targetProfile:'default'},status:'idle',title:'Coordinateur',cwd:'/srv/hermes-projects/test'},
+    threads:{'thread-eeee5555':{session_id:'stored-th',bot:'alice',route:{connectionId:'local',profile:'alice',targetProfile:'alice'},status:'idle',title:'Correctifs',summary:'Fait.',cwd:'/srv/hermes-projects/test'}},
+    chantiers:{correctifs:'thread-eeee5555'}};
+  f.files['project.json'].text=JSON.stringify(pj);
+  let p=mod.createProjects(sdk.host,f.ctx,()=>'c'+Math.random().toString(16).slice(2,10));
+  await p.load();await p.openMain();await p.catchUpDelegations();
+  await until(()=>Array.isArray(p.state.project.main.delegated_refs));
+  assert.equal(f.sessions['stored-th'].messages.length,2,'history never replayed (first run only records)');
+  p.dispose();
+  // Desktop closed: the coordinator answered a report with a relaunch
+  f.sessions['stored-main'].messages.push({role:'user',content:'[THREAD REPORT …]'},{role:'assistant',content:'Je relance.\n```hermes-delegate\n{"bot":"alice","chantier":"correctifs","task":"Ajoute les tests."}\n```'});
+  p=mod.createProjects(sdk.host,f.ctx,()=>'d'+Math.random().toString(16).slice(2,10));
+  await p.load();await p.openMain();await p.catchUpDelegations();
+  await until(()=>f.sessions['stored-th'].messages.some(m=>m.content.includes('Ajoute les tests.')));
+  await until(()=>p.record('thread-eeee5555').report_pending===true&&p.record('thread-eeee5555').auto_rounds===1);
+  await new Promise(z=>setTimeout(z,30));await p.catchUpDelegations();await new Promise(z=>setTimeout(z,30));
+  assert.equal(f.sessions['stored-th'].messages.filter(m=>m.content.includes('Ajoute les tests.')).length,1,'once');
+  p.dispose();
+});

@@ -31,7 +31,7 @@ def mkdb(path):
     return db
 
 
-class Retour(unittest.TestCase):
+class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.home, self.root = self.tmp / 'hermes', self.tmp / 'projects-home'
@@ -67,6 +67,9 @@ class Retour(unittest.TestCase):
     def sent(self):
         return [json.loads(l) for l in self.log.read_text().splitlines()] if self.log.exists() else []
 
+
+
+class Retour(Base):
     def test_finished_thread_is_reported_once_through_the_gateway_cli(self):
         self.turn(self.alice, 'th-1', text='Les deux correctifs sont faits.')
         self.assertEqual(self.run_script(), 0)
@@ -130,6 +133,68 @@ class Retour(unittest.TestCase):
         self.turn(self.alice, 'th-1', outcome='interrupted', text='Partiel.')
         self.run_script()
         self.assertEqual(self.sent(), [])
+
+
+class AllerRetour(Base):
+    """Desktop closed: the coordinator's relaunch of a thread it already has is sent to that thread."""
+    def setUp(self):
+        super().setUp()
+        self.project({'thread-aaaa1111': {'session_id': 'th-1', 'bot': 'alice', 'status': 'idle', 'title': 'Export'}}, chantiers={'export': 'thread-aaaa1111'})
+
+    def answer(self, text, age=600):
+        self.coord.execute('INSERT INTO messages (session_id, role, content, finish_reason, timestamp) VALUES (?,?,?,?,?)',
+                           ('main-1', 'assistant', text, 'stop', time.time() - age))
+        self.coord.commit()
+
+    def pj(self):
+        return json.loads((self.root / 'projects' / 'demo' / 'project.json').read_text())
+
+    def wait_sent(self, n):
+        for _ in range(200):
+            if len(self.sent()) >= n:
+                return
+            time.sleep(0.02)
+        self.fail('expected %d sends, got %d' % (n, len(self.sent())))
+
+    def test_first_pass_records_history_then_relaunch_runs_once_and_is_reported_back(self):
+        self.answer('```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Ancienne."}\n```')
+        self.run_script()
+        self.assertEqual(self.sent(), [], 'history is only recorded')
+        self.assertEqual(len(self.pj()['main']['delegated_refs']), 1)
+        self.answer('Je relance.\n```hermes-delegate\n{"bot":"alice","chantier":"export","task":" Ajoute un test. "}\n```')
+        self.run_script()
+        self.wait_sent(1)
+        s = self.sent()[0]
+        self.assertEqual(s['argv'][:5], ['-p', 'alice', 'chat', '--resume', 'th-1'])
+        self.assertEqual(s['text'], ' Ajoute un test. ')
+        rec = self.pj()['threads']['thread-aaaa1111']
+        self.assertEqual((rec['report_pending'], rec['status'], rec['auto_rounds']), (True, 'active', 1))
+        self.assertIn('1d541752', self.pj()['main']['delegated_refs'], 'same ref as plugin.js')
+        self.run_script()
+        time.sleep(0.2)
+        self.assertEqual(len(self.sent()), 1, 'never twice')
+        # the thread finishes that turn → its report goes back to the coordinator (the loop closes)
+        self.turn(self.alice, 'th-1', text='Test ajouté.')
+        self.run_script()
+        self.wait_sent(2)
+        self.assertIn('[THREAD REPORT thread=thread-aaaa1111', self.sent()[1]['text'])
+
+    def test_limit_new_threads_running_threads_and_recent_answers(self):
+        self.answer('rien')
+        self.run_script()                                                  # ledger seeded (empty)
+        self.answer('```hermes-delegate\n{"bot":"alice","chantier":"nouveau","task":"Nouveau chantier."}\n```')
+        self.answer('```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Trop tôt."}\n```', age=5)
+        self.run_script()
+        time.sleep(0.2)
+        self.assertEqual(self.sent(), [], 'a new chantier is left to Desktop; a 5-second-old answer waits')
+        self.assertNotIn('rounds', json.dumps(self.pj()['threads']))
+        p = self.pj(); p['threads']['thread-aaaa1111']['auto_rounds'] = 6
+        (self.root / 'projects' / 'demo' / 'project.json').write_text(json.dumps(p))
+        self.answer('```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Septième."}\n```')
+        self.run_script()
+        time.sleep(0.2)
+        self.assertFalse(any('Septième' in x['text'] for x in self.sent()), 'stopped after 6 relaunches')
+        self.assertIn('arrêté', (self.root / 'retour.log').read_text())
 
 
 if __name__ == '__main__':
