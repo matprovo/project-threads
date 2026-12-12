@@ -76,6 +76,33 @@ def report_ref(text: str) -> str:
 
 
 DELEG = re.compile(r'```hermes-delegate[ \t]*\r?\n[\s\S]*?```')
+DELEG_BODY = re.compile(r'```hermes-delegate[ \t]*\r?\n([\s\S]*?)```')
+MAX_AUTO_ROUNDS = 6   # same as plugin.js
+
+
+def parse_delegations(text):
+    out = []
+    for m in DELEG_BODY.finditer(str(text or '')):
+        try:
+            d = json.loads(m.group(1))
+        except ValueError:
+            continue
+        if not isinstance(d, dict) or not isinstance(d.get('bot'), str) or not isinstance(d.get('task'), str) or not d['task'].strip():
+            continue
+        out.append({'bot': d['bot'], 'task': d['task'], 'title': (d.get('title') or '').strip() if isinstance(d.get('title'), str) else '',
+                    'chantier': d['chantier'].strip() if isinstance(d.get('chantier'), str) else ''})
+    return out
+
+
+def delegation_ref(d):
+    return report_ref(d['bot'] + '\n' + d['chantier'] + '\n' + d['task'].strip())
+
+
+def project_slug(name):
+    import unicodedata
+    s = ''.join(c for c in unicodedata.normalize('NFD', str(name)) if not unicodedata.combining(c)).lower()
+    s = re.sub(r'[^a-z0-9]+', '-', s).strip('-')[:63]
+    return s.rstrip('-')
 
 
 def wrap_report(lang, key, bot, label, title, status, text):
@@ -162,6 +189,123 @@ def last_answer(db, session_id):
         if isinstance(content, str) and content.strip():
             return content
     return ''
+
+
+def recent_answers(db, session_id, n=3):
+    """Last n final coordinator answers: [(text, epoch or None)], oldest first."""
+    c = cols(db, 'messages')
+    if not c:
+        return []
+    order = pick(c, 'id', 'timestamp') or 'rowid'
+    tcol = pick(c, 'timestamp', 'created_at')
+    fin = 'finish_reason' in c
+    q = 'SELECT content%s%s FROM messages WHERE session_id=? AND role=\'assistant\' ORDER BY %s DESC LIMIT 60' % (
+        ', ' + tcol if tcol else '', ', finish_reason' if fin else '', order)
+    out = []
+    for row in db.execute(q, (session_id,)):
+        content = row[0]
+        ts = to_epoch(row[1]) if tcol else None
+        if fin and row[-1] not in (None, 'stop', 'end_turn'):
+            continue
+        if isinstance(content, str) and content.strip():
+            out.append((content, ts))
+        if len(out) >= n:
+            break
+    return list(reversed(out))
+
+
+def write_project(path: Path, change):
+    """Read-modify-write of project.json (atomic replace). The Desktop plugin writes through the
+    backend with a compare-and-swap: a concurrent change there re-reads and re-applies."""
+    proj = json.loads(path.read_text(encoding='utf-8'))
+    change(proj)
+    tmp = path.with_name('.project.json.retour')
+    tmp.write_text(json.dumps(proj, ensure_ascii=False, indent=2), encoding='utf-8')
+    os.replace(tmp, path)
+    return proj
+
+
+def follow_ups(pid, pj, proj, settle, now, dry):
+    """Back-and-forth while Desktop is closed: the coordinator's answer relaunches a thread it already
+    has (same « chantier ») → the instruction is sent to that thread, which reports back when done.
+    New threads are left to Desktop (it runs them when the project is opened)."""
+    main = proj.get('main') or {}
+    msid, mbot = main.get('session_id'), main.get('bot') or proj.get('coordinator_bot') or 'default'
+    if not msid or not BOT.match(mbot):
+        return 0
+    try:
+        with ro(state_db(mbot)) as cdb:
+            answers = recent_answers(cdb, msid)
+    except sqlite3.Error:
+        return 0
+    items = [(d, ts) for text, ts in answers for d in parse_delegations(text)]
+    if not isinstance(main.get('delegated_refs'), list):
+        refs = []
+        try:
+            with ro(state_db(mbot)) as cdb:
+                for text, _ in recent_answers(cdb, msid, 60):
+                    refs += [delegation_ref(d) for d in parse_delegations(text)]
+        except sqlite3.Error:
+            return 0
+        if not dry:
+            write_project(pj, lambda p: (p.get('main') or {}).setdefault('delegated_refs', list(dict.fromkeys(refs))[-60:]))
+        log('%s: registre des consignes initialisé (%d)' % (pid, len(refs)))
+        return 0
+    done, sent = set(main['delegated_refs']), 0
+    for d, ts in items:
+        ref = delegation_ref(d)
+        if ref in done or (ts is not None and now - ts < settle):
+            continue
+        key = (proj.get('chantiers') or {}).get(project_slug(d['chantier'])) if d['chantier'] else None
+        rec = (proj.get('threads') or {}).get(key) if key else None
+        if not rec or not rec.get('session_id') or rec.get('bot') != d['bot'] or not BOT.match(d['bot']) \
+                or 'resolved' in (rec.get('review'), rec.get('status')):
+            continue                                     # new thread: Desktop opens it
+        try:
+            with ro(state_db(d['bot'])) as tdb:
+                tstate, _ = latest_turn(tdb, rec['session_id'])
+        except sqlite3.Error:
+            continue
+        if tstate == 'running':
+            continue                                     # next pass, once the thread is idle
+        rounds = int(rec.get('auto_rounds') or 0)
+
+        def mark(p, relaunch):
+            m = p.setdefault('main', {})
+            m['delegated_refs'] = list(dict.fromkeys((m.get('delegated_refs') or []) + [ref]))[-60:]
+            if relaunch:
+                r = p['threads'][key]
+                r['report_pending'], r['status'], r['auto_rounds'] = True, 'active', rounds + 1
+                r['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        if rounds >= MAX_AUTO_ROUNDS:
+            if not dry:
+                write_project(pj, lambda p: mark(p, False))
+            log('%s/%s: aller-retour automatique arrêté (%d relances)' % (pid, key, rounds))
+            continue
+        if dry:
+            log('%s/%s: [dry-run] relance du fil prête (ref=%s)' % (pid, key, ref))
+            continue
+        qdir = data_root() / '.retour-queue'
+        qdir.mkdir(exist_ok=True)
+        qfile = qdir / ('%s-%s.txt' % (key, ref))
+        qfile.write_text(d['task'], encoding='utf-8')
+        write_project(pj, lambda p: mark(p, True))
+        cmd = hermes_cmd() + ['-p', d['bot'], 'chat', '--resume', rec['session_id'], '--query-file', str(qfile), '--oneshot', '-Q']
+        try:
+            # Detached: the thread works in the gateway; this pass does not wait for it.
+            subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            log('%s/%s: relance du fil par le coordinateur (tour %d/%d, ref=%s)' % (pid, key, rounds + 1, MAX_AUTO_ROUNDS, ref))
+            sent += 1
+        except OSError as e:
+            log('%s/%s: relance impossible (%s)' % (pid, key, e))
+        done.add(ref)
+    for f in (data_root() / '.retour-queue').glob('*.txt') if (data_root() / '.retour-queue').is_dir() else []:
+        try:
+            if now - f.stat().st_mtime > 86400:
+                f.unlink()
+        except OSError:
+            pass
+    return sent
 
 
 def already_reported(db, session_id, key, ref):
@@ -301,6 +445,11 @@ def main(argv=None):
             proj = json.loads(pj.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             continue
+        try:
+            if follow_ups(pid, pj, proj, 60.0, now, a.dry_run):
+                proj = json.loads(pj.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as e:
+            log('%s: relances non traitées (%s)' % (pid, e))
         for mbot, msid, key, ref, env in candidates(pid, proj, conf, lang, a.settle, now):
             cpath = state_db(mbot)
             try:
