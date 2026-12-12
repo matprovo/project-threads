@@ -13,6 +13,7 @@ Self-check: run it directly with the Hermes venv to exercise create/list/read/wr
 path-safety guards against a throwaway base dir, no server needed:
     ~/.hermes/hermes-agent/venv/bin/python plugin_api.multiproject.py
 """
+import base64
 import fcntl
 import hashlib
 import hmac
@@ -27,7 +28,7 @@ import subprocess
 import threading
 import time
 import uuid
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
 LIMIT = 64 * 1024
@@ -96,7 +97,7 @@ def load_settings(data_root: Path) -> dict:
     Read on every /status so an edit applies on the next reopen, without a restart.
     """
     out = {'labels': {}, 'coordinator_label': '', 'default_bots': [], 'default_coordinator_bot': '',
-           'hidden_bots': [], 'pilot_name': ''}
+           'hidden_bots': [], 'pilot_name': '', 'media_roots': []}
     try:
         st = os.lstat(data_root / SETTINGS_FILE)
         if not stat.S_ISREG(st.st_mode) or st.st_size > LIMIT:
@@ -115,7 +116,74 @@ def load_settings(data_root: Path) -> dict:
     for key in ('default_bots', 'hidden_bots'):
         if isinstance(raw.get(key), list):
             out[key] = list(dict.fromkeys(b for b in map(_clean_profile, raw[key][:64]) if b))
+    if isinstance(raw.get('media_roots'), list):
+        out['media_roots'] = list(dict.fromkeys(r.strip() for r in raw['media_roots'][:16]
+                                                if isinstance(r, str) and r.strip().startswith('/') and len(r) <= WORKDIR_LIMIT
+                                                and not any(ord(c) < 32 for c in r) and '..' not in Path(r.strip()).parts))
     return out
+
+
+
+# -- Images produced by the bots (MEDIA:<path>) ---------------------------------------------------
+# The bots answer `MEDIA:/abs/path.png` (the Hermes gateway's delivery convention). The file lives on
+# THIS machine (where the sessions run), not on the Desktop that displays the chat. This read is
+# deliberately narrow: images only (extension AND magic bytes), bounded size, and only under the
+# project's own folders, the Hermes home and the roots this install lists in settings.json
+# (`media_roots`). Never an arbitrary file read. Errors carry a `media.<code>` the Desktop translates.
+MEDIA_LIMIT = 10 * 1024 * 1024
+MEDIA_EXTS = frozenset(('.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'))
+_MEDIA_MAGIC = ((b'\x89PNG\r\n\x1a\n', 'image/png'), (b'\xff\xd8\xff', 'image/jpeg'), (b'GIF87a', 'image/gif'),
+                (b'GIF89a', 'image/gif'), (b'BM', 'image/bmp'))
+
+
+def _media_mime(head: bytes) -> str | None:
+    if head[:4] == b'RIFF' and head[8:12] == b'WEBP':
+        return 'image/webp'
+    return next((mime for magic, mime in _MEDIA_MAGIC if head.startswith(magic)), None)
+
+
+def read_media(raw, roots, *, home: Path | None = None) -> dict:
+    """Read one image under one of `roots` (absolute dirs). Returns {path, name, mime, bytes, data_url}."""
+    if not isinstance(raw, str):
+        raise HTTPException(422, 'media.invalid')
+    text = raw.strip()
+    if not text or len(text) > WORKDIR_LIMIT or any(ord(c) < 32 for c in text):
+        raise HTTPException(422, 'media.invalid')
+    if text.startswith('file://'):
+        text = text[7:]
+    if text == '~' or text.startswith('~/'):
+        text = str(home or Path.home()) + text[1:]
+    if not text.startswith('/') or '..' in Path(text).parts:
+        raise HTTPException(422, 'media.invalid')
+    if Path(text).suffix.lower() not in MEDIA_EXTS:
+        raise HTTPException(415, 'media.notImage')
+    real = os.path.realpath(text)
+    allowed = [os.path.realpath(str(r)) for r in roots if r and os.path.isabs(str(r))]
+    allowed = [r for r in allowed if r not in _EXACT_FORBIDDEN and not any(_within(r, d) for d in _INSIDE_FORBIDDEN)]
+    if not any(_within(real, r) for r in allowed):
+        raise HTTPException(403, 'media.outside')
+    if Path(real).suffix.lower() not in MEDIA_EXTS:
+        raise HTTPException(415, 'media.notImage')
+    try:
+        fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise HTTPException(404, 'media.notFound') from None
+    except OSError:
+        raise HTTPException(403, 'media.noAccess') from None
+    with os.fdopen(fd, 'rb') as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise HTTPException(415, 'media.notImage')
+        if st.st_size > MEDIA_LIMIT:
+            raise HTTPException(413, 'media.tooLarge')
+        data = f.read(MEDIA_LIMIT + 1)
+    if len(data) > MEDIA_LIMIT:
+        raise HTTPException(413, 'media.tooLarge')
+    mime = _media_mime(data[:16])
+    if not mime:
+        raise HTTPException(415, 'media.notImage')
+    return {'path': real, 'name': os.path.basename(real), 'mime': mime, 'bytes': len(data),
+            'data_url': 'data:' + mime + ';base64,' + base64.b64encode(data).decode('ascii')}
 
 
 class WriteFile(BaseModel):
@@ -759,7 +827,7 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
         return {'plugin': 'hermes-projects', 'version': PLUGIN_VERSION, 'multiproject': True, 'machine': socket.gethostname(),
                 'update_url': PLUGIN_UPDATE_URL,
                 'root': str(base), 'legacy_root': str(pilot) if has_pilot() else None, 'files': sorted(FILES), 'projects': ids,
-                'settings': settings(), 'workdir': True, 'lifecycle': True, 'inbox_enabled': inbox_token(base.parent) is not None}
+                'settings': settings(), 'workdir': True, 'lifecycle': True, 'media': True, 'inbox_enabled': inbox_token(base.parent) is not None}
 
     @router.post('/workdir/check')
     def check_folder(body: CheckFolder):
@@ -1168,6 +1236,27 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
         return {'project': pid, 'deleted': True, 'trashed_to': str(trash_root() / dest), 'removed_jobs': removed,
                 'sessions_detached': [x['session_id'] for x in plan['sessions'] if x['session_id']],
                 'workdir_kept': plan['workdir']}
+
+
+    # -- Images produced by the bots ---------------------------------------------------------------
+    @router.get('/projects/{project}/media')
+    def media(project: str, path: str = Query(default='', max_length=WORKDIR_LIMIT)):
+        """One image a bot named with MEDIA:<path>, as a data URL. See read_media for the guards."""
+        pid = _pid(project)
+        root = str(pilot) if pid == 'test' and has_pilot() else str(base / pid)
+        with lock:
+            fd = open_data()
+            try:
+                doc = _doc_of(lambda: open_project(fd, pid))
+            finally:
+                os.close(fd)
+        if doc is None:
+            raise HTTPException(404, 'Project not found')
+        roots = [root, cron.home(), *settings()['media_roots']]
+        wd = doc.get('workdir')
+        if isinstance(wd, str) and wd.startswith('/'):
+            roots.append(wd)
+        return read_media(path, roots, home=home)
 
     # -- Bot inbox -------------------------------------------------------------
     def with_inbox(pid, fn):
