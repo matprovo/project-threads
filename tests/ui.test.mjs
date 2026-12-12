@@ -1798,9 +1798,10 @@ test('thread report: a delegated thread that ends reports back to the coordinato
   f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:11,payload:{text:'```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Relance."}\n```'}});
   await until(()=>p.record(key).report_pending===true);
   await until(()=>!p.state.busy[key]);
-  f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:3,payload:{status:'error',error:'usage limit reached'}});
+  // (a usage-limit stop is continued instead of reported: see the « usage limit » test)
+  f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:3,payload:{status:'error',error:'provider crashed'}});
   await until(()=>mainSess.messages.length===before+2);
-  assert.match(mainSess.messages.at(-1).content,/status=error/);assert.match(mainSess.messages.at(-1).content,/usage limit reached/);
+  assert.match(mainSess.messages.at(-1).content,/status=error/);assert.match(mainSess.messages.at(-1).content,/provider crashed/);
   p.dispose();
 });
 
@@ -2148,5 +2149,227 @@ test('pause: stops the running turns, pauses only active scheduled tasks, holds 
   const after = JSON.parse(f.files['project.json'].text);
   assert.equal(after.paused_jobs, undefined);
   await waitFor(() => assert.equal(v.queryByTestId('paused-banner'), null));
+  v.unmount(); pc.dispose();
+});
+
+test('restart the coordinator: stops its turn, new conversation, old one kept; first turn carries the context and the threads snapshot', async () => {
+  const f = fixture();
+  const base = f.h.requestProfile;
+  f.h.requestProfile = async (r, m, p) => { if (m === 'session.interrupt') { f.calls.push([r.targetProfile, m, p]); return {status: 'interrupted'}; } return base(r, m, p); };
+  Object.assign(sdk.host, f.h);
+  let n = 0; const pc = mod.createProjects(sdk.host, f.ctx, () => 'restartkey-' + (++n));
+  const v = render(React.createElement(mod.ProjectsPage, {ctx: f.ctx, controller: pc}));
+  await waitFor(() => v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  await until(() => pc.state.views.main);
+  f.emit({type: 'message.complete', session_id: pc.state.views.main.runtime, profile: 'default', seq: 10, payload: {text: '```hermes-delegate\n{"bot":"alice","chantier":"export","title":"Export CSV","task":"Corrige l’export."}\n```'}});
+  const key = await until(() => { const t = Object.keys(pc.state.project.threads); return t.length === 1 && pc.record(t[0]).session_id && t[0]; });
+  await until(() => pc.state.views[key] && pc.state.views[key].running === false);
+  f.emit({type: 'message.complete', session_id: pc.state.views[key].runtime, profile: 'alice', seq: 1, payload: {text: 'Export corrigé.'}});
+  await until(() => pc.record(key).summary === 'Export corrigé.');
+  const oldMain = pc.record('main').session_id;
+  f.sessions[oldMain].running = true;
+  // Settings → General → Restart (two clicks)
+  fireEvent.click(v.getByRole('button', {name: 'Réglages du projet'}));
+  fireEvent.click(await waitFor(() => v.getByRole('button', {name: /^Redémarrer /})));
+  fireEvent.click(v.getByRole('button', {name: 'Confirmer le redémarrage'}));
+  await until(() => pc.record('main').session_id && pc.record('main').session_id !== oldMain);
+  assert.ok(f.calls.some(c => c[1] === 'session.interrupt'), 'old turn stopped natively');
+  const doc = JSON.parse(f.files['project.json'].text);
+  assert.ok(doc.previous_mains.some(x => x.session_id === oldMain), 'old conversation detached, not deleted');
+  assert.equal(doc.threads[key].session_id, pc.record(key).session_id, 'threads untouched');
+  f.sessions[oldMain].running = false;
+  await pc.send('main', 'Où en est l’export ?');
+  const first = f.sessions[pc.record('main').session_id].messages[0].content;
+  assert.match(first, /Contexte du projet/);
+  assert.match(first, /\[Fils du projet[^\]]*\]\n- Export CSV · Alice · chantier export · Terminés — Export corrigé\./);
+  assert.equal(mod.splitPrompt(first).body, 'Où en est l’export ?', 'context and snapshot hidden in the chat');
+  // the snapshot is not part of the context hash: a later turn does not resend it
+  f.emit({type: 'message.complete', session_id: pc.state.views.main.runtime, profile: 'default', seq: 20, payload: {text: 'ok'}});
+  await until(() => !pc.state.views.main.running);
+  await pc.send('main', 'Merci');
+  assert.doesNotMatch(f.sessions[pc.record('main').session_id].messages.at(-1).content, /Fils du projet/);
+  v.unmount(); pc.dispose();
+});
+
+test('suggested threads: hermes-suggest blocks are shown, not run; start one, start all, dismiss; hidden from the chat text', async () => {
+  const f = fixture(); Object.assign(sdk.host, f.h);
+  let n = 0; const pc = mod.createProjects(sdk.host, f.ctx, () => 'suggestkey-' + (++n));
+  const v = render(React.createElement(mod.ProjectsPage, {ctx: f.ctx, controller: pc}));
+  await waitFor(() => v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  await until(() => pc.state.views.main);
+  assert.deepEqual(mod.parseSuggestions('```hermes-suggest\n{"bot":"alice","title":"A","task":"Faire A"}\n```'), [{bot: 'alice', task: 'Faire A', title: 'A', chantier: ''}]);
+  assert.deepEqual(mod.parseDelegations('```hermes-suggest\n{"bot":"alice","task":"x"}\n```'), [], 'a suggestion is never a delegation');
+  const text = 'Je propose trois fils.\n```hermes-suggest\n{"bot":"alice","chantier":"a","title":"Fil A","task":"Faire A"}\n```\n```hermes-suggest\n{"bot":"bob","chantier":"b","title":"Fil B","task":"Faire B"}\n```\n```hermes-suggest\n{"bot":"alice","chantier":"c","title":"Fil C","task":"Faire C"}\n```';
+  f.sessions[pc.record('main').session_id].messages.push({role: 'assistant', content: text}); pc.state.views.main.messages.push({role: 'assistant', content: text});
+  f.emit({type: 'message.complete', session_id: pc.state.views.main.runtime, profile: 'default', seq: 10, payload: {text}});
+  const box = await waitFor(() => v.getByTestId('suggested-threads'));
+  assert.equal(within(box).getAllByTestId('suggestion').length, 3);
+  assert.equal(Object.keys(pc.state.project.threads).length, 0, 'nothing started on its own');
+  assert.doesNotMatch(within(v.getByRole('region', {name: 'Agent principal'})).getByText(/Je propose trois fils/).textContent, /hermes-suggest/);
+  // start one
+  fireEvent.click(within(box).getByRole('button', {name: 'Lancer — Fil A'}));
+  await until(() => Object.values(pc.state.project.threads).some(r => r.title === 'Fil A' && r.session_id));
+  await waitFor(() => assert.equal(within(v.getByTestId('suggested-threads')).getAllByTestId('suggestion').length, 2));
+  // dismiss one, then the last is started with « Lancer »
+  fireEvent.click(within(v.getByTestId('suggested-threads')).getByRole('button', {name: 'Ignorer — Fil C'}));
+  await waitFor(() => assert.equal(within(v.getByTestId('suggested-threads')).getAllByTestId('suggestion').length, 1));
+  fireEvent.click(within(v.getByTestId('suggested-threads')).getByRole('button', {name: 'Lancer — Fil B'}));
+  await until(() => Object.values(pc.state.project.threads).some(r => r.title === 'Fil B' && r.bot === 'bob' && r.session_id));
+  await waitFor(() => assert.equal(v.queryByTestId('suggested-threads'), null));
+  assert.ok(!Object.values(pc.state.project.threads).some(r => r.title === 'Fil C'), 'dismissed one not started');
+  v.unmount(); pc.dispose();
+});
+
+test('project memory: same rules as scripts/project-retour.py (shared cases)', () => {
+  const cases = JSON.parse(fs.readFileSync(new URL('./memory_cases.json', import.meta.url), 'utf8'));
+  for (const c of cases) assert.equal(mod.applyMemoryOps(c.md, mod.parseMemoryOps(c.text)), c.want, c.text);
+  assert.equal(mod.stripDelegations('Noté.\n```hermes-memory\n{"remember":"x"}\n```'), 'Noté.', 'block hidden in the chat');
+});
+
+test('project memory: the coordinator remembers, new threads start with it, Context lists / adds / forgets notes', async () => {
+  const f = fixture(); Object.assign(sdk.host, f.h);
+  let n = 0; const pc = mod.createProjects(sdk.host, f.ctx, () => 'memorykey-' + (++n));
+  const v = render(React.createElement(mod.ProjectsPage, {ctx: f.ctx, controller: pc}));
+  await waitFor(() => v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  await until(() => pc.state.views.main);
+  f.emit({type: 'message.complete', session_id: pc.state.views.main.runtime, profile: 'default', seq: 10, payload: {text: 'C’est noté.\n```hermes-memory\n{"remember":"Toujours viser la branche main."}\n```'}});
+  await until(() => f.files['MEMORY.md']?.text === '# MEMORY.md\n\n- Toujours viser la branche main.\n');
+  // a new thread's first message carries the memory inside the project context
+  f.emit({type: 'message.complete', session_id: pc.state.views.main.runtime, profile: 'default', seq: 11, payload: {text: '```hermes-delegate\n{"bot":"alice","chantier":"x","title":"X","task":"Fais X."}\n```'}});
+  const key = await until(() => { const t = Object.keys(pc.state.project.threads); return t.length === 1 && pc.record(t[0]).session_id && t[0]; });
+  const first = f.sessions[pc.record(key).session_id].messages[0].content;
+  assert.match(first, /\[Mémoire du projet — MEMORY\.md\]\n- Toujours viser la branche main\.\n\[\/Mémoire\]/);
+  assert.equal(mod.splitPrompt(first).body, 'Fais X.', 'memory hidden like the context');
+  // a thread can remember too
+  await until(() => pc.state.views[key] && pc.state.views[key].running === false);
+  f.emit({type: 'message.complete', session_id: pc.state.views[key].runtime, profile: 'alice', seq: 1, payload: {text: 'Fait.\n```hermes-memory\n{"remember":"Le build se lance avec make build."}\n```'}});
+  await until(() => /make build/.test(f.files['MEMORY.md']?.text || ''));
+  // Context tab: list, add, forget
+  fireEvent.click(v.getByRole('button', {name: 'Retour aux fils'}));
+  fireEvent.click(v.getByRole('tab', {name: /^Context/}));
+  const sec = await waitFor(() => v.getByRole('region', {name: 'Mémoire du projet · MEMORY.md'}));
+  assert.equal(within(sec).getAllByTestId('memory-item').length, 2);
+  fireEvent.change(within(sec).getByRole('textbox', {name: 'Nouvelle note de mémoire'}), {target: {value: 'Pas de merge sans accord.'}});
+  fireEvent.click(within(sec).getByRole('button', {name: 'Ajouter une note'}));
+  await until(() => /Pas de merge sans accord/.test(f.files['MEMORY.md'].text));
+  fireEvent.click(within(sec).getByRole('button', {name: 'Oublier : Toujours viser la branche main.'}));
+  await until(() => !/branche main/.test(f.files['MEMORY.md'].text));
+  await waitFor(() => assert.equal(within(v.getByRole('region', {name: 'Mémoire du projet · MEMORY.md'})).getAllByTestId('memory-item').length, 2));
+  v.unmount(); pc.dispose();
+});
+
+test('usage limit: a stopped turn continues in the same session after the wait, report kept for the real end; can be turned off', async () => {
+  assert.ok(mod.isLimitError('Error: usage limit reached, try later')); assert.ok(mod.isLimitError('HTTP 429 Too Many Requests'));
+  assert.ok(!mod.isLimitError('tool crashed')); assert.equal(mod.limitDelay(0), 15 * 60e3); assert.equal(mod.limitDelay(9), 2 * 3600e3);
+  const f = fixture(); Object.assign(sdk.host, f.h);
+  let n = 0; const pc = mod.createProjects(sdk.host, f.ctx, () => 'limitkey-' + (++n));
+  await pc.load(); await pc.openMain();
+  const mainSess = f.sessions[pc.record('main').session_id];
+  f.emit({type: 'message.complete', session_id: pc.state.views.main.runtime, profile: 'default', seq: 10, payload: {text: '```hermes-delegate\n{"bot":"alice","chantier":"x","title":"X","task":"Fais X."}\n```'}});
+  const key = await until(() => { const t = Object.keys(pc.state.project.threads); return t.length === 1 && pc.record(t[0]).session_id && t[0]; });
+  await until(() => !pc.state.busy[key]);
+  const ts = f.sessions[pc.record(key).session_id], rt = pc.state.views[key].runtime, sid = pc.record(key).session_id;
+  const before = mainSess.messages.length;
+  f.emit({type: 'message.complete', session_id: rt, profile: 'alice', seq: 1, payload: {status: 'error', error: 'usage limit reached'}});
+  await until(() => pc.record(key).limit);
+  assert.equal(pc.record(key).report_pending, true, 'report kept for the real end');
+  await new Promise(z => setTimeout(z, 50)); await pc.drainReports();
+  assert.equal(mainSess.messages.length, before, 'no error report for a limit stop');
+  // too early: nothing; after the wait: « continue » in the SAME session
+  assert.equal(await pc.resumeLimited(Date.now()), 0);
+  await until(() => !pc.state.busy[key]);
+  assert.equal(await pc.resumeLimited(Date.now() + 16 * 60e3), 1);
+  assert.equal(pc.record(key).session_id, sid, 'same session');
+  assert.match(ts.messages.at(-1).content, /limite d’usage est levée/);
+  assert.equal(pc.record(key).limit.tries, 1);
+  // the continued turn ends → limit cleared, report goes to the coordinator
+  f.emit({type: 'message.complete', session_id: rt, profile: 'alice', seq: 2, payload: {text: 'X est fait.'}});
+  await until(() => !pc.record(key).limit && !pc.record(key).report_pending);
+  await until(() => mainSess.messages.some(m => /THREAD REPORT[^\]]*status=done/.test(m.content)));
+  f.emit({type: 'message.complete', session_id: pc.state.views.main.runtime, profile: 'default', seq: 11, payload: {text: 'Résumé.'}});
+  await until(() => !pc.state.views.main.running && !pc.state.busy.main);
+  // turned off: a limit stop is reported as a failure, never continued
+  await pc.setAutoResume(false);
+  assert.equal(JSON.parse(f.files['project.json'].text).auto_resume, false);
+  await until(() => !pc.state.busy[key]);
+  await pc.send(key, 'Encore', [], [], {fromCoordinator: true});
+  f.emit({type: 'message.complete', session_id: rt, profile: 'alice', seq: 3, payload: {status: 'error', error: 'rate limit'}});
+  await until(() => mainSess.messages.some(m => /THREAD REPORT[^\]]*status=error/.test(m.content)));
+  assert.equal(pc.record(key).limit, undefined);
+  pc.dispose();
+});
+
+test('import a Hermes session: native session.list, transcript to the coordinator as one card, never twice, own sessions hidden', async () => {
+  const f = fixture();
+  f.sessions['stored-old'] = {rt: 'rt-old', profile: 'default', title: 'Bug X', messages: [{role: 'user', content: 'Corrige le bug X'}, {role: 'assistant', content: 'La cause est dans /srv/app/a.js.'}]};
+  const base = f.h.requestProfile;
+  f.h.requestProfile = async (r, m, p) => {
+    if (m === 'session.list') { f.calls.push([r.targetProfile, m, p]); const main = JSON.parse(f.files['project.json'].text).main?.session_id;
+      return {scope: 'stored', sessions: [{session_id: 'stored-old', id: 'stored-old', title: 'Bug X', message_count: 2, started_at: 1765500000, model: 'm1'}, {session_id: main, id: main, title: 'mine', message_count: 0}]}; }
+    return base(r, m, p);
+  };
+  Object.assign(sdk.host, f.h);
+  let n = 0; const pc = mod.createProjects(sdk.host, f.ctx, () => 'importkey-' + (++n));
+  const v = render(React.createElement(mod.ProjectsPage, {ctx: f.ctx, controller: pc}));
+  await waitFor(() => v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  await until(() => pc.state.views.main);
+  fireEvent.click(await waitFor(() => v.getByRole('button', {name: 'Importer une session'})));
+  const list = await waitFor(() => v.getByRole('list', {name: 'Amener une session Hermes existante dans ce projet'}));
+  await waitFor(() => within(list).getByText('Bug X'));
+  assert.equal(within(list).getAllByRole('listitem').length, 1, 'the project’s own sessions are not offered');
+  { const q = f.calls.find(c => c[1] === 'session.list')[2]; assert.deepEqual([q.scope, q.limit, q.picker], ['stored', 50, true]); }
+  fireEvent.click(within(list).getByRole('button', {name: 'Importer — Bug X'}));
+  const mainSess = () => f.sessions[pc.record('main').session_id];
+  await until(() => mainSess().messages.some(m => /\[SESSION IMPORT session=stored-old n=2 title=Bug X\]/.test(m.content)));
+  const sent = mainSess().messages.at(-1).content;
+  assert.match(sent, /## User\nCorrige le bug X\n\n## Assistant\nLa cause est dans \/srv\/app\/a\.js\./);
+  assert.match(sent, /hermes-suggest/, 'asks for setup recommendations as suggested threads');
+  assert.equal(mod.splitPrompt(sent).body, 'Session importée : Bug X (2 messages)');
+  await waitFor(() => v.getByText('Session importée : Bug X (2 messages)'));
+  assert.equal(JSON.parse(f.files['project.json'].text).imports[0].session_id, 'stored-old');
+  assert.equal(f.sessions['stored-old'].messages.length, 2, 'the imported session is not changed');
+  f.emit({type: 'message.complete', session_id: pc.state.views.main.runtime, profile: 'default', seq: 30, payload: {text: 'Voici où on en est.'}});
+  await until(() => !pc.state.views.main.running && !pc.state.busy.main);
+  await assert.rejects(pc.importSession({session_id: 'stored-old'}), /déjà été importée/);
+  await assert.rejects(pc.importSession({session_id: pc.record('main').session_id}), /appartient déjà/);
+  v.unmount(); pc.dispose();
+});
+
+test('notifications: ctx.os.notify when the coordinator replies or a thread fails (opt-in for every finished turn, off per project); links open with ctx.os.openExternal', async () => {
+  const f = fixture(); const sent = [], opened = [];
+  f.ctx.os = {notify: x => sent.push(x), openExternal: async u => { opened.push(u); return true; }, revealPath: async () => false};
+  Object.assign(sdk.host, f.h);
+  let n = 0; const pc = mod.createProjects(sdk.host, f.ctx, () => 'notifykey-' + (++n));
+  const v = render(React.createElement(mod.ProjectsPage, {ctx: f.ctx, controller: pc}));
+  await waitFor(() => v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  await until(() => pc.state.views.main);
+  f.emit({type: 'message.complete', session_id: pc.state.views.main.runtime, profile: 'default', seq: 10, payload: {text: 'J’ai confié l’export.\n```hermes-delegate\n{"bot":"alice","chantier":"x","title":"Export","task":"Fais X."}\n```'}});
+  await until(() => sent.length === 1);
+  assert.match(sent[0].title, /Agent principal/); assert.equal(sent[0].body, 'J’ai confié l’export.'); assert.equal(sent[0].activate, '/projects?project=test');
+  const key = await until(() => { const t = Object.keys(pc.state.project.threads); return t.length === 1 && pc.record(t[0]).session_id && t[0]; });
+  await until(() => pc.state.views[key] && pc.state.views[key].running === false);
+  f.emit({type: 'message.complete', session_id: pc.state.views[key].runtime, profile: 'alice', seq: 1, payload: {text: 'Fini : https://github.com/acme/app/pull/3'}});
+  await until(() => pc.record(key).deliverables?.length === 1);
+  assert.equal(sent.length, 1, 'a finished thread turn is not notified by default');
+  await pc.setNotify('all');
+  await until(() => !pc.state.busy[key]);
+  await pc.send(key, 'Encore');
+  f.emit({type: 'message.complete', session_id: pc.state.views[key].runtime, profile: 'alice', seq: 2, payload: {status: 'error', error: 'provider crashed'}});
+  await until(() => sent.some(x => /Export a échoué/.test(x.title)));
+  await pc.setNotify('off');
+  f.emit({type: 'message.complete', session_id: pc.state.views.main.runtime, profile: 'default', seq: 11, payload: {text: 'Silence.'}});
+  await new Promise(z => setTimeout(z, 50));
+  assert.ok(!sent.some(x => x.body === 'Silence.'), 'off for this project');
+  // deliverable link → ctx.os.openExternal
+  fireEvent.click(v.getByRole('button', {name: 'Retour aux fils'}));
+  fireEvent.click(v.getByRole('tab', {name: /^Context/}));
+  const sec = await waitFor(() => v.getByRole('region', {name: 'Produit par les fils'}));
+  fireEvent.click(within(sec).getByRole('link'));
+  await until(() => opened[0] === 'https://github.com/acme/app/pull/3');
   v.unmount(); pc.dispose();
 });

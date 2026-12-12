@@ -275,3 +275,27 @@ class Paused(Base):
         doc.pop('paused'); pj.write_text(json.dumps(doc))
         self.run_script()
         self.assertEqual(len(self.sent()), 1, 'sent once resumed')
+
+
+class Memory(Deliverables):
+    def test_same_cases_as_the_desktop(self):
+        m = self.load()
+        cases = json.loads((Path(__file__).resolve().parent / 'memory_cases.json').read_text(encoding='utf-8'))
+        for c in cases:
+            self.assertEqual(m.apply_memory_ops(c['md'], m.parse_memory_ops(c['text'])), c['want'], c['text'])
+
+    def test_report_sent_with_desktop_closed_applies_the_thread_memory(self):
+        self.turn(self.alice, 'th-1', text='Fini.\n```hermes-memory\n{"remember":"Le build se lance avec make build."}\n```')
+        self.assertEqual(self.run_script(), 0)
+        mem = (self.root / 'projects' / 'demo' / 'MEMORY.md').read_text()
+        self.assertEqual(mem, '# MEMORY.md\n\n- Le build se lance avec make build.\n')
+        self.assertNotIn('hermes-memory', self.sent()[0]['text'], 'block hidden in the report')
+
+
+class Limit(Base):
+    def test_a_turn_stopped_by_a_usage_limit_is_left_to_desktop(self):
+        self.project({'thread-aaaa1111': {'session_id': 'th-1', 'bot': 'alice', 'status': 'error', 'report_pending': True,
+                                          'title': 'Correctifs', 'limit': {'at': '2026-12-12T00:00:00Z', 'tries': 0}}})
+        self.turn(self.alice, 'th-1', status='terminal', outcome='failed')
+        self.assertEqual(self.run_script(), 0)
+        self.assertEqual(self.sent(), [], 'no error report: Desktop continues the turn when the limit resets')
