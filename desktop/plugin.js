@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, useEffect, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.7.0';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.7.1';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -203,9 +203,14 @@ export const MESSAGES = {
     'report.empty': '(no text in the final answer)',
     'report.row': 'Update from the thread “{title}” ({bot}) · {status}',
     'report.open': 'Open the thread',
-    'report.show': 'Show the answer',
-    'report.hide': 'Hide the answer',
+    'report.show': 'Show the whole report',
+    'report.hide': 'Show less',
     'report.meta': '{bot} · {status}',
+    'card.pr': 'Review PR',
+    'card.prAria': 'Open {label} in the browser',
+    'card.more': '{n} more links',
+    'card.mentions': 'Threads mentioned',
+    'card.mentionAria': 'Open the thread « {title} »',
     'deleg.limit': 'Automatic back-and-forth stopped after {n} relaunches: write to the coordinator or in the thread to continue.',
     'err.reportSend': 'Thread update to the coordinator not confirmed; it will be retried. {reason}',
     'err.inboxSend': 'Bot inbox: send not confirmed, the task stays queued. {reason}',
@@ -260,6 +265,7 @@ export const MESSAGES = {
     'deleg.refused': 'Delegation refused ({bot}): {reason}',
     'deleg.followup': 'Follow-up handed to {bot}',
     'deleg.handed': 'Handed to {bot}',
+    'deleg.queued': 'Instruction waiting for {bot}: sent when the current turn ends',
     'deleg.open': 'Open thread',
     'deleg.dismiss': 'Hide delegation',
     'list.view': 'View: {name}',
@@ -721,9 +727,14 @@ export const MESSAGES = {
     'report.empty': '(aucun texte dans la réponse finale)',
     'report.row': 'Retour du fil « {title} » ({bot}) · {status}',
     'report.open': 'Ouvrir le fil',
-    'report.show': 'Voir la réponse',
-    'report.hide': 'Masquer la réponse',
+    'report.show': 'Voir tout le retour',
+    'report.hide': 'Réduire',
     'report.meta': '{bot} · {status}',
+    'card.pr': 'Voir la PR',
+    'card.prAria': 'Ouvrir {label} dans le navigateur',
+    'card.more': '{n} autres liens',
+    'card.mentions': 'Fils cités',
+    'card.mentionAria': 'Ouvrir le fil « {title} »',
     'deleg.limit': 'Aller-retour automatique arrêté après {n} relances : écris au coordinateur ou dans le fil pour continuer.',
     'err.reportSend': 'Retour du fil au coordinateur non confirmé ; nouvel essai plus tard. {reason}',
     'err.inboxSend': 'Boîte d’entrée : envoi non confirmé, la tâche reste en file. {reason}',
@@ -777,6 +788,7 @@ export const MESSAGES = {
     'deleg.refused': 'Délégation refusée ({bot}) : {reason}',
     'deleg.followup': 'Suivi confié à {bot}',
     'deleg.handed': 'Confié à {bot}',
+    'deleg.queued': 'Consigne en attente pour {bot} : envoyée à la fin du tour en cours',
     'deleg.open': 'Ouvrir le fil',
     'deleg.dismiss': 'Masquer la délégation',
     'list.view': 'Vue : {name}',
@@ -1289,6 +1301,10 @@ export function reportRef(text) {
 // executed once, whether Desktop (live, or catching up on open) or the Desktop-closed job runs it.
 export const delegationRef = d => reportRef(String(d?.bot || '') + '\n' + String(d?.chantier || '') + '\n' + String(d?.task || '').trim());
 export const MAX_AUTO_ROUNDS = 6;   // coordinator follow-ups to one thread before the person must step in
+// A revision conflict on a file write. The Desktop bridge does not always keep the HTTP status on the
+// error (« Error invoking remote method 'hermes:api': Error: 409: {"detail":"Revision conflict…"} »).
+export const isConflict = e => e?.status === 409 || e?.statusCode === 409 || /(?:^|\D)409\b[\s\S]*(?:Revision conflict|File appeared)|Revision conflict; reread/.test(String(e?.message || e || ''));
+const CAS_RETRIES = 4;
 export function wrapThreadReport({key, bot, title, status, text}) {
   const st = REPORT_STATUS.includes(status) ? status : 'done';
   const k = THREAD_KEY.test(String(key || '')) ? key : '';
@@ -1464,7 +1480,9 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     if (out.main === undefined) out.main = null;
     return out;
   }
-  // Serialized compare-and-swap on project.json. A conflict re-reads once and re-applies the change.
+  // Serialized compare-and-swap on project.json. A revision conflict (another Desktop, or the
+  // Desktop-closed report job writing the same file) re-reads and re-applies the change, a few times
+  // with a short pause: a plain conflict is never shown to the person.
   function update(mutate) {
     const run = queue.then(async () => {
       for (let attempt = 0; ; attempt++) {
@@ -1475,7 +1493,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
           state.project = next;
           return next;
         } catch (e) {
-          if (e?.status !== 409 || attempt) throw e;
+          if (!isConflict(e) || attempt >= CAS_RETRIES) throw e;
+          if (attempt) await new Promise(r => setTimeout(r, 80 * attempt));
           await reloadFiles();
           state.project = normalize(parseProject());
         }
@@ -1777,7 +1796,23 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         noteDelegation({key: existingKey, bot: existing.bot, title: existing.title, chantier: slug, error: t('deleg.limit', {n: MAX_AUTO_ROUNDS})});
         return;
       }
-      await api.send(existingKey, d.task, [], [], {fromCoordinator: true}); // follow-up to the thread already on this chantier
+      // The thread is still working: the instruction waits (in project.json, so a reload keeps it)
+      // and goes out when its turn ends — never a « turn already running » refusal.
+      if (await threadBusy(existingKey)) {
+        await update(p => { const r = p.threads[existingKey]; if (r) r.pending_followups = [...(Array.isArray(r.pending_followups) ? r.pending_followups : []), {ref, task: d.task}].slice(-5); });
+        await markDone(ref);
+        noteDelegation({key: existingKey, bot: existing.bot, title: existing.title, chantier: slug, queued: true});
+        return;
+      }
+      try {
+        await api.send(existingKey, d.task, [], [], {fromCoordinator: true}); // follow-up to the thread already on this chantier
+      } catch (e) {
+        if (String(e?.message || e) !== t('err.turnRunning')) throw e;
+        await update(p => { const r = p.threads[existingKey]; if (r) r.pending_followups = [...(Array.isArray(r.pending_followups) ? r.pending_followups : []), {ref, task: d.task}].slice(-5); });
+        await markDone(ref);
+        noteDelegation({key: existingKey, bot: existing.bot, title: existing.title, chantier: slug, queued: true});
+        return;
+      }
       await update(p => { const r = p.threads[existingKey]; if (r) r.auto_rounds = rounds + 1; });
       await markDone(ref);
       noteDelegation({key: existingKey, bot: existing.bot, title: existing.title, chantier: slug, reused: true});
@@ -1788,6 +1823,30 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     if (slug) await update(p => { if (!p.chantiers || typeof p.chantiers !== 'object') p.chantiers = {}; p.chantiers[slug] = key; });
     await markDone(ref);
     noteDelegation({key, bot: d.bot, title: d.title || record(key)?.title || '', chantier: slug, reused: false});
+  }
+  // Server truth (same check as submit): a stale local flag must never hold an instruction forever.
+  async function threadBusy(key) {
+    let v = state.views[key];
+    try { v = await refresh(key, false); } catch {}
+    return !!(v && (v.running || (v.runtime && h.state.busyBySession.get()?.[v.runtime])));
+  }
+  // Instructions that waited for a thread's turn to end: send the oldest one (it counts as a relaunch).
+  async function flushPending(key) {
+    const rec = record(key);
+    const q = Array.isArray(rec?.pending_followups) ? rec.pending_followups : [];
+    if (disposed || !q.length || rec.review === 'resolved' || rec.status === 'resolved' || await threadBusy(key)) return false;
+    const [next] = q;
+    await update(p => { const r = p.threads[key]; if (r) r.pending_followups = (r.pending_followups || []).slice(1); if (r && !r.pending_followups.length) delete r.pending_followups; });
+    try {
+      await api.send(key, next.task, [], [], {fromCoordinator: true});
+      await update(p => { const r = p.threads[key]; if (r) r.auto_rounds = (Number(r.auto_rounds) || 0) + 1; });
+      noteDelegation({key, bot: rec.bot, title: rec.title, reused: true});
+      return true;
+    } catch (e) {
+      // Not sent: put it back first in line for the next end of turn.
+      await update(p => { const r = p.threads[key]; if (r) r.pending_followups = [next, ...(Array.isArray(r.pending_followups) ? r.pending_followups : [])]; }).catch(() => {});
+      return false;
+    }
   }
   // Directives the coordinator wrote while this project was not open (Desktop closed: its answer to a
   // thread report): run the ones not run yet. The first time (no ledger yet), the existing ones are
@@ -1800,6 +1859,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       await update(p => { if (p.main && !Array.isArray(p.main.delegated_refs)) p.main.delegated_refs = refs; });
       return;
     }
+    for (const k of Object.keys(state.project.threads || {})) if (record(k)?.pending_followups?.length) flushPending(k).catch(() => {});
     // Only the coordinator's last 3 answers: older directives are history, never replayed.
     const items = (v.messages || []).filter(m => m.role === 'assistant').slice(-3).flatMap(m => parseDelegations(textOf(m)));
     const todo = items.filter(d => !doneRefs().includes(delegationRef(d)));
@@ -1860,7 +1920,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       // the main chat. A turn the person stopped is not reported.
       if (key !== 'main' && rec?.report_pending && !interrupted)
         queueReport({key, bot: rec.bot || '', title: rec.title || '', status: failed ? 'error' : 'done', text: failed ? (v.error || finalText) : finalText});
-      refresh(key).then(() => { v.live = ''; emit(); if (key === 'main') api.drainReports().then(n => n ? 0 : api.drainInbox()).catch(() => {}); else api.drainReports().catch(() => {}); }).catch(e => { state.error = e.message || String(e); emit(); });
+      refresh(key).then(() => { v.live = ''; emit(); if (key === 'main') api.drainReports().then(n => n ? 0 : api.drainInbox()).catch(() => {}); else api.drainReports().then(() => interrupted ? 0 : flushPending(key)).catch(() => {}); }).catch(e => { state.error = e.message || String(e); emit(); });
     }
     emit();
   });
@@ -2528,26 +2588,113 @@ function Asides({items, name, onDismiss}) {
   ]}, a.id))});
 }
 
-// A thread's report in the coordinator chat: a compact card (status, title, one-line summary), the
-// full answer folded away. The envelope itself stays the coordinator's real input, never shown raw.
-export function ReportCard({report, onOpenThread, defaultOpen = false}) {
-  const [open, setOpen] = useState(!!defaultOpen);
-  const failed = report.status === 'error';
-  const gist = report.answer ? summarize(report.answer, 160) : t('report.empty');
-  return jsxs('div', {'data-testid': 'thread-report', 'data-thread': report.key, role: 'group', 'aria-label': t('report.row', {title: report.title, bot: botLabel(report.bot), status: t('report.status.' + report.status)}),
-    style: {margin: '14px 0 8px', padding: '10px 12px', borderRadius: 10, border: '1px solid var(--ui-stroke-secondary)', background: 'var(--ui-bg-elevated)', display: 'flex', gap: 10, alignItems: 'flex-start'}, children: [
-      jsx(Icon, {name: failed ? 'error' : 'pass-filled', size: 16, style: {color: failed ? TONE_COLOR.bad : TONE_COLOR.good, marginTop: 2, flexShrink: 0}}),
-      jsxs('div', {style: {flex: 1, minWidth: 0}, children: [
-        jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [
-          jsx('span', {'data-testid': 'report-title', style: {flex: 1, minWidth: 0, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: report.title}),
-          report.key && onOpenThread ? jsx(Ghost, {icon: 'link-external', onClick: () => onOpenThread(report.key), children: t('report.open')}) : null]}),
-        jsx('div', {'data-testid': 'report-gist', style: {...S.small, ...S.muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: t('report.meta', {bot: botLabel(report.bot), status: t('report.status.' + report.status)}) + ' — ' + gist}),
-        report.answer ? jsx(Ghost, {icon: open ? 'chevron-down' : 'chevron-right', 'aria-expanded': open, onClick: () => setOpen(v => !v), style: {marginTop: 4}, children: t(open ? 'report.hide' : 'report.show')}) : null,
-        open ? jsx('div', {'data-testid': 'report-answer', style: {marginTop: 6, maxHeight: 320, overflow: 'auto', ...S.small}, children: jsx(Markdown, {text: report.answer})}) : null]})]});
+// Pull/merge request links in a text (any forge: no host is fixed), in order, without duplicates.
+const PR_RE = /https?:\/\/[^\s<>()\[\]"'`]+?\/(?:pull|pulls|merge_requests)\/(\d+)(?![\w/])/g;
+export function prLinks(text) {
+  const out = [], seen = new Set();
+  for (const m of String(text || '').matchAll(PR_RE)) if (!seen.has(m[0])) { seen.add(m[0]); out.push({url: m[0], label: '#' + m[1]}); }
+  return out;
+}
+// Threads of the project that a coordinator message names by their title (or key), longest first.
+export function mentionedThreads(text, threads, skip = []) {
+  const src = String(text || '');
+  const lower = src.toLowerCase();
+  return Object.entries(threads || {})
+    .filter(([k, r]) => !skip.includes(k) && r && ((typeof r.title === 'string' && r.title.trim().length >= 4 && lower.includes(r.title.trim().toLowerCase())) || src.includes(k)))
+    .sort((a, b) => String(b[1].title || '').length - String(a[1].title || '').length)
+    .map(([k, r]) => ({key: k, title: r.title || k}));
+}
+const openUrl = url => { try { window.open?.(url, '_blank', 'noopener'); } catch {} };
+const chipStyle = {...S.small, ...S.muted, border: '1px solid var(--ui-stroke-secondary)', borderRadius: 999, padding: '0 8px', textDecoration: 'none', flexShrink: 0};
+
+// Hover bubble of a thread (like Claude's thread preview): state, title, bot and model, the last
+// words of the thread, links found there, « Review PR » and « Open the thread ». Built from what the
+// plugin already has (project.json + the conversation); nothing is sent to the coordinator.
+export function ThreadPeek({threadKey, title, record, statusKey, bot, gist, prs = [], onOpenThread}) {
+  const st = statusOf(statusKey || record?.status || 'idle');
+  const busy = ['creating', 'active'].includes(statusKey || record?.status);
+  const first = prs[0];
+  const who = [botLabel(bot || record?.bot || ''), record?.model || ''].filter(Boolean).join(' · ');
+  return jsxs('div', {role: 'dialog', 'data-testid': 'thread-peek', 'aria-label': title,
+    style: {position: 'absolute', zIndex: 30, top: '100%', left: 0, marginTop: 4, width: 380, maxWidth: '80vw', padding: '12px 14px', borderRadius: 12, border: '1px solid var(--ui-stroke-secondary)', background: 'var(--ui-bg-elevated)', boxShadow: '0 8px 28px color-mix(in srgb, var(--ui-base, black) 40%, transparent)', ...NO_DRAG}, ...ND, children: [
+      jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [
+        busy ? jsx(Icon, {name: 'loading', spin: true, size: 14, style: {color: TONE_COLOR[st.tone]}}) : jsx(Dot, {tone: st.tone}),
+        jsx('span', {'data-testid': 'peek-status', style: {...S.small, ...S.muted}, children: st.label}),
+        jsx('span', {style: {flex: 1}}),
+        first ? jsx('a', {'data-testid': 'card-pr', href: first.url, target: '_blank', rel: 'noopener noreferrer', 'aria-label': t('card.prAria', {label: first.label}), style: chipStyle, children: first.label}) : null,
+        prs.length > 1 ? jsx('span', {'data-testid': 'card-more', title: prs.slice(1).map(x => x.label).join(' '), 'aria-label': t('card.more', {n: prs.length - 1}), style: chipStyle, children: '+' + (prs.length - 1)}) : null]}),
+      jsx('div', {style: {fontWeight: 500, margin: '6px 0 2px'}, children: title}),
+      who ? jsx('div', {style: {...S.small, ...S.muted}, children: who}) : null,
+      gist ? jsx('div', {'data-testid': 'peek-gist', style: {...S.small, marginTop: 6, maxHeight: 96, overflow: 'auto', whiteSpace: 'pre-wrap'}, children: gist}) : null,
+      first || (threadKey && onOpenThread) ? jsxs('div', {style: {display: 'flex', gap: 6, marginTop: 10, flexWrap: 'wrap'}, children: [
+        first ? jsx(Button, {size: 'xs', variant: 'secondary', ...ND, onClick: () => openUrl(first.url), children: t('card.pr')}) : null,
+        threadKey && onOpenThread ? jsx(Button, {size: 'xs', variant: 'secondary', ...ND, onClick: () => onOpenThread(threadKey), children: t('report.open')}) : null]}) : null]});
 }
 
-function Transcript({view, name, empty, onReact, onReply, storage, asides, onDismissAside, onOpenThread}) {
+// « ⌒ Title of the thread »: a quiet link that opens the thread; hovering (or focusing) it shows the
+// bubble above. On touch, the first tap shows the bubble, the button in it opens the thread.
+export function ThreadLink({threadKey, title, onOpenThread, tone, ...peek}) {
+  const [show, setShow] = useState(false);
+  const timer = useRef(null);
+  const enter = () => { clearTimeout(timer.current); setShow(true); };
+  const leave = () => { clearTimeout(timer.current); timer.current = setTimeout(() => setShow(false), 160); };
+  useEffect(() => () => clearTimeout(timer.current), []);
+  const can = threadKey && onOpenThread;
+  return jsxs('span', {'data-testid': 'thread-link', 'data-thread': threadKey || '', onMouseEnter: enter, onMouseLeave: leave, onFocus: enter, onBlur: leave,
+    style: {position: 'relative', display: 'inline-block', maxWidth: '100%'}, children: [
+      jsx('a', {href: '#', 'aria-label': t('card.mentionAria', {title}), 'aria-haspopup': 'dialog', 'aria-expanded': show,
+        onClick: e => { e.preventDefault(); if (e.nativeEvent?.pointerType === 'touch' && !show) return setShow(true); if (can) onOpenThread(threadKey); },
+        style: {...S.small, color: tone ? TONE_COLOR[tone] : 'var(--ui-text-secondary)', textDecoration: 'none', display: 'inline-flex', gap: 6, alignItems: 'center', cursor: can ? 'pointer' : 'default', maxWidth: '100%'}, ...ND,
+        children: [jsx('span', {'aria-hidden': true, style: {opacity: .7}, children: '⌒'}, 'arc'), jsx('span', {style: {overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: title}, 'title')]}),
+      show ? jsx(ThreadPeek, {threadKey, title, onOpenThread, ...peek}) : null]});
+}
+
+// A thread's report in the coordinator chat: « ⌒ Title » (hover = bubble), then the thread's answer as
+// text, long answers folded. The envelope stays the coordinator's real input and is never shown raw.
+const REPORT_FOLD = 700;
+export function ReportCard({report, onOpenThread, defaultOpen = false, record}) {
+  const [open, setOpen] = useState(!!defaultOpen);
+  const failed = report.status === 'error';
+  const text = report.answer || '';
+  const long = text.length > REPORT_FOLD;
+  const title = report.title || record?.title || '';
+  return jsxs('div', {'data-testid': 'thread-report', 'data-thread': report.key, role: 'group',
+    'aria-label': t('report.row', {title, bot: botLabel(report.bot), status: t('report.status.' + report.status)}), style: {margin: '16px 0 8px'}, children: [
+      jsx(ThreadLink, {threadKey: report.key, title, onOpenThread, record, bot: report.bot, tone: failed ? 'bad' : undefined,
+        statusKey: failed ? 'error' : record?.status, gist: text ? summarize(text, 400) : t('report.empty'), prs: prLinks(text)}),
+      jsxs('div', {'data-testid': 'report-body', style: {marginTop: 4}, children: [
+        failed ? jsx('div', {style: {...S.small, color: TONE_COLOR.bad}, children: t('report.meta', {bot: botLabel(report.bot), status: t('report.status.error')})}) : null,
+        text ? jsx('div', {'data-testid': 'report-answer', children: jsx(Markdown, {text: long && !open ? text.slice(0, REPORT_FOLD).trimEnd() + '…' : text})})
+          : jsx('div', {style: {...S.small, ...S.muted}, children: t('report.empty')}),
+        long ? jsx(Ghost, {icon: open ? 'chevron-up' : 'chevron-down', 'aria-expanded': open, onClick: () => setOpen(v => !v), style: {marginTop: 2}, children: t(open ? 'report.hide' : 'report.show')}) : null]})]});
+}
+
+// Under a coordinator message: « ⌒ Title » links (with the bubble) for the threads it delegates to and
+// the threads it names.
+function CoordinatorLinks({text, project, prsOf, onOpenThread}) {
+  if (!project || !onOpenThread) return null;
+  const threads = project.threads || {}, chantiers = project.chantiers || {};
+  const links = [], keys = [];
+  for (const d of parseDelegations(text)) {
+    const key = d.chantier ? chantiers[projectSlug(d.chantier)] : '';
+    if (key && keys.includes(key)) continue;
+    const rec = key ? threads[key] : null;
+    if (key) keys.push(key);
+    links.push(jsx(ThreadLink, {threadKey: rec ? key : '', title: rec?.title || d.title || d.chantier || summarize(d.task, 60), onOpenThread, record: rec, bot: d.bot,
+      statusKey: rec?.status || 'creating', gist: rec?.summary || summarize(d.task, 400), prs: rec ? prsOf(key) : []}, 'd' + links.length));
+  }
+  for (const n of mentionedThreads(stripDelegations(text), threads, keys))
+    links.push(jsx(ThreadLink, {threadKey: n.key, title: n.title, onOpenThread, record: threads[n.key], gist: threads[n.key]?.summary || '', prs: prsOf(n.key)}, n.key));
+  if (!links.length) return null;
+  return jsx('div', {'data-testid': 'thread-mentions', 'aria-label': t('card.mentions'), style: {display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 2, marginTop: 6}, children: links});
+}
+
+function Transcript({view, name, empty, onReact, onReply, storage, asides, onDismissAside, onOpenThread, project}) {
   const end = useRef(null);
+  // Links found in each thread's reports in this conversation (for the « Review PR » of the bubbles).
+  const prsBy = {};
+  for (const m of view?.messages || []) if (m.role === 'user') { const r = splitPrompt(textOf(m)).report; if (r?.key) prsBy[r.key] = [...prLinks(r.answer), ...(prsBy[r.key] || [])].filter((x, i, a) => a.findIndex(y => y.url === x.url) === i); }
+  const prsOf = key => prsBy[key] || [];
   const count = (view?.messages?.length || 0) + (view?.live?.length || 0);
   useEffect(() => { end.current?.scrollIntoView?.({block: 'end'}); }, [count, asides?.length]);
   const mark = useSeenMarker(storage, view?.stored, view?.messages?.length || 0);
@@ -2556,7 +2703,7 @@ function Transcript({view, name, empty, onReact, onReply, storage, asides, onDis
     const divider = mark != null && mark > 0 && mark < total && i === mark ? [jsx(NewDivider, {}, 'new')] : [];
     if (m.role === 'user') {
       const {body: full, context, files, via, report} = splitPrompt(textOf(m));
-      if (report) return [...divider, jsx(ReportCard, {report, onOpenThread}, i)];
+      if (report) return [...divider, jsx(ReportCard, {report, onOpenThread, record: project?.threads?.[report.key]}, i)];
       const {quote, rest: body} = splitQuote(full);
       return [...divider, jsxs(MessageRow, {m, align: 'end', onReact, onReply, children: [
         quote ? jsx('div', {'data-testid': 'message-quote', style: {...S.small, ...S.muted, borderLeft: '2px solid var(--ui-stroke-secondary)', padding: '2px 0 2px 8px', marginBottom: 4, maxWidth: '85%', whiteSpace: 'pre-wrap'}, children: quote}) : null,
@@ -2568,7 +2715,8 @@ function Transcript({view, name, empty, onReact, onReply, storage, asides, onDis
     }
     return [...divider, jsxs(MessageRow, {m, onReact, onReply, children: [
       jsx('div', {style: {...S.muted, ...S.small, marginBottom: 4}, children: name}),
-      jsx(Markdown, {text: stripDelegations(textOf(m))})
+      jsx(Markdown, {text: stripDelegations(textOf(m))}),
+      jsx(CoordinatorLinks, {text: textOf(m), project, prsOf, onOpenThread})
     ]}, i)];
   });
   return jsxs('div', {'data-deltas': view?.deltas || 0, 'data-session': view?.stored || '', style: {flex: 1, overflowY: 'auto', minHeight: 0}, children: [
@@ -2957,7 +3105,7 @@ function DelegationNotices({items, onOpen, onDismiss}) {
       jsx(Icon, {name: d.error ? 'warning' : 'comment-discussion', size: 14, style: d.error ? {color: 'var(--ui-yellow)'} : S.muted}),
       jsx('span', {style: {flex: 1}, children: d.error
         ? t('deleg.refused', {bot: botLabel(d.bot), reason: d.error})
-        : t(d.reused ? 'deleg.followup' : 'deleg.handed', {bot: botLabel(d.bot)}) + (d.title ? ' · ' + d.title : '')}),
+        : t(d.queued ? 'deleg.queued' : d.reused ? 'deleg.followup' : 'deleg.handed', {bot: botLabel(d.bot)}) + (d.title ? ' · ' + d.title : '')}),
       d.key && !d.error ? jsx(Button, {variant: 'link', size: 'xs', ...ND, style: NO_DRAG, onClick: () => onOpen(d.key), children: t('deleg.open')}) : null,
       jsx(Ghost, {icon: 'close', label: t('deleg.dismiss'), onClick: () => onDismiss(i)})
     ]}, (d.key || 'err') + ':' + i))});
@@ -3144,7 +3292,7 @@ function SettingsGeneral({ctx, p, setNotice, isPilot, onLeave}) {
     jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('general.goalHint')}),
     jsx(LanguagePicker, {ctx}),
     jsx(KitNote, {}),
-    jsx('div', {children: jsx(Button, {size: 'sm', disabled: !dirty, onClick: async () => { try { await p.saveGeneral({name, icon, goal}); setSaved(t('saved')); } catch (e) { setNotice(e?.status === 409 ? t('conflict') : (e.message || String(e))); } }, children: t('save')})}),
+    jsx('div', {children: jsx(Button, {size: 'sm', disabled: !dirty, onClick: async () => { try { await p.saveGeneral({name, icon, goal}); setSaved(t('saved')); } catch (e) { setNotice(isConflict(e) ? t('conflict') : (e.message || String(e))); } }, children: t('save')})}),
     jsx(DangerZone, {ctx, p, setNotice, onLeave})
   ]});
 }
@@ -3258,11 +3406,11 @@ function SettingsAgents({p, setNotice}) {
       }),
       candidates.length ? null : jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('agents.none')}),
       jsxs('label', {style: {...S.col, gap: 4, ...S.small, marginTop: 4}, children: [t('agents.default'), jsx(Choice, {'aria-label': t('agents.defaultAria'), value: def, disabled: !bots.length, onChange: e => { setDef(e.target.value); setSaved(''); }, children: bots.map(b => jsx('option', {value: b, children: botLabel(b)}, b))})]}),
-      jsx('div', {children: jsx(Button, {size: 'sm', disabled: !dirty || !bots.length, onClick: async () => { try { await p.saveSettings(bots, def); setSaved(t('saved')); } catch (e) { setNotice(e?.status === 409 ? t('conflict') : (e.message || String(e))); } }, children: t('agents.save')})}),
+      jsx('div', {children: jsx(Button, {size: 'sm', disabled: !dirty || !bots.length, onClick: async () => { try { await p.saveSettings(bots, def); setSaved(t('saved')); } catch (e) { setNotice(isConflict(e) ? t('conflict') : (e.message || String(e))); } }, children: t('agents.save')})}),
       jsxs('label', {style: {...S.col, gap: 4, ...S.small, marginTop: 8, borderTop: '1px solid var(--ui-stroke-secondary)', paddingTop: 8}, children: [
         t('coord.bot', {name: p.coordinatorLabel}),
         jsx(Choice, {'aria-label': t('coord.botAria'), value: cbot, disabled: p.isPilot,
-          onChange: async e => { try { await p.setCoordinatorBot(e.target.value); setSaved(t('coord.updated')); await p.openMain(); } catch (err) { setNotice(err?.status === 409 ? t('conflict') : (err.message || String(err))); } },
+          onChange: async e => { try { await p.setCoordinatorBot(e.target.value); setSaved(t('coord.updated')); await p.openMain(); } catch (err) { setNotice(isConflict(err) ? t('conflict') : (err.message || String(err))); } },
           children: cchoices.map(b => jsx('option', {value: b, children: botLabel(b) + ((p.state.coordinatorChoices || []).includes(b) ? '' : t('coord.unavailableHere'))}, b))})
       ]}),
       p.isPilot
@@ -3277,7 +3425,7 @@ function SettingsAgents({p, setNotice}) {
       jsxs('label', {style: S.field, children: [t('models.coordProvider'), jsx(Field, {'aria-label': t('models.coordProvider'), value: coordP, placeholder: 'auto', onChange: e => { setCoordP(e.target.value); setMSaved(''); }})]}),
       jsxs('label', {style: S.field, children: [t('models.thread'), jsx(Field, {'aria-label': t('models.threadAria'), value: tmodel, placeholder: t('models.profileDefault'), onChange: e => { setTModel(e.target.value); setMSaved(''); }})]}),
       jsxs('label', {style: S.field, children: [t('models.threadProvider'), jsx(Field, {'aria-label': t('models.threadProvider'), value: tmodelP, placeholder: 'auto', onChange: e => { setTModelP(e.target.value); setMSaved(''); }})]}),
-      jsx('div', {children: jsx(Button, {size: 'sm', disabled: !mdirty, onClick: async () => { try { await p.saveModels({coordinator_model: coord, thread_model: tmodel, coordinator_provider: coordP, thread_provider: tmodelP}); setMSaved(t('saved')); } catch (e) { setNotice(e?.status === 409 ? t('conflict') : (e.message || String(e))); } }, children: t('models.save')})})
+      jsx('div', {children: jsx(Button, {size: 'sm', disabled: !mdirty, onClick: async () => { try { await p.saveModels({coordinator_model: coord, thread_model: tmodel, coordinator_provider: coordP, thread_provider: tmodelP}); setMSaved(t('saved')); } catch (e) { setNotice(isConflict(e) ? t('conflict') : (e.message || String(e))); } }, children: t('models.save')})})
     ]})
   ]});
 }
@@ -3304,7 +3452,7 @@ function WorkdirSection({ctx, p, setNotice}) {
   const [check, setCheck] = useState(null), [error, setError] = useState(''), [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState(null), [saved, setSaved] = useState('');
   const edit = v => { setPath(v); setCheck(null); setError(''); setSaved(''); setConfirm(null); };
-  const run = async fn => { setBusy(true); try { await fn(); } catch (e) { setError(e?.status === 409 ? t('conflict') : workdirError(e)); } finally { setBusy(false); } };
+  const run = async fn => { setBusy(true); try { await fn(); } catch (e) { setError(isConflict(e) ? t('conflict') : workdirError(e)); } finally { setBusy(false); } };
   const verify = () => run(async () => { setCheck(await p.checkWorkdir(path)); });
   const apply = target => run(async () => {
     const r = await p.setWorkdir(target);
@@ -3362,7 +3510,7 @@ function SettingsEnv({ctx, p, setNotice}) {
       jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [jsx('h2', {style: S.h2, children: t('env.repo')}), saved ? jsx('span', {style: {...S.small, ...S.muted}, children: saved}) : null]}),
       jsxs('label', {style: S.field, children: [t('env.url'), jsx(Field, {'aria-label': t('env.urlAria'), value: url, placeholder: 'https://github.com/owner/repo', onChange: e => { setUrl(e.target.value); setSaved(''); }})]}),
       jsxs('label', {style: S.field, children: [t('env.branch'), jsx(Field, {'aria-label': t('env.branchAria'), value: branch, placeholder: t('env.branchPh'), disabled: !url.trim(), onChange: e => { setBranch(e.target.value); setSaved(''); }})]}),
-      jsx('div', {children: jsx(Button, {size: 'sm', disabled: !dirty, onClick: async () => { try { await p.saveRepo({repo_url: url, repo_branch: branch}); const np = p.state.project || {}; setUrl(np.repo_url || ''); setBranch(np.repo_branch || ''); setSaved((np.repo_url ? t('saved') : t('env.detached'))); } catch (e) { setNotice?.(e?.status === 409 ? t('conflict') : (e.message || String(e))); } }, children: url.trim() ? t('env.saveRepo') : t('env.detach')})}),
+      jsx('div', {children: jsx(Button, {size: 'sm', disabled: !dirty, onClick: async () => { try { await p.saveRepo({repo_url: url, repo_branch: branch}); const np = p.state.project || {}; setUrl(np.repo_url || ''); setBranch(np.repo_branch || ''); setSaved((np.repo_url ? t('saved') : t('env.detached'))); } catch (e) { setNotice?.(isConflict(e) ? t('conflict') : (e.message || String(e))); } }, children: url.trim() ? t('env.saveRepo') : t('env.detach')})}),
       jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('env.repoHint', {name: p.coordinatorLabel})}),
       jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('env.limit')})
     ]}),
@@ -3616,7 +3764,7 @@ function ContextPanel({ctx, p, attachments, onAttach, setNotice}) {
       jsx(Textarea, {'aria-label': 'CONTEXT.md', value: text, rows: 14, onChange: e => { setText(e.target.value); setSaved(''); }, style: {width: '100%', fontFamily: 'var(--portal-font-mono, var(--font-mono, ui-monospace, monospace))', fontSize: 12}}),
       jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: over ? t('ctx.dropHere') : t('ctx.hint')}),
       jsxs('div', {style: {display: 'flex', gap: 8}, children: [
-        jsx(Button, {size: 'sm', disabled: !dirty, onClick: async () => { try { await p.saveContext(text); setSaved(t('saved')); } catch (e) { setNotice(e.status === 409 ? t('ctx.conflict') : e.message); } }, children: t('save')}),
+        jsx(Button, {size: 'sm', disabled: !dirty, onClick: async () => { try { await p.saveContext(text); setSaved(t('saved')); } catch (e) { setNotice(isConflict(e) ? t('ctx.conflict') : e.message); } }, children: t('save')}),
         jsx(Button, {size: 'sm', variant: 'ghost', onClick: async () => { try { await p.rereadContext(); setText(p.state.files['CONTEXT.md']?.text || ''); setSaved(t('ctx.rereadDone')); } catch (e) { setNotice(e.message); } }, children: t('ctx.reread')})
       ]})
     ]}),
@@ -3695,7 +3843,7 @@ function ProjectView({ctx, p, onBack}) {
     jsxs('div', {style: {display: 'flex', flex: 1, minHeight: 0}, children: [
       jsxs('section', {'aria-label': master, style: {...S.col, flex: 1, minWidth: 0}, children: [
         Object.keys(st.project?.threads || {}).length ? jsx(ProjectOverview,{p,onOpen:openThread}) : null,
-        jsx(Transcript, {view: main, name: master, onOpenThread: openThread, empty: main ? t('page.mainEmpty') : st.mainError ? t('page.mainBlocked', {name: master}) : t('page.opening', {name: master}),
+        jsx(Transcript, {view: main, name: master, onOpenThread: openThread, project: st.project, empty: main ? t('page.mainEmpty') : st.mainError ? t('page.mainBlocked', {name: master}) : t('page.opening', {name: master}),
           storage: ctx.storage, asides: main ? p.asides('main') : [], onDismissAside: idv => p.dismissAside('main', idv),
           onReact: main ? (m, e) => p.react('main', m, e).catch(err => setNotice(err.message || String(err))) : null,
           onReply: main ? m => setReply({key: Date.now(), snippet: snippetOf(m), name: m.role === 'user' ? t('reply.you') : master, mode: 'quote'}) : null}),
@@ -3858,7 +4006,7 @@ export function ProjectsPage({ctx, controller}) {
     if (busy.current) return;
     busy.current = true; setCreating(true); setError('');
     try { const entry = await createProject(ctx, newName, rows?.workdir ? newFolder : ''); setName(''); setFolder(''); setForm(false); setOpened(entry); }
-    catch (err) { setError(err?.status === 409 ? t('err.projectExists') : workdirError(err)); }
+    catch (err) { setError((err?.status === 409 || /(^|\D)409\b/.test(String(err?.message || ''))) ? t('err.projectExists') : workdirError(err)); }
     finally { busy.current = false; setCreating(false); }
   };
   const restore = async entry => {
