@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, useEffect, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.6.21';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.6.22';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -1189,6 +1189,13 @@ const unwrapOutOfBand = body => {
 // summarizes the result in the main chat. splitPrompt recognizes it and the transcript shows a compact
 // « update from the thread » row with a button that opens the thread, instead of a user bubble.
 const REPORT_STATUS = ['done', 'error'];
+// Same hash as scripts/project-retour.py (the Desktop-closed path): FNV-1a 32-bit over the UTF-8 bytes
+// of the trimmed final answer. Used to never post the same report twice from both paths.
+export function reportRef(text) {
+  let h = 0x811c9dc5;
+  for (const b of new TextEncoder().encode(String(text || '').replace(/\r\n/g, '\n').trim())) { h ^= b; h = Math.imul(h, 0x01000193) >>> 0; }
+  return h.toString(16).padStart(8, '0');
+}
 export function wrapThreadReport({key, bot, title, status, text}) {
   const st = REPORT_STATUS.includes(status) ? status : 'done';
   const k = THREAD_KEY.test(String(key || '')) ? key : '';
@@ -1197,13 +1204,13 @@ export function wrapThreadReport({key, bot, title, status, text}) {
   const answer = String(stripDelegations(text || '')).trim();
   const body = t('report.prompt', {title: name, bot: botLabel(b), status: t('report.status.' + st)})
     + '\n\n' + t('report.answer') + '\n' + (answer ? (answer.length > REPORT_MAX ? answer.slice(0, REPORT_MAX) + '…' : answer) : t('report.empty'));
-  return '[THREAD REPORT thread=' + k + ' bot=' + b + ' status=' + st + ' title=' + name + ']\n' + body + '\n[/THREAD REPORT]';
+  return '[THREAD REPORT thread=' + k + ' bot=' + b + ' status=' + st + ' ref=' + reportRef(text) + ' title=' + name + ']\n' + body + '\n[/THREAD REPORT]';
 }
 const REPORT_MAX = 4000;
 export function unwrapThreadReport(text) {
-  const m = String(text || '').match(/^\[THREAD REPORT thread=([^ \]]*) bot=([^ \]]*) status=([a-z]+) title=([^\]\n]*)\][ \t]*\r?\n[\s\S]*\[\/THREAD REPORT\]\s*$/);
+  const m = String(text || '').match(/^\[THREAD REPORT thread=([^ \]]*) bot=([^ \]]*) status=([a-z]+)(?: ref=([0-9a-f]{8}))? title=([^\]\n]*)\][ \t]*\r?\n[\s\S]*\[\/THREAD REPORT\]\s*$/);
   if (!m) return null;
-  return {key: THREAD_KEY.test(m[1]) ? m[1] : '', bot: OOB_FROM.test(m[2]) ? m[2] : '', status: REPORT_STATUS.includes(m[3]) ? m[3] : 'done', title: m[4].trim()};
+  return {key: THREAD_KEY.test(m[1]) ? m[1] : '', bot: OOB_FROM.test(m[2]) ? m[2] : '', status: REPORT_STATUS.includes(m[3]) ? m[3] : 'done', title: m[5].trim()};
 }
 export function splitPrompt(text) {
   let body = String(text || ''), context = false, via = '';
@@ -1979,6 +1986,13 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const list = loadReports();
       const item = list[0];
       if (!item) { state.reportsPending = 0; return 0; }
+      // Already posted (by the Desktop-closed job, or before a reload)? Same thread + same ref → drop it.
+      const marker = '[THREAD REPORT thread=' + item.key + ' ', ref = ' ref=' + reportRef(item.text) + ' ';
+      if ((main.messages || []).some(m => m.role === 'user' && textOf(m).includes(marker) && textOf(m).includes(ref))) {
+        saveReports(loadReports().filter(r => !(r.key === item.key && r.at === item.at)));
+        state.reportsPending = loadReports().length; emit();
+        return 0;
+      }
       try { await api.send('main', wrapThreadReport(item), []); }
       catch (e) { state.error = t('err.reportSend', {reason: e.message || e}); emit(); return 0; }
       saveReports(loadReports().filter(r => !(r.key === item.key && r.at === item.at)));
