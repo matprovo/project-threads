@@ -203,9 +203,14 @@ export const MESSAGES = {
     'report.empty': '(no text in the final answer)',
     'report.row': 'Update from the thread “{title}” ({bot}) · {status}',
     'report.open': 'Open the thread',
-    'report.show': 'Show the answer',
-    'report.hide': 'Hide the answer',
+    'report.show': 'Show the whole report',
+    'report.hide': 'Show less',
     'report.meta': '{bot} · {status}',
+    'card.pr': 'Review PR',
+    'card.prAria': 'Open {label} in the browser',
+    'card.more': '{n} more links',
+    'card.mentions': 'Threads mentioned',
+    'card.mentionAria': 'Open the thread « {title} »',
     'deleg.limit': 'Automatic back-and-forth stopped after {n} relaunches: write to the coordinator or in the thread to continue.',
     'err.reportSend': 'Thread update to the coordinator not confirmed; it will be retried. {reason}',
     'err.inboxSend': 'Bot inbox: send not confirmed, the task stays queued. {reason}',
@@ -721,9 +726,14 @@ export const MESSAGES = {
     'report.empty': '(aucun texte dans la réponse finale)',
     'report.row': 'Retour du fil « {title} » ({bot}) · {status}',
     'report.open': 'Ouvrir le fil',
-    'report.show': 'Voir la réponse',
-    'report.hide': 'Masquer la réponse',
+    'report.show': 'Voir tout le retour',
+    'report.hide': 'Réduire',
     'report.meta': '{bot} · {status}',
+    'card.pr': 'Voir la PR',
+    'card.prAria': 'Ouvrir {label} dans le navigateur',
+    'card.more': '{n} autres liens',
+    'card.mentions': 'Fils cités',
+    'card.mentionAria': 'Ouvrir le fil « {title} »',
     'deleg.limit': 'Aller-retour automatique arrêté après {n} relances : écris au coordinateur ou dans le fil pour continuer.',
     'err.reportSend': 'Retour du fil au coordinateur non confirmé ; nouvel essai plus tard. {reason}',
     'err.inboxSend': 'Boîte d’entrée : envoi non confirmé, la tâche reste en file. {reason}',
@@ -2535,26 +2545,113 @@ function Asides({items, name, onDismiss}) {
   ]}, a.id))});
 }
 
-// A thread's report in the coordinator chat: a compact card (status, title, one-line summary), the
-// full answer folded away. The envelope itself stays the coordinator's real input, never shown raw.
-export function ReportCard({report, onOpenThread, defaultOpen = false}) {
-  const [open, setOpen] = useState(!!defaultOpen);
-  const failed = report.status === 'error';
-  const gist = report.answer ? summarize(report.answer, 160) : t('report.empty');
-  return jsxs('div', {'data-testid': 'thread-report', 'data-thread': report.key, role: 'group', 'aria-label': t('report.row', {title: report.title, bot: botLabel(report.bot), status: t('report.status.' + report.status)}),
-    style: {margin: '14px 0 8px', padding: '10px 12px', borderRadius: 10, border: '1px solid var(--ui-stroke-secondary)', background: 'var(--ui-bg-elevated)', display: 'flex', gap: 10, alignItems: 'flex-start'}, children: [
-      jsx(Icon, {name: failed ? 'error' : 'pass-filled', size: 16, style: {color: failed ? TONE_COLOR.bad : TONE_COLOR.good, marginTop: 2, flexShrink: 0}}),
-      jsxs('div', {style: {flex: 1, minWidth: 0}, children: [
-        jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [
-          jsx('span', {'data-testid': 'report-title', style: {flex: 1, minWidth: 0, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: report.title}),
-          report.key && onOpenThread ? jsx(Ghost, {icon: 'link-external', onClick: () => onOpenThread(report.key), children: t('report.open')}) : null]}),
-        jsx('div', {'data-testid': 'report-gist', style: {...S.small, ...S.muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: t('report.meta', {bot: botLabel(report.bot), status: t('report.status.' + report.status)}) + ' — ' + gist}),
-        report.answer ? jsx(Ghost, {icon: open ? 'chevron-down' : 'chevron-right', 'aria-expanded': open, onClick: () => setOpen(v => !v), style: {marginTop: 4}, children: t(open ? 'report.hide' : 'report.show')}) : null,
-        open ? jsx('div', {'data-testid': 'report-answer', style: {marginTop: 6, maxHeight: 320, overflow: 'auto', ...S.small}, children: jsx(Markdown, {text: report.answer})}) : null]})]});
+// Pull/merge request links in a text (any forge: no host is fixed), in order, without duplicates.
+const PR_RE = /https?:\/\/[^\s<>()\[\]"'`]+?\/(?:pull|pulls|merge_requests)\/(\d+)(?![\w/])/g;
+export function prLinks(text) {
+  const out = [], seen = new Set();
+  for (const m of String(text || '').matchAll(PR_RE)) if (!seen.has(m[0])) { seen.add(m[0]); out.push({url: m[0], label: '#' + m[1]}); }
+  return out;
+}
+// Threads of the project that a coordinator message names by their title (or key), longest first.
+export function mentionedThreads(text, threads, skip = []) {
+  const src = String(text || '');
+  const lower = src.toLowerCase();
+  return Object.entries(threads || {})
+    .filter(([k, r]) => !skip.includes(k) && r && ((typeof r.title === 'string' && r.title.trim().length >= 4 && lower.includes(r.title.trim().toLowerCase())) || src.includes(k)))
+    .sort((a, b) => String(b[1].title || '').length - String(a[1].title || '').length)
+    .map(([k, r]) => ({key: k, title: r.title || k}));
+}
+const openUrl = url => { try { window.open?.(url, '_blank', 'noopener'); } catch {} };
+const chipStyle = {...S.small, ...S.muted, border: '1px solid var(--ui-stroke-secondary)', borderRadius: 999, padding: '0 8px', textDecoration: 'none', flexShrink: 0};
+
+// Hover bubble of a thread (like Claude's thread preview): state, title, bot and model, the last
+// words of the thread, links found there, « Review PR » and « Open the thread ». Built from what the
+// plugin already has (project.json + the conversation); nothing is sent to the coordinator.
+export function ThreadPeek({threadKey, title, record, statusKey, bot, gist, prs = [], onOpenThread}) {
+  const st = statusOf(statusKey || record?.status || 'idle');
+  const busy = ['creating', 'active'].includes(statusKey || record?.status);
+  const first = prs[0];
+  const who = [botLabel(bot || record?.bot || ''), record?.model || ''].filter(Boolean).join(' · ');
+  return jsxs('div', {role: 'dialog', 'data-testid': 'thread-peek', 'aria-label': title,
+    style: {position: 'absolute', zIndex: 30, top: '100%', left: 0, marginTop: 4, width: 380, maxWidth: '80vw', padding: '12px 14px', borderRadius: 12, border: '1px solid var(--ui-stroke-secondary)', background: 'var(--ui-bg-elevated)', boxShadow: '0 8px 28px color-mix(in srgb, var(--ui-base, black) 40%, transparent)', ...NO_DRAG}, ...ND, children: [
+      jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [
+        busy ? jsx(Icon, {name: 'loading', spin: true, size: 14, style: {color: TONE_COLOR[st.tone]}}) : jsx(Dot, {tone: st.tone}),
+        jsx('span', {'data-testid': 'peek-status', style: {...S.small, ...S.muted}, children: st.label}),
+        jsx('span', {style: {flex: 1}}),
+        first ? jsx('a', {'data-testid': 'card-pr', href: first.url, target: '_blank', rel: 'noopener noreferrer', 'aria-label': t('card.prAria', {label: first.label}), style: chipStyle, children: first.label}) : null,
+        prs.length > 1 ? jsx('span', {'data-testid': 'card-more', title: prs.slice(1).map(x => x.label).join(' '), 'aria-label': t('card.more', {n: prs.length - 1}), style: chipStyle, children: '+' + (prs.length - 1)}) : null]}),
+      jsx('div', {style: {fontWeight: 500, margin: '6px 0 2px'}, children: title}),
+      who ? jsx('div', {style: {...S.small, ...S.muted}, children: who}) : null,
+      gist ? jsx('div', {'data-testid': 'peek-gist', style: {...S.small, marginTop: 6, maxHeight: 96, overflow: 'auto', whiteSpace: 'pre-wrap'}, children: gist}) : null,
+      first || (threadKey && onOpenThread) ? jsxs('div', {style: {display: 'flex', gap: 6, marginTop: 10, flexWrap: 'wrap'}, children: [
+        first ? jsx(Button, {size: 'xs', variant: 'secondary', ...ND, onClick: () => openUrl(first.url), children: t('card.pr')}) : null,
+        threadKey && onOpenThread ? jsx(Button, {size: 'xs', variant: 'secondary', ...ND, onClick: () => onOpenThread(threadKey), children: t('report.open')}) : null]}) : null]});
 }
 
-function Transcript({view, name, empty, onReact, onReply, storage, asides, onDismissAside, onOpenThread}) {
+// « ⌒ Title of the thread »: a quiet link that opens the thread; hovering (or focusing) it shows the
+// bubble above. On touch, the first tap shows the bubble, the button in it opens the thread.
+export function ThreadLink({threadKey, title, onOpenThread, tone, ...peek}) {
+  const [show, setShow] = useState(false);
+  const timer = useRef(null);
+  const enter = () => { clearTimeout(timer.current); setShow(true); };
+  const leave = () => { clearTimeout(timer.current); timer.current = setTimeout(() => setShow(false), 160); };
+  useEffect(() => () => clearTimeout(timer.current), []);
+  const can = threadKey && onOpenThread;
+  return jsxs('span', {'data-testid': 'thread-link', 'data-thread': threadKey || '', onMouseEnter: enter, onMouseLeave: leave, onFocus: enter, onBlur: leave,
+    style: {position: 'relative', display: 'inline-block', maxWidth: '100%'}, children: [
+      jsx('a', {href: '#', 'aria-label': t('card.mentionAria', {title}), 'aria-haspopup': 'dialog', 'aria-expanded': show,
+        onClick: e => { e.preventDefault(); if (e.nativeEvent?.pointerType === 'touch' && !show) return setShow(true); if (can) onOpenThread(threadKey); },
+        style: {...S.small, color: tone ? TONE_COLOR[tone] : 'var(--ui-text-secondary)', textDecoration: 'none', display: 'inline-flex', gap: 6, alignItems: 'center', cursor: can ? 'pointer' : 'default', maxWidth: '100%'}, ...ND,
+        children: [jsx('span', {'aria-hidden': true, style: {opacity: .7}, children: '⌒'}, 'arc'), jsx('span', {style: {overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: title}, 'title')]}),
+      show ? jsx(ThreadPeek, {threadKey, title, onOpenThread, ...peek}) : null]});
+}
+
+// A thread's report in the coordinator chat: « ⌒ Title » (hover = bubble), then the thread's answer as
+// text, long answers folded. The envelope stays the coordinator's real input and is never shown raw.
+const REPORT_FOLD = 700;
+export function ReportCard({report, onOpenThread, defaultOpen = false, record}) {
+  const [open, setOpen] = useState(!!defaultOpen);
+  const failed = report.status === 'error';
+  const text = report.answer || '';
+  const long = text.length > REPORT_FOLD;
+  const title = report.title || record?.title || '';
+  return jsxs('div', {'data-testid': 'thread-report', 'data-thread': report.key, role: 'group',
+    'aria-label': t('report.row', {title, bot: botLabel(report.bot), status: t('report.status.' + report.status)}), style: {margin: '16px 0 8px'}, children: [
+      jsx(ThreadLink, {threadKey: report.key, title, onOpenThread, record, bot: report.bot, tone: failed ? 'bad' : undefined,
+        statusKey: failed ? 'error' : record?.status, gist: text ? summarize(text, 400) : t('report.empty'), prs: prLinks(text)}),
+      jsxs('div', {'data-testid': 'report-body', style: {marginTop: 4}, children: [
+        failed ? jsx('div', {style: {...S.small, color: TONE_COLOR.bad}, children: t('report.meta', {bot: botLabel(report.bot), status: t('report.status.error')})}) : null,
+        text ? jsx('div', {'data-testid': 'report-answer', children: jsx(Markdown, {text: long && !open ? text.slice(0, REPORT_FOLD).trimEnd() + '…' : text})})
+          : jsx('div', {style: {...S.small, ...S.muted}, children: t('report.empty')}),
+        long ? jsx(Ghost, {icon: open ? 'chevron-up' : 'chevron-down', 'aria-expanded': open, onClick: () => setOpen(v => !v), style: {marginTop: 2}, children: t(open ? 'report.hide' : 'report.show')}) : null]})]});
+}
+
+// Under a coordinator message: « ⌒ Title » links (with the bubble) for the threads it delegates to and
+// the threads it names.
+function CoordinatorLinks({text, project, prsOf, onOpenThread}) {
+  if (!project || !onOpenThread) return null;
+  const threads = project.threads || {}, chantiers = project.chantiers || {};
+  const links = [], keys = [];
+  for (const d of parseDelegations(text)) {
+    const key = d.chantier ? chantiers[projectSlug(d.chantier)] : '';
+    if (key && keys.includes(key)) continue;
+    const rec = key ? threads[key] : null;
+    if (key) keys.push(key);
+    links.push(jsx(ThreadLink, {threadKey: rec ? key : '', title: rec?.title || d.title || d.chantier || summarize(d.task, 60), onOpenThread, record: rec, bot: d.bot,
+      statusKey: rec?.status || 'creating', gist: rec?.summary || summarize(d.task, 400), prs: rec ? prsOf(key) : []}, 'd' + links.length));
+  }
+  for (const n of mentionedThreads(stripDelegations(text), threads, keys))
+    links.push(jsx(ThreadLink, {threadKey: n.key, title: n.title, onOpenThread, record: threads[n.key], gist: threads[n.key]?.summary || '', prs: prsOf(n.key)}, n.key));
+  if (!links.length) return null;
+  return jsx('div', {'data-testid': 'thread-mentions', 'aria-label': t('card.mentions'), style: {display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 2, marginTop: 6}, children: links});
+}
+
+function Transcript({view, name, empty, onReact, onReply, storage, asides, onDismissAside, onOpenThread, project}) {
   const end = useRef(null);
+  // Links found in each thread's reports in this conversation (for the « Review PR » of the bubbles).
+  const prsBy = {};
+  for (const m of view?.messages || []) if (m.role === 'user') { const r = splitPrompt(textOf(m)).report; if (r?.key) prsBy[r.key] = [...prLinks(r.answer), ...(prsBy[r.key] || [])].filter((x, i, a) => a.findIndex(y => y.url === x.url) === i); }
+  const prsOf = key => prsBy[key] || [];
   const count = (view?.messages?.length || 0) + (view?.live?.length || 0);
   useEffect(() => { end.current?.scrollIntoView?.({block: 'end'}); }, [count, asides?.length]);
   const mark = useSeenMarker(storage, view?.stored, view?.messages?.length || 0);
@@ -2563,7 +2660,7 @@ function Transcript({view, name, empty, onReact, onReply, storage, asides, onDis
     const divider = mark != null && mark > 0 && mark < total && i === mark ? [jsx(NewDivider, {}, 'new')] : [];
     if (m.role === 'user') {
       const {body: full, context, files, via, report} = splitPrompt(textOf(m));
-      if (report) return [...divider, jsx(ReportCard, {report, onOpenThread}, i)];
+      if (report) return [...divider, jsx(ReportCard, {report, onOpenThread, record: project?.threads?.[report.key]}, i)];
       const {quote, rest: body} = splitQuote(full);
       return [...divider, jsxs(MessageRow, {m, align: 'end', onReact, onReply, children: [
         quote ? jsx('div', {'data-testid': 'message-quote', style: {...S.small, ...S.muted, borderLeft: '2px solid var(--ui-stroke-secondary)', padding: '2px 0 2px 8px', marginBottom: 4, maxWidth: '85%', whiteSpace: 'pre-wrap'}, children: quote}) : null,
@@ -2575,7 +2672,8 @@ function Transcript({view, name, empty, onReact, onReply, storage, asides, onDis
     }
     return [...divider, jsxs(MessageRow, {m, onReact, onReply, children: [
       jsx('div', {style: {...S.muted, ...S.small, marginBottom: 4}, children: name}),
-      jsx(Markdown, {text: stripDelegations(textOf(m))})
+      jsx(Markdown, {text: stripDelegations(textOf(m))}),
+      jsx(CoordinatorLinks, {text: textOf(m), project, prsOf, onOpenThread})
     ]}, i)];
   });
   return jsxs('div', {'data-deltas': view?.deltas || 0, 'data-session': view?.stored || '', style: {flex: 1, overflowY: 'auto', minHeight: 0}, children: [
@@ -3702,7 +3800,7 @@ function ProjectView({ctx, p, onBack}) {
     jsxs('div', {style: {display: 'flex', flex: 1, minHeight: 0}, children: [
       jsxs('section', {'aria-label': master, style: {...S.col, flex: 1, minWidth: 0}, children: [
         Object.keys(st.project?.threads || {}).length ? jsx(ProjectOverview,{p,onOpen:openThread}) : null,
-        jsx(Transcript, {view: main, name: master, onOpenThread: openThread, empty: main ? t('page.mainEmpty') : st.mainError ? t('page.mainBlocked', {name: master}) : t('page.opening', {name: master}),
+        jsx(Transcript, {view: main, name: master, onOpenThread: openThread, project: st.project, empty: main ? t('page.mainEmpty') : st.mainError ? t('page.mainBlocked', {name: master}) : t('page.opening', {name: master}),
           storage: ctx.storage, asides: main ? p.asides('main') : [], onDismissAside: idv => p.dismissAside('main', idv),
           onReact: main ? (m, e) => p.react('main', m, e).catch(err => setNotice(err.message || String(err))) : null,
           onReply: main ? m => setReply({key: Date.now(), snippet: snippetOf(m), name: m.role === 'user' ? t('reply.you') : master, mode: 'quote'}) : null}),
