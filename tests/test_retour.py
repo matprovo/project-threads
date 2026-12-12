@@ -219,6 +219,26 @@ class AllerRetour(Base):
         self.assertIn('arrêté', (self.root / 'retour.log').read_text())
 
 
+    def test_instruction_queued_by_desktop_is_sent_once_the_thread_is_idle(self):
+        self.answer('rien')
+        self.run_script()                                                  # ledger seeded
+        p = self.pj(); p['threads']['thread-aaaa1111']['pending_followups'] = [{'ref': 'abc12345', 'task': 'Ajoute un test.'}]
+        (self.root / 'projects' / 'demo' / 'project.json').write_text(json.dumps(p))
+        self.turn(self.alice, 'th-1', status='running', outcome=None)
+        self.run_script()
+        time.sleep(0.2)
+        self.assertEqual(self.sent(), [], 'waits while the thread works')
+        self.turn(self.alice, 'th-1', text='Fini.')
+        self.run_script()
+        self.wait_sent(1)
+        self.assertEqual(self.sent()[0]['text'], 'Ajoute un test.')
+        rec = self.pj()['threads']['thread-aaaa1111']
+        self.assertNotIn('pending_followups', rec)
+        self.assertEqual((rec['report_pending'], rec['auto_rounds']), (True, 1))
+        self.run_script()
+        time.sleep(0.2)
+        self.assertEqual(len(self.sent()), 1, 'once')
+
 
 class SansNomFige(unittest.TestCase):
     def test_coordinator_comes_from_project_then_settings_then_hermes_root_profile(self):

@@ -1978,6 +1978,34 @@ test('back-and-forth: coordinator relaunches the same thread automatically, at m
   p.dispose();
 });
 
+test('fil occupé : la consigne du coordinateur attend la fin du tour (pas de « tour déjà en cours »), puis part une seule fois',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  let n=0;const p=mod.createProjects(sdk.host,f.ctx,()=>'busykey-'+(++n));
+  await p.load();await p.openMain();
+  await p.send('main','Corrige l’export');
+  const mainRt=p.state.views.main.runtime;let seq=10;
+  const coord=async txt=>{f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:++seq,payload:{text:txt}});};
+  await coord('```hermes-delegate\n{"bot":"alice","chantier":"export","title":"Export","task":"Corrige."}\n```');
+  const key=await until(()=>{const t=Object.keys(p.state.project.threads);return t.length===1&&p.record(t[0]).session_id&&t[0];});
+  const th=f.sessions[p.record(key).session_id];const thRt=p.state.views[key].runtime;
+  await until(()=>!p.state.busy[key]&&!p.state.busy.new);
+  // the thread is still working (its first turn has not ended) and the coordinator relaunches it
+  th.running=true;p.state.views[key].running=true;
+  await until(()=>p.state.views.main.running===false&&!p.state.busy.main);
+  await p.send('main','Et ajoute un test');
+  await coord('```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Ajoute un test."}\n```');
+  await until(()=>p.state.delegations.some(d=>d.queued));
+  assert.ok(!p.state.delegations.some(d=>d.error),'no refusal');
+  assert.deepEqual(p.record(key).pending_followups.map(x=>x.task),['Ajoute un test.']);
+  assert.ok(!th.messages.some(m=>m.content.includes('Ajoute un test.')),'not sent during the turn');
+  // the turn ends → the waiting instruction goes out, once
+  th.running=false;f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:1,payload:{text:'Corrigé.'}});
+  await until(()=>th.messages.some(m=>m.content.includes('Ajoute un test.')));
+  await until(()=>!p.record(key).pending_followups);
+  assert.equal(th.messages.filter(m=>m.content.includes('Ajoute un test.')).length,1);
+  p.dispose();
+});
+
 test('catch-up on open: a relaunch the coordinator wrote while Desktop was closed runs once; old history is only recorded',async()=>{
   const f=fixture();Object.assign(sdk.host,f.h);
   const old='```hermes-delegate\n{"bot":"alice","chantier":"correctifs","task":"Ancienne consigne."}\n```';
