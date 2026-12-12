@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, useEffect, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.6.19';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.6.20';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -187,6 +187,25 @@ export const MESSAGES = {
     'err.inboxSend': 'Bot inbox: send not confirmed, the task stays queued. {reason}',
     'err.inboxAck': 'Bot inbox: task delivered but not acknowledged ({reason}).',
     'tr.working': '{name} is working…',
+    'tr.new': 'New',
+    'tr.react': 'Add a reaction',
+    'tr.reactWith': 'React {emoji}',
+    'tr.reply': 'Reply to this message',
+    'tr.copy': 'Copy',
+    'tr.copied': 'Copied',
+    'tr.reactionBy': '{emoji} ({n})',
+    'err.react': 'Reaction not saved: {reason}',
+    'reply.to': 'Replying to {name}',
+    'reply.you': 'you',
+    'reply.cancel': 'Cancel the reply',
+    'reply.inChat': 'In the conversation',
+    'reply.aside': 'Side question',
+    'reply.asideHint': 'Side question: {name} answers from the conversation so far, and neither the question nor the answer enters its history.',
+    'aside.title': 'Side question',
+    'aside.waiting': '{name} is answering on the side…',
+    'aside.dismiss': 'Close this side answer',
+    'aside.quote': 'About: {snippet}',
+    'err.aside': 'Side question not sent: {reason}',
     'composer.send': 'Send',
     'composer.remove': 'Remove {path}',
     'composer.attach': 'Attach images or files (you can also paste or drop them here)',
@@ -632,6 +651,25 @@ export const MESSAGES = {
     'err.inboxSend': 'Boîte d’entrée : envoi non confirmé, la tâche reste en file. {reason}',
     'err.inboxAck': 'Boîte d’entrée : tâche livrée mais non acquittée ({reason}).',
     'tr.working': '{name} travaille…',
+    'tr.new': 'Nouveau',
+    'tr.react': 'Ajouter une réaction',
+    'tr.reactWith': 'Réagir {emoji}',
+    'tr.reply': 'Répondre à ce message',
+    'tr.copy': 'Copier',
+    'tr.copied': 'Copié',
+    'tr.reactionBy': '{emoji} ({n})',
+    'err.react': 'Réaction non enregistrée : {reason}',
+    'reply.to': 'Réponse à {name}',
+    'reply.you': 'toi',
+    'reply.cancel': 'Annuler la réponse',
+    'reply.inChat': 'Dans la conversation',
+    'reply.aside': 'Question à côté',
+    'reply.asideHint': 'Question à côté : {name} répond à partir de la conversation, sans que la question ni la réponse entrent dans son historique.',
+    'aside.title': 'Question à côté',
+    'aside.waiting': '{name} répond à côté…',
+    'aside.dismiss': 'Fermer cette réponse à côté',
+    'aside.quote': 'À propos de : {snippet}',
+    'err.aside': 'Question à côté non envoyée : {reason}',
     'composer.send': 'Envoyer',
     'composer.remove': 'Retirer {path}',
     'composer.attach': 'Joindre des images ou des fichiers (tu peux aussi les coller ou les déposer ici)',
@@ -1174,6 +1212,17 @@ export function stripDelegations(text) {
   return String(text || '').replace(DELEGATE_RE, '').replace(/\n{3,}/g, '\n\n').trim();
 }
 
+// Les vignettes d'images envoyées depuis ce composer restent affichées après le rechargement de
+// l'historique (le cœur garde l'image côté serveur, pas sa donnée dans le texte du message).
+export function keepLocalImages(prior, next) {
+  const withImg = (prior || []).filter(m => m.role === 'user' && m.images?.length);
+  if (!withImg.length) return next;
+  return next.map(m => {
+    if (m.role !== 'user' || m.images) return m;
+    const hit = withImg.find(x => textOf(x) === textOf(m));
+    return hit ? {...m, images: hit.images} : m;
+  });
+}
 const visibleMessages = messages => (messages || []).filter(m => (m.role === 'user' || m.role === 'assistant') && textOf(m).trim());
 
 // ---------------------------------------------------------------------------
@@ -1342,7 +1391,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       effort: typeof snap.info?.reasoning_effort === 'string' ? snap.info.reasoning_effort : prior.effort,
       effortWire: typeof snap.info?.reasoning_effort_wire === 'string' ? snap.info.reasoning_effort_wire : prior.effortWire,
       running: !!snap.running, title: snap.info?.title || prior.title || '',
-      messages: snap.messages_omitted ? prior.messages || [] : visibleMessages(snap.messages),
+      messages: snap.messages_omitted ? prior.messages || [] : keepLocalImages(prior.messages, visibleMessages(snap.messages)),
       loaded: prior.loaded || !snap.messages_omitted, live: snap.running ? prior.live || '' : '', deltas: prior.deltas || 0
     };
     return state.views[key];
@@ -1458,7 +1507,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   // `file.attach` (data_url) dépose le fichier dans l'espace de la session et rend une référence
   // `@file:` placée avant le texte ; puis `prompt.submit` emporte les images en file.
   async function stageUploads(route, v, uploads) {
-    const refs = [], staged = [];
+    const refs = [], staged = [], images = [];
     const undo = () => Promise.all(staged.map(path => rpc(route, 'image.detach', {session_id: v.runtime, path}).catch(() => {})));
     for (const u of uploads) {
       let r;
@@ -1468,16 +1517,17 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
           : await rpc(route, 'file.attach', {session_id: v.runtime, name: u.name, data_url: u.dataUrl});
       } catch (e) { await undo(); throw Error(t('err.attachFailed', {name: u.name, reason: e.message || e})); }
       if (!r?.attached || (u.kind !== 'image' && !r.ref_text)) { await undo(); throw Error(t('err.attachFailed', {name: u.name, reason: r?.message || ''})); }
-      if (u.kind === 'image') staged.push(r.path || ''); else refs.push(r.ref_text);
+      if (u.kind === 'image') { staged.push(r.path || ''); if (r.path) images.push({path: r.path, mime: r.mime || u.mime || 'image/png'}); }
+      else refs.push(r.ref_text);
     }
-    return {refs, undo};
+    return {refs, images, undo};
   }
 
   async function submit(key, text, attachments, uploads = []) {
     const v = await refresh(key, false), rec = record(key);
     if (v.running || h.state.busyBySession.get()[v.runtime]) throw Error(t('err.turnRunning'));
     const route = await routeFor(botOf(key), rec.route);
-    const {refs, undo} = uploads.length ? await stageUploads(route, v, uploads) : {refs: [], undo: async () => {}};
+    const {refs, images: imageAttachments, undo} = uploads.length ? await stageUploads(route, v, uploads) : {refs: [], images: [], undo: async () => {}};
     // Même règle que le composer natif : références de fichiers d'abord, puis le texte ; une image seule
     // reçoit la question par défaut.
     const body = [refs.join('\n'), text.trim() ? text : ''].filter(Boolean).join('\n\n') || (uploads.some(u => u.kind === 'image') ? t('composer.imageOnly') : '');
@@ -1490,7 +1540,18 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     try {
       // Contrat natif du gateway (cf. gateway_chat_view.submit) : le champ de corrélation est `input_id`,
       // pas `submission_id` (que le backend refuse : « Extra inputs are not permitted »).
-      v.receipt = await rpc(route, 'prompt.submit', {session_id: v.runtime, text: full, input_id: id()});
+      // Gateway Hermes ≥ 1.0 : pour un client « desktop », image.attach_bytes STOCKE l'image sans la
+      // mettre en file ; le tour ne la reçoit que si prompt.submit la nomme dans `attachments`
+      // (comme le composer natif, submit.ts). Un gateway plus ancien (tui_gateway v0.23) consomme la
+      // file d'images et refuse ce paramètre inconnu avant toute admission : on renvoie alors sans.
+      const params = {session_id: v.runtime, text: full, input_id: id()};
+      if (imageAttachments.length) {
+        try { v.receipt = await rpc(route, 'prompt.submit', {...params, attachments: imageAttachments}); }
+        catch (e) {
+          if (!/extra inputs|attachments|unexpected keyword|invalid params/i.test(String(e?.message || e))) throw e;
+          v.receipt = await rpc(route, 'prompt.submit', params);
+        }
+      } else v.receipt = await rpc(route, 'prompt.submit', params);
     } catch (e) {
       v.running = false; v.uncertain = true;
       await undo();
@@ -1548,6 +1609,14 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       if (seen.size > 8192) seen.clear();
     }
     const v = state.views[key];
+    if (ev.type === 'btw.complete') {
+      const id0 = ev.payload?.task_id;
+      loadAsides(key);
+      const a = v.asides.find(x => x.id === id0);
+      if (a) { a.answer = String(ev.payload?.text ?? ''); saveAsides(key); }
+      emit();
+      return;
+    }
     if (ev.type === 'message.start') { v.running = true; v.live = ''; v.error = ''; }
     else if (ev.type === 'message.delta') {
       if (typeof ev.payload?.text === 'string') { v.live += ev.payload.text; v.deltas = (v.deltas || 0) + 1; }
@@ -1570,7 +1639,56 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     emit();
   });
 
+  // Réactions emoji : RPC natif `message.react` (comme le chat Hermes, store/reactions.ts) — une
+  // réaction par auteur, re-taper la même la retire ; persistées dans la base de la session et, si
+  // display.message_reactions est actif, annoncées au modèle au tour suivant.
+  async function react(key, msg, emoji) {
+    const v = state.views[key], rec = record(key);
+    if (!v?.runtime || !msg) throw Error(t('err.noSession'));
+    const before = messageReactions(msg);
+    const mine = before.find(r => r.author === 'user');
+    const next = mine?.emoji === emoji ? null : emoji;
+    msg.reactions = [...before.filter(r => r.author !== 'user'), ...(next ? [{emoji: next, author: 'user', at: Date.now() / 1000}] : [])];
+    emit();
+    try {
+      const route = await routeFor(botOf(key), rec.route);
+      const out = await rpc(route, 'message.react', {session_id: v.runtime, emoji: next, author: 'user',
+        ...(msg.row_id != null ? {row_id: msg.row_id} : {newest_role: msg.role})});
+      if (Array.isArray(out?.reactions)) msg.reactions = out.reactions;
+      if (out?.row_id != null) msg.row_id = out.row_id;
+    } catch (e) { msg.reactions = before; emit(); throw Error(t('err.react', {reason: e.message || e})); }
+    emit();
+    return msg.reactions;
+  }
+  // Question à côté : RPC natif `prompt.btw` (side question du cœur) — réponse sur un instantané de
+  // la conversation, rendue par l'événement `btw.complete` ; l'historique de la session n'est PAS touché.
+  const asideKey = key => 'asides:' + (state.views[key]?.stored || record(key)?.session_id || key);
+  function loadAsides(key) {
+    const v = state.views[key];
+    if (v && !v.asides) { const a = ctx.storage?.get?.(asideKey(key), []); v.asides = Array.isArray(a) ? a : []; }
+    return v?.asides || [];
+  }
+  const saveAsides = key => { const v = state.views[key]; ctx.storage?.set?.(asideKey(key), (v?.asides || []).slice(-20)); };
+  async function askAside(key, question, quote) {
+    const v = state.views[key], rec = record(key);
+    if (!v?.runtime) throw Error(t('err.noSession'));
+    const text = quote?.snippet ? quoteBlock(quote.snippet) + '\n\n' + question : question;
+    const route = await routeFor(botOf(key), rec.route);
+    let out;
+    try { out = await rpc(route, 'prompt.btw', {session_id: v.runtime, text}); }
+    catch (e) { throw Error(t('err.aside', {reason: e.message || e})); }
+    if (!out?.task_id) throw Error(t('err.aside', {reason: ''}));
+    loadAsides(key);
+    v.asides = [...v.asides, {id: out.task_id, question, quote: quote?.snippet || '', answer: null, at: now()}];
+    saveAsides(key); emit();
+    return out.task_id;
+  }
+
   const api = {
+    react: (key, msg, emoji) => react(key, msg, emoji),
+    askAside: (key, question, quote) => askAside(key, question, quote),
+    asides: key => loadAsides(key),
+    dismissAside(key, idv) { const v = state.views[key]; if (!v) return; loadAsides(key); v.asides = v.asides.filter(a => a.id !== idv); saveAsides(key); emit(); },
     state,
     subscribe(fn) { subscribers.add(fn); return () => subscribers.delete(fn); },
     record, botOf, coordinatorBot, isPilot, projectId,
@@ -2062,24 +2180,118 @@ const STATUS_TONE = {creating: 'good', active: 'good', ready_review: 'good', res
 const statusOf = s => { const key = s in STATUS_TONE ? s : 'idle'; return {tone: STATUS_TONE[key], label: t('status.' + key)}; };
 const statusLabel = s => s in STATUS_TONE ? t('status.' + s) : '';
 
-function Transcript({view, name, empty}) {
+// Réactions d'un message : locales (après un clic) sinon celles que le cœur renvoie dans
+// display_metadata.reactions (même lecture que lib/chat-messages/hydration.ts).
+export function messageReactions(m) {
+  if (Array.isArray(m?.reactions)) return m.reactions;
+  let md = m?.display_metadata;
+  if (typeof md === 'string') { try { md = JSON.parse(md); } catch { md = null; } }
+  const r = md && Array.isArray(md.reactions) ? md.reactions : [];
+  return r.filter(x => x && typeof x.emoji === 'string' && x.emoji);
+}
+export const QUICK_REACTIONS = ['❤️', '👍', '👎', '😂', '‼️', '❓'];
+// Citation d'un message plus haut : bloc « > » en tête du texte envoyé (lisible par le modèle et
+// réaffiché comme citation dans la bulle).
+export const quoteBlock = snippet => String(snippet || '').trim().split('\n').slice(0, 6).map(l => '> ' + l).join('\n');
+export function splitQuote(body) {
+  const m = String(body || '').match(/^((?:> ?[^\n]*\n?)+)\n*([\s\S]*)$/);
+  if (!m) return {quote: '', rest: String(body || '')};
+  return {quote: m[1].split('\n').filter(Boolean).map(l => l.replace(/^> ?/, '')).join('\n'), rest: m[2]};
+}
+export const snippetOf = m => { const raw = m.role === 'user' ? splitQuote(splitPrompt(textOf(m)).body).rest : stripDelegations(textOf(m)); const s = raw.trim().replace(/\s+\n/g, '\n'); return s.length > 280 ? s.slice(0, 280) + '…' : s; };
+
+// Repère « Nouveau » : nombre de messages déjà vus par session, gardé dans le stockage du plugin.
+function useSeenMarker(storage, stored, count) {
+  const [mark, setMark] = useState(null);
+  useEffect(() => {
+    if (!stored) return;
+    const seen = Number(storage?.get?.('seen:' + stored, 0)) || 0;
+    setMark(seen);
+  }, [stored]);
+  useEffect(() => { if (stored && count) storage?.set?.('seen:' + stored, count); }, [stored, count]);
+  return mark;
+}
+
+function Reactions({m, onReact}) {
+  const list = messageReactions(m);
+  if (!list.length) return null;
+  const groups = [];
+  for (const r of list) { const g = groups.find(x => x.emoji === r.emoji); if (g) { g.n++; g.mine = g.mine || r.author === 'user'; } else groups.push({emoji: r.emoji, n: 1, mine: r.author === 'user'}); }
+  return jsx('div', {'data-testid': 'message-reactions', style: {display: 'flex', gap: 4, marginTop: 4, flexWrap: 'wrap'}, children: groups.map(g =>
+    jsx('button', {type: 'button', ...ND, 'aria-pressed': g.mine, 'aria-label': t('tr.reactionBy', {emoji: g.emoji, n: g.n}), onClick: onReact ? () => onReact(m, g.emoji) : undefined,
+      style: {all: 'unset', ...NO_DRAG, cursor: onReact ? 'pointer' : 'default', fontSize: 13, padding: '1px 8px', borderRadius: 999, border: '1px solid ' + (g.mine ? 'var(--ui-accent, var(--ui-stroke-primary))' : 'var(--ui-stroke-secondary)'), background: 'var(--ui-bg-elevated)'},
+      children: g.emoji + (g.n > 1 ? ' ' + g.n : '')}, g.emoji))});
+}
+
+// Barre d'actions au survol d'un message (comme le chat Claude/Hermes) : réactions rapides,
+// répondre (citation ou question à côté), copier.
+function MessageActions({m, onReact, onReply, align}) {
+  const [picker, setPicker] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const copy = () => {
+    const txt = m.role === 'user' ? splitQuote(splitPrompt(textOf(m)).body).rest : stripDelegations(textOf(m));
+    Promise.resolve(navigator.clipboard?.writeText?.(txt)).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); }).catch(() => {});
+  };
+  return jsxs('div', {'data-testid': 'message-actions', style: {display: 'flex', gap: 2, alignItems: 'center', justifyContent: align === 'end' ? 'flex-end' : 'flex-start', position: 'relative', minHeight: 24}, children: [
+    onReact ? jsx(Ghost, {icon: 'reactions', label: t('tr.react'), 'aria-expanded': picker, onClick: () => setPicker(x => !x)}) : null,
+    onReply ? jsx(Ghost, {icon: 'reply', label: t('tr.reply'), onClick: () => onReply(m)}) : null,
+    jsx(Ghost, {icon: copied ? 'check' : 'copy', label: copied ? t('tr.copied') : t('tr.copy'), onClick: copy}),
+    picker ? jsx('div', {role: 'menu', 'aria-label': t('tr.react'), style: {position: 'absolute', bottom: '100%', [align === 'end' ? 'right' : 'left']: 0, display: 'flex', gap: 2, padding: 4, borderRadius: 999, background: 'var(--ui-bg-elevated)', border: '1px solid var(--ui-stroke-secondary)', boxShadow: 'var(--portal-shadow-composer, none)', zIndex: 5}, children: QUICK_REACTIONS.map(e =>
+      jsx('button', {type: 'button', role: 'menuitem', ...ND, 'aria-label': t('tr.reactWith', {emoji: e}), onClick: () => { setPicker(false); onReact(m, e); },
+        style: {all: 'unset', ...NO_DRAG, cursor: 'pointer', fontSize: 18, width: 30, height: 30, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', borderRadius: 999}, children: e}, e))}) : null
+  ]});
+}
+
+function MessageRow({m, align, onReact, onReply, children}) {
+  const [hover, setHover] = useState(false);
+  const interactive = !!(onReact || onReply);
+  return jsxs('div', {'data-message-row': '', onMouseEnter: () => setHover(true), onMouseLeave: () => setHover(false), onFocus: () => setHover(true), onBlur: e => { if (!e.currentTarget.contains(e.relatedTarget)) setHover(false); },
+    style: {display: 'flex', flexDirection: 'column', alignItems: align === 'end' ? 'flex-end' : 'stretch', margin: '18px 0 6px'}, children: [
+    children,
+    jsx(Reactions, {m, onReact}),
+    interactive ? jsx('div', {'data-visible': hover ? '' : undefined, style: {opacity: hover ? 1 : 0, transition: 'opacity .12s', marginTop: 2}, children: jsx(MessageActions, {m, onReact, onReply, align})}) : null
+  ]});
+}
+
+function NewDivider() {
+  return jsxs('div', {'data-testid': 'new-divider', role: 'separator', 'aria-label': t('tr.new'), style: {display: 'flex', alignItems: 'center', gap: 10, margin: '14px 0', color: 'var(--ui-red)', ...S.small}, children: [
+    jsx('span', {style: {flex: 1, height: 1, background: 'currentColor', opacity: .5}}), t('tr.new'), jsx('span', {style: {flex: 1, height: 1, background: 'currentColor', opacity: .5}})]});
+}
+
+function Asides({items, name, onDismiss}) {
+  if (!items?.length) return null;
+  return jsx('div', {'data-testid': 'asides', children: items.map(a => jsxs('div', {'data-testid': 'aside', style: {margin: '12px 0', padding: '10px 12px', borderRadius: 10, border: '1px dashed var(--ui-stroke-secondary)', background: 'color-mix(in srgb, var(--ui-bg-elevated) 60%, transparent)'}, children: [
+    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 6, ...S.small, ...S.muted}, children: [jsx(Icon, {name: 'comment-discussion', size: 12}), jsx('span', {style: {flex: 1}, children: t('aside.title')}),
+      jsx(Ghost, {icon: 'close', label: t('aside.dismiss'), onClick: () => onDismiss(a.id)})]}),
+    a.quote ? jsx('div', {style: {...S.small, ...S.muted, borderLeft: '2px solid var(--ui-stroke-secondary)', paddingLeft: 8, margin: '4px 0', whiteSpace: 'pre-wrap'}, children: a.quote}) : null,
+    jsx('div', {style: {fontWeight: 500, margin: '4px 0', whiteSpace: 'pre-wrap'}, children: a.question}),
+    a.answer == null ? jsxs('div', {role: 'status', style: {...S.small, ...S.muted, display: 'flex', gap: 6, alignItems: 'center'}, children: [jsx(Icon, {name: 'loading', spin: true}), t('aside.waiting', {name})]}) : jsx(Markdown, {text: a.answer})
+  ]}, a.id))});
+}
+
+function Transcript({view, name, empty, onReact, onReply, storage, asides, onDismissAside}) {
   const end = useRef(null);
   const count = (view?.messages?.length || 0) + (view?.live?.length || 0);
-  useEffect(() => { end.current?.scrollIntoView?.({block: 'end'}); }, [count]);
-  const rows = (view?.messages || []).map((m, i) => {
+  useEffect(() => { end.current?.scrollIntoView?.({block: 'end'}); }, [count, asides?.length]);
+  const mark = useSeenMarker(storage, view?.stored, view?.messages?.length || 0);
+  const total = view?.messages?.length || 0;
+  const rows = (view?.messages || []).flatMap((m, i) => {
+    const divider = mark != null && mark > 0 && mark < total && i === mark ? [jsx(NewDivider, {}, 'new')] : [];
     if (m.role === 'user') {
-      const {body, context, files, via} = splitPrompt(textOf(m));
-      return jsxs('div', {style: {display: 'flex', flexDirection: 'column', alignItems: 'flex-end', margin: '18px 0'}, children: [
+      const {body: full, context, files, via} = splitPrompt(textOf(m));
+      const {quote, rest: body} = splitQuote(full);
+      return [...divider, jsxs(MessageRow, {m, align: 'end', onReact, onReply, children: [
+        quote ? jsx('div', {'data-testid': 'message-quote', style: {...S.small, ...S.muted, borderLeft: '2px solid var(--ui-stroke-secondary)', padding: '2px 0 2px 8px', marginBottom: 4, maxWidth: '85%', whiteSpace: 'pre-wrap'}, children: quote}) : null,
         (context || files.length || m.steer || via) ? jsx('div', {style: {...S.muted, ...S.small, marginBottom: 4}, children: [m.steer ? t('tr.steer') : '', via ? t('tr.via', {bot: botLabel(via)}) : '', context ? t('tr.context') : '', ...files.map(f => t('tr.file', {name: f}))].filter(Boolean).join(' · ')}) : null,
         m.images?.length ? jsx('div', {'data-testid': 'message-images', style: {display: 'flex', flexWrap: 'wrap', gap: 6, justifyContent: 'flex-end', marginBottom: 6, maxWidth: '85%'}, children: m.images.map((im, j) =>
           jsx('img', {src: im.src, alt: im.name, title: im.name, style: {maxWidth: 220, maxHeight: 160, borderRadius: 10, border: '1px solid var(--ui-stroke-secondary)', objectFit: 'cover'}}, j))}) : null,
         jsx('div', {style: {background: 'var(--ui-chat-bubble-background, var(--ui-bg-elevated))', borderRadius: 12, padding: '10px 14px', maxWidth: '85%', whiteSpace: 'pre-wrap'}, children: body})
-      ]}, i);
+      ]}, i)];
     }
-    return jsxs('div', {style: {margin: '18px 0'}, children: [
+    return [...divider, jsxs(MessageRow, {m, onReact, onReply, children: [
       jsx('div', {style: {...S.muted, ...S.small, marginBottom: 4}, children: name}),
       jsx(Markdown, {text: stripDelegations(textOf(m))})
-    ]}, i);
+    ]}, i)];
   });
   return jsxs('div', {'data-deltas': view?.deltas || 0, 'data-session': view?.stored || '', style: {flex: 1, overflowY: 'auto', minHeight: 0}, children: [
     jsxs('div', {style: {...S.column, padding: '8px 24px 24px', fontSize: 'var(--conversation-text-font-size, 14px)'}, children: [
@@ -2088,6 +2300,7 @@ function Transcript({view, name, empty}) {
       view?.live && stripDelegations(view.live) ? jsxs('div', {style: {margin: '18px 0'}, children: [jsx('div', {style: {...S.muted, ...S.small, marginBottom: 4}, children: name}), jsx('div', {style: {whiteSpace: 'pre-wrap'}, children: stripDelegations(view.live)})]}) : null,
       view?.running ? jsxs('div', {role: 'status', style: {...S.muted, ...S.small, display: 'flex', gap: 6, alignItems: 'center'}, children: [sdk.GlyphSpinner ? jsx(sdk.GlyphSpinner, {}) : jsx(Icon, {name: 'loading', spin: true}), t('tr.working', {name})]}) : null,
       view?.error ? jsx('p', {role: 'alert', style: {color: 'var(--ui-red)'}, children: view.error}) : null,
+      jsx(Asides, {items: asides, name, onDismiss: onDismissAside || (() => {})}),
       jsx('div', {ref: end})
     ]})
   ]});
@@ -2210,7 +2423,9 @@ function UploadChip({u, onRemove}) {
 // Composer : la surface du composer de Hermes (anneau `composerSurfaceRing`, fond `--composer-fill`,
 // rayon et largeur de colonne du chat), bouton d'envoi rond `PRIMARY_ICON_BTN`. Le champ reste un
 // Textarea natif : l'éditeur riche du composer (chips @/slash) n'est pas exporté aux plugins.
-function Composer({placeholder, disabled, onSend, attachments, onDrop, hint, controls, voice, uploadsBlocked, submitLabel = t('composer.send')}) {
+const isEditableEl = el => !!el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
+function Composer({placeholder, disabled, onSend, attachments, onDrop, hint, controls, voice, uploadsBlocked, capturePaste, reply, onReplyMode, onCancelReply, submitLabel = t('composer.send')}) {
+  const boxRef = useRef(null);
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const [uploads, setUploads] = useState([]);
@@ -2243,12 +2458,37 @@ function Composer({placeholder, disabled, onSend, attachments, onDrop, hint, con
   const onDragOver = e => { if (!canUpload || !hasFiles(e)) return; e.preventDefault(); setOver(true); };
   const onDragLeave = () => setOver(false);
   const onDropFiles = e => { setOver(false); const files = filesFromTransfer(e.dataTransfer); if (!files.length || !canUpload) return; e.preventDefault(); addFiles(files); };
+  // Ctrl+V hors du champ (sur la conversation, le fond de la page) : Hermes enverrait l'image à
+  // SON composer (paste-to-focus) ; quand le composer du coordinateur est à l'écran, on la prend
+  // ici avant lui (phase de capture), puis on place le curseur dans notre champ.
+  const addRef = useRef(addFiles); addRef.current = addFiles;
+  const canRef = useRef(canUpload); canRef.current = canUpload;
+  useEffect(() => {
+    if (!capturePaste || typeof window === 'undefined') return;
+    const onWin = e => {
+      if (e.defaultPrevented || !e.clipboardData || isEditableEl(e.target)) return;
+      const files = filesFromTransfer(e.clipboardData);
+      if (!files.length) return;
+      e.preventDefault(); e.stopImmediatePropagation?.();
+      if (canRef.current) { addRef.current(files); boxRef.current?.querySelector?.('textarea')?.focus?.(); }
+    };
+    window.addEventListener('paste', onWin, true);
+    return () => window.removeEventListener('paste', onWin, true);
+  }, [capturePaste]);
+  useEffect(() => { if (reply) boxRef.current?.querySelector?.('textarea')?.focus?.(); }, [reply?.key]);
   const ring = sdk.composerSurfaceRing || '';
   const ready = text.trim() || uploads.length;
-  return jsx('div', {style: {padding: '8px 16px 14px', flexShrink: 0}, children: jsxs('div', {'data-slot': 'composer-surface', 'data-plugin-composer': '', 'data-drop-over': over ? '' : undefined, className: cn('relative', ring),
+  return jsx('div', {ref: boxRef, style: {padding: '8px 16px 14px', flexShrink: 0}, children: jsxs('div', {'data-slot': 'composer-surface', 'data-plugin-composer': '', 'data-drop-over': over ? '' : undefined, className: cn('relative', ring),
     onDragOver, onDragLeave, onDrop: onDropFiles,
     style: {...S.column, position: 'relative', borderRadius: 'var(--portal-radius-composer, 16px)', background: 'var(--composer-fill, var(--ui-bg-elevated))', padding: '8px 8px 6px 12px', boxShadow: 'var(--portal-shadow-composer, none)', ...(ring ? null : {border: '1px solid var(--ui-stroke-secondary)'}), ...(over ? {outline: '2px dashed var(--ui-accent, var(--ui-stroke-primary))', outlineOffset: -2} : null)}, children: [
     over ? jsx('div', {'aria-hidden': true, style: {position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', borderRadius: 'inherit', background: 'color-mix(in srgb, var(--ui-bg-elevated) 85%, transparent)', ...S.small, pointerEvents: 'none', zIndex: 1}, children: t('composer.dropHere')}) : null,
+    reply ? jsxs('div', {'data-testid': 'composer-reply', style: {display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 6, paddingBottom: 6, borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
+      jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 6, ...S.small, ...S.muted}, children: [jsx(Icon, {name: 'reply', size: 12}), jsx('span', {style: {flex: 1}, children: t('reply.to', {name: reply.name})}),
+        jsxs('div', {role: 'radiogroup', 'aria-label': t('tr.reply'), style: {display: 'inline-flex', gap: 2}, children: [['quote', t('reply.inChat')], ['aside', t('reply.aside')]].map(([mode, label]) =>
+          jsx(Button, {variant: reply.mode === mode ? 'secondary' : 'ghost', size: 'xs', role: 'radio', 'aria-checked': reply.mode === mode, ...ND, style: NO_DRAG, onClick: () => onReplyMode?.(mode), children: label}, mode))}),
+        jsx(Ghost, {icon: 'close', label: t('reply.cancel'), onClick: onCancelReply})]}),
+      jsx('div', {style: {...S.small, ...S.muted, borderLeft: '2px solid var(--ui-stroke-secondary)', paddingLeft: 8, whiteSpace: 'pre-wrap', maxHeight: 60, overflow: 'hidden'}, children: reply.snippet}),
+      reply.mode === 'aside' ? jsx('div', {style: {...S.small, ...S.muted}, children: t('reply.asideHint', {name: reply.name})}) : null]}) : null,
     uploads.length ? jsx('div', {'data-testid': 'composer-uploads', style: {display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 6, alignItems: 'center'}, children: uploads.map(u => jsx(UploadChip, {u, onRemove: () => setUploads(cur => cur.filter(x => x.id !== u.id))}, u.id))}) : null,
     uploadErr ? jsx('div', {role: 'alert', style: {...S.small, color: 'var(--ui-red)', marginBottom: 4}, children: uploadErr}) : null,
     attachments?.length ? jsx('div', {style: {display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 6}, children: attachments.map(a => jsx(Tag, {variant: 'muted', children: [jsx(Icon, {name: 'file', size: 12}), a.path, jsx(Ghost, {icon: 'close', label: t('composer.remove', {path: a.path}), onClick: () => onDrop(a), style: {width: 16, height: 16}})]}, a.folder + a.path))}) : null,
@@ -3037,7 +3277,7 @@ function ThreadView({p, k, onBack, attachments, onDrop, setNotice}) {
       ]})]}),
       running ? jsx(Ghost, {icon: 'debug-stop', onClick:()=>p.interrupt(k).catch(e=>setNotice(e.message)), children:t('thread.stop')}) : null
     ]}),
-    jsx(Transcript, {view, name: botLabel(rec?.bot), empty: t('thread.loading')}),
+    jsx(Transcript, {view, name: botLabel(rec?.bot), empty: t('thread.loading'), onReact: view ? (m, e) => p.react(k, m, e).catch(err => setNotice(err.message || String(err))) : null}),
     uncertain ? jsxs('div', {role: 'alert', style: {padding: '8px 16px', ...S.small}, children: [t('thread.unconfirmed'), jsx(Button, {variant: 'link', size: 'xs', onClick: () => p.verify(k).catch(e => setNotice(e.message)), children: t('thread.verify')})]}) : null,
     jsx(Composer, {placeholder: running ? t('thread.steerPh') : t('thread.replyPh', {bot: botLabel(rec?.bot)}), disabled: !view || uncertain, attachments: running ? [] : attachments, onDrop,
       submitLabel: running ? t('thread.sendSteer') : t('composer.send'), hint: running ? t('thread.steerHint') : '',
@@ -3127,6 +3367,7 @@ function ProjectView({ctx, p, onBack}) {
   const [notice, setNotice] = useState('');
   const [attachments, setAttachments] = useState([]);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [reply, setReply] = useState(null);
   useEffect(() => p.subscribe(() => paint(x => x + 1)), [p]);
   useEffect(() => onPinsChange(() => paint(x => x + 1)), []);
   const pid = p.projectId, mainSession = p.state.project?.main?.session_id || '', pname = p.state.project?.name || pid;
@@ -3176,7 +3417,10 @@ function ProjectView({ctx, p, onBack}) {
     jsxs('div', {style: {display: 'flex', flex: 1, minHeight: 0}, children: [
       jsxs('section', {'aria-label': master, style: {...S.col, flex: 1, minWidth: 0}, children: [
         Object.keys(st.project?.threads || {}).length ? jsx(ProjectOverview,{p,onOpen:openThread}) : null,
-        jsx(Transcript, {view: main, name: master, empty: main ? t('page.mainEmpty') : st.mainError ? t('page.mainBlocked', {name: master}) : t('page.opening', {name: master})}),
+        jsx(Transcript, {view: main, name: master, empty: main ? t('page.mainEmpty') : st.mainError ? t('page.mainBlocked', {name: master}) : t('page.opening', {name: master}),
+          storage: ctx.storage, asides: main ? p.asides('main') : [], onDismissAside: idv => p.dismissAside('main', idv),
+          onReact: main ? (m, e) => p.react('main', m, e).catch(err => setNotice(err.message || String(err))) : null,
+          onReply: main ? m => setReply({key: Date.now(), snippet: snippetOf(m), name: m.role === 'user' ? t('reply.you') : master, mode: 'quote'}) : null}),
         !main && st.mainError ? jsxs('div', {role: 'alert', 'data-testid': 'main-blocked', style: {padding: '8px 16px', ...S.small, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap'}, children: [
           jsx('span', {style: {flex: 1, minWidth: 200}, children: st.mainError}),
           jsx(Button, {variant: 'outline', size: 'xs', disabled: !!st.busy.main, onClick: openMain, children: t('page.retry')}),
@@ -3187,7 +3431,13 @@ function ProjectView({ctx, p, onBack}) {
           hint: main?.running ? t('page.replying', {name: master}) : t('page.coordinatorHint', {name: master}),
           controls: main ? jsx(ComposerModelBar, {p, k: 'main', setNotice}) : null,
           voice: main ? composerVoice(p, 'main', setNotice) : null,
-          onSend: async (text, uploads) => { try { await p.send('main', text, open ? [] : attachments, uploads); if (!open) setAttachments([]); return true; } catch (e) { setNotice(e.message || String(e)); return false; } }})
+          capturePaste: !open, reply, onReplyMode: mode => setReply(r => r && {...r, mode}), onCancelReply: () => setReply(null),
+          onSend: async (text, uploads) => {
+            try {
+              if (reply?.mode === 'aside') { if (!text.trim()) return false; await p.askAside('main', text, reply); setReply(null); return true; }
+              const body = reply ? quoteBlock(reply.snippet) + '\n\n' + text : text;
+              await p.send('main', body, open ? [] : attachments, uploads); if (!open) setAttachments([]); setReply(null); return true;
+            } catch (e) { setNotice(e.message || String(e)); return false; } }})
       ]}),
       panel ? jsxs('aside', {'aria-label': t('page.threadsContext'), style: {...S.col, position: 'relative', width, maxWidth: '60%', flexShrink: 0, borderLeft: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', background: 'var(--ui-sidebar-surface-background, transparent)'}, children: [
         jsx(ResizeHandle, {width, min: minW, max: maxW, onResize: applyWidth}),
