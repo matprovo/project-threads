@@ -325,8 +325,8 @@ test('create a second project, isolate context, and reopen the same Coordinateur
   }};
   Object.assign(sdk.host,h);
   const view = render(React.createElement(mod.ProjectsPage,{ctx}));
-  await waitFor(()=>view.getByRole('button',{name:'+ Nouveau projet'}));
-  fireEvent.click(view.getByRole('button',{name:'+ Nouveau projet'}));
+  await waitFor(()=>view.getByRole('button',{name:'Nouveau projet'}));
+  fireEvent.click(view.getByRole('button',{name:'Nouveau projet'}));
   fireEvent.change(view.getByRole('textbox',{name:'Nom du projet'}),{target:{value:'Application Lapin'}});
   fireEvent.click(view.getByRole('button',{name:'Créer'}));
   await waitFor(()=>assert.equal(JSON.parse(projects['application-lapin']['project.json'].text).main?.session_id,'durable-1'));
@@ -1174,8 +1174,8 @@ test('workdirError translates backend codes; repoKey compares https and scp form
 test('a project is created in a chosen existing folder (native picker), a dangerous path is refused, sessions start there', async () => {
   const w = workdirFixture(); Object.assign(sdk.host, w.h);
   const view = render(React.createElement(mod.ProjectsPage, {ctx: w.ctx}));
-  await waitFor(() => view.getByRole('button', {name: '+ Nouveau projet'}));
-  fireEvent.click(view.getByRole('button', {name: '+ Nouveau projet'}));
+  await waitFor(() => view.getByRole('button', {name: 'Nouveau projet'}));
+  fireEvent.click(view.getByRole('button', {name: 'Nouveau projet'}));
   fireEvent.change(view.getByRole('textbox', {name: 'Nom du projet'}), {target: {value: 'Mon Depot'}});
   const folder = view.getByRole('textbox', {name: 'Dossier de travail du nouveau projet'});
   assert.match(view.container.textContent, /vérifié sur hermes-box/);
@@ -1957,4 +1957,97 @@ test('catch-up on open: a relaunch the coordinator wrote while Desktop was close
   await new Promise(z=>setTimeout(z,30));await p.catchUpDelegations();await new Promise(z=>setTimeout(z,30));
   assert.equal(f.sessions['stored-th'].messages.filter(m=>m.content.includes('Ajoute les tests.')).length,1,'once');
   p.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// Gallery redesign (0.7.0): header + « Nouveau projet », search, sort, pinned first, rich cards.
+function galleryFixture(rows) {
+  const w = workdirFixture();
+  const store = {};
+  const ctx = {...w.ctx, storage: {get: (k, d) => (k in store ? store[k] : d), set: (k, v) => { store[k] = v; }},
+    rest: async (path, o) => (path === '/projects' && !o?.method) ? {projects: rows} : w.ctx.rest(path, o)};
+  return {...w, ctx, store};
+}
+const iso = minutesAgo => new Date(Date.now() - minutesAgo * 60000).toISOString();
+
+test('gallery: projectThreadStats buckets threads like the thread list; sortProjects by activity or name', () => {
+  const s = mod.projectThreadStats({threads: [{status: 'active'}, {status: 'creating', unread: true}, {status: 'idle', review: 'awaiting_input'}, {status: 'error'}, {status: 'idle', review: 'ready_review', unread: true}, {status: 'idle'}, null]});
+  assert.equal(s.total, 6); assert.equal(s.unread, 2);
+  assert.deepEqual(s.counts, {waiting: 1, blocked: 1, review: 1, running: 2, done: 1, closed: 0});
+  assert.deepEqual(mod.projectThreadStats({}).total, 0);
+  const list = [{name: 'beta', updated_at: iso(60)}, {name: 'Alpha', updated_at: iso(5)}, {name: 'gamma'}];
+  assert.deepEqual(mod.sortProjects(list).map(e => e.name), ['Alpha', 'beta', 'gamma']);
+  assert.deepEqual(mod.sortProjects(list, 'name').map(e => e.name), ['Alpha', 'beta', 'gamma']);
+  assert.deepEqual(mod.sortProjects([{name: 'b', updated_at: iso(1)}, {name: 'a', updated_at: iso(90)}]).map(e => e.name), ['b', 'a']);
+});
+
+test('gallery: header with Nouveau projet, rich cards (goal, repo, coordinator, thread states, unread, activity), search, sort, pinned section', async () => {
+  const rows = [
+    {id: 'test', name: 'Projet d’origine', coordinator: 'default', session: null, threads: [], updated_at: iso(3000)},
+    {id: 'crm', name: 'CRM', coordinator_bot: 'alice', goal: 'Refaire le CRM des électros', repo_url: 'https://github.com/acme/crm.git', repo_branch: 'main', updated_at: iso(120),
+      threads: [{status: 'active'}, {status: 'active'}, {status: 'idle', review: 'awaiting_input'}, {status: 'idle', unread: true}]},
+    {id: 'hermes-dev', name: 'Hermes Dev', coordinator_bot: 'bob', workdir: '/home/u/Dev/hermes/agent', updated_at: iso(2), threads: [{status: 'error'}]},
+    {id: 'vieux', name: 'Vieux', archived: true, threads: []}
+  ];
+  const g = galleryFixture(rows); Object.assign(sdk.host, g.h);
+  const v = render(React.createElement(mod.ProjectsPage, {ctx: g.ctx}));
+  await waitFor(() => v.getByRole('button', {name: 'Ouvrir CRM'}));
+  // Header: page title and a visible primary action.
+  assert.equal(v.getByRole('heading', {level: 1}).textContent, 'Projets');
+  const header = v.getByTestId('gallery-header');
+  assert.ok(within(header).getByRole('button', {name: 'Nouveau projet'}));
+  // Rich card.
+  const crm = v.getByRole('button', {name: 'Ouvrir CRM'});
+  assert.match(crm.textContent, /Refaire le CRM des électros/);
+  assert.match(crm.textContent, /acme\/crm · main/);
+  assert.match(crm.textContent, /Alice/, 'coordinator label comes from the project, not a fixed name');
+  assert.match(crm.textContent, /4 fils/);
+  assert.match(crm.textContent, /2 en cours/);
+  assert.match(crm.textContent, /1 attend ta réponse/);
+  assert.match(within(crm).getByTestId('card-unread').textContent, /1 nouveau retour/);
+  assert.match(crm.textContent, /Actif il y a 2 h/);
+  const dev = v.getByRole('button', {name: 'Ouvrir Hermes Dev'});
+  assert.match(dev.textContent, /…\/hermes\/agent/);
+  assert.match(dev.textContent, /1 bloqué\b/); assert.doesNotMatch(dev.textContent, /1 bloqués/);
+  assert.match(v.getByRole('button', {name: 'Ouvrir Projet d’origine'}).textContent, /Pas encore de description/);
+  // Recent activity first; archived hidden; Archived tab offered.
+  const order = () => v.getAllByRole('button', {name: /^Ouvrir /}).map(b => b.getAttribute('aria-label'));
+  assert.deepEqual(order(), ['Ouvrir Hermes Dev', 'Ouvrir CRM', 'Ouvrir Projet d’origine']);
+  assert.equal(v.queryByRole('button', {name: 'Ouvrir Vieux'}), null);
+  assert.ok(v.getByText('Archivés (1)'));
+  // Sort by name.
+  fireEvent.change(v.getByRole('combobox', {name: 'Trier les projets'}), {target: {value: 'name'}});
+  assert.deepEqual(order(), ['Ouvrir CRM', 'Ouvrir Hermes Dev', 'Ouvrir Projet d’origine']);
+  // Search on name, goal, repo, folder.
+  const search = v.getByLabelText('Rechercher un projet');
+  fireEvent.change(search, {target: {value: 'électros'}});
+  assert.deepEqual(order(), ['Ouvrir CRM']);
+  fireEvent.change(search, {target: {value: 'hermes/agent'}});
+  assert.deepEqual(order(), ['Ouvrir Hermes Dev']);
+  fireEvent.change(search, {target: {value: 'zzz'}});
+  assert.match(v.getByRole('status').textContent, /Aucun projet ne correspond à « zzz »/);
+  fireEvent.change(search, {target: {value: ''}});
+  // Pinned section first.
+  fireEvent.click(v.getByRole('button', {name: 'Épingler Projet d’origine dans Chats'}));
+  await waitFor(() => v.getByRole('region', {name: 'Épinglés'}));
+  assert.deepEqual(within(v.getByRole('region', {name: 'Épinglés'})).getAllByRole('button', {name: /^Ouvrir /}).map(b => b.getAttribute('aria-label')), ['Ouvrir Projet d’origine']);
+  assert.ok(v.getByRole('region', {name: 'Tous les projets'}));
+  // « Nouveau projet » opens a dialog with the creation form.
+  fireEvent.click(within(header).getByRole('button', {name: 'Nouveau projet'}));
+  const dlg = await waitFor(() => v.getByRole('dialog', {name: 'Nouveau projet'}));
+  assert.ok(within(dlg).getByLabelText('Nom du projet'));
+  fireEvent.click(within(dlg).getByRole('button', {name: 'Annuler'}));
+  await waitFor(() => assert.equal(v.queryByRole('dialog'), null));
+  v.unmount();
+});
+
+test('gallery: empty install shows a real empty state with a create button', async () => {
+  const g = galleryFixture([]); Object.assign(sdk.host, g.h);
+  const v = render(React.createElement(mod.ProjectsPage, {ctx: g.ctx}));
+  const empty = await waitFor(() => v.getByTestId('gallery-empty'));
+  assert.match(empty.textContent, /Aucun projet pour l’instant/);
+  assert.equal(v.queryByRole('combobox', {name: 'Trier les projets'}), null);
+  fireEvent.click(within(empty).getByRole('button', {name: 'Créer un projet'}));
+  await waitFor(() => v.getByRole('dialog', {name: 'Nouveau projet'}));
+  v.unmount();
 });

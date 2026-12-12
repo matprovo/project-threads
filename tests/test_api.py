@@ -469,6 +469,25 @@ class ProjectLifecycle(unittest.TestCase):
         self.assertFalse(rows['demo']['archived'])
         self.assertNotIn('archived', self.c.get('/projects/demo/files/project.json').json()['text'])
 
+    def test_gallery_list_carries_a_read_only_card_summary(self):
+        import json
+        pj = self.c.get('/projects/demo/files/project.json').json()
+        doc = json.loads(pj['text'])
+        doc.update({'goal': 'Refaire le CRM', 'icon': '📦', 'repo_url': 'https://github.com/acme/crm', 'repo_branch': 'main',
+                    'main': {'session_id': 's-main', 'updated_at': '2026-12-12T01:00:00Z'},
+                    'threads': {'thread-a': {'status': 'active', 'updated_at': '2026-12-12T03:00:00Z', 'unread': True, 'title': 'x' * 50},
+                                'thread-b': {'status': 'idle', 'review': 'awaiting_input', 'updated_at': '2026-12-11T03:00:00Z'}}})
+        self.assertEqual(self.c.put('/projects/demo/files/project.json', json={'text': json.dumps(doc), 'expected_sha256': pj['sha256']}).status_code, 200)
+        rows = {p['id']: p for p in self.c.get('/projects').json()['projects']}
+        d = rows['demo']
+        self.assertEqual((d['goal'], d['icon'], d['repo_url'], d['repo_branch']), ('Refaire le CRM', '📦', 'https://github.com/acme/crm', 'main'))
+        self.assertEqual(d['updated_at'], '2026-12-12T03:00:00Z')
+        self.assertEqual(sorted(d['threads'], key=lambda r: r['status']), [
+            {'status': 'active', 'review': '', 'unread': True}, {'status': 'idle', 'review': 'awaiting_input', 'unread': False}])
+        self.assertEqual(d['session'], 's-main')
+        self.assertIn('threads', rows['test'])   # the pilot gets a card summary too, read-only
+        self.assertEqual((self.root / 'test' / 'project.json').read_text(), self.pilot)
+
     def test_delete_plan_then_delete_to_trash_keeps_workdir_sessions_and_other_jobs(self):
         plan = self.c.get('/projects/demo/delete').json()
         self.assertEqual(plan['name'], 'Demo CRM')
