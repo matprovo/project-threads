@@ -203,6 +203,9 @@ export const MESSAGES = {
     'report.empty': '(no text in the final answer)',
     'report.row': 'Update from the thread “{title}” ({bot}) · {status}',
     'report.open': 'Open the thread',
+    'report.show': 'Show the answer',
+    'report.hide': 'Hide the answer',
+    'report.meta': '{bot} · {status}',
     'deleg.limit': 'Automatic back-and-forth stopped after {n} relaunches: write to the coordinator or in the thread to continue.',
     'err.reportSend': 'Thread update to the coordinator not confirmed; it will be retried. {reason}',
     'err.inboxSend': 'Bot inbox: send not confirmed, the task stays queued. {reason}',
@@ -685,6 +688,9 @@ export const MESSAGES = {
     'report.empty': '(aucun texte dans la réponse finale)',
     'report.row': 'Retour du fil « {title} » ({bot}) · {status}',
     'report.open': 'Ouvrir le fil',
+    'report.show': 'Voir la réponse',
+    'report.hide': 'Masquer la réponse',
+    'report.meta': '{bot} · {status}',
     'deleg.limit': 'Aller-retour automatique arrêté après {n} relances : écris au coordinateur ou dans le fil pour continuer.',
     'err.reportSend': 'Retour du fil au coordinateur non confirmé ; nouvel essai plus tard. {reason}',
     'err.inboxSend': 'Boîte d’entrée : envoi non confirmé, la tâche reste en file. {reason}',
@@ -1229,10 +1235,16 @@ export function wrapThreadReport({key, bot, title, status, text}) {
 }
 const REPORT_MAX = 4000;
 const CONTEXT_EVERY = 12;   // coordinator turns between two re-sends of the project context + rules
+// The thread's own answer inside a report (both languages: the Desktop-closed script may write either).
+const REPORT_EMPTY = /^\((?:aucun texte dans la réponse finale|no text in the final answer)\)$/;
+const REPORT_ANSWER = /(?:^|\n)(?:Réponse finale du fil :|Final answer of the thread:)[ \t]*\r?\n/;
 export function unwrapThreadReport(text) {
-  const m = String(text || '').match(/^\[THREAD REPORT thread=([^ \]]*) bot=([^ \]]*) status=([a-z]+)(?: ref=([0-9a-f]{8}))? title=([^\]\n]*)\][ \t]*\r?\n[\s\S]*\[\/THREAD REPORT\]\s*$/);
+  const m = String(text || '').match(/^\s*\[THREAD REPORT thread=([^ \]]*) bot=([^ \]]*) status=([a-z]+)(?: ref=([0-9a-f]{8}))? title=([^\]\n]*)\][ \t]*\r?\n([\s\S]*?)\r?\n?\[\/THREAD REPORT\]/);
   if (!m) return null;
-  return {key: THREAD_KEY.test(m[1]) ? m[1] : '', bot: OOB_FROM.test(m[2]) ? m[2] : '', status: REPORT_STATUS.includes(m[3]) ? m[3] : 'done', title: m[5].trim()};
+  const at = m[6].search(REPORT_ANSWER);
+  const raw = at >= 0 ? m[6].slice(at).replace(REPORT_ANSWER, '').trim() : '';
+  const answer = REPORT_EMPTY.test(raw) ? '' : raw;
+  return {key: THREAD_KEY.test(m[1]) ? m[1] : '', bot: OOB_FROM.test(m[2]) ? m[2] : '', status: REPORT_STATUS.includes(m[3]) ? m[3] : 'done', title: m[5].trim(), answer};
 }
 export function splitPrompt(text) {
   let body = String(text || ''), context = false, via = '';
@@ -1667,7 +1679,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const last = [...(v.messages || [])].reverse().find(m => m.role === 'assistant' && textOf(m).trim());
       const rec = record(key);
       const finalText = last ? textOf(last) : '';
-      await update(p => { const r = p.threads[key]; if (!r) return; if (['creating', 'active'].includes(r.status)) r.status = 'idle'; if (finalText) r.summary = summarize(finalText); r.updated_at = now(); r.unread = !v.focused; delete r.report_pending; }).catch(() => {});
+      await update(p => { const r = p.threads[key]; if (!r) return; if (['creating', 'active'].includes(r.status)) r.status = 'idle'; if (finalText) r.summary = summarize(finalText); r.updated_at = now(); r.unread = !v.focused; delete r.report_pending; delete r.relaunched_at; }).catch(() => {});
       const delegated = rec?.report_pending || Object.values(state.project?.chantiers || {}).includes(key);
       if (delegated && (rec?.report_pending || ['creating', 'active'].includes(rec?.status)) && finalText) queueReport({key, bot: rec.bot || '', title: rec.title || '', status: 'done', text: finalText});
     }
@@ -2450,6 +2462,24 @@ function Asides({items, name, onDismiss}) {
   ]}, a.id))});
 }
 
+// A thread's report in the coordinator chat: a compact card (status, title, one-line summary), the
+// full answer folded away. The envelope itself stays the coordinator's real input, never shown raw.
+export function ReportCard({report, onOpenThread, defaultOpen = false}) {
+  const [open, setOpen] = useState(!!defaultOpen);
+  const failed = report.status === 'error';
+  const gist = report.answer ? summarize(report.answer, 160) : t('report.empty');
+  return jsxs('div', {'data-testid': 'thread-report', 'data-thread': report.key, role: 'group', 'aria-label': t('report.row', {title: report.title, bot: botLabel(report.bot), status: t('report.status.' + report.status)}),
+    style: {margin: '14px 0 8px', padding: '10px 12px', borderRadius: 10, border: '1px solid var(--ui-stroke-secondary)', background: 'var(--ui-bg-elevated)', display: 'flex', gap: 10, alignItems: 'flex-start'}, children: [
+      jsx(Icon, {name: failed ? 'error' : 'pass-filled', size: 16, style: {color: failed ? TONE_COLOR.bad : TONE_COLOR.good, marginTop: 2, flexShrink: 0}}),
+      jsxs('div', {style: {flex: 1, minWidth: 0}, children: [
+        jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [
+          jsx('span', {'data-testid': 'report-title', style: {flex: 1, minWidth: 0, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: report.title}),
+          report.key && onOpenThread ? jsx(Ghost, {icon: 'link-external', onClick: () => onOpenThread(report.key), children: t('report.open')}) : null]}),
+        jsx('div', {'data-testid': 'report-gist', style: {...S.small, ...S.muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: t('report.meta', {bot: botLabel(report.bot), status: t('report.status.' + report.status)}) + ' — ' + gist}),
+        report.answer ? jsx(Ghost, {icon: open ? 'chevron-down' : 'chevron-right', 'aria-expanded': open, onClick: () => setOpen(v => !v), style: {marginTop: 4}, children: t(open ? 'report.hide' : 'report.show')}) : null,
+        open ? jsx('div', {'data-testid': 'report-answer', style: {marginTop: 6, maxHeight: 320, overflow: 'auto', ...S.small}, children: jsx(Markdown, {text: report.answer})}) : null]})]});
+}
+
 function Transcript({view, name, empty, onReact, onReply, storage, asides, onDismissAside, onOpenThread}) {
   const end = useRef(null);
   const count = (view?.messages?.length || 0) + (view?.live?.length || 0);
@@ -2460,10 +2490,7 @@ function Transcript({view, name, empty, onReact, onReply, storage, asides, onDis
     const divider = mark != null && mark > 0 && mark < total && i === mark ? [jsx(NewDivider, {}, 'new')] : [];
     if (m.role === 'user') {
       const {body: full, context, files, via, report} = splitPrompt(textOf(m));
-      if (report) return [...divider, jsxs('div', {'data-testid': 'thread-report', 'data-thread': report.key, style: {...S.small, ...S.muted, display: 'flex', alignItems: 'center', gap: 8, margin: '14px 0 6px', padding: '6px 10px', borderLeft: '2px solid ' + (report.status === 'error' ? TONE_COLOR.bad : TONE_COLOR.good)}, children: [
-        jsx('span', {style: {flex: 1}, children: '↩ ' + t('report.row', {title: report.title, bot: botLabel(report.bot), status: t('report.status.' + report.status)})}),
-        report.key && onOpenThread ? jsx(Ghost, {icon: 'link-external', onClick: () => onOpenThread(report.key), children: t('report.open')}) : null
-      ]}, i)];
+      if (report) return [...divider, jsx(ReportCard, {report, onOpenThread}, i)];
       const {quote, rest: body} = splitQuote(full);
       return [...divider, jsxs(MessageRow, {m, align: 'end', onReact, onReply, children: [
         quote ? jsx('div', {'data-testid': 'message-quote', style: {...S.small, ...S.muted, borderLeft: '2px solid var(--ui-stroke-secondary)', padding: '2px 0 2px 8px', marginBottom: 4, maxWidth: '85%', whiteSpace: 'pre-wrap'}, children: quote}) : null,
