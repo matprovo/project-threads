@@ -111,7 +111,7 @@ def report_ref(text: str) -> str:
     return '%08x' % h
 
 
-DELEG = re.compile(r'```hermes-delegate[ \t]*\r?\n[\s\S]*?```')
+DELEG = re.compile(r'```hermes-(?:delegate|suggest|memory)[ \t]*\r?\n[\s\S]*?```')   # every plugin block, hidden like PLUGIN_BLOCKS_RE
 DELEG_BODY = re.compile(r'```hermes-delegate[ \t]*\r?\n([\s\S]*?)```')
 MAX_AUTO_ROUNDS = 6   # same as plugin.js
 
