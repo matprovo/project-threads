@@ -45,6 +45,31 @@ Note : un PDF passe comme fichier (`file.attach`), pas comme pages-images (`pdf.
   natif de Hermes (qui l'aurait prise par paste-to-focus).
 - Copier un message (au survol).
 
+## Commandes « / » et mentions « @ » (0.7.1)
+
+Même voie que le composer natif (`use-slash-completions.ts`, `use-at-completions.ts`,
+`use-prompt-actions/slash.ts`), sur la session du coordinateur ou du fil (même route que ses tours) :
+
+- **« / » en tête du message** → liste au-dessus du champ. `/` seul : `commands.catalog {session_id}`
+  (catégories Session, Configuration…, puis compétences et commandes rapides) ; `/xyz` :
+  `complete.slash {session_id, text}` (y compris les arguments, p.ex. `/personality pi`).
+  Flèches ↑↓, Entrée ou Tab pour prendre, Échap pour fermer, clic à la souris ; la description de
+  la ligne active s'affiche en bas (aperçu). Entrée sur une commande déjà tapée en entier l'envoie.
+- **Rien de codé en dur** : la liste, les descriptions, les compétences (`skills`), les
+  `quick_commands` et les commandes de plugins viennent du catalogue en direct du profil. Une
+  commande du registre n'est proposée que si le catalogue dit que le gateway sait l'exécuter
+  (`slash_exec`) et qu'elle n'est pas réservée au terminal, à la messagerie ou aux réglages
+  (`desktop`, défini dans `hermes_cli/commands.py`).
+- **Exécution** : `slash.exec {session_id, command}` ; s'il ne la prend pas, `command.dispatch
+  {session_id, name, arg}`. Sortie (`exec`/`plugin`) → carte « /commande » dans la conversation
+  (locale, hors historique). Compétence / `send` → vrai tour `prompt.submit` sur la même session (la
+  bulle montre l'appel tapé, pas le corps de la compétence). `prefill` (`/undo`) → le texte revient
+  dans le champ. `alias` → suivi. Commande retirée → la notice du cœur.
+- **« @ »** dans le texte → `complete.path {session_id, word}` (fichiers/dossiers du dossier de la
+  session). Un dossier garde la liste ouverte sur son contenu ; un fichier insère `@file:chemin `.
+  Sans réponse (backend distant ou sandbox), les débuts de référence `@file:`, `@folder:`, `@url:`,
+  `@image:`, `@git:` comme le natif.
+
 ## Tableau : natif vs plugin
 
 | Fonction du composer natif | Plugin | Voie / limite |
@@ -58,8 +83,10 @@ Note : un PDF passe comme fichier (`file.attach`), pas comme pages-images (`pdf.
 | Réactions emoji | ✅ 0.6.20 (coordinateur + fils) | `message.react` ; sélecteur complet d'emoji non exporté → 6 rapides |
 | Séparateur « Nouveau » | ✅ 0.6.20 | local au plugin |
 | Répondre / question à côté | ✅ 0.6.20 (coordinateur) | citation `>` ; `prompt.btw` |
-| Commandes slash `/…` avec liste | ❌ pas encore | faisable : `complete.slash` + `slash.exec`/`command.dispatch` (RPC gateway) ; l'éditeur riche natif n'est pas exporté → à refaire en liste simple |
-| Mentions `@fichier` / `@dossier` avec liste | ❌ pas encore | faisable : `complete.path` (RPC gateway) |
+| Commandes slash `/…` avec liste | ✅ 0.7.1 (coordinateur + fils) | `commands.catalog` + `complete.slash` ; exécution `slash.exec` → `command.dispatch` ; liste simple (l'éditeur riche à « chips » n'est pas exporté) |
+| Mentions `@fichier` / `@dossier` avec liste | ✅ 0.7.1 (coordinateur + fils) | `complete.path` ; la référence est insérée en texte (`@file:…`) |
+| Commande ou compétence `/…` au milieu d'une phrase | ❌ | le natif le fait avec son éditeur riche ; ici, seulement en tête du message |
+| Commandes de l'app (`/new`, `/resume`, `/model`, `/skin`…) | ❌ expliqué | le catalogue les marque non exécutables par le gateway (`slash_exec: false`) : le natif les gère lui-même ; ici une carte le dit, rien n'est envoyé |
 | Capture d'écran depuis le composer | ❌ | passe par le pont Electron interne, non exposé aux plugins |
 | File d'attente de messages pendant un tour | ❌ | logique interne du composer natif |
 | Brouillon conservé, annuler/rétablir, composer détachable | ❌ | internes au composer natif |

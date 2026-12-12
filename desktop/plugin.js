@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, useEffect, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.7.0';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.7.1';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -233,6 +233,24 @@ export const MESSAGES = {
     'composer.send': 'Send',
     'composer.remove': 'Remove {path}',
     'composer.attach': 'Attach images or files (you can also paste or drop them here)',
+    'slash.menu': 'Commands',
+    'at.menu': 'Files and folders',
+    'slash.loading': 'Searching…',
+    'slash.empty': 'No match',
+    'slash.hint': '↑↓ to move · Enter or Tab to pick · Esc to close',
+    'slash.group.commands': 'Commands',
+    'slash.group.skills': 'Skills',
+    'slash.group.options': 'Options',
+    'slash.title': 'Command {cmd}',
+    'slash.dismiss': 'Hide this command result',
+    'slash.noOutput': '{cmd}: no output',
+    'slash.notHere': '{cmd} is handled by the Hermes app itself (it changes or opens another conversation, or opens a picker), so it cannot run inside a project. Open the conversation in Hermes to use it.',
+    'slash.error': 'Error: {reason}',
+    'at.starter.file': 'Attach a file reference',
+    'at.starter.folder': 'Attach a folder reference',
+    'at.starter.url': 'Attach a URL reference',
+    'at.starter.image': 'Attach an image reference',
+    'at.starter.git': 'Attach git context',
     'composer.dropHere': 'Drop to attach',
     'composer.imageOnly': 'What do you see in this image?',
     'composer.tooBig': '{name} is too large ({size} MB; limit {max} MB).',
@@ -751,6 +769,24 @@ export const MESSAGES = {
     'composer.send': 'Envoyer',
     'composer.remove': 'Retirer {path}',
     'composer.attach': 'Joindre des images ou des fichiers (tu peux aussi les coller ou les déposer ici)',
+    'slash.menu': 'Commandes',
+    'at.menu': 'Fichiers et dossiers',
+    'slash.loading': 'Recherche…',
+    'slash.empty': 'Aucun résultat',
+    'slash.hint': '↑↓ pour choisir · Entrée ou Tab pour prendre · Échap pour fermer',
+    'slash.group.commands': 'Commandes',
+    'slash.group.skills': 'Compétences',
+    'slash.group.options': 'Options',
+    'slash.title': 'Commande {cmd}',
+    'slash.dismiss': 'Masquer ce résultat de commande',
+    'slash.noOutput': '{cmd} : aucune sortie',
+    'slash.notHere': '{cmd} est gérée par l’app Hermes elle-même (elle change ou ouvre une autre conversation, ou ouvre un sélecteur) : elle ne peut pas tourner dans un projet. Ouvre la conversation dans Hermes pour l’utiliser.',
+    'slash.error': 'Erreur : {reason}',
+    'at.starter.file': 'Joindre une référence de fichier',
+    'at.starter.folder': 'Joindre une référence de dossier',
+    'at.starter.url': 'Joindre une référence d’URL',
+    'at.starter.image': 'Joindre une référence d’image',
+    'at.starter.git': 'Joindre le contexte git',
     'composer.dropHere': 'Déposer pour joindre',
     'composer.imageOnly': 'Que vois-tu sur cette image ?',
     'composer.tooBig': '{name} est trop volumineux ({size} Mo ; limite {max} Mo).',
@@ -1679,7 +1715,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     return {refs, images, undo};
   }
 
-  async function submit(key, text, attachments, uploads = []) {
+  async function submit(key, text, attachments, uploads = [], opts = {}) {
     const v = await refresh(key, false), rec = record(key);
     if (v.running || h.state.busyBySession.get()[v.runtime]) throw Error(t('err.turnRunning'));
     const route = await routeFor(botOf(key), rec.route);
@@ -1690,7 +1726,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     let full, sha;
     try { ({text: full, sha} = await compose(key, body, attachments)); } catch (e) { await undo(); throw e; }
     const images = uploads.filter(u => u.kind === 'image').map(u => ({name: u.name, src: u.dataUrl}));
-    v.messages = [...v.messages, {role: 'user', content: full, ...(images.length ? {images} : null)}];
+    v.messages = [...v.messages, {role: 'user', content: opts.display || full, ...(images.length ? {images} : null)}];
     v.running = true; v.live = ''; v.error = '';
     emit();
     try {
@@ -1910,8 +1946,99 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     return out.task_id;
   }
 
+  // Commandes « / » et mentions « @ » (voir composerTrigger) : sur la session du coordinateur ou du
+  // fil, par la même route que ses tours. Le catalogue est gardé par session (comme le natif).
+  const catalogs = new Map();
+  async function completionTarget(key) {
+    const v = state.views[key], rec = record(key);
+    if (!v?.runtime) throw Error(t('err.noSession'));
+    return {v, route: await routeFor(botOf(key), rec.route)};
+  }
+  async function slashCatalog(key) {
+    const {v, route} = await completionTarget(key);
+    const ck = key + '|' + v.runtime;
+    if (!catalogs.has(ck)) catalogs.set(ck, rpc(route, 'commands.catalog', {session_id: v.runtime}).catch(e => { catalogs.delete(ck); throw e; }));
+    return catalogs.get(ck);
+  }
+  async function completeSlash(key, text) {
+    const catalog = await slashCatalog(key).catch(() => null);
+    if (text.trim() === '/') return catalogItems(catalog);
+    const {v, route} = await completionTarget(key);
+    return slashCompletionItems(text, await rpc(route, 'complete.slash', {session_id: v.runtime, text}), catalog);
+  }
+  async function completePath(key, query) {
+    const {v, route} = await completionTarget(key);
+    let out = null;
+    try { out = await rpc(route, 'complete.path', {session_id: v.runtime, word: '@' + query}); } catch { out = null; }
+    return pathCompletionItems(query, out);
+  }
+  // Résultat d'une commande : carte dans la conversation (hors historique de la session), comme la
+  // ligne « système » du chat natif.
+  function commandNote(key, command, text, error = false) {
+    const v = state.views[key];
+    if (!v) return;
+    v.cmdOut = [...(v.cmdOut || []), {id: 'cmd-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), command, text: String(text || ''), error}].slice(-20);
+    emit();
+  }
+  const DISPATCH_TYPES = ['exec', 'plugin', 'alias', 'skill', 'send', 'prefill'];
+  const asDispatch = raw => raw && typeof raw === 'object' && !Array.isArray(raw) && DISPATCH_TYPES.includes(raw.type) ? raw : null;
+  // Exécution, même ordre que le natif (use-prompt-actions/slash.ts) : `slash.exec` ; si le gateway
+  // ne le prend pas, `command.dispatch` (compétences, commandes rapides, alias, plugins). Une
+  // compétence ou un « send » part comme un vrai tour sur la MÊME session ; un « prefill » (p.ex.
+  // /undo) revient dans le champ. Une commande que le catalogue marque non exécutable hors de l'app
+  // (nouvelle session, reprise, sélecteurs…) n'est pas envoyée : on le dit.
+  async function runSlash(key, command, depth = 0) {
+    const {v, route} = await completionTarget(key);
+    const line = String(command || '').trim();
+    const {name, arg} = parseSlash(line);
+    if (!name) return {};
+    const shown = '/' + name;
+    const catalog = await slashCatalog(key).catch(() => null);
+    const retired = catalog?.retired?.[shown];
+    if (retired) { commandNote(key, line, retired); return {}; }
+    if (slashMeta(catalog, shown)?.slash_exec === false) { commandNote(key, line, t('slash.notHere', {cmd: shown}), true); return {}; }
+    const handle = async d => {
+      if (d.type === 'exec' || d.type === 'plugin') { commandNote(key, line, d.output || t('slash.noOutput', {cmd: shown})); return {}; }
+      if (d.type === 'alias') {
+        if (depth > 4 || typeof d.target !== 'string') { commandNote(key, line, t('slash.error', {reason: 'alias'}), true); return {}; }
+        return runSlash(key, '/' + d.target.replace(/^\/+/, '') + (arg ? ' ' + arg : ''), depth + 1);
+      }
+      if ((d.type === 'send' || d.type === 'prefill') && d.notice?.trim()) commandNote(key, line, d.notice.trim());
+      const message = String(d.message || '').trim();
+      if (d.type === 'prefill') return {prefill: message};
+      if (!message) { commandNote(key, line, t('slash.noOutput', {cmd: shown}), true); return {}; }
+      // Le corps d'une compétence est du texte pour le modèle : la bulle montre l'appel tapé.
+      await submit(key, message, [], [], {display: d.display || line});
+      return {sent: true};
+    };
+    let execErr = null;
+    try {
+      const out = await rpc(route, 'slash.exec', {session_id: v.runtime, command: line.replace(/^\/+/, '')});
+      const d = asDispatch(out);
+      if (d) return await handle(d);
+      const body = out?.output || t('slash.noOutput', {cmd: shown});
+      commandNote(key, line, out?.warning ? 'warning: ' + out.warning + '\n' + body : body);
+      refresh(key, false).then(emit).catch(() => {});
+      return {};
+    } catch (e) { execErr = e; }
+    let d;
+    try { d = asDispatch(await rpc(route, 'command.dispatch', {session_id: v.runtime, name, arg})); }
+    catch (e2) {
+      const m2 = String(e2?.message || e2);
+      commandNote(key, line, t('slash.error', {reason: /not a quick\/plugin\/(?:bundle\/)?skill command/i.test(m2) ? String(execErr?.message || execErr) : m2}), true);
+      return {};
+    }
+    if (!d) { commandNote(key, line, t('slash.error', {reason: 'command.dispatch'}), true); return {}; }
+    return handle(d);
+  }
+
   const api = {
     react: (key, msg, emoji) => react(key, msg, emoji),
+    completeSlash: (key, text) => completeSlash(key, text),
+    completePath: (key, query) => completePath(key, query),
+    runSlash: (key, command) => runSlash(key, command),
+    commandNotes: key => state.views[key]?.cmdOut || [],
+    dismissCommand(key, idv) { const v = state.views[key]; if (!v) return; v.cmdOut = (v.cmdOut || []).filter(c => c.id !== idv); emit(); },
     askAside: (key, question, quote) => askAside(key, question, quote),
     asides: key => loadAsides(key),
     dismissAside(key, idv) { const v = state.views[key]; if (!v) return; loadAsides(key); v.asides = v.asides.filter(a => a.id !== idv); saveAsides(key); emit(); },
@@ -2452,6 +2579,96 @@ export const QUICK_REACTIONS = ['❤️', '👍', '👎', '😂', '‼️', '❓
 // Citation d'un message plus haut : bloc « > » en tête du texte envoyé (lisible par le modèle et
 // réaffiché comme citation dans la bulle).
 export const quoteBlock = snippet => String(snippet || '').trim().split('\n').slice(0, 6).map(l => '> ' + l).join('\n');
+// Commandes « / » et mentions « @ » du composer : mêmes RPC que le composer natif de Hermes Desktop
+// (apps/desktop/src/app/chat/composer/hooks/use-slash-completions.ts, use-at-completions.ts et
+// use-prompt-actions/slash.ts) : `commands.catalog` + `complete.slash` pour la liste, `slash.exec`
+// puis `command.dispatch` pour l'exécution, `complete.path` pour les fichiers. Rien n'est codé en
+// dur : la liste, les descriptions, les compétences (skills), les commandes rapides (quick_commands)
+// et ce qui peut tourner hors de l'app viennent de la config Hermes du profil, en direct.
+export const SLASH_COMMAND_RE = /^\/[^\s/]*(?:\s|$)/;
+export function parseSlash(command) {
+  const m = /^(\S+)([\s\S]*)$/.exec(String(command || '').replace(/^\/+/, ''));
+  return m ? {name: m[1].toLowerCase(), arg: m[2].trim()} : {name: '', arg: ''};
+}
+// prompt_toolkit renvoie parfois un texte formaté [[style, texte], …] : on garde le texte.
+export function completionText(value, fallback = '') {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.map(p => Array.isArray(p) ? String(p[1] ?? '') : typeof p === 'string' ? p : '').join('').trim();
+  return fallback;
+}
+const asCommand = s => s.startsWith('/') ? s : '/' + s;
+// Fiche d'une commande du registre dans le catalogue en direct (`desktop`, `slash_exec`,
+// `argument_mode`, lus dans hermes_cli/commands.py + le verdict du gateway). null = extension
+// (compétence, commande rapide, commande de plugin) : toujours proposée, comme le natif.
+export function slashMeta(catalog, command) {
+  const c = catalog?.commands;
+  if (!c || !command) return null;
+  const key = asCommand(String(command).split(/\s/)[0]);
+  const canon = catalog.canon?.[key.toLowerCase()] || key;
+  return c[canon] || c[key] || null;
+}
+// Proposée dans la liste : une commande du registre seulement si le gateway sait l'exécuter pour
+// une session locale (slash_exec) et qu'elle n'est pas réservée au terminal / à la messagerie /
+// aux réglages de l'app (desktop) ; les extensions passent toujours.
+export function slashOffered(catalog, command) {
+  const m = slashMeta(catalog, command);
+  return !m || (!m.desktop && m.slash_exec !== false);
+}
+const takesArgs = (catalog, command) => ['options', 'mixed'].includes(slashMeta(catalog, command)?.argument_mode);
+// « / » seul : le catalogue par catégories (Session, Configuration…), puis les compétences.
+export function catalogItems(catalog) {
+  if (!catalog) return [];
+  const sections = catalog.categories?.length ? catalog.categories : [{name: '', pairs: catalog.pairs || []}];
+  const items = [];
+  for (const s of sections) for (const [command, meta] of s.pairs || []) {
+    if (!slashOffered(catalog, command)) continue;
+    items.push({text: asCommand(command), display: asCommand(command), meta: completionText(meta), group: s.name || '', args: takesArgs(catalog, command)});
+  }
+  const seen = new Set(items.map(i => i.text.toLowerCase()));
+  for (const [command, meta] of catalog.pairs || []) {
+    const c = asCommand(command);
+    if (!seen.has(c.toLowerCase()) && !slashMeta(catalog, c)) { seen.add(c.toLowerCase()); items.push({text: c, display: c, meta: completionText(meta), group: 'skills', args: false}); }
+  }
+  return items;
+}
+// « /xyz » : réponse de `complete.slash` ; une complétion d'argument (replace_from > 1) ne porte
+// que le bout d'argument, on reconstruit la ligne entière.
+export function slashCompletionItems(text, out, catalog) {
+  const replaceFrom = typeof out?.replace_from === 'number' ? out.replace_from : 1;
+  const isArg = replaceFrom > 1, prefix = isArg ? text.slice(0, replaceFrom) : '';
+  const typed = asCommand(text.trim()).toLowerCase();
+  const items = (out?.items || []).map(it => {
+    const raw = completionText(it.text);
+    const full = isArg ? prefix + raw : asCommand(raw);
+    return {text: full, display: completionText(it.display, isArg ? raw : full) || (isArg ? raw : full), meta: completionText(it.meta),
+      group: isArg ? 'options' : (it.kind === 'skill' ? 'skills' : 'commands'), args: !isArg && takesArgs(catalog, full)};
+  }).filter(it => it.text && (isArg || slashOffered(catalog, it.text) || it.text.toLowerCase() === typed));
+  const order = ['commands', 'skills', 'options'];
+  return isArg ? items : items.sort((a, b) => order.indexOf(a.group) - order.indexOf(b.group));
+}
+// « @ » : réponse de `complete.path` (@file:…, @folder:…, @diff…) ; sans réponse, les débuts de
+// référence que le cœur Hermes comprend, comme le natif.
+const REF_STARTERS = ['file', 'folder', 'url', 'image', 'git'];
+export function pathCompletionItems(query, out) {
+  const items = (out?.items || []).map(it => {
+    const text = completionText(it.text);
+    const m = /^@(file|folder|url|image|tool|git):(.*)$/.exec(text);
+    return {text, display: completionText(it.display) || (m && m[2]) || text, meta: completionText(it.meta), group: ''};
+  }).filter(it => it.text);
+  if (items.length) return items;
+  const q = String(query || '').toLowerCase();
+  return REF_STARTERS.filter(k => !q || k.startsWith(q)).map(k => ({text: '@' + k + ':', display: '@' + k + ':', meta: t('at.starter.' + k), group: ''}));
+}
+// Ce que le curseur est en train de taper : une commande (ligne commençant par « / », comme le
+// natif : seulement en tête du message) ou une mention « @ » (mot qui commence par @).
+export function composerTrigger(text, caret) {
+  const before = String(text || '').slice(0, caret == null ? String(text || '').length : caret);
+  if (/^\/[^\n]*$/.test(before) && !/^\/[^\s]*\//.test(before)) return {kind: 'slash', text: before, start: 0};
+  const m = /(^|\s)@([^\s@]*)$/.exec(before);
+  if (m) return {kind: 'at', query: m[2], start: before.length - m[2].length - 1};
+  return null;
+}
+
 export function splitQuote(body) {
   const m = String(body || '').match(/^((?:> ?[^\n]*\n?)+)\n*([\s\S]*)$/);
   if (!m) return {quote: '', rest: String(body || '')};
@@ -2528,6 +2745,17 @@ function Asides({items, name, onDismiss}) {
   ]}, a.id))});
 }
 
+// Résultat d'une commande « / » : carte locale (jamais dans l'historique de la session).
+function CommandNotes({items, onDismiss}) {
+  if (!items?.length) return null;
+  return jsx('div', {'data-testid': 'command-notes', children: items.map(c => jsxs('div', {'data-testid': 'command-note', role: 'group', 'aria-label': t('slash.title', {cmd: c.command}),
+    style: {margin: '12px 0', padding: '8px 12px', borderRadius: 10, border: '1px solid var(--ui-stroke-secondary)', background: 'color-mix(in srgb, var(--ui-bg-elevated) 60%, transparent)'}, children: [
+    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 6, ...S.small, ...S.muted}, children: [jsx(Icon, {name: c.error ? 'warning' : 'terminal', size: 12, style: c.error ? {color: 'var(--ui-yellow)'} : undefined}),
+      jsx('span', {style: {flex: 1, fontFamily: 'var(--font-mono, ui-monospace, monospace)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: c.command}),
+      jsx(Ghost, {icon: 'close', label: t('slash.dismiss'), onClick: () => onDismiss(c.id)})]}),
+    jsx('pre', {style: {margin: '6px 0 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontFamily: 'var(--font-mono, ui-monospace, monospace)', fontSize: 12, maxHeight: 360, overflow: 'auto'}, children: c.text})]}, c.id))});
+}
+
 // A thread's report in the coordinator chat: a compact card (status, title, one-line summary), the
 // full answer folded away. The envelope itself stays the coordinator's real input, never shown raw.
 export function ReportCard({report, onOpenThread, defaultOpen = false}) {
@@ -2546,10 +2774,10 @@ export function ReportCard({report, onOpenThread, defaultOpen = false}) {
         open ? jsx('div', {'data-testid': 'report-answer', style: {marginTop: 6, maxHeight: 320, overflow: 'auto', ...S.small}, children: jsx(Markdown, {text: report.answer})}) : null]})]});
 }
 
-function Transcript({view, name, empty, onReact, onReply, storage, asides, onDismissAside, onOpenThread}) {
+function Transcript({view, name, empty, onReact, onReply, storage, asides, onDismissAside, onOpenThread, commands, onDismissCommand}) {
   const end = useRef(null);
   const count = (view?.messages?.length || 0) + (view?.live?.length || 0);
-  useEffect(() => { end.current?.scrollIntoView?.({block: 'end'}); }, [count, asides?.length]);
+  useEffect(() => { end.current?.scrollIntoView?.({block: 'end'}); }, [count, asides?.length, commands?.length]);
   const mark = useSeenMarker(storage, view?.stored, view?.messages?.length || 0);
   const total = view?.messages?.length || 0;
   const rows = (view?.messages || []).flatMap((m, i) => {
@@ -2579,6 +2807,7 @@ function Transcript({view, name, empty, onReact, onReply, storage, asides, onDis
       view?.running ? jsxs('div', {role: 'status', style: {...S.muted, ...S.small, display: 'flex', gap: 6, alignItems: 'center'}, children: [sdk.GlyphSpinner ? jsx(sdk.GlyphSpinner, {}) : jsx(Icon, {name: 'loading', spin: true}), t('tr.working', {name})]}) : null,
       view?.error ? jsx('p', {role: 'alert', style: {color: 'var(--ui-red)'}, children: view.error}) : null,
       jsx(Asides, {items: asides, name, onDismiss: onDismissAside || (() => {})}),
+      jsx(CommandNotes, {items: commands, onDismiss: onDismissCommand || (() => {})}),
       jsx('div', {ref: end})
     ]})
   ]});
@@ -2701,10 +2930,69 @@ function UploadChip({u, onRemove}) {
 // Composer : la surface du composer de Hermes (anneau `composerSurfaceRing`, fond `--composer-fill`,
 // rayon et largeur de colonne du chat), bouton d'envoi rond `PRIMARY_ICON_BTN`. Le champ reste un
 // Textarea natif : l'éditeur riche du composer (chips @/slash) n'est pas exporté aux plugins.
+// Liste de complétion au-dessus du champ (comme le popover du composer natif) : groupes, ligne
+// active, aperçu de la description de la ligne active en bas.
+function CompletionMenu({menu, onPick, onHover}) {
+  const listRef = useRef(null);
+  useEffect(() => { listRef.current?.querySelector?.('[aria-selected="true"]')?.scrollIntoView?.({block: 'nearest'}); }, [menu.sel]);
+  const label = menu.kind === 'slash' ? t('slash.menu') : t('at.menu');
+  const groupLabel = g => g === 'commands' ? t('slash.group.commands') : g === 'skills' ? t('slash.group.skills') : g === 'options' ? t('slash.group.options') : g;
+  const active = menu.items[menu.sel];
+  let last = null;
+  const rows = [];
+  menu.items.forEach((it, i) => {
+    if (it.group && it.group !== last) rows.push(jsx('div', {role: 'presentation', style: {...S.small, ...S.muted, padding: '6px 10px 2px', textTransform: 'uppercase', letterSpacing: '.04em', fontSize: 10}, children: groupLabel(it.group)}, 'g' + i));
+    last = it.group;
+    rows.push(jsxs('div', {role: 'option', id: 'cmp-' + i, 'aria-selected': i === menu.sel, 'data-testid': 'completion-item',
+      onMouseDown: e => { e.preventDefault(); onPick(i); }, onMouseEnter: () => onHover(i),
+      style: {display: 'flex', gap: 10, alignItems: 'baseline', padding: '5px 10px', borderRadius: 6, cursor: 'pointer', background: i === menu.sel ? 'var(--ui-bg-hover, color-mix(in srgb, var(--ui-text-primary) 8%, transparent))' : 'transparent'}, children: [
+        jsx('span', {style: {fontFamily: 'var(--font-mono, ui-monospace, monospace)', fontSize: 12, whiteSpace: 'nowrap'}, children: it.display}),
+        it.meta ? jsx('span', {style: {...S.small, ...S.muted, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: it.meta}) : null]}, 'i' + i));
+  });
+  return jsxs('div', {'data-testid': 'composer-completion', style: {position: 'absolute', left: 0, right: 0, bottom: '100%', marginBottom: 6, zIndex: 5, borderRadius: 12, border: '1px solid var(--ui-stroke-secondary)', background: 'var(--ui-bg-elevated)', boxShadow: 'var(--portal-shadow-popover, var(--portal-shadow-composer, none))', display: 'flex', flexDirection: 'column', maxHeight: 300}, children: [
+    jsx('div', {ref: listRef, role: 'listbox', 'aria-label': label, 'aria-activedescendant': active ? 'cmp-' + menu.sel : undefined, style: {overflowY: 'auto', padding: 4, flex: 1, minHeight: 0}, children:
+      rows.length ? rows : jsx('div', {role: 'status', style: {...S.small, ...S.muted, padding: '6px 10px'}, children: menu.loading ? t('slash.loading') : t('slash.empty')})}),
+    active?.meta ? jsx('div', {'data-testid': 'completion-preview', style: {...S.small, ...S.muted, padding: '6px 10px', borderTop: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', whiteSpace: 'pre-wrap', maxHeight: 72, overflow: 'auto'}, children: active.meta}) : null,
+    jsx('div', {style: {...S.small, ...S.muted, padding: '4px 10px 6px', fontSize: 11, opacity: .8}, children: t('slash.hint')})
+  ]});
+}
+
 const isEditableEl = el => !!el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
-function Composer({placeholder, disabled, onSend, attachments, onDrop, hint, controls, voice, uploadsBlocked, capturePaste, reply, onReplyMode, onCancelReply, submitLabel = t('composer.send')}) {
+function Composer({placeholder, disabled, onSend, attachments, onDrop, hint, controls, voice, uploadsBlocked, capturePaste, reply, onReplyMode, onCancelReply, slash, submitLabel = t('composer.send')}) {
   const boxRef = useRef(null);
-  const [text, setText] = useState('');
+  const [text, setTextRaw] = useState('');
+  // Complétion « / » et « @ » (slash = {complete, path, run} fourni par la page ; absent = champ simple).
+  const [menu, setMenu] = useState(null);
+  const seq = useRef(0), hushed = useRef(null), timer = useRef(null);
+  const field = () => boxRef.current?.querySelector?.('textarea');
+  const probe = (value, caret) => {
+    clearTimeout(timer.current);
+    const trig = slash && !disabled ? composerTrigger(value, caret) : null;
+    if (!trig || hushed.current === value || (trig.kind === 'slash' && !slash.complete) || (trig.kind === 'at' && !slash.path)) { seq.current++; setMenu(null); return; }
+    const n = ++seq.current;
+    setMenu(m => ({kind: trig.kind, trig, items: m?.kind === trig.kind ? m.items : [], sel: 0, loading: true}));
+    timer.current = setTimeout(async () => {
+      let items = [];
+      try { items = trig.kind === 'slash' ? await slash.complete(trig.text) : await slash.path(trig.query); } catch { items = []; }
+      if (n !== seq.current) return;
+      setMenu({kind: trig.kind, trig, items: (items || []).slice(0, 80), sel: 0, loading: false});
+    }, 60);
+  };
+  useEffect(() => () => clearTimeout(timer.current), []);
+  const setText = v => { setTextRaw(v); if (typeof v === 'string') { hushed.current = null; setMenu(null); seq.current++; } };
+  const edit = (value, caret) => { setTextRaw(value); if (hushed.current !== value) hushed.current = null; probe(value, caret); };
+  const pick = i => {
+    const it = menu?.items?.[i]; if (!it) return;
+    const el = field(); const caret = el?.selectionStart ?? text.length;
+    const after = text.slice(caret);
+    let head, keepOpen;
+    if (menu.kind === 'slash') { head = it.text.replace(/\s+$/, '') + ' '; keepOpen = !!it.args; }
+    else { const dir = it.text.endsWith('/') || it.text.endsWith(':'); head = text.slice(0, menu.trig.start) + it.text + (dir ? '' : ' '); keepOpen = dir; }
+    const value = head + (head.endsWith(' ') ? after.replace(/^ +/, '') : after);
+    setTextRaw(value);
+    if (keepOpen) { hushed.current = null; probe(value, head.length); } else { hushed.current = value; seq.current++; setMenu(null); }
+    setTimeout(() => { const f = field(); if (f) { f.focus?.(); try { f.setSelectionRange(head.length, head.length); } catch {} } }, 0);
+  };
   const [sending, setSending] = useState(false);
   const [uploads, setUploads] = useState([]);
   const [uploadErr, setUploadErr] = useState('');
@@ -2725,9 +3013,37 @@ function Composer({placeholder, disabled, onSend, attachments, onDrop, hint, con
   };
   const send = async () => {
     if ((!text.trim() && !uploads.length) || disabled || sending) return;
+    seq.current++; setMenu(null);
+    // « /commande » en tête du message : exécutée comme dans le chat natif, pas envoyée au modèle.
+    if (slash?.run && SLASH_COMMAND_RE.test(text) && reply?.mode !== 'aside') {
+      setSending(true);
+      try {
+        const out = await slash.run(text.trim());
+        if (out) { const pre = typeof out === 'object' && typeof out.prefill === 'string' ? out.prefill : ''; setText(pre); hushed.current = pre || null; }
+      } finally { setSending(false); }
+      return;
+    }
     if (uploads.length && uploadsBlocked) { setUploadErr(t('composer.noSteerUploads')); return; }
     setSending(true);
     try { if (await onSend(text, uploads)) { setText(''); setUploads([]); setUploadErr(''); } } finally { setSending(false); }
+  };
+  const onKeyDown = e => {
+    if (e.nativeEvent?.isComposing) return;
+    const open = menu && menu.items.length;
+    if (menu && e.key === 'Escape') { e.preventDefault(); hushed.current = text; seq.current++; setMenu(null); return; }
+    if (open && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault();
+      const n = menu.items.length, d = e.key === 'ArrowDown' ? 1 : -1;
+      setMenu(m => m && {...m, sel: (m.sel + d + n) % n});
+      return;
+    }
+    if (open && (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey))) {
+      const it = menu.items[menu.sel];
+      // Entrée sur la commande déjà tapée en entier : on l'envoie (pas de seconde frappe inutile).
+      const typed = menu.kind === 'slash' ? text.trim().toLowerCase() : '';
+      if (!(e.key === 'Enter' && it && typed && it.text.trim().toLowerCase() === typed && !it.args)) { e.preventDefault(); pick(menu.sel); return; }
+    }
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
   };
   // Coller : seulement quand le presse-papiers porte des fichiers (capture, image copiée) ; le texte
   // collé suit le comportement normal du champ.
@@ -2770,8 +3086,11 @@ function Composer({placeholder, disabled, onSend, attachments, onDrop, hint, con
     uploads.length ? jsx('div', {'data-testid': 'composer-uploads', style: {display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 6, alignItems: 'center'}, children: uploads.map(u => jsx(UploadChip, {u, onRemove: () => setUploads(cur => cur.filter(x => x.id !== u.id))}, u.id))}) : null,
     uploadErr ? jsx('div', {role: 'alert', style: {...S.small, color: 'var(--ui-red)', marginBottom: 4}, children: uploadErr}) : null,
     attachments?.length ? jsx('div', {style: {display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 6}, children: attachments.map(a => jsx(Tag, {variant: 'muted', children: [jsx(Icon, {name: 'file', size: 12}), a.path, jsx(Ghost, {icon: 'close', label: t('composer.remove', {path: a.path}), onClick: () => onDrop(a), style: {width: 16, height: 16}})]}, a.folder + a.path))}) : null,
-    jsx(Textarea, {'aria-label': placeholder, placeholder, value: text, rows: 2, disabled: disabled || sending, onChange: e => setText(e.target.value), onPaste,
-      onKeyDown: e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent?.isComposing) { e.preventDefault(); send(); } },
+    menu ? jsx(CompletionMenu, {menu, onPick: pick, onHover: i => setMenu(m => m && {...m, sel: i})}) : null,
+    jsx(Textarea, {'aria-label': placeholder, placeholder, value: text, rows: 2, disabled: disabled || sending, onChange: e => edit(e.target.value, e.target.selectionStart), onPaste,
+      onKeyDown, onBlur: () => { seq.current++; setMenu(null); },
+      onClick: e => { if (slash) probe(e.target.value, e.target.selectionStart); },
+      'aria-autocomplete': slash ? 'list' : undefined, 'aria-expanded': slash ? !!menu : undefined,
       style: {width: '100%', resize: 'none', border: 0, background: 'transparent', boxShadow: 'none', outline: 'none', padding: '4px 0', minHeight: 0, fontSize: 'var(--conversation-text-font-size, 14px)', color: 'var(--ui-text-primary)'}}),
     jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8, ...S.small, ...S.muted}, children: [
       jsx('input', {ref: picker, type: 'file', multiple: true, hidden: true, 'data-testid': 'composer-file-input', tabIndex: -1,
@@ -3460,6 +3779,15 @@ function composerVoice(p, k, setNotice) {
     chat: rec?.session_id ? () => p.voiceChat(k).catch(e => setNotice(e.message || String(e))) : null,
     chatInPlace: !!liveVoiceEntry()};
 }
+// Branche le composer sur les commandes « / » et mentions « @ » de la session `k`.
+function composerSlash(p, k, setNotice) {
+  return {
+    complete: text => p.completeSlash(k, text),
+    path: query => p.completePath(k, query),
+    run: async command => { try { return await p.runSlash(k, command) || {}; } catch (e) { setNotice(e.message || String(e)); return null; } }
+  };
+}
+
 export function ComposerModelBar({p, k, setNotice}) {
   const [open, setOpen] = useState('');
   const rec = p.record(k), view = p.state.views[k];
@@ -3555,13 +3883,15 @@ function ThreadView({p, k, onBack, attachments, onDrop, setNotice}) {
       ]})]}),
       running ? jsx(Ghost, {icon: 'debug-stop', onClick:()=>p.interrupt(k).catch(e=>setNotice(e.message)), children:t('thread.stop')}) : null
     ]}),
-    jsx(Transcript, {view, name: botLabel(rec?.bot), empty: t('thread.loading'), onReact: view ? (m, e) => p.react(k, m, e).catch(err => setNotice(err.message || String(err))) : null}),
+    jsx(Transcript, {view, name: botLabel(rec?.bot), empty: t('thread.loading'), onReact: view ? (m, e) => p.react(k, m, e).catch(err => setNotice(err.message || String(err))) : null,
+      commands: view ? p.commandNotes(k) : [], onDismissCommand: idv => p.dismissCommand(k, idv)}),
     uncertain ? jsxs('div', {role: 'alert', style: {padding: '8px 16px', ...S.small}, children: [t('thread.unconfirmed'), jsx(Button, {variant: 'link', size: 'xs', onClick: () => p.verify(k).catch(e => setNotice(e.message)), children: t('thread.verify')})]}) : null,
     jsx(Composer, {placeholder: running ? t('thread.steerPh') : t('thread.replyPh', {bot: botLabel(rec?.bot)}), disabled: !view || uncertain, attachments: running ? [] : attachments, onDrop,
       submitLabel: running ? t('thread.sendSteer') : t('composer.send'), hint: running ? t('thread.steerHint') : '',
       controls: jsx(ComposerModelBar, {p, k, setNotice}),
       voice: composerVoice(p, k, setNotice),
       uploadsBlocked: running,
+      slash: view ? composerSlash(p, k, setNotice) : null,
       onSend: async (text, uploads) => {
         try {
           if (running) await p.instruct(k, text); else { await p.send(k, text, attachments, uploads); attachments.forEach(onDrop); }
@@ -3697,6 +4027,7 @@ function ProjectView({ctx, p, onBack}) {
         Object.keys(st.project?.threads || {}).length ? jsx(ProjectOverview,{p,onOpen:openThread}) : null,
         jsx(Transcript, {view: main, name: master, onOpenThread: openThread, empty: main ? t('page.mainEmpty') : st.mainError ? t('page.mainBlocked', {name: master}) : t('page.opening', {name: master}),
           storage: ctx.storage, asides: main ? p.asides('main') : [], onDismissAside: idv => p.dismissAside('main', idv),
+          commands: main ? p.commandNotes('main') : [], onDismissCommand: idv => p.dismissCommand('main', idv),
           onReact: main ? (m, e) => p.react('main', m, e).catch(err => setNotice(err.message || String(err))) : null,
           onReply: main ? m => setReply({key: Date.now(), snippet: snippetOf(m), name: m.role === 'user' ? t('reply.you') : master, mode: 'quote'}) : null}),
         !main && st.mainError ? jsxs('div', {role: 'alert', 'data-testid': 'main-blocked', style: {padding: '8px 16px', ...S.small, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap'}, children: [
@@ -3709,6 +4040,7 @@ function ProjectView({ctx, p, onBack}) {
           hint: main?.running ? t('page.replying', {name: master}) : t('page.coordinatorHint', {name: master}),
           controls: main ? jsx(ComposerModelBar, {p, k: 'main', setNotice}) : null,
           voice: main ? composerVoice(p, 'main', setNotice) : null,
+          slash: main ? composerSlash(p, 'main', setNotice) : null,
           capturePaste: !open, reply, onReplyMode: mode => setReply(r => r && {...r, mode}), onCancelReply: () => setReply(null),
           onSend: async (text, uploads) => {
             try {
