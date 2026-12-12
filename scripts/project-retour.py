@@ -150,6 +150,77 @@ def summarize(text, max_len=140):
     return line[:max_len - 1].rstrip() + '…' if len(line) > max_len else line
 
 
+# Project memory: same rules as parseMemoryOps/applyMemoryOps in desktop/plugin.js (shared cases in
+# the tests). A thread that finished with Desktop closed and wrote a hermes-memory block updates the
+# project's MEMORY.md here.
+MEMORY_RE = re.compile(r'```hermes-memory[ \t]*\r?\n([\s\S]*?)```')
+MEMORY_MAX_ITEMS, MEMORY_ITEM_MAX = 100, 500
+
+
+def _mem_clean(x):
+    return re.sub(r'\s+', ' ', str(x or '')).strip()[:MEMORY_ITEM_MAX]
+
+
+def parse_memory_ops(text):
+    out = []
+    for m in MEMORY_RE.finditer(str(text or '')):
+        try:
+            d = json.loads(m.group(1))
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        if isinstance(d.get('remember'), str) and _mem_clean(d['remember']):
+            out.append({'op': 'remember', 'text': _mem_clean(d['remember'])})
+        elif isinstance(d.get('forget'), str) and _mem_clean(d['forget']):
+            out.append({'op': 'forget', 'text': _mem_clean(d['forget'])})
+    return out
+
+
+def memory_items(md):
+    return [y for y in (_mem_clean(l[2:]) for l in re.split(r'\r?\n', str(md or '')) if l.startswith('- ')) if y]
+
+
+def render_memory(items):
+    return '# MEMORY.md\n\n' + '\n'.join('- ' + i for i in items) + ('\n' if items else '')
+
+
+def apply_memory_ops(md, ops):
+    items = memory_items(md)
+    for o in ops or []:
+        k = _mem_clean(o.get('text')).lower()
+        if not k:
+            continue
+        if o.get('op') == 'remember':
+            if not any(i.lower() == k for i in items):
+                items.append(_mem_clean(o['text']))
+        elif o.get('op') == 'forget':
+            items = [i for i in items if i.lower() != k and k not in i.lower()]
+    return render_memory(items[-MEMORY_MAX_ITEMS:])
+
+
+def write_memory(pdir: Path, answer):
+    ops = parse_memory_ops(answer)
+    if not ops:
+        return False
+    path = pdir / 'MEMORY.md'
+    if path.is_symlink():
+        return False
+    try:
+        cur = path.read_text(encoding='utf-8') if path.exists() else ''
+    except (OSError, ValueError):
+        return False
+    nxt = apply_memory_ops(cur, ops)
+    if nxt == cur:
+        return False
+    with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=str(pdir), prefix='.MEMORY.', delete=False) as f:
+        f.write(nxt)
+        tmp = f.name
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    return True
+
+
 def parse_delegations(text):
     out = []
     for m in DELEG_BODY.finditer(str(text or '')):
@@ -723,6 +794,11 @@ def main(argv=None):
                             answer = last_answer(tdb, rec['session_id'])
                     except (KeyError, TypeError, OSError, sqlite3.Error):
                         answer = ''
+                try:
+                    if answer and write_memory(pj.parent, answer):
+                        log('%s/%s: mémoire du projet mise à jour' % (pid, key))
+                except OSError as e:
+                    log('%s/%s: mémoire non mise à jour (%s)' % (pid, key, e))
                 try:
                     write_project(pj, lambda p, k=key, st=tstate, ans=answer: settle_thread(p, k, st, ans))
                 except (OSError, ValueError) as e:

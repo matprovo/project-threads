@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.7.8';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.7.9';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -158,6 +158,9 @@ export const MESSAGES = {
     'prompt.botPlaceholder': 'bot-name',
     'prompt.noneYet': 'none yet',
     'prompt.emptyContext': '(empty context)',
+    'prompt.memoryOpen': '[Project memory — MEMORY.md]',
+    'prompt.memoryClose': '[/Memory]',
+    'prompt.memoryRule': 'Project memory: when the person asks you to remember (or forget) a requirement, a decision or a pitfall, or states a lasting preference about how to work, add ```hermes-memory\n{"remember":"one short sentence"}\n``` (or {"forget":"…"}) to your reply; every new thread and the coordinator start with this memory.',
     'prompt.threadsOpen': '[Project threads — most recent first; reuse a thread’s “chantier” for a follow-up]',
     'prompt.threadsClose': '[/Threads]',
     'prompt.chantier': 'chantier {slug}',
@@ -564,6 +567,13 @@ export const MESSAGES = {
     'ctx.reread': 'Reread',
     'ctx.rereadDone': 'Reloaded',
     'ctx.shared': 'Shared files',
+    'mem.title': 'Project memory · MEMORY.md',
+    'mem.hint': 'Notes {name} and the threads keep about the project (requirements, decisions, pitfalls). Ask « remember … » or « forget … » in a conversation, or edit here. Every new thread starts with them.',
+    'mem.none': 'Nothing remembered yet.',
+    'mem.add': 'Add a note',
+    'mem.addAria': 'New memory note',
+    'mem.remove': 'Forget: {text}',
+    'mem.updated': 'Memory updated: {n} change(s).',
     'ctx.folder': 'Folder',
     'ctx.noFolder': 'No authorized folder. Files are only attached on request.',
     'ctx.attached': 'attached',
@@ -730,6 +740,9 @@ export const MESSAGES = {
     'prompt.botPlaceholder': 'nom-du-bot',
     'prompt.noneYet': 'aucun pour l’instant',
     'prompt.emptyContext': '(contexte vide)',
+    'prompt.memoryOpen': '[Mémoire du projet — MEMORY.md]',
+    'prompt.memoryClose': '[/Mémoire]',
+    'prompt.memoryRule': 'Mémoire du projet : quand la personne te demande de retenir (ou d’oublier) une exigence, une décision ou un piège, ou exprime une préférence durable sur la façon de travailler, ajoute ```hermes-memory\n{"remember":"une phrase courte"}\n``` (ou {"forget":"…"}) à ta réponse ; chaque nouveau fil et le coordinateur démarrent avec cette mémoire.',
     'prompt.threadsOpen': '[Fils du projet — du plus récent au plus ancien ; réutilise le « chantier » d’un fil pour un suivi]',
     'prompt.threadsClose': '[/Fils]',
     'prompt.chantier': 'chantier {slug}',
@@ -1127,6 +1140,13 @@ export const MESSAGES = {
     'ctx.reread': 'Relire',
     'ctx.rereadDone': 'Relu',
     'ctx.shared': 'Fichiers partagés',
+    'mem.title': 'Mémoire du projet · MEMORY.md',
+    'mem.hint': 'Notes que {name} et les fils gardent sur le projet (exigences, décisions, pièges). Dis « retiens … » ou « oublie … » dans une conversation, ou modifie ici. Chaque nouveau fil démarre avec.',
+    'mem.none': 'Rien de retenu pour l’instant.',
+    'mem.add': 'Ajouter une note',
+    'mem.addAria': 'Nouvelle note de mémoire',
+    'mem.remove': 'Oublier : {text}',
+    'mem.updated': 'Mémoire mise à jour : {n} changement(s).',
     'ctx.folder': 'Dossier',
     'ctx.noFolder': 'Aucun dossier autorisé. Les fichiers ne sont joints que sur demande.',
     'ctx.attached': 'joint',
@@ -1492,6 +1512,42 @@ export function parseDelegations(text, re = DELEGATE_RE) {
 // Suggested threads (Claude Projects « Suggested threads »): same JSON as a delegation, but nothing
 // starts until the person clicks it.
 export const parseSuggestions = text => parseDelegations(text, SUGGEST_RE);
+
+// Project memory (Claude Projects: notes Claude keeps about the project — requirements, decisions,
+// pitfalls — separate from the instructions). MEMORY.md in the project's own folder, one « - » line
+// per note. The coordinator or a thread writes ```hermes-memory {"remember":"…"} / {"forget":"…"}```;
+// the same rules run in scripts/project-retour.py (shared cases in the tests).
+const MEMORY_RE = /```hermes-memory[ \t]*\r?\n([\s\S]*?)```/g;
+export const MEMORY_MAX_ITEMS = 100, MEMORY_ITEM_MAX = 500;
+const memClean = x => String(x || '').replace(/\s+/g, ' ').trim().slice(0, MEMORY_ITEM_MAX);
+const memKey = x => memClean(x).toLowerCase();
+export function parseMemoryOps(text) {
+  const out = [];
+  for (const m of String(text || '').matchAll(MEMORY_RE)) {
+    let d;
+    try { d = JSON.parse(m[1]); } catch { continue; }
+    if (!d || typeof d !== 'object') continue;
+    if (typeof d.remember === 'string' && memClean(d.remember)) out.push({op: 'remember', text: memClean(d.remember)});
+    else if (typeof d.forget === 'string' && memClean(d.forget)) out.push({op: 'forget', text: memClean(d.forget)});
+  }
+  return out;
+}
+export function memoryItems(md) {
+  return String(md || '').split(/\r?\n/).filter(l => /^- /.test(l)).map(l => memClean(l.slice(2))).filter(Boolean);
+}
+export function renderMemory(items) {
+  return '# MEMORY.md\n\n' + items.map(i => '- ' + i).join('\n') + (items.length ? '\n' : '');
+}
+export function applyMemoryOps(md, ops) {
+  let items = memoryItems(md);
+  for (const o of ops || []) {
+    const k = memKey(o.text);
+    if (!k) continue;
+    if (o.op === 'remember') { if (!items.some(i => memKey(i) === k)) items.push(memClean(o.text)); }
+    else if (o.op === 'forget') items = items.filter(i => memKey(i) !== k && !memKey(i).includes(k));
+  }
+  return renderMemory(items.slice(-MEMORY_MAX_ITEMS));
+}
 export function stripDelegations(text) {
   return String(text || '').replace(PLUGIN_BLOCKS_RE, '').replace(/\n{3,}/g, '\n\n').trim();
 }
@@ -1740,7 +1796,9 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const roster = (state.availableBots?.length ? state.availableBots : (state.project?.bots || [])).map(botLabel).join(', ');
       extra = '\n\n' + t('prompt.coordinator', {bot: state.project?.default_bot || t('prompt.botPlaceholder'), roster: roster || t('prompt.noneYet')});
     }
-    return t('prompt.ctxOpen') + projectName + ' — CONTEXT.md]\n' + role + extra + '\n\n' + (text || t('prompt.emptyContext')) + '\n' + t('prompt.ctxClose') + '\n\n';
+    const mem = memoryItems(state.files['MEMORY.md']?.text);
+    const memory = '\n\n' + t('prompt.memoryRule') + (mem.length ? '\n' + t('prompt.memoryOpen') + '\n' + mem.map(i => '- ' + i).join('\n') + '\n' + t('prompt.memoryClose') : '');
+    return t('prompt.ctxOpen') + projectName + ' — CONTEXT.md]\n' + role + extra + memory + '\n\n' + (text || t('prompt.emptyContext')) + '\n' + t('prompt.ctxClose') + '\n\n';
   }
   // What the coordinator knows of the threads when its context is (re)sent — a new or restarted
   // coordinator conversation picks the work up from here. Not part of the context hash: a thread
@@ -1894,10 +1952,26 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const rec = record(key);
       const finalText = last ? textOf(last) : '';
       await update(p => { const r = p.threads[key]; if (!r) return; if (['creating', 'active'].includes(r.status)) r.status = 'idle'; if (finalText) { r.summary = summarize(finalText); r.deliverables = extractDeliverables(finalText); } r.updated_at = now(); r.unread = !v.focused; delete r.report_pending; delete r.relaunched_at; }).catch(() => {});
+      if (finalText) { const ops = parseMemoryOps(finalText); if (ops.length) await applyMemory(ops).catch(() => {}); }
       const delegated = rec?.report_pending || Object.values(state.project?.chantiers || {}).includes(key);
       if (delegated && (rec?.report_pending || ['creating', 'active'].includes(rec?.status)) && finalText) queueReport({key, bot: rec.bot || '', title: rec.title || '', status: 'done', text: finalText});
     }
     emit();
+  }
+  // Writes MEMORY.md (compare-and-swap; another Desktop or the Desktop-closed job may have written it:
+  // reread and re-apply). Returns the number of notes changed.
+  async function applyMemory(ops, replaceText) {
+    for (let attempt = 0; ; attempt++) {
+      const cur = state.files['MEMORY.md']?.text || '';
+      const next = typeof replaceText === 'string' ? renderMemory(memoryItems(replaceText).slice(-MEMORY_MAX_ITEMS)) : applyMemoryOps(cur, ops);
+      if (next === cur || (!memoryItems(cur).length && !memoryItems(next).length && !state.files['MEMORY.md'])) return 0;
+      try { await writeFile('MEMORY.md', next); emit(); return Math.abs(memoryItems(next).length - memoryItems(cur).length) || 1; }
+      catch (e) {
+        const conflict = e?.status === 409 || /(?:^|\D)409\b|Revision conflict/.test(String(e?.message || e));
+        if (!conflict || attempt >= 3) throw e;
+        await reloadFiles();
+      }
+    }
   }
   function noteDelegation(entry) {
     state.delegations = [...(state.delegations || []), {at: now(), ...entry}].slice(-8);
@@ -1950,7 +2024,16 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       return;
     }
     // Only the coordinator's last 3 answers: older directives are history, never replayed.
-    const items = (v.messages || []).filter(m => m.role === 'assistant').slice(-3).flatMap(m => parseDelegations(textOf(m)));
+    const recent = (v.messages || []).filter(m => m.role === 'assistant').slice(-3);
+    // Memory notes the coordinator wrote while Desktop was closed: applied once (ledger in storage;
+    // the first time, only recorded — a note the person removed is never brought back).
+    const mk = 'memRefs:' + projectId, memRefs = ctx.storage?.get?.(mk, null);
+    const memOps = recent.map(m => ({ref: reportRef(textOf(m)), ops: parseMemoryOps(textOf(m))})).filter(x => x.ops.length);
+    if (Array.isArray(memRefs)) {
+      const todo = memOps.filter(x => !memRefs.includes(x.ref));
+      if (todo.length) { await applyMemory(todo.flatMap(x => x.ops)).catch(() => {}); ctx.storage?.set?.(mk, [...memRefs, ...todo.map(x => x.ref)].slice(-60)); }
+    } else ctx.storage?.set?.(mk, memOps.map(x => x.ref));
+    const items = recent.flatMap(m => parseDelegations(textOf(m)));
     const todo = items.filter(d => !doneRefs().includes(delegationRef(d)));
     if (todo.length) runDelegationItems(todo);
   }
@@ -2005,6 +2088,13 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         .catch(e => { state.error = t('err.statusNotSaved', {reason: e.message || e}); emit(); });
       // Coordinator reply may carry hermes-delegate blocks → open/continue real threads.
       if (key === 'main' && !failed && !interrupted && finalText) runDelegations(finalText);
+      if (!failed && finalText) {
+        const ops = parseMemoryOps(finalText);
+        if (ops.length) {
+          if (key === 'main') { const mk = 'memRefs:' + projectId, refs = ctx.storage?.get?.(mk, null); if (Array.isArray(refs)) ctx.storage?.set?.(mk, [...refs, reportRef(finalText)].slice(-60)); }
+          applyMemory(ops).catch(e => { state.error = e.message || String(e); emit(); });
+        }
+      }
       // A delegated turn that ended (or failed) goes back to the coordinator, which summarizes it in
       // the main chat. A turn the person stopped is not reported.
       if (key !== 'main' && rec?.report_pending && !interrupted)
@@ -2267,6 +2357,9 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       await update(p => { const r = key === 'main' ? p.main : p.threads[key]; r.status = v.running ? 'active' : 'idle'; });
       return v;
     }),
+    memory: () => memoryItems(state.files['MEMORY.md']?.text),
+    rememberNote: text => applyMemory([{op: 'remember', text}]),
+    forgetNote: text => applyMemory([], renderMemory(memoryItems(state.files['MEMORY.md']?.text).filter(i => i !== text))),
     async saveContext(text) {
       await writeFile('CONTEXT.md', text);
       await update(p => { p.context_revision = id(); p.context_updated_at = now(); });
@@ -4040,6 +4133,25 @@ function DeliverablesSection({p, onOpenThread}) {
   ]});
 }
 
+function MemorySection({p, setNotice}) {
+  const [draft, setDraft] = useState('');
+  const items = p.memory();
+  const add = async () => { if (!draft.trim()) return; try { await p.rememberNote(draft); setDraft(''); } catch (e) { setNotice(e.message || String(e)); } };
+  return jsxs('section', {'aria-label': t('mem.title'), style: {...S.col, gap: 6}, children: [
+    jsx('h2', {style: S.h2, children: t('mem.title')}),
+    jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('mem.hint', {name: p.coordinatorLabel})}),
+    items.length ? null : jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('mem.none')}),
+    ...items.map(i => jsxs('div', {'data-testid': 'memory-item', style: {display: 'flex', alignItems: 'flex-start', gap: 6, ...S.small}, children: [
+      jsx('span', {style: {flex: 1, minWidth: 0, color: 'var(--ui-text-secondary)'}, children: '• ' + i}),
+      jsx(Ghost, {icon: 'trash', label: t('mem.remove', {text: i}), onClick: () => p.forgetNote(i).catch(e => setNotice(e.message || String(e)))})
+    ]}, i)),
+    jsxs('div', {style: {display: 'flex', gap: 6}, children: [
+      jsx(Field, {'aria-label': t('mem.addAria'), value: draft, maxLength: MEMORY_ITEM_MAX, placeholder: t('mem.add'), onChange: e => setDraft(e.target.value), onKeyDown: e => { if (e.key === 'Enter') { e.preventDefault(); add(); } }, style: {flex: 1, minWidth: 0}}),
+      jsx(Button, {size: 'sm', variant: 'outline', disabled: !draft.trim(), onClick: add, children: t('mem.add')})
+    ]})
+  ]});
+}
+
 function ContextPanel({ctx, p, attachments, onAttach, setNotice, onOpenThread}) {
   const [text, setText] = useState(p.state.files['CONTEXT.md']?.text || '');
   const [folders, setFolders] = useState([]);
@@ -4080,6 +4192,7 @@ function ContextPanel({ctx, p, attachments, onAttach, setNotice, onOpenThread}) 
   const dirty = text !== (p.state.files['CONTEXT.md']?.text || '');
   return jsx(ScrollPane, {gap: 12, children: [
     jsx(DeliverablesSection, {p, onOpenThread}),
+    jsx(MemorySection, {p, setNotice}),
     jsxs('section', {'aria-label': t('ctx.instructionsAria'), onDragOver, onDragLeave, onDrop,
       style: {...S.col, gap: 8, borderRadius: 10, padding: over ? 8 : 0, outline: over ? '2px dashed var(--ui-accent)' : 'none', transition: 'outline-color .1s'}, children: [
       jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [jsx('h2', {style: S.h2, children: t('ctx.title')}), saved ? jsx('span', {style: {...S.small, ...S.muted}, children: saved}) : null]}),
