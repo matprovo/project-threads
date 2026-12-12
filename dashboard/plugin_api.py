@@ -789,18 +789,43 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
         sid = main.get('session_id') if isinstance(main, dict) else None
         return sid if isinstance(sid, str) and 0 < len(sid) <= 200 else None
 
-    def _main_session(opener):
+    def _doc_of(opener):
         try:
             pfd = opener()
         except (HTTPException, OSError):
             return None
         try:
             pj = _read(pfd, 'project.json')
-            return _session_of(json.loads(pj['text'])) if pj else None
+            doc = json.loads(pj['text']) if pj else None
+            return doc if isinstance(doc, dict) else None
         except (HTTPException, ValueError, OSError):
             return None
         finally:
             os.close(pfd)
+
+    def _text(v, cap):
+        return v.strip()[:cap] if isinstance(v, str) else ''
+
+    def _card(doc):
+        # Read-only gallery summary of a project: what the card shows (goal, folder, repo, coordinator,
+        # thread states, last activity). Raw thread states: the Desktop buckets them (one rule, in JS).
+        if not isinstance(doc, dict):
+            return {}
+        threads = doc.get('threads') if isinstance(doc.get('threads'), dict) else {}
+        stamps = [doc.get('created_at'), doc.get('context_updated_at')]
+        main = doc.get('main') if isinstance(doc.get('main'), dict) else {}
+        stamps.append(main.get('updated_at'))
+        rows = []
+        for rec in list(threads.values())[:200]:
+            if not isinstance(rec, dict):
+                continue
+            stamps.append(rec.get('updated_at'))
+            rows.append({'status': _text(rec.get('status'), 40), 'review': _text(rec.get('review'), 40), 'unread': rec.get('unread') is True})
+        stamps = [x for x in stamps if isinstance(x, str) and 0 < len(x) <= 40]
+        return {'goal': _text(doc.get('goal'), 400), 'icon': _text(doc.get('icon'), 16),
+                'workdir': _text(doc.get('workdir'), 400), 'repo_url': _text(doc.get('repo_url'), 300),
+                'repo_branch': _text(doc.get('repo_branch'), 120), 'coordinator_bot': _text(doc.get('coordinator_bot'), 64),
+                'updated_at': max(stamps) if stamps else '', 'threads': rows}
 
     @router.get('/projects')
     def list_projects():
@@ -808,7 +833,10 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
             fd = open_data()
             coord_name = settings()['coordinator_label'] or 'coordinator'
             try:
-                out = [{'id': 'test', 'name': pilot_name(), 'coordinator': 'default', 'session': _main_session(lambda: open_project(fd, 'test'))}] if has_pilot() else []
+                out = []
+                if has_pilot():
+                    pdoc = _doc_of(lambda: open_project(fd, 'test'))
+                    out.append({**_card(pdoc), 'id': 'test', 'name': pilot_name(), 'coordinator': 'default', 'session': _session_of(pdoc)})
                 for e in sorted(os.listdir(fd)):
                     if e == 'test' or not PID_RE.fullmatch(e) or not stat.S_ISDIR(os.stat(e, dir_fd=fd, follow_symlinks=False).st_mode):
                         continue
@@ -825,7 +853,7 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                         name = (doc.get('name') or e)
                     except (HTTPException, ValueError, OSError):
                         continue
-                    out.append({'id': e, 'name': name, 'coordinator': coord_name, 'session': _session_of(doc),
+                    out.append({**_card(doc), 'id': e, 'name': name, 'coordinator': coord_name, 'session': _session_of(doc),
                                 'archived': doc.get('archived') is True})
                 return {'projects': out}
             finally:
