@@ -1,0 +1,11 @@
+[
+  {"text": "PR ouverte : https://github.com/acme/app/pull/42. Fichier écrit dans `/home/me/out/rapport.md`, copie dans ~/exports/data.csv.\nVoir aussi https://docs.example.com/guide?x=1).", "want": [
+    {"kind": "pr", "ref": "https://github.com/acme/app/pull/42"},
+    {"kind": "file", "ref": "/home/me/out/rapport.md"},
+    {"kind": "file", "ref": "~/exports/data.csv"},
+    {"kind": "link", "ref": "https://docs.example.com/guide?x=1"}]},
+  {"text": "Rien à livrer : version 0.7.2, route /api/plugins/x et 3 tests verts.", "want": []},
+  {"text": "Windows : C:\\Users\\me\\plugin.js et (/srv/a/b.tar.gz), doublon /srv/a/b.tar.gz.\n```hermes-delegate\n{\"bot\":\"a\",\"task\":\"voir /tmp/ignore.md\"}\n```", "want": [
+    {"kind": "file", "ref": "C:\\Users\\me\\plugin.js"},
+    {"kind": "file", "ref": "/srv/a/b.tar.gz"}]}
+]

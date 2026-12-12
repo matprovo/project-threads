@@ -2051,3 +2051,102 @@ test('gallery: empty install shows a real empty state with a create button', asy
   await waitFor(() => v.getByRole('dialog', {name: 'Nouveau projet'}));
   v.unmount();
 });
+
+test('deliverables: PRs, files then links from a final answer — same cases as scripts/project-retour.py', () => {
+  const cases = JSON.parse(fs.readFileSync(new URL('./deliverables_cases.json', import.meta.url), 'utf8'));
+  for (const c of cases) assert.deepEqual(mod.extractDeliverables(c.text), c.want, c.text);
+  const many = Array.from({length: 20}, (_, i) => 'https://x.example/' + i).join(' ');
+  assert.equal(mod.extractDeliverables(many).length, 12, 'capped');
+});
+
+test('a finished thread with no activity for a week shows as resolved; a review or a question never does', () => {
+  const now = Date.parse('2026-12-12T00:00:00Z'), at = d => new Date(now - d * 864e5).toISOString();
+  assert.equal(mod.threadBucket({status: 'idle', updated_at: at(8)}, now), 'closed');
+  assert.equal(mod.threadBucket({status: 'idle', updated_at: at(2)}, now), 'done');
+  assert.equal(mod.threadBucket({status: 'idle', review: 'ready_review', updated_at: at(30)}, now), 'review');
+  assert.equal(mod.threadBucket({status: 'idle', review: 'awaiting_input', updated_at: at(30)}, now), 'waiting');
+  assert.equal(mod.threadBucket({status: 'error', updated_at: at(30)}, now), 'blocked');
+  assert.equal(mod.threadBucket({status: 'active', updated_at: at(30)}, now), 'running');
+});
+
+test('thread results: deliverables saved at the end of a turn, listed in Context with « Ouvrir le fil »; mark resolved / reopen; writing reopens', async () => {
+  const f = fixture(); Object.assign(sdk.host, f.h);
+  let n = 0; const pc = mod.createProjects(sdk.host, f.ctx, () => 'delivkey-' + (++n));
+  const v = render(React.createElement(mod.ProjectsPage, {ctx: f.ctx, controller: pc}));
+  await waitFor(() => v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  await until(() => pc.state.views.main);
+  f.emit({type: 'message.complete', session_id: pc.state.views.main.runtime, profile: 'default', seq: 10, payload: {text: '```hermes-delegate\n{"bot":"alice","chantier":"export","title":"Export CSV","task":"Corrige l’export."}\n```'}});
+  const key = await until(() => { const t = Object.keys(pc.state.project.threads); return t.length === 1 && pc.record(t[0]).session_id && t[0]; });
+  await until(() => pc.state.views[key] && pc.state.views[key].running === false);
+  const ts = f.sessions[pc.record(key).session_id];
+  f.emit({type: 'message.complete', session_id: ts.rt, profile: 'alice', seq: 1, payload: {text: 'Fait. PR : https://github.com/acme/app/pull/7 — export dans `/srv/out/export.csv`.'}});
+  await until(() => JSON.parse(f.files['project.json'].text).threads[key].deliverables?.length === 2);
+  assert.deepEqual(JSON.parse(f.files['project.json'].text).threads[key].deliverables,
+    [{kind: 'pr', ref: 'https://github.com/acme/app/pull/7'}, {kind: 'file', ref: '/srv/out/export.csv'}]);
+  // mark resolved, then reopen, from the thread header
+  await waitFor(() => v.getByRole('button', {name: 'Marquer résolu'}));
+  fireEvent.click(v.getByRole('button', {name: 'Marquer résolu'}));
+  await until(() => JSON.parse(f.files['project.json'].text).threads[key].review === 'resolved');
+  await waitFor(() => v.getByText('Résolu. Écrire dans ce fil le rouvre.'));
+  fireEvent.click(v.getByRole('button', {name: 'Rouvrir'}));
+  await until(() => JSON.parse(f.files['project.json'].text).threads[key].review === '');
+  // resolved again, then the person writes in the thread → reopened
+  await pc.setReview(key, 'resolved');
+  await pc.send(key, 'Ajoute un en-tête');
+  assert.equal(JSON.parse(f.files['project.json'].text).threads[key].review, '');
+  // Context tab: « Produit par les fils » lists the thread, its PR link and its file
+  fireEvent.click(v.getByRole('button', {name: 'Retour aux fils'}));
+  fireEvent.click(v.getByRole('tab', {name: /^Context/}));
+  const sec = await waitFor(() => v.getByRole('region', {name: 'Produit par les fils'}));
+  const card = within(sec).getByTestId('deliverables-' + key);
+  assert.match(card.textContent, /Export CSV/);
+  assert.equal(within(card).getByRole('link').getAttribute('href'), 'https://github.com/acme/app/pull/7');
+  assert.match(card.textContent, /export\.csv/);
+  within(card).getByRole('button', {name: 'Copier le chemin'});
+  fireEvent.click(within(card).getByRole('button', {name: 'Ouvrir le fil'}));
+  await waitFor(() => v.getByRole('button', {name: 'Retour aux fils'}));
+  v.unmount(); pc.dispose();
+});
+
+test('pause: stops the running turns, pauses only active scheduled tasks, holds new work; resume restores exactly those tasks', async () => {
+  const f = cronFixture();
+  f.jobs.push({id: 'jobA', name: 'Revue', schedule: '0 8 * * *', prompt: 'x', deliver: 'bot-chat:default', paused: false},
+    {id: 'jobB', name: 'Déjà en pause', schedule: '0 9 * * *', prompt: 'y', deliver: 'bot-chat:default', paused: true});
+  const base = f.h.requestProfile;
+  f.h.requestProfile = async (r, m, p) => { if (m === 'session.interrupt') { f.calls.push([r.targetProfile, m, p]); const s = Object.values(f.sessions).find(x => x.rt === p.session_id); if (s) s.running = false; return {status: 'interrupted'}; } return base(r, m, p); };
+  Object.assign(sdk.host, f.h);
+  let n = 0; const pc = mod.createProjects(sdk.host, f.ctx, () => 'pausekey-' + (++n));
+  const v = render(React.createElement(mod.ProjectsPage, {ctx: f.ctx, controller: pc}));
+  await waitFor(() => v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  await until(() => pc.state.views.main);
+  const mainRt = pc.state.views.main.runtime;
+  f.emit({type: 'message.complete', session_id: mainRt, profile: 'default', seq: 10, payload: {text: '```hermes-delegate\n{"bot":"alice","chantier":"export","title":"Export","task":"Corrige l’export."}\n```'}});
+  const key = await until(() => { const t = Object.keys(pc.state.project.threads); return t.length === 1 && pc.record(t[0]).session_id && t[0]; });
+  await until(() => pc.record(key).status === 'active');
+  f.sessions[pc.record(key).session_id].running = true;
+  const out = await pc.setPaused(true);
+  assert.deepEqual(out, {stopped: 1, jobs: 1});
+  const doc = JSON.parse(f.files['project.json'].text);
+  assert.equal(doc.paused, true); assert.deepEqual(doc.paused_jobs, ['jobA']);
+  assert.ok(f.calls.some(c => c[1] === 'session.interrupt'), 'native interrupt');
+  assert.equal(f.jobs[0].paused, true); assert.equal(f.jobs[1].paused, true);
+  // held: no send, no new thread from a directive
+  await assert.rejects(pc.send('main', 'Encore une tâche'), /en pause/);
+  f.emit({type: 'message.complete', session_id: mainRt, profile: 'default', seq: 11, payload: {text: '```hermes-delegate\n{"bot":"alice","chantier":"autre","title":"Autre","task":"Autre chose."}\n```'}});
+  await until(() => (pc.state.delegations || []).some(d => /en pause/.test(d.error || '')));
+  assert.equal(Object.keys(pc.state.project.threads).length, 1, 'no new thread while paused');
+  // UI: banner instead of the coordinator composer, tag in the header; Resume from the banner
+  const banner = await waitFor(() => v.getAllByTestId('paused-banner')[0]);
+  v.getByTestId('paused-tag');
+  assert.equal(v.queryByRole('textbox', {name: /Écrire à/}), null, 'no composer while paused');
+  fireEvent.click(within(banner).getByRole('button', {name: 'Reprendre'}));
+  await until(() => !JSON.parse(f.files['project.json'].text).paused);
+  await until(() => f.jobs[0].paused === false);
+  assert.equal(f.jobs[1].paused, true, 'a task paused before stays paused');
+  const after = JSON.parse(f.files['project.json'].text);
+  assert.equal(after.paused_jobs, undefined);
+  await waitFor(() => assert.equal(v.queryByTestId('paused-banner'), null));
+  v.unmount(); pc.dispose();
+});

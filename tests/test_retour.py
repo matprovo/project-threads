@@ -236,3 +236,42 @@ class SansNomFige(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class Deliverables(Base):
+    def load(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('project_retour', SCRIPT)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        return m
+
+    def test_same_cases_as_the_desktop(self):
+        m = self.load()
+        cases = json.loads((Path(__file__).resolve().parent / 'deliverables_cases.json').read_text(encoding='utf-8'))
+        for c in cases:
+            self.assertEqual(m.extract_deliverables(c['text']), c['want'], c['text'])
+        self.assertEqual(m.summarize('## Titre **gras**\n\nsuite'), 'Titre gras')
+
+    def test_report_sent_with_desktop_closed_saves_summary_and_deliverables(self):
+        self.turn(self.alice, 'th-1', text='Fait : https://github.com/acme/app/pull/9 et `/srv/out/r.md`.')
+        self.assertEqual(self.run_script(), 0)
+        self.assertEqual(len(self.sent()), 1)
+        rec = json.loads((self.root / 'projects' / 'demo' / 'project.json').read_text())['threads']['thread-aaaa1111']
+        self.assertEqual(rec['deliverables'], [{'kind': 'pr', 'ref': 'https://github.com/acme/app/pull/9'},
+                                               {'kind': 'file', 'ref': '/srv/out/r.md'}])
+        self.assertTrue(rec['summary'].startswith('Fait :'))
+        self.assertEqual(rec['status'], 'idle')
+
+
+class Paused(Base):
+    def test_paused_project_holds_reports_until_resume(self):
+        self.turn(self.alice, 'th-1', text='Fini.')
+        pj = self.root / 'projects' / 'demo' / 'project.json'
+        doc = json.loads(pj.read_text()); doc['paused'] = True; pj.write_text(json.dumps(doc))
+        self.assertEqual(self.run_script(), 0)
+        self.assertEqual(self.sent(), [], 'nothing sent while paused')
+        self.assertTrue(json.loads(pj.read_text())['threads']['thread-aaaa1111']['report_pending'])
+        doc.pop('paused'); pj.write_text(json.dumps(doc))
+        self.run_script()
+        self.assertEqual(len(self.sent()), 1, 'sent once resumed')

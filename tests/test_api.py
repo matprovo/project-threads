@@ -485,6 +485,11 @@ class ProjectLifecycle(unittest.TestCase):
         self.assertEqual(sorted(d['threads'], key=lambda r: r['status']), [
             {'status': 'active', 'review': '', 'unread': True}, {'status': 'idle', 'review': 'awaiting_input', 'unread': False}])
         self.assertEqual(d['session'], 's-main')
+        self.assertIs(d['paused'], False)
+        pj = self.c.get('/projects/demo/files/project.json').json()
+        doc = json.loads(pj['text']); doc['paused'] = True
+        self.assertEqual(self.c.put('/projects/demo/files/project.json', json={'text': json.dumps(doc), 'expected_sha256': pj['sha256']}).status_code, 200)
+        self.assertIs({p['id']: p for p in self.c.get('/projects').json()['projects']}['demo']['paused'], True)
         self.assertIn('threads', rows['test'])   # the pilot gets a card summary too, read-only
         self.assertEqual((self.root / 'test' / 'project.json').read_text(), self.pilot)
 
