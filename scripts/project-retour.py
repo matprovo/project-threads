@@ -556,7 +556,7 @@ def candidates(pid, proj, conf, lang, settle, now):
             continue
         pending = rec.get('report_pending') is True or (key in chantiers and rec.get('status') in ('creating', 'active'))
         bot = rec.get('bot') or ''
-        if not pending or not BOT.match(bot) or rec.get('review') == 'resolved':
+        if not pending or not BOT.match(bot) or rec.get('review') == 'resolved' or rec.get('limit'):   # limit: Desktop continues it
             continue
         path = state_db(bot)
         if not path.is_file():

@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, useEffect, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.7.6';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.7.7';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -361,6 +361,11 @@ export const MESSAGES = {
     'general.iconAria': 'Project icon',
     'general.goal': 'Goal',
     'general.goalAria': 'Project goal',
+    'limit.title': 'Usage limits',
+    'limit.auto': 'Continue automatically when a usage limit resets',
+    'limit.hint': 'A turn stopped by a usage or rate limit (coordinator or thread) is continued in the same session after 15 min, then 30 min, 1 h, 2 h… (8 tries at most), while this project is open in Desktop and not paused.',
+    'limit.continue': 'The usage limit has reset: continue exactly where you stopped.',
+    'limit.waiting': 'Usage limit: continues on its own around {at}.',
     'general.goalHint': 'The goal is attached to the coordinator’s context. Name and icon show in the gallery.',
     'lang.label': 'Language',
     'lang.auto': 'Automatic ({lang})',
@@ -922,6 +927,11 @@ export const MESSAGES = {
     'general.iconAria': 'Icône du projet',
     'general.goal': 'Objectif',
     'general.goalAria': 'Objectif du projet',
+    'limit.title': 'Limites d’usage',
+    'limit.auto': 'Continuer automatiquement quand une limite d’usage se lève',
+    'limit.hint': 'Un tour arrêté par une limite d’usage ou de débit (coordinateur ou fil) reprend dans la même session après 15 min, puis 30 min, 1 h, 2 h… (8 essais au plus), tant que ce projet est ouvert dans Desktop et pas en pause.',
+    'limit.continue': 'La limite d’usage est levée : reprends exactement là où tu t’es arrêté.',
+    'limit.waiting': 'Limite d’usage : reprend tout seul vers {at}.',
     'general.goalHint': 'L’objectif est joint au contexte du coordonnateur. Nom et icône s’affichent dans la galerie.',
     'lang.label': 'Langue',
     'lang.auto': 'Automatique ({lang})',
@@ -2054,7 +2064,13 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       v.error = interrupted ? t('msg.interrupted') : failed ? t('msg.failed', {reason: String(p.error || t('msg.hermesError'))}) : '';
       v.completions = (v.completions || 0) + 1;
       const status = failed ? 'error' : interrupted ? 'interrupted' : 'idle';
-      update(r => { const t = key === 'main' ? r.main : r.threads[key]; if (!t) return; t.status = status; t.updated_at = now(); if (key !== 'main') t.unread = !v.focused; if (finalText) t.summary = summarize(finalText); if (key !== 'main' && finalText && !failed) t.deliverables = extractDeliverables(finalText); if (!interrupted) delete t.report_pending; })
+      // Stopped by a usage limit, with auto-continue on (default): remembered for resumeLimited();
+      // a delegated turn keeps its report for when it really ends.
+      const limited = failed && state.project?.auto_resume !== false && isLimitError(p.error || finalText);
+      update(r => { const t = key === 'main' ? r.main : r.threads[key]; if (!t) return; t.status = status; t.updated_at = now(); if (key !== 'main') t.unread = !v.focused; if (finalText && !failed) t.summary = summarize(finalText); if (key !== 'main' && finalText && !failed) t.deliverables = extractDeliverables(finalText);
+        if (limited) { const tries = t.limit?.tries || 0; if (tries < LIMIT_TRIES) t.limit = {at: now(), tries, reason: String(p.error || '').slice(0, 200)}; else delete t.limit; }
+        else if (!failed && !interrupted) delete t.limit;
+        if (!interrupted && !(limited && t.limit)) delete t.report_pending; })
         .catch(e => { state.error = t('err.statusNotSaved', {reason: e.message || e}); emit(); });
       // Coordinator reply may carry hermes-delegate blocks → open/continue real threads.
       if (key === 'main' && !failed && !interrupted && finalText) runDelegations(finalText);
@@ -2067,7 +2083,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       }
       // A delegated turn that ended (or failed) goes back to the coordinator, which summarizes it in
       // the main chat. A turn the person stopped is not reported.
-      if (key !== 'main' && rec?.report_pending && !interrupted)
+      if (key !== 'main' && rec?.report_pending && !interrupted && !(limited && (rec.limit?.tries || 0) < LIMIT_TRIES))
         queueReport({key, bot: rec.bot || '', title: rec.title || '', status: failed ? 'error' : 'done', text: failed ? (v.error || finalText) : finalText});
       refresh(key).then(() => { v.live = ''; emit(); if (key === 'main') api.drainReports().then(n => n ? 0 : api.drainInbox()).catch(() => {}); else api.drainReports().catch(() => {}); }).catch(e => { state.error = e.message || String(e); emit(); });
     }
@@ -2327,6 +2343,22 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       await update(p => { const r = key === 'main' ? p.main : p.threads[key]; r.status = v.running ? 'active' : 'idle'; });
       return v;
     }),
+    // Continues, in the same session, the turns a usage limit stopped, once their wait is over. One at a
+    // time; nothing while paused, while the turn runs, or when auto-continue is off.
+    async resumeLimited(nowMs = Date.now()) {
+      if (disposed || !state.project || state.project.paused || state.project.auto_resume === false) return 0;
+      const due = [['main', state.project.main], ...Object.entries(state.project.threads || {})]
+        .filter(([, r]) => r && r.session_id && r.limit && r.status === 'error' && nowMs - Date.parse(r.limit.at || 0) >= limitDelay(r.limit.tries));
+      for (const [key, r] of due) {
+        if (state.busy[key] || state.views[key]?.running) continue;
+        const tries = (r.limit.tries || 0) + 1;
+        await update(p => { const x = key === 'main' ? p.main : p.threads[key]; if (x?.limit) x.limit = {...x.limit, at: now(), tries}; });
+        try { await api.send(key, t('limit.continue'), [], [], {auto: true}); return 1; }
+        catch { /* still unreachable: next pass, with the longer wait */ }
+      }
+      return 0;
+    },
+    async setAutoResume(on) { await update(p => { if (on) delete p.auto_resume; else { p.auto_resume = false; for (const r of [p.main, ...Object.values(p.threads || {})]) if (r) delete r.limit; } }); emit(); },
     memory: () => memoryItems(state.files['MEMORY.md']?.text),
     rememberNote: text => applyMemory([{op: 'remember', text}]),
     forgetNote: text => applyMemory([], renderMemory(memoryItems(state.files['MEMORY.md']?.text).filter(i => i !== text))),
@@ -3069,6 +3101,11 @@ function Composer({placeholder, disabled, onSend, attachments, onDrop, hint, con
 // A finished thread with no activity for a week is shown as resolved, like Claude Projects
 // (computed at display time: nothing is written, and any new turn brings it back).
 export const AUTO_RESOLVE_DAYS = 7;
+// Usage / rate limit stops (Claude Projects: « Continue threads automatically when usage limits reset »).
+const LIMIT_RE = /usage[ _-]?limit|rate[ _-]?limit|quota|too many requests|\b429\b|limit (?:was )?reached|insufficient[ _-]?(?:credit|balance)/i;
+export const isLimitError = e => LIMIT_RE.test(String(e?.message || e || ''));
+export const LIMIT_FIRST_MS = 15 * 60e3, LIMIT_MAX_MS = 2 * 3600e3, LIMIT_TRIES = 8;
+export const limitDelay = tries => Math.min(LIMIT_MAX_MS, LIMIT_FIRST_MS * 2 ** Math.max(0, tries || 0));
 export function threadBucket(r, nowMs = Date.now()) {
   if (['creating','active'].includes(r.status)) return 'running';
   if (r.status === 'error' || r.status?.startsWith('uncertain')) return 'blocked';
@@ -3448,9 +3485,21 @@ function SettingsGeneral({ctx, p, setNotice, isPilot, onLeave}) {
     jsx(LanguagePicker, {ctx}),
     jsx(KitNote, {}),
     jsx('div', {children: jsx(Button, {size: 'sm', disabled: !dirty, onClick: async () => { try { await p.saveGeneral({name, icon, goal}); setSaved(t('saved')); } catch (e) { setNotice(e?.status === 409 ? t('conflict') : (e.message || String(e))); } }, children: t('save')})}),
+    jsx(LimitSection, {p, setNotice}),
     jsx(RestartSection, {p, setNotice}),
     jsx(PauseSection, {p, setNotice}),
     jsx(DangerZone, {ctx, p, setNotice, onLeave})
+  ]});
+}
+
+function LimitSection({p, setNotice}) {
+  const on = p.state.project?.auto_resume !== false;
+  return jsxs('section', {'aria-label': t('limit.title'), style: {...S.col, gap: 6, paddingTop: 8, borderTop: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
+    jsx('h2', {style: S.h2, children: t('limit.title')}),
+    jsxs('label', {style: {display: 'flex', alignItems: 'center', gap: 8, ...S.small}, children: [
+      jsx(Check, {label: t('limit.auto'), checked: on, onChange: () => p.setAutoResume(!on).catch(e => setNotice(e?.status === 409 ? t('conflict') : (e.message || String(e))))}),
+      jsx('span', {style: {color: 'var(--ui-text-secondary)'}, children: t('limit.auto')})]}),
+    jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('limit.hint')})
   ]});
 }
 
@@ -3910,6 +3959,7 @@ function ThreadView({p, k, onBack, attachments, onDrop, setNotice}) {
           : jsx(Ghost, {icon: 'check', disabled: !!p.state.busy[k], onClick: () => p.setReview(k, 'resolved').catch(e => setNotice(e.message)), children: t('thread.resolve')})) : null
     ]}),
     resolved && !running ? jsx('div', {style: {padding: '4px 16px', ...S.small, ...S.muted}, children: t('thread.resolvedNote')}) : null,
+    rec?.limit && !running ? jsx('div', {role: 'status', 'data-testid': 'limit-note', style: {padding: '4px 16px', ...S.small, ...S.muted}, children: t('limit.waiting', {at: new Date(Date.parse(rec.limit.at) + limitDelay(rec.limit.tries)).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})})}) : null,
     jsx(Transcript, {view, name: botLabel(rec?.bot), empty: t('thread.loading'), onReact: view ? (m, e) => p.react(k, m, e).catch(err => setNotice(err.message || String(err))) : null}),
     uncertain ? jsxs('div', {role: 'alert', style: {padding: '8px 16px', ...S.small}, children: [t('thread.unconfirmed'), jsx(Button, {variant: 'link', size: 'xs', onClick: () => p.verify(k).catch(e => setNotice(e.message)), children: t('thread.verify')})]}) : null,
     p.state.project?.paused ? jsx(PausedBanner, {p, setNotice}) : jsx(Composer, {placeholder: running ? t('thread.steerPh') : t('thread.replyPh', {bot: botLabel(rec?.bot)}), disabled: !view || uncertain, attachments: running ? [] : attachments, onDrop,
@@ -4072,6 +4122,8 @@ function ProjectView({ctx, p, onBack}) {
     const h = setInterval(() => { Promise.resolve(p.drainReports?.()).then(n => n ? 0 : p.drainInbox()).catch(() => {}); }, 15000);
     return () => clearInterval(h);
   }, [p, inboxOn]);
+  // Turns stopped by a usage limit continue on their own (Settings → General → Usage limits).
+  useEffect(() => { const h = setInterval(() => { Promise.resolve(p.resumeLimited?.()).catch(() => {}); }, 60000); return () => clearInterval(h); }, [p]);
   const st = p.state, main = st.views.main;
   const threads = Object.values(st.project?.threads || {}).filter(Boolean);
   const waiting = threads.filter(r => ['waiting', 'blocked'].includes(threadBucket(r))).length;
