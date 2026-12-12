@@ -1516,3 +1516,111 @@ test('a coordinator conversation created from another Desktop connection resumes
   assert.equal(projects[id]['project.json'].text, pilotBefore);
   p.dispose();
 });
+
+// ── Pièces jointes du composer coordinateur : coller / déposer / trombone → voie native ──
+test('upload helpers: data URL → base64, files from a clipboard (files or items), kind/name/size limit', async () => {
+  const W = globalThis.window;
+  assert.equal(mod.base64FromDataUrl('data:image/png;base64,QUJD'), 'QUJD');
+  assert.equal(mod.base64FromDataUrl('nope'), '');
+  const png = new W.File([new Uint8Array([137, 80, 78, 71])], 'image.png', {type: 'image/png'});
+  assert.deepEqual(mod.filesFromTransfer({files: [png], items: []}), [png]);
+  // Capture collée : seulement dans items (kind 'file').
+  assert.deepEqual(mod.filesFromTransfer({files: [], items: [{kind: 'string', getAsFile: () => null}, {kind: 'file', getAsFile: () => png}]}), [png]);
+  assert.deepEqual(mod.filesFromTransfer(null), []);
+  const up = await mod.readUpload(png);
+  assert.equal(up.kind, 'image');
+  assert.match(up.name, /^pasted-.*\.png$/, 'une capture « image.png » reçoit un nom lisible');
+  assert.match(up.dataUrl, /^data:image\/png;base64,/);
+  const txt = await mod.readUpload(new W.File(['bonjour'], 'notes.txt', {type: 'text/plain'}));
+  assert.equal(txt.kind, 'file'); assert.equal(txt.name, 'notes.txt');
+  const big = {name: 'gros.png', type: 'image/png', size: mod.UPLOAD_MAX_BYTES + 1};
+  await assert.rejects(mod.readUpload(big), /trop volumineux/);
+});
+
+function uploadHost(f, {failImage} = {}) {
+  const base = f.h.requestProfile;
+  return {...f.h, requestProfile: async (r, m, p) => {
+    if (m === 'image.attach_bytes') { f.calls.push([r.targetProfile, m, p]); if (failImage) throw Error('unknown method image.attach_bytes'); return {attached: true, path: '/home/h/.hermes/images/upload_1.png', name: 'upload_1.png'}; }
+    if (m === 'file.attach') { f.calls.push([r.targetProfile, m, p]); return {attached: true, name: p.name, path: '/w/' + p.name, ref_text: '@file:.hermes/attachments/' + p.name}; }
+    if (m === 'image.detach') { f.calls.push([r.targetProfile, m, p]); return {detached: true}; }
+    return base(r, m, p);
+  }};
+}
+
+test('coordinator composer: paste an image + drop a file → preview, then native image.attach_bytes / file.attach before prompt.submit on the SAME session', async () => {
+  const f = fixture(); const W = globalThis.window;
+  Object.assign(sdk.host, uploadHost(f));
+  const v = render(React.createElement(mod.ProjectsPage, {ctx: f.ctx}));
+  await waitFor(() => v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  const field = await waitFor(() => { const b = v.getByRole('textbox', {name: 'Écrire à Agent principal…'}); assert.ok(!b.disabled); return b; });
+  const composer = field.closest('[data-plugin-composer]');
+  assert.ok(within(composer).getByTestId('composer-attach'), 'bouton trombone dans le composer');
+  // Coller du TEXTE : comportement normal, aucune pièce jointe.
+  fireEvent.paste(field, {clipboardData: {files: [], items: [{kind: 'string', getAsFile: () => null}], types: ['text/plain']}});
+  assert.equal(within(composer).queryByTestId('composer-uploads'), null);
+  // Coller une IMAGE (Ctrl+V d'une capture).
+  const png = new W.File([new Uint8Array([137, 80, 78, 71, 13, 10])], 'image.png', {type: 'image/png'});
+  await React.act(async () => { fireEvent.paste(field, {clipboardData: {files: [], items: [{kind: 'file', getAsFile: () => png}], types: ['Files']}}); });
+  const thumb = await waitFor(() => within(composer).getByTestId('upload-image'));
+  assert.match(thumb.querySelector('img').getAttribute('src'), /^data:image\/png;base64,/, 'aperçu de l’image');
+  // Glisser-déposer un fichier texte.
+  const md = new W.File(['# plan'], 'plan.md', {type: 'text/markdown'});
+  fireEvent.dragOver(composer, {dataTransfer: {types: ['Files'], files: [md]}});
+  assert.ok(composer.hasAttribute('data-drop-over'), 'zone de dépôt visible');
+  await React.act(async () => { fireEvent.drop(composer, {dataTransfer: {types: ['Files'], files: [md]}}); });
+  await waitFor(() => within(composer).getByTestId('upload-file'));
+  // Retirer puis remettre n'est pas nécessaire : on envoie SANS texte (image + fichier suffisent).
+  const send = within(composer).getByRole('button', {name: 'Envoyer'});
+  assert.ok(!send.disabled, 'envoi possible avec seulement des pièces jointes');
+  const sid = Object.keys(f.sessions)[0], rt = f.sessions[sid].rt;
+  await React.act(async () => { fireEvent.click(send); });
+  await waitFor(() => assert.ok(f.calls.some(c => c[1] === 'prompt.submit')));
+  const order = f.calls.filter(c => ['image.attach_bytes', 'file.attach', 'prompt.submit'].includes(c[1]));
+  assert.deepEqual(order.map(c => c[1]), ['image.attach_bytes', 'file.attach', 'prompt.submit'], 'pièces jointes AVANT le tour');
+  const [img, file, sub] = order.map(c => c[2]);
+  assert.equal(img.session_id, rt); assert.equal(file.session_id, rt); assert.equal(sub.session_id, rt);
+  assert.equal(img.content_base64, Buffer.from([137, 80, 78, 71, 13, 10]).toString('base64'));
+  assert.match(img.filename, /^pasted-.*\.png$/);
+  assert.equal(file.name, 'plan.md'); assert.match(file.data_url, /^data:text\/markdown;base64,/);
+  assert.match(sub.text, /@file:\.hermes\/attachments\/plan\.md$/, 'la référence @file: est dans le message');
+  assert.equal(Object.keys(f.sessions).length, 1, 'aucune session recréée');
+  // Composer vidé, l'image s'affiche dans la conversation.
+  await waitFor(() => assert.equal(within(composer).queryByTestId('composer-uploads'), null));
+  await waitFor(() => v.getByTestId('message-images'));
+  v.unmount();
+});
+
+test('an image alone gets the native default question; a refused attach sends nothing and keeps the preview', async () => {
+  const W = globalThis.window;
+  // 1) Image seule → question par défaut (comme le composer natif).
+  let f = fixture(); Object.assign(sdk.host, uploadHost(f));
+  let v = render(React.createElement(mod.ProjectsPage, {ctx: f.ctx}));
+  await waitFor(() => v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  let field = await waitFor(() => { const b = v.getByRole('textbox', {name: 'Écrire à Agent principal…'}); assert.ok(!b.disabled); return b; });
+  let composer = field.closest('[data-plugin-composer]');
+  const png = () => new W.File([new Uint8Array([1, 2, 3])], 'ecran.png', {type: 'image/png'});
+  await React.act(async () => { fireEvent.change(within(composer).getByTestId('composer-file-input'), {target: {files: [png()]}}); });
+  await waitFor(() => within(composer).getByTestId('upload-image'));
+  await React.act(async () => { fireEvent.click(within(composer).getByRole('button', {name: 'Envoyer'})); });
+  await waitFor(() => assert.ok(f.calls.some(c => c[1] === 'prompt.submit')));
+  assert.match(f.calls.find(c => c[1] === 'prompt.submit')[2].text, /Que vois-tu sur cette image \?$/);
+  v.unmount();
+  // 2) Gateway sans image.attach_bytes → message clair, RIEN envoyé, l'aperçu reste.
+  f = fixture(); Object.assign(sdk.host, uploadHost(f, {failImage: true}));
+  v = render(React.createElement(mod.ProjectsPage, {ctx: f.ctx}));
+  await waitFor(() => v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  field = await waitFor(() => { const b = v.getByRole('textbox', {name: 'Écrire à Agent principal…'}); assert.ok(!b.disabled); return b; });
+  composer = field.closest('[data-plugin-composer]');
+  fireEvent.change(field, {target: {value: 'regarde ça'}});
+  await React.act(async () => { fireEvent.drop(composer, {dataTransfer: {types: ['Files'], files: [png()]}}); });
+  await waitFor(() => within(composer).getByTestId('upload-image'));
+  await React.act(async () => { fireEvent.click(within(composer).getByRole('button', {name: 'Envoyer'})); });
+  await waitFor(() => assert.match(v.getAllByRole('alert').map(a => a.textContent).join(' '), /n’a pas accepté la pièce jointe ecran\.png.*unknown method/));
+  assert.equal(f.calls.filter(c => c[1] === 'prompt.submit').length, 0, 'aucun tour envoyé');
+  assert.ok(within(composer).getByTestId('upload-image'), 'l’aperçu reste pour réessayer');
+  assert.equal(field.value, 'regarde ça', 'le texte reste aussi');
+  v.unmount();
+});
