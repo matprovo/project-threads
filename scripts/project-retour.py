@@ -116,6 +116,40 @@ DELEG_BODY = re.compile(r'```hermes-delegate[ \t]*\r?\n([\s\S]*?)```')
 MAX_AUTO_ROUNDS = 6   # same as plugin.js
 
 
+# Same rules as extractDeliverables/summarize in desktop/plugin.js: what a finished thread produced
+# (pull requests, links, file paths named in its final answer) and its one-line summary, so the
+# Context tab and the gallery are right even when the thread finished with Desktop closed.
+DELIV_MAX = 12
+DELIV_URL = re.compile(r"""\bhttps?://[^\s<>()`"'\]]+""")
+DELIV_PATH = re.compile(r"""(?:^|[\s`'"(\[])((?:~|/|[A-Za-z]:\\)(?:[^\s`'"()<>\[\]|]*[\\/])?[^\s`'"()<>\[\]|\\/]+\.[A-Za-z0-9]{1,8})(?=$|[\s`'")\],;:!?]|\.(?:\s|$))""", re.M)
+DELIV_PR = re.compile(r'^https://github\.com/[^/]+/[^/]+/pull/\d+')
+DELIV_ORDER = {'pr': 0, 'file': 1, 'link': 2}
+
+
+def extract_deliverables(text):
+    src = DELEG.sub('', str(text or '')).strip()
+    out, seen = [], set()
+
+    def add(kind, ref):
+        if ref and ref not in seen:
+            seen.add(ref)
+            out.append({'kind': kind, 'ref': ref})
+    for m in DELIV_URL.finditer(src):
+        u = re.sub(r'[.,;:!?)\]]+$', '', m.group(0))
+        add('pr' if DELIV_PR.match(u) else 'link', u)
+    for m in DELIV_PATH.finditer(DELIV_URL.sub(' ', src)):
+        add('file', m.group(1))
+    out.sort(key=lambda d: DELIV_ORDER[d['kind']])        # stable, like Array.prototype.sort
+    return out[:DELIV_MAX]
+
+
+def summarize(text, max_len=140):
+    src = re.sub(r'\n{3,}', '\n\n', DELEG.sub('', str(text or ''))).strip()
+    src = re.sub(r'[#*_`>|]', '', re.sub(r'```[\s\S]*?```', ' ', src))
+    line = next((x.strip() for x in re.split(r'\n+', src) if x.strip()), '')
+    return line[:max_len - 1].rstrip() + '…' if len(line) > max_len else line
+
+
 def parse_delegations(text):
     out = []
     for m in DELEG_BODY.finditer(str(text or '')):
@@ -358,11 +392,14 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
     return sent
 
 
-def settle_thread(proj, key, state):
+def settle_thread(proj, key, state, answer=''):
     """After its report is sent: the thread is no longer « active » nor waiting to report."""
     r = (proj.get('threads') or {}).get(key)
     if not isinstance(r, dict):
         return
+    if state == 'done' and str(answer or '').strip():
+        r['summary'] = summarize(answer)
+        r['deliverables'] = extract_deliverables(answer)
     r.pop('report_pending', None)
     r.pop('relaunched_at', None)
     if r.get('status') in ('creating', 'active'):
@@ -673,8 +710,16 @@ def main(argv=None):
             # 3 = the coordinator's turn waits for an approval in Desktop: the report itself was submitted.
             if code in (0, 3):
                 log('%s/%s: retour envoyé au coordinateur (ref=%s, code %s)' % (pid, key, ref, code))
+                answer = ''
+                if tstate == 'done':
+                    try:
+                        rec = proj['threads'][key]
+                        with ro(state_db(rec['bot'])) as tdb:
+                            answer = last_answer(tdb, rec['session_id'])
+                    except (KeyError, TypeError, OSError, sqlite3.Error):
+                        answer = ''
                 try:
-                    write_project(pj, lambda p, k=key, st=tstate: settle_thread(p, k, st))
+                    write_project(pj, lambda p, k=key, st=tstate, ans=answer: settle_thread(p, k, st, ans))
                 except (OSError, ValueError) as e:
                     log('%s/%s: état du fil non mis à jour (%s)' % (pid, key, e))
                 return 0
