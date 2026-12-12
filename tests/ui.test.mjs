@@ -1427,7 +1427,7 @@ test('delete: Danger zone → exact plan, typed name, running threads acknowledg
   await waitFor(() => assert.match(view.getByRole('status').textContent, /Projet Demo CRM supprimé\. Son dossier est dans la corbeille : \/data\/\.trash\/demo-/));
   assert.deepEqual(w.deletes, [{confirm_name: 'Demo CRM', allow_running: true}]);
   await waitFor(() => view.getByRole('button', {name: 'Ouvrir Atelier'}));
-  assert.ok(!view.queryByRole('button', {name: 'Ouvrir Demo CRM'}));
+  await waitFor(() => assert.ok(!view.queryByRole('button', {name: 'Ouvrir Demo CRM'})));
   // Unpinned and badge forgotten; no Hermes session was deleted, archived or interrupted.
   assert.deepEqual(w.store.pinnedProjects, []);
   assert.deepEqual(w.store.projectSessions, {});
@@ -2050,4 +2050,198 @@ test('gallery: empty install shows a real empty state with a create button', asy
   fireEvent.click(within(empty).getByRole('button', {name: 'Créer un projet'}));
   await waitFor(() => v.getByRole('dialog', {name: 'Nouveau projet'}));
   v.unmount();
+});
+
+// ── Commandes « / » et mentions « @ » (0.7.1) ─────────────────────────────────────────────────
+const CATALOG = {
+  pairs: [['/status', 'Show session info'], ['/new', 'Start a new session'], ['/title', 'Set a title'], ['/personality', 'Set a personality'], ['/browser', 'Terminal browser'], ['/work', 'Run the work skill'], ['/deploy', 'Quick: deploy']],
+  canon: {'/status': '/status', '/new': '/new', '/reset': '/new', '/title': '/title', '/personality': '/personality', '/browser': '/browser'},
+  commands: {'/status': {argument_mode: null, desktop: null, slash_exec: true}, '/new': {argument_mode: null, desktop: null, slash_exec: false}, '/reset': {argument_mode: null, desktop: null, slash_exec: false},
+    '/title': {argument_mode: 'text', desktop: null, slash_exec: true}, '/personality': {argument_mode: 'options', desktop: null, slash_exec: true}, '/browser': {argument_mode: null, desktop: 'terminal', slash_exec: true}},
+  categories: [{name: 'Session', pairs: [['/status', 'Show session info'], ['/new', 'Start a new session'], ['/title', 'Set a title']]}, {name: 'Configuration', pairs: [['/personality', 'Set a personality'], ['/browser', 'Terminal browser']]}, {name: 'User commands', pairs: [['/deploy', 'Quick: deploy']]}],
+  retired: {'/hatch': '/hatch a été remplacée par /pet hatch.'}, skills: {'/work': {usage: 3}}
+};
+function slashHost(f, extra = {}) {
+  return chatHost(f, {
+    'commands.catalog': (r, m, p) => { f.calls.push([r.targetProfile, m, p]); return CATALOG; },
+    'complete.slash': (r, m, p) => { f.calls.push([r.targetProfile, m, p]);
+      if (p.text.startsWith('/personality ')) return {items: [{text: 'pirate', display: 'pirate', meta: 'Arr'}, {text: 'sage', meta: 'Calme'}], replace_from: 13};
+      return {items: [{text: '/status', display: '/status', meta: [['', 'Show session, model, token, and context info']], kind: 'command'}, {text: '/work', meta: 'Run the work skill', kind: 'skill'}, {text: '/browser', meta: 'x', kind: 'command'}].filter(i => i.text.startsWith(p.text.trim())), replace_from: 1}; },
+    'complete.path': (r, m, p) => { f.calls.push([r.targetProfile, m, p]);
+      if (p.word === '@folder:src/') return {items: [{text: '@file:src/a.ts', display: 'a.ts', meta: 'fichier'}]};
+      return {items: p.word.startsWith('@sr') ? [{text: '@folder:src/', display: 'src/', meta: 'dossier'}, {text: '@file:sr.md', meta: ''}] : []}; },
+    'slash.exec': (r, m, p) => { f.calls.push([r.targetProfile, m, p]);
+      if (p.command === 'status') return {output: 'Session: ok\nModel: m1'};
+      if (p.command === 'undo') return {type: 'prefill', message: 'mon ancien message', notice: '↶ Annulé.'};
+      const e = Error('not owned by slash.exec'); e.code = 4011; throw e; },
+    'command.dispatch': (r, m, p) => { f.calls.push([r.targetProfile, m, p]);
+      if (p.name === 'work') return {type: 'skill', name: 'work', message: 'CORPS-DE-LA-COMPETENCE ' + p.arg, display: '/work ' + p.arg};
+      if (p.name === 'deploy') return {type: 'exec', output: 'déployé'};
+      throw Error('not a quick/plugin/skill command: ' + p.name); },
+    ...extra
+  });
+}
+const key = (el, k, o = {}) => React.act(async () => { fireEvent.keyDown(el, {key: k, ...o}); });
+const typeIn = async (el, value) => { await React.act(async () => { fireEvent.change(el, {target: {value}}); }); };
+
+test('slash/mention helpers: parse, trigger, visibility from the live catalog, completion rows', () => {
+  assert.deepEqual(mod.parseSlash('/Title  Mon  titre '), {name: 'title', arg: 'Mon  titre'});
+  assert.deepEqual(mod.parseSlash('/'), {name: '', arg: ''});
+  assert.ok(mod.SLASH_COMMAND_RE.test('/status') && mod.SLASH_COMMAND_RE.test('/work fix') && !mod.SLASH_COMMAND_RE.test('/usr/local') && !mod.SLASH_COMMAND_RE.test('voir /status'));
+  assert.deepEqual(mod.composerTrigger('/sta', 4), {kind: 'slash', text: '/sta', start: 0});
+  assert.equal(mod.composerTrigger('/usr/lo', 7), null, 'un chemin n’est pas une commande');
+  assert.equal(mod.composerTrigger('bonjour /sta', 12), null, 'commande seulement en tête, comme le natif');
+  assert.deepEqual(mod.composerTrigger('voir @src/a', 11), {kind: 'at', query: 'src/a', start: 5});
+  assert.equal(mod.composerTrigger('mail a@b', 8), null, 'une adresse n’est pas une mention');
+  assert.ok(mod.slashOffered(CATALOG, '/status'));
+  assert.ok(!mod.slashOffered(CATALOG, '/new') && !mod.slashOffered(CATALOG, '/reset'), 'non exécutable hors de l’app (slash_exec:false)');
+  assert.ok(!mod.slashOffered(CATALOG, '/browser'), 'réservée au terminal (desktop)');
+  assert.ok(mod.slashOffered(CATALOG, '/work') && mod.slashOffered(CATALOG, '/deploy'), 'extensions toujours proposées');
+  const all = mod.catalogItems(CATALOG);
+  assert.deepEqual(all.map(i => i.text), ['/status', '/title', '/personality', '/deploy', '/work']);
+  assert.deepEqual([...new Set(all.map(i => i.group))], ['Session', 'Configuration', 'User commands', 'skills']);
+  assert.equal(all.find(i => i.text === '/personality').args, true);
+  const rows = mod.slashCompletionItems('/', {items: [{text: '/work', kind: 'skill'}, {text: '/status', meta: [['', 'Info']], kind: 'command'}, {text: '/new', kind: 'command'}]}, CATALOG);
+  assert.deepEqual(rows.map(r => [r.text, r.group, r.meta]), [['/status', 'commands', 'Info'], ['/work', 'skills', '']]);
+  assert.deepEqual(mod.slashCompletionItems('/new', {items: [{text: '/new'}]}, CATALOG).map(r => r.text), ['/new'], 'tapée en entier : visible (Entrée explique la limite)');
+  const args = mod.slashCompletionItems('/personality pi', {items: [{text: 'pirate', meta: 'Arr'}], replace_from: 13}, CATALOG);
+  assert.deepEqual(args.map(r => [r.text, r.display, r.group]), [['/personality pirate', 'pirate', 'options']]);
+  assert.deepEqual(mod.pathCompletionItems('src', {items: [{text: '@folder:src/', meta: 'dossier'}]}).map(r => [r.text, r.display]), [['@folder:src/', 'src/']]);
+  assert.deepEqual(mod.pathCompletionItems('fi', {items: []}).map(r => r.text), ['@file:'], 'sans réponse : débuts de référence du cœur');
+});
+
+test('coordinator composer: « / » opens the native command list (catalog, groups, preview), arrows + Enter pick, Enter runs slash.exec on the SAME session — nothing sent to the model', async () => {
+  const f = fixture(); Object.assign(sdk.host, slashHost(f));
+  const {v, field, composer} = await openPilot(f);
+  const sid = await waitFor(() => { const x = Object.keys(f.sessions)[0]; assert.ok(x); return x; }), rt = f.sessions[sid].rt;
+  await typeIn(field, '/');
+  const list = await waitFor(() => { const l = within(composer).getByRole('listbox', {name: 'Commandes'}); assert.ok(within(l).getAllByRole('option').length >= 4); return l; });
+  const cat = f.calls.find(c => c[1] === 'commands.catalog');
+  assert.equal(cat[2].session_id, rt, 'catalogue de la session (compétences du projet)');
+  const names = within(list).getAllByRole('option').map(o => o.textContent);
+  assert.ok(names.some(n => n.startsWith('/status')) && names.some(n => n.startsWith('/work')) && names.some(n => n.startsWith('/deploy')));
+  assert.ok(!names.some(n => n.startsWith('/new')) && !names.some(n => n.startsWith('/browser')), 'rien de ce que le gateway refuse ou réserve au terminal');
+  assert.match(list.textContent, /Session/); assert.match(list.textContent, /Compétences/);
+  assert.equal(within(composer).getByTestId('completion-preview').textContent, 'Show session info', 'aperçu de la description');
+  await key(field, 'ArrowDown');
+  assert.equal(within(list).getAllByRole('option')[1].getAttribute('aria-selected'), 'true');
+  assert.equal(within(composer).getByTestId('completion-preview').textContent, 'Set a title');
+  await key(field, 'ArrowUp');
+  // Taper filtre via complete.slash ; Entrée prend la ligne → « /status » dans le champ, liste fermée.
+  await typeIn(field, '/sta');
+  await waitFor(() => assert.ok(f.calls.some(c => c[1] === 'complete.slash' && c[2].text === '/sta' && c[2].session_id === rt)));
+  await waitFor(() => assert.deepEqual(within(composer).getAllByTestId('completion-item').map(o => o.textContent.split(' ')[0].replace(/Show.*/, '')), ['/status']));
+  await key(field, 'Enter');
+  await waitFor(() => assert.equal(field.value, '/status '));
+  assert.equal(within(composer).queryByRole('listbox'), null);
+  assert.equal(f.calls.filter(c => c[1] === 'slash.exec').length, 0, 'choisir ne lance rien');
+  // Entrée envoie : slash.exec sur la même session, résultat en carte, pas de tour.
+  await key(field, 'Enter');
+  const ex = await waitFor(() => f.calls.find(c => c[1] === 'slash.exec'));
+  assert.deepEqual([ex[0], ex[2].session_id, ex[2].command], ['default', rt, 'status']);
+  await waitFor(() => assert.match(v.getByTestId('command-note').textContent, /\/status[\s\S]*Session: ok/));
+  assert.equal(f.calls.filter(c => c[1] === 'prompt.submit').length, 0, 'rien envoyé au modèle');
+  assert.equal(field.value, '');
+  // Échap ferme la liste sans rien effacer.
+  await typeIn(field, '/');
+  await waitFor(() => within(composer).getByRole('listbox'));
+  await key(field, 'Escape');
+  assert.equal(within(composer).queryByRole('listbox'), null); assert.equal(field.value, '/');
+  // Masquer la carte.
+  fireEvent.click(within(v.getByTestId('command-note')).getByRole('button', {name: 'Masquer ce résultat de commande'}));
+  await waitFor(() => assert.equal(v.queryByTestId('command-note'), null));
+  assert.equal(Object.keys(f.sessions).length, 1, 'aucune session recréée');
+  v.unmount();
+});
+
+test('slash execution: skill via command.dispatch is a real turn on the same session; quick command output; prefill back in the field; app-only and retired commands explained, never sent', async () => {
+  const f = fixture(); Object.assign(sdk.host, slashHost(f));
+  const {v, field, composer} = await openPilot(f);
+  const sid = await waitFor(() => { const x = Object.keys(f.sessions)[0]; assert.ok(x); return x; }), rt = f.sessions[sid].rt;
+  const send = () => React.act(async () => { fireEvent.click(within(composer).getByRole('button', {name: 'Envoyer'})); });
+  // Compétence : slash.exec refuse → command.dispatch → tour normal avec le corps, bulle = l'appel.
+  await typeIn(field, '/work corrige le bug'); await send();
+  const sub = await waitFor(() => f.calls.find(c => c[1] === 'prompt.submit'));
+  assert.equal(sub[2].session_id, rt); assert.match(sub[2].text, /CORPS-DE-LA-COMPETENCE corrige le bug/);
+  const disp = f.calls.find(c => c[1] === 'command.dispatch');
+  assert.deepEqual([disp[2].session_id, disp[2].name, disp[2].arg], [rt, 'work', 'corrige le bug']);
+  await waitFor(() => v.getByText('/work corrige le bug'));
+  assert.ok(!v.queryByText(/CORPS-DE-LA-COMPETENCE/), 'le corps de la compétence n’est pas affiché');
+  await React.act(async () => { f.sessions[sid].messages.push({role: 'assistant', content: 'ok'}); f.emit({type: 'message.complete', session_id: rt, payload: {text: 'ok'}}); });
+  await waitFor(() => assert.ok(!field.disabled));
+  // Commande rapide (quick_commands) : sortie en carte.
+  await typeIn(field, '/deploy'); await send();
+  await waitFor(() => assert.match(v.getAllByTestId('command-note').at(-1).textContent, /déployé/));
+  // /undo → prefill : le message revient dans le champ, rien n'est envoyé.
+  const before = f.calls.filter(c => c[1] === 'prompt.submit').length;
+  await typeIn(field, '/undo'); await send();
+  await waitFor(() => assert.equal(field.value, 'mon ancien message'));
+  assert.match(v.getAllByTestId('command-note').at(-1).textContent, /Annulé/);
+  // /new (et son alias /reset) : le catalogue dit « non exécutable ici » → expliqué, jamais envoyé.
+  await typeIn(field, '/reset'); await send();
+  await waitFor(() => assert.match(v.getAllByTestId('command-note').at(-1).textContent, /\/reset est gérée par l’app Hermes/));
+  assert.ok(!f.calls.some(c => ['slash.exec', 'command.dispatch'].includes(c[1]) && /reset|new/.test(c[2].command || c[2].name)));
+  // Commande retirée : la notice du cœur.
+  await typeIn(field, '/hatch'); await send();
+  await waitFor(() => assert.match(v.getAllByTestId('command-note').at(-1).textContent, /pet hatch/));
+  // Inconnue : l'erreur de slash.exec, pas le bruit de routage.
+  await typeIn(field, '/zzz'); await send();
+  await waitFor(() => assert.match(v.getAllByTestId('command-note').at(-1).textContent, /Erreur : not owned by slash\.exec/));
+  assert.equal(f.calls.filter(c => c[1] === 'prompt.submit').length, before, 'aucun tour pour ces commandes');
+  assert.equal(Object.keys(f.sessions).length, 1);
+  v.unmount();
+});
+
+test('coordinator composer: « @ » lists files from complete.path; a folder keeps the list open on its children; the picked @file: reference goes in the message', async () => {
+  const f = fixture(); Object.assign(sdk.host, slashHost(f));
+  const {v, field, composer} = await openPilot(f);
+  const sid = await waitFor(() => { const x = Object.keys(f.sessions)[0]; assert.ok(x); return x; }), rt = f.sessions[sid].rt;
+  await typeIn(field, 'regarde @sr');
+  const list = await waitFor(() => within(composer).getByRole('listbox', {name: 'Fichiers et dossiers'}));
+  const req = await waitFor(() => { const c = f.calls.find(c => c[1] === 'complete.path'); assert.ok(c); return c; });
+  assert.deepEqual([req[2].session_id, req[2].word], [rt, '@sr']);
+  await waitFor(() => assert.equal(within(list).getAllByRole('option').length, 2));
+  assert.equal(within(composer).getByTestId('completion-preview').textContent, 'dossier');
+  await key(field, 'Tab');
+  await waitFor(() => assert.equal(field.value, 'regarde @folder:src/'));
+  await waitFor(() => assert.ok(f.calls.some(c => c[1] === 'complete.path' && c[2].word === '@folder:src/')), 'le dossier liste ses enfants');
+  await waitFor(() => assert.match(within(composer).getByRole('listbox').textContent, /a\.ts/));
+  fireEvent.mouseDown(within(composer).getAllByTestId('completion-item')[0]);
+  await waitFor(() => assert.equal(field.value, 'regarde @file:src/a.ts '));
+  assert.equal(within(composer).queryByRole('listbox'), null);
+  await typeIn(field, field.value + 'stp');
+  await waitFor(() => assert.equal(within(composer).queryByRole('listbox'), null));
+  await key(field, 'Enter');
+  const sub = await waitFor(() => f.calls.find(c => c[1] === 'prompt.submit'));
+  assert.match(sub[2].text, /regarde @file:src\/a\.ts stp$/);
+  assert.equal(f.calls.filter(c => c[1] === 'slash.exec').length, 0);
+  v.unmount();
+});
+
+test('thread composer: the same « / » list and execution run on the THREAD session (its bot), not the coordinator', async () => {
+  const f = fixture(); Object.assign(sdk.host, slashHost(f));
+  let dk = 0; const pc = mod.createProjects(sdk.host, f.ctx, () => 'slashkey-' + (++dk));
+  const v = render(React.createElement(mod.ProjectsPage, {ctx: f.ctx, controller: pc}));
+  await waitFor(() => v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  await waitFor(() => assert.ok(pc.state.views.main?.runtime));
+  const mainRt = pc.state.views.main.runtime;
+  f.emit({type: 'message.complete', session_id: mainRt, profile: 'default', seq: 10, payload: {text: '```hermes-delegate\n{"bot":"alice","chantier":"c","title":"Fil A","task":"Fais A."}\n```'}});
+  const k = await until(() => { const t = Object.keys(pc.state.project.threads); return t.length === 1 && pc.record(t[0]).session_id && t[0]; });
+  await waitFor(() => v.getByRole('button', {name: 'Retour aux fils'}));
+  await until(() => pc.state.views[k] && pc.state.views[k].running === false);
+  const trt = pc.state.views[k].runtime;
+  const tfield = await waitFor(() => { const b = v.getByRole('textbox', {name: 'Répondre à Alice…'}); assert.ok(!b.disabled); return b; });
+  const tcomp = tfield.closest('[data-plugin-composer]');
+  await typeIn(tfield, '/st');
+  await waitFor(() => within(tcomp).getByRole('listbox', {name: 'Commandes'}));
+  const cs = await waitFor(() => { const c = f.calls.filter(c => c[1] === 'complete.slash').at(-1); assert.ok(c); return c; });
+  await waitFor(() => assert.equal(within(tcomp).getAllByTestId('completion-item').length, 1));
+  assert.deepEqual([cs[0], cs[2].session_id], ['alice', trt]);
+  await key(tfield, 'Enter'); await key(tfield, 'Enter');
+  const ex = await waitFor(() => f.calls.find(c => c[1] === 'slash.exec'));
+  assert.deepEqual([ex[0], ex[2].session_id, ex[2].command], ['alice', trt, 'status']);
+  await waitFor(() => assert.match(v.getAllByTestId('command-note').at(-1).textContent, /Session: ok/));
+  assert.notEqual(trt, mainRt);
+  v.unmount(); pc.dispose();
 });
