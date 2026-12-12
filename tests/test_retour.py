@@ -197,5 +197,20 @@ class AllerRetour(Base):
         self.assertIn('arrêté', (self.root / 'retour.log').read_text())
 
 
+
+class SansNomFige(unittest.TestCase):
+    def test_coordinator_comes_from_project_then_settings_then_hermes_root_profile(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('retour', SCRIPT)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        self.assertEqual(m.coord_bot({'main': {'bot': 'ana'}, 'coordinator_bot': 'bea'}, {'default_coordinator_bot': 'cy'}), 'ana')
+        self.assertEqual(m.coord_bot({'coordinator_bot': 'bea'}, {'default_coordinator_bot': 'cy'}), 'bea')
+        self.assertEqual(m.coord_bot({}, {'default_coordinator_bot': 'cy'}), 'cy')
+        self.assertEqual(m.coord_bot({}, {}), 'default')
+        src = SCRIPT.read_text(encoding='utf-8').lower()
+        for name in ('jarvis', 'julien', 'eames', 'sophie', 'gpt-', 'qwen'):
+            self.assertNotIn(name, src)
+
 if __name__ == '__main__':
     unittest.main()

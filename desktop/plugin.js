@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, useEffect, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.6.24';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.6.25';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -32,6 +32,9 @@ export function applySettings(raw) {
   return SETTINGS;
 }
 export const settings = () => SETTINGS;
+// Coordinator profile when a project names none: this install's settings.json default_coordinator_bot,
+// else Hermes' own root profile (`default`). No bot or model name is fixed in the plugin.
+export const fallbackCoordinator = () => SETTINGS.default_coordinator_bot || COORDINATOR;
 export const botLabel = bot => SETTINGS.labels[bot] || (bot === COORDINATOR ? t('bot.main') : bot ? bot[0].toUpperCase() + bot.slice(1) : '');
 const coordinatorName = () => SETTINGS.coordinator_label || t('coordinator');
 const pilotName = () => SETTINGS.pilot_name || t('pilot');
@@ -1310,7 +1313,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   // configurable par projet via `coordinator_bot` : sur une connexion où `default` n'est pas routé
   // (p.ex. un pont distant qui n'expose que certains profils), on choisit un bot réellement exposé.
   // Le projet d'origine (dossier `test` d'une install antérieure) reste verrouillé sur `default`.
-  const coordinatorBot = () => isPilot ? COORDINATOR : (state.project?.coordinator_bot || COORDINATOR);
+  const coordinatorBot = () => isPilot ? COORDINATOR : (state.project?.coordinator_bot || fallbackCoordinator());
   const coordinatorLabel = () => isPilot ? botLabel(COORDINATOR) : coordinatorName();
   // Profil Hermes actif au moment d'ouvrir le projet. Il ne choisit RIEN côté sessions : le
   // coordinateur et les fils passent par des routes explicites (host.requestProfile vers
@@ -1369,7 +1372,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     // Chosen working folder: optional key, never added when absent (the pilot's project.json is not
     // rewritten for it) and ignored on the pilot.
     if ('workdir' in out && (typeof out.workdir !== 'string' || projectId === PROJECT_ID)) delete out.workdir;
-    const coord = projectId === PROJECT_ID ? COORDINATOR : (typeof out.coordinator_bot === 'string' && out.coordinator_bot.trim() ? out.coordinator_bot.trim() : COORDINATOR);
+    const coord = projectId === PROJECT_ID ? COORDINATOR : (typeof out.coordinator_bot === 'string' && out.coordinator_bot.trim() ? out.coordinator_bot.trim() : fallbackCoordinator());
     out.coordinator_bot = coord;
     if (!Array.isArray(out.bots) || !out.bots.length) out.bots = SETTINGS.default_bots.slice();
     out.bots = out.bots.filter(b => typeof b === 'string' && b !== coord && !hidden(b));
@@ -2103,7 +2106,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const b = String(bot || '').trim();
       if (!b || hidden(b)) throw Error(t('err.pickCoord'));
       await routeFor(b);                                       // refuse un bot non routable sur cette connexion
-      const changed = (state.project?.coordinator_bot || COORDINATOR) !== b;
+      const changed = (state.project?.coordinator_bot || fallbackCoordinator()) !== b;
       await update(p => {
         p.coordinator_bot = b;
         p.bots = (p.bots || []).filter(x => x !== b);           // le coordinateur n'est pas aussi un bot délégué
@@ -3144,7 +3147,7 @@ function SettingsAgents({p, setNotice}) {
   const [tmodel, setTModel] = useState(project.thread_model || '');
   const [tmodelP, setTModelP] = useState(project.thread_provider || '');
   const [msaved, setMSaved] = useState('');
-  const cbot = project.coordinator_bot || COORDINATOR;
+  const cbot = project.coordinator_bot || fallbackCoordinator();
   const cchoices = [...new Set([...(p.state.coordinatorChoices || []), cbot])].sort();
   const mdirty = coord !== (project.coordinator_model || '') || tmodel !== (project.thread_model || '')
     || coordP !== (project.coordinator_provider || '') || tmodelP !== (project.thread_provider || '');
@@ -3353,7 +3356,7 @@ function Pill({label, aria, disabled, onClick, testid, expanded}) {
   ]});
 }
 
-// Barre « modèle + réflexion » DANS le composer, comme le vrai chat Hermes (« GPT-x · Med ⌄ »).
+// Barre « modèle + réflexion » DANS le composer, comme le vrai chat Hermes (« modèle · effort ⌄ »).
 // Modèle → le ModelCatalogMenu natif (recherche, groupes fournisseurs, sous-menu réflexion) ;
 // Réflexion → la liste des niveaux Hermes (Off + REASONING_EFFORTS). Même session_id conservé.
 // Voix d'un composer (coordinateur ou fil) : dictée sur la session de CE composer, conversation vocale
@@ -3425,7 +3428,7 @@ function ResizeHandle({width, min, max, onResize}) {
 // conversation coordinateur, agent différent). Masqué pour le pilote (verrouillé sur son coordinateur).
 export function CoordinatorBotPicker({p, setNotice}) {
   if (p.isPilot) return null;
-  const current = p.state.project?.coordinator_bot || COORDINATOR;
+  const current = p.state.project?.coordinator_bot || fallbackCoordinator();
   const choices = [...new Set([...(p.state.coordinatorChoices || []), current])].sort();
   const busy = !!p.state.busy.main;
   // Marqué « no-drag » : ce sélecteur vit au coin supérieur droit, là où la barre de titre native

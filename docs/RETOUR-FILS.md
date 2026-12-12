@@ -78,7 +78,7 @@ n'était envoyée qu'au premier message (150 messages plus tôt), et le retour d
 - Le contexte (avec ces règles) repart quand les règles ou la liste de bots changent (une nouvelle version les
   renvoie donc une fois) et toutes les 12 réponses du coordinateur.
 
-## Aller-retour automatique Jarvis ↔ fil (0.6.24)
+## Aller-retour automatique coordinateur ↔ fil (0.6.24)
 Le retour remontait, mais la relance de Jarvis vers le fil n'était exécutée que par Desktop ouvert : Desktop
 fermé, la boucle s'arrêtait après le premier retour.
 - **Desktop fermé** : à chaque passage, `project-retour.py` lit les 3 dernières réponses du coordinateur ; une
@@ -93,3 +93,10 @@ fermé, la boucle s'arrêtait après le premier retour.
   relance n'est pas envoyée et Desktop affiche pourquoi.
 - **Tu reprends la main** : un message de ta part au coordinateur ou dans le fil remet le compteur à zéro, et
   un tour que tu tapes dans le fil n'est pas renvoyé au coordinateur.
+
+## Aucun nom figé (0.6.25)
+Le plugin ne fixe aucun nom de bot, de profil ni de modèle. Le coordinateur d'un projet vient de
+`main.bot`, puis `coordinator_bot` du projet, puis `default_coordinator_bot` de `settings.json`, et
+seulement en dernier du profil racine de Hermes (`default`, celui de `~/.hermes`). Même ordre dans le
+Desktop, le backend et `scripts/project-retour.py`. Les modèles sont toujours lus dans le catalogue
+Hermes de l'installation.

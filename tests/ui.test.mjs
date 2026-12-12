@@ -733,6 +733,17 @@ test('generic install: no bot names or paths baked in; settings.json drives labe
   mod.applySettings(null);
 });
 
+test('aucun bot codé en dur : coordinateur par défaut = settings.json, sinon le profil racine de Hermes', () => {
+  mod.applySettings(null);
+  assert.equal(mod.fallbackCoordinator(), 'default', 'sans réglage : profil racine de Hermes');
+  mod.applySettings({default_coordinator_bot: 'zoe'});
+  assert.equal(mod.fallbackCoordinator(), 'zoe', 'réglage de cette installation');
+  mod.applySettings(null);
+  const src = fs.readFileSync(new URL('../desktop/plugin.js', import.meta.url), 'utf8').toLowerCase();
+  for (const name of ['jarvis', 'julien', 'eames', 'sophie', 'gpt-', 'qwen', 'profile 2'])
+    assert.ok(!src.includes(name), 'nom figé dans le plugin : ' + name);
+});
+
 test('design natif Hermes : kit du SDK détecté, utilisé, et replis honnêtes sur une build sans kit', async () => {
   // nativeKit() lit le module SDK : vide = tout en repli, liste exacte des absents.
   const none = mod.nativeKit({});

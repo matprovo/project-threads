@@ -225,12 +225,23 @@ def write_project(path: Path, change):
     return proj
 
 
-def follow_ups(pid, pj, proj, settle, now, dry):
+def coord_bot(proj, conf=None):
+    """Coordinator profile, never a fixed name: project's main bot, then the project's coordinator_bot,
+    then settings.json default_coordinator_bot, and only then Hermes' own root profile (`default`)."""
+    main = proj.get('main') or {}
+    conf = conf if isinstance(conf, dict) else {}
+    for v in (main.get('bot'), proj.get('coordinator_bot'), conf.get('default_coordinator_bot')):
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return 'default'
+
+
+def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
     """Back-and-forth while Desktop is closed: the coordinator's answer relaunches a thread it already
     has (same « chantier ») → the instruction is sent to that thread, which reports back when done.
     New threads are left to Desktop (it runs them when the project is opened)."""
     main = proj.get('main') or {}
-    msid, mbot = main.get('session_id'), main.get('bot') or proj.get('coordinator_bot') or 'default'
+    msid, mbot = main.get('session_id'), coord_bot(proj, conf)
     if not msid or not BOT.match(mbot):
         return 0
     try:
@@ -376,7 +387,7 @@ def candidates(pid, proj, conf, lang, settle, now):
     """Reports ready to send for one project: list of (main_bot, main_session, envelope)."""
     main = proj.get('main') or {}
     msid = main.get('session_id')
-    mbot = main.get('bot') or proj.get('coordinator_bot') or 'default'
+    mbot = coord_bot(proj, conf)
     if not msid or not BOT.match(mbot):
         return []
     chantiers = set(v for v in (proj.get('chantiers') or {}).values() if isinstance(v, str))
@@ -446,7 +457,7 @@ def main(argv=None):
         except (OSError, ValueError):
             continue
         try:
-            if follow_ups(pid, pj, proj, 60.0, now, a.dry_run):
+            if follow_ups(pid, pj, proj, 60.0, now, a.dry_run, conf):
                 proj = json.loads(pj.read_text(encoding='utf-8'))
         except (OSError, ValueError) as e:
             log('%s: relances non traitées (%s)' % (pid, e))
