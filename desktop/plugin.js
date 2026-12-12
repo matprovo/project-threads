@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, useEffect, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.6.18';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.6.19';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -189,6 +189,14 @@ export const MESSAGES = {
     'tr.working': '{name} is working…',
     'composer.send': 'Send',
     'composer.remove': 'Remove {path}',
+    'composer.attach': 'Attach images or files (you can also paste or drop them here)',
+    'composer.dropHere': 'Drop to attach',
+    'composer.imageOnly': 'What do you see in this image?',
+    'composer.tooBig': '{name} is too large ({size} MB; limit {max} MB).',
+    'composer.tooMany': 'At most {n} attachments per message.',
+    'composer.unreadable': 'Could not read {name}.',
+    'composer.noSteerUploads': 'Attachments go with a new message: wait for the end of the turn to send them.',
+    'err.attachFailed': 'Hermes did not accept the attachment {name}. Nothing was sent. {reason}',
     'voice.dictate': 'Dictate (speech to text)',
     'voice.stop': 'Stop and transcribe',
     'voice.transcribing': 'Transcribing…',
@@ -626,6 +634,14 @@ export const MESSAGES = {
     'tr.working': '{name} travaille…',
     'composer.send': 'Envoyer',
     'composer.remove': 'Retirer {path}',
+    'composer.attach': 'Joindre des images ou des fichiers (tu peux aussi les coller ou les déposer ici)',
+    'composer.dropHere': 'Déposer pour joindre',
+    'composer.imageOnly': 'Que vois-tu sur cette image ?',
+    'composer.tooBig': '{name} est trop volumineux ({size} Mo ; limite {max} Mo).',
+    'composer.tooMany': 'Au plus {n} pièces jointes par message.',
+    'composer.unreadable': 'Impossible de lire {name}.',
+    'composer.noSteerUploads': 'Les pièces jointes partent avec un nouveau message : attends la fin du tour pour les envoyer.',
+    'err.attachFailed': 'Hermes n’a pas accepté la pièce jointe {name}. Rien n’a été envoyé. {reason}',
     'voice.dictate': 'Dicter (voix → texte)',
     'voice.stop': 'Arrêter et transcrire',
     'voice.transcribing': 'Transcription…',
@@ -1437,12 +1453,38 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     return state.views[key];
   }
 
-  async function submit(key, text, attachments) {
+  // Pièces jointes du composer (images collées/déposées, fichiers) : même voie que le composer natif
+  // de Hermes Desktop (use-prompt-actions) — `image.attach_bytes` met l'image en file sur la session,
+  // `file.attach` (data_url) dépose le fichier dans l'espace de la session et rend une référence
+  // `@file:` placée avant le texte ; puis `prompt.submit` emporte les images en file.
+  async function stageUploads(route, v, uploads) {
+    const refs = [], staged = [];
+    const undo = () => Promise.all(staged.map(path => rpc(route, 'image.detach', {session_id: v.runtime, path}).catch(() => {})));
+    for (const u of uploads) {
+      let r;
+      try {
+        r = u.kind === 'image'
+          ? await rpc(route, 'image.attach_bytes', {session_id: v.runtime, content_base64: base64FromDataUrl(u.dataUrl), filename: u.name})
+          : await rpc(route, 'file.attach', {session_id: v.runtime, name: u.name, data_url: u.dataUrl});
+      } catch (e) { await undo(); throw Error(t('err.attachFailed', {name: u.name, reason: e.message || e})); }
+      if (!r?.attached || (u.kind !== 'image' && !r.ref_text)) { await undo(); throw Error(t('err.attachFailed', {name: u.name, reason: r?.message || ''})); }
+      if (u.kind === 'image') staged.push(r.path || ''); else refs.push(r.ref_text);
+    }
+    return {refs, undo};
+  }
+
+  async function submit(key, text, attachments, uploads = []) {
     const v = await refresh(key, false), rec = record(key);
     if (v.running || h.state.busyBySession.get()[v.runtime]) throw Error(t('err.turnRunning'));
-    const {text: full, sha} = await compose(key, text, attachments);
     const route = await routeFor(botOf(key), rec.route);
-    v.messages = [...v.messages, {role: 'user', content: full}];
+    const {refs, undo} = uploads.length ? await stageUploads(route, v, uploads) : {refs: [], undo: async () => {}};
+    // Même règle que le composer natif : références de fichiers d'abord, puis le texte ; une image seule
+    // reçoit la question par défaut.
+    const body = [refs.join('\n'), text.trim() ? text : ''].filter(Boolean).join('\n\n') || (uploads.some(u => u.kind === 'image') ? t('composer.imageOnly') : '');
+    let full, sha;
+    try { ({text: full, sha} = await compose(key, body, attachments)); } catch (e) { await undo(); throw e; }
+    const images = uploads.filter(u => u.kind === 'image').map(u => ({name: u.name, src: u.dataUrl}));
+    v.messages = [...v.messages, {role: 'user', content: full, ...(images.length ? {images} : null)}];
     v.running = true; v.live = ''; v.error = '';
     emit();
     try {
@@ -1451,6 +1493,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       v.receipt = await rpc(route, 'prompt.submit', {session_id: v.runtime, text: full, input_id: id()});
     } catch (e) {
       v.running = false; v.uncertain = true;
+      await undo();
       await update(p => { const r = key === 'main' ? p.main : p.threads[key]; r.status = 'uncertain_submission'; }).catch(() => {});
       throw Error(t('err.sendUnconfirmed', {reason: e.message || e}));
     }
@@ -1670,9 +1713,11 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       if (text.trim()) await submit(key, text, attachments);
       return key;
     }),
-    send: (key, text, attachments) => guard(key, async () => {
-      if (!text.trim()) throw Error(t('err.emptyMessage'));
-      return submit(key, text, attachments);
+    send: (key, text, attachments, uploads) => guard(key, async () => {
+      const ups = Array.isArray(uploads) ? uploads : [];
+      if (!text.trim() && !ups.length) throw Error(t('err.emptyMessage'));
+      if (ups.length > UPLOAD_MAX_COUNT) throw Error(t('composer.tooMany', {n: UPLOAD_MAX_COUNT}));
+      return submit(key, text, attachments, ups);
     }),
     // Instruction to one open thread: native steer on an active turn, otherwise a new turn in the same thread.
     instruct: (key, text) => guard(key, async () => {
@@ -2026,6 +2071,8 @@ function Transcript({view, name, empty}) {
       const {body, context, files, via} = splitPrompt(textOf(m));
       return jsxs('div', {style: {display: 'flex', flexDirection: 'column', alignItems: 'flex-end', margin: '18px 0'}, children: [
         (context || files.length || m.steer || via) ? jsx('div', {style: {...S.muted, ...S.small, marginBottom: 4}, children: [m.steer ? t('tr.steer') : '', via ? t('tr.via', {bot: botLabel(via)}) : '', context ? t('tr.context') : '', ...files.map(f => t('tr.file', {name: f}))].filter(Boolean).join(' · ')}) : null,
+        m.images?.length ? jsx('div', {'data-testid': 'message-images', style: {display: 'flex', flexWrap: 'wrap', gap: 6, justifyContent: 'flex-end', marginBottom: 6, maxWidth: '85%'}, children: m.images.map((im, j) =>
+          jsx('img', {src: im.src, alt: im.name, title: im.name, style: {maxWidth: 220, maxHeight: 160, borderRadius: 10, border: '1px solid var(--ui-stroke-secondary)', objectFit: 'cover'}}, j))}) : null,
         jsx('div', {style: {background: 'var(--ui-chat-bubble-background, var(--ui-bg-elevated))', borderRadius: 12, padding: '10px 14px', maxWidth: '85%', whiteSpace: 'pre-wrap'}, children: body})
       ]}, i);
     }
@@ -2122,25 +2169,96 @@ export function DictationButton({onText, transcribe, onError, disabled}) {
     children: phase === 'transcribing' ? jsx(Icon, {name: 'loading', spin: true}) : jsx(Icon, {name: phase === 'recording' ? 'debug-stop' : 'mic'})});
 }
 
+// ── Pièces jointes du composer (coller / glisser-déposer / bouton trombone) ──
+// Plafond client sous celui du gateway (25 Mo par image, `_ATTACH_BYTES_MAX_BYTES`) : la donnée passe
+// en base64 dans une trame WebSocket.
+export const UPLOAD_MAX_BYTES = 20 * 1024 * 1024;
+export const UPLOAD_MAX_COUNT = 10;
+export function base64FromDataUrl(dataUrl) { const s = String(dataUrl || ''), i = s.indexOf(','); return i >= 0 ? s.slice(i + 1) : ''; }
+// Fichiers d'un DataTransfer (presse-papiers ou dépôt). Une capture collée arrive souvent seulement
+// dans `items` (kind 'file') : on lit `files` d'abord, sinon `items`.
+export function filesFromTransfer(dt) {
+  if (!dt) return [];
+  const files = Array.from(dt.files || []).filter(Boolean);
+  if (files.length) return files;
+  return Array.from(dt.items || []).filter(it => it && it.kind === 'file').map(it => it.getAsFile?.()).filter(Boolean);
+}
+const extOfMime = m => ({'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp', 'image/bmp': 'bmp'})[m] || 'png';
+export function readUpload(file) {
+  return new Promise((resolve, reject) => {
+    const mime = file.type || '';
+    const kind = mime.startsWith('image/') ? 'image' : 'file';
+    // Une capture collée s'appelle souvent « image.png » ou n'a pas de nom : on lui en donne un lisible.
+    const name = file.name && file.name !== 'image.png' ? file.name : kind === 'image' ? 'pasted-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19) + '.' + extOfMime(mime) : (file.name || 'file');
+    const mb = n => (n / 1048576).toFixed(1);
+    if (file.size > UPLOAD_MAX_BYTES) return reject(Error(t('composer.tooBig', {name, size: mb(file.size), max: mb(UPLOAD_MAX_BYTES)})));
+    const r = new FileReader();
+    r.onload = () => typeof r.result === 'string' && r.result.includes(',') ? resolve({id: 'up-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8), kind, name, mime, size: file.size, dataUrl: r.result}) : reject(Error(t('composer.unreadable', {name})));
+    r.onerror = () => reject(Error(t('composer.unreadable', {name})));
+    r.readAsDataURL(file);
+  });
+}
+
+function UploadChip({u, onRemove}) {
+  const remove = jsx(Ghost, {icon: 'close', label: t('composer.remove', {path: u.name}), onClick: onRemove, style: {width: 16, height: 16}});
+  if (u.kind === 'image') return jsxs('div', {'data-testid': 'upload-image', title: u.name, style: {position: 'relative', width: 56, height: 56, borderRadius: 8, overflow: 'hidden', border: '1px solid var(--ui-stroke-secondary)', background: 'var(--ui-bg-elevated)'}, children: [
+    jsx('img', {src: u.dataUrl, alt: u.name, style: {width: '100%', height: '100%', objectFit: 'cover', display: 'block'}}),
+    jsx('div', {style: {position: 'absolute', top: 2, right: 2, borderRadius: 6, background: 'var(--ui-bg-elevated)'}, children: remove})]});
+  return jsx(Tag, {variant: 'muted', 'data-testid': 'upload-file', children: [jsx(Icon, {name: 'file', size: 12}), u.name, remove]});
+}
+
 // Composer : la surface du composer de Hermes (anneau `composerSurfaceRing`, fond `--composer-fill`,
 // rayon et largeur de colonne du chat), bouton d'envoi rond `PRIMARY_ICON_BTN`. Le champ reste un
 // Textarea natif : l'éditeur riche du composer (chips @/slash) n'est pas exporté aux plugins.
-function Composer({placeholder, disabled, onSend, attachments, onDrop, hint, controls, voice, submitLabel = t('composer.send')}) {
+function Composer({placeholder, disabled, onSend, attachments, onDrop, hint, controls, voice, uploadsBlocked, submitLabel = t('composer.send')}) {
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
-  const send = async () => {
-    if (!text.trim() || disabled || sending) return;
-    setSending(true);
-    try { if (await onSend(text)) setText(''); } finally { setSending(false); }
+  const [uploads, setUploads] = useState([]);
+  const [uploadErr, setUploadErr] = useState('');
+  const [over, setOver] = useState(false);
+  const picker = useRef(null);
+  const canUpload = !disabled && !sending;
+  const addFiles = async files => {
+    if (!files.length) return;
+    if (uploadsBlocked) { setUploadErr(t('composer.noSteerUploads')); return; }
+    const errs = [], got = [];
+    for (const f of files) { try { got.push(await readUpload(f)); } catch (e) { errs.push(e.message || String(e)); } }
+    setUploads(cur => {
+      const next = [...cur, ...got];
+      if (next.length > UPLOAD_MAX_COUNT) errs.push(t('composer.tooMany', {n: UPLOAD_MAX_COUNT}));
+      return next.slice(0, UPLOAD_MAX_COUNT);
+    });
+    setUploadErr(errs.join(' '));
   };
+  const send = async () => {
+    if ((!text.trim() && !uploads.length) || disabled || sending) return;
+    if (uploads.length && uploadsBlocked) { setUploadErr(t('composer.noSteerUploads')); return; }
+    setSending(true);
+    try { if (await onSend(text, uploads)) { setText(''); setUploads([]); setUploadErr(''); } } finally { setSending(false); }
+  };
+  // Coller : seulement quand le presse-papiers porte des fichiers (capture, image copiée) ; le texte
+  // collé suit le comportement normal du champ.
+  const onPaste = e => { const files = filesFromTransfer(e.clipboardData); if (files.length) { e.preventDefault(); if (canUpload) addFiles(files); } };
+  const hasFiles = e => { const ty = e.dataTransfer?.types; return !ty || Array.from(ty).includes('Files'); };
+  const onDragOver = e => { if (!canUpload || !hasFiles(e)) return; e.preventDefault(); setOver(true); };
+  const onDragLeave = () => setOver(false);
+  const onDropFiles = e => { setOver(false); const files = filesFromTransfer(e.dataTransfer); if (!files.length || !canUpload) return; e.preventDefault(); addFiles(files); };
   const ring = sdk.composerSurfaceRing || '';
-  return jsx('div', {style: {padding: '8px 16px 14px', flexShrink: 0}, children: jsxs('div', {'data-slot': 'composer-surface', 'data-plugin-composer': '', className: cn('relative', ring),
-    style: {...S.column, position: 'relative', borderRadius: 'var(--portal-radius-composer, 16px)', background: 'var(--composer-fill, var(--ui-bg-elevated))', padding: '8px 8px 6px 12px', boxShadow: 'var(--portal-shadow-composer, none)', ...(ring ? null : {border: '1px solid var(--ui-stroke-secondary)'})}, children: [
+  const ready = text.trim() || uploads.length;
+  return jsx('div', {style: {padding: '8px 16px 14px', flexShrink: 0}, children: jsxs('div', {'data-slot': 'composer-surface', 'data-plugin-composer': '', 'data-drop-over': over ? '' : undefined, className: cn('relative', ring),
+    onDragOver, onDragLeave, onDrop: onDropFiles,
+    style: {...S.column, position: 'relative', borderRadius: 'var(--portal-radius-composer, 16px)', background: 'var(--composer-fill, var(--ui-bg-elevated))', padding: '8px 8px 6px 12px', boxShadow: 'var(--portal-shadow-composer, none)', ...(ring ? null : {border: '1px solid var(--ui-stroke-secondary)'}), ...(over ? {outline: '2px dashed var(--ui-accent, var(--ui-stroke-primary))', outlineOffset: -2} : null)}, children: [
+    over ? jsx('div', {'aria-hidden': true, style: {position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', borderRadius: 'inherit', background: 'color-mix(in srgb, var(--ui-bg-elevated) 85%, transparent)', ...S.small, pointerEvents: 'none', zIndex: 1}, children: t('composer.dropHere')}) : null,
+    uploads.length ? jsx('div', {'data-testid': 'composer-uploads', style: {display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 6, alignItems: 'center'}, children: uploads.map(u => jsx(UploadChip, {u, onRemove: () => setUploads(cur => cur.filter(x => x.id !== u.id))}, u.id))}) : null,
+    uploadErr ? jsx('div', {role: 'alert', style: {...S.small, color: 'var(--ui-red)', marginBottom: 4}, children: uploadErr}) : null,
     attachments?.length ? jsx('div', {style: {display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 6}, children: attachments.map(a => jsx(Tag, {variant: 'muted', children: [jsx(Icon, {name: 'file', size: 12}), a.path, jsx(Ghost, {icon: 'close', label: t('composer.remove', {path: a.path}), onClick: () => onDrop(a), style: {width: 16, height: 16}})]}, a.folder + a.path))}) : null,
-    jsx(Textarea, {'aria-label': placeholder, placeholder, value: text, rows: 2, disabled: disabled || sending, onChange: e => setText(e.target.value),
+    jsx(Textarea, {'aria-label': placeholder, placeholder, value: text, rows: 2, disabled: disabled || sending, onChange: e => setText(e.target.value), onPaste,
       onKeyDown: e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent?.isComposing) { e.preventDefault(); send(); } },
       style: {width: '100%', resize: 'none', border: 0, background: 'transparent', boxShadow: 'none', outline: 'none', padding: '4px 0', minHeight: 0, fontSize: 'var(--conversation-text-font-size, 14px)', color: 'var(--ui-text-primary)'}}),
     jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8, ...S.small, ...S.muted}, children: [
+      jsx('input', {ref: picker, type: 'file', multiple: true, hidden: true, 'data-testid': 'composer-file-input', tabIndex: -1,
+        onChange: e => { const files = Array.from(e.target.files || []); e.target.value = ''; addFiles(files); }}),
+      jsx(Ghost, {icon: 'attach', label: t('composer.attach'), 'data-testid': 'composer-attach', disabled: !canUpload || !!uploadsBlocked, onClick: () => picker.current?.click()}),
       jsx('span', {style: {flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: hint || ''}),
       controls || null,
       voice?.transcribe && dictationSupport() ? jsx(DictationButton, {disabled: disabled || sending, transcribe: voice.transcribe, onError: voice.onError,
@@ -2149,8 +2267,8 @@ function Composer({placeholder, disabled, onSend, attachments, onDrop, hint, con
         'aria-label': voice.chatInPlace ? t('voice.chat') : t('voice.chatNative'), title: voice.chatInPlace ? t('voice.chat') : t('voice.chatNative'),
         disabled: !!voice.chatDisabled, style: {...NO_DRAG, width: 28, height: 28}, onClick: voice.chat, children: jsx(Icon, {name: 'unmute'})}) : null,
       sdk.PRIMARY_ICON_BTN
-        ? jsx(Button, {variant: 'ghost', size: 'icon', 'aria-label': submitLabel, title: submitLabel, className: sdk.PRIMARY_ICON_BTN, style: {width: 28, height: 28}, disabled: disabled || sending || !text.trim(), onClick: send, children: jsx(Icon, {name: 'arrow-up'})})
-        : jsx(Button, {size: 'sm', disabled: disabled || sending || !text.trim(), onClick: send, children: submitLabel})
+        ? jsx(Button, {variant: 'ghost', size: 'icon', 'aria-label': submitLabel, title: submitLabel, className: sdk.PRIMARY_ICON_BTN, style: {width: 28, height: 28}, disabled: disabled || sending || !ready, onClick: send, children: jsx(Icon, {name: 'arrow-up'})})
+        : jsx(Button, {size: 'sm', disabled: disabled || sending || !ready, onClick: send, children: submitLabel})
     ]})
   ]})});
 }
@@ -2925,9 +3043,10 @@ function ThreadView({p, k, onBack, attachments, onDrop, setNotice}) {
       submitLabel: running ? t('thread.sendSteer') : t('composer.send'), hint: running ? t('thread.steerHint') : '',
       controls: jsx(ComposerModelBar, {p, k, setNotice}),
       voice: composerVoice(p, k, setNotice),
-      onSend: async text => {
+      uploadsBlocked: running,
+      onSend: async (text, uploads) => {
         try {
-          if (running) await p.instruct(k, text); else { await p.send(k, text, attachments); attachments.forEach(onDrop); }
+          if (running) await p.instruct(k, text); else { await p.send(k, text, attachments, uploads); attachments.forEach(onDrop); }
           return true;
         } catch (e) { setNotice(e.message || String(e)); return false; }
       }})
@@ -3068,7 +3187,7 @@ function ProjectView({ctx, p, onBack}) {
           hint: main?.running ? t('page.replying', {name: master}) : t('page.coordinatorHint', {name: master}),
           controls: main ? jsx(ComposerModelBar, {p, k: 'main', setNotice}) : null,
           voice: main ? composerVoice(p, 'main', setNotice) : null,
-          onSend: async text => { try { await p.send('main', text, open ? [] : attachments); if (!open) setAttachments([]); return true; } catch (e) { setNotice(e.message || String(e)); return false; } }})
+          onSend: async (text, uploads) => { try { await p.send('main', text, open ? [] : attachments, uploads); if (!open) setAttachments([]); return true; } catch (e) { setNotice(e.message || String(e)); return false; } }})
       ]}),
       panel ? jsxs('aside', {'aria-label': t('page.threadsContext'), style: {...S.col, position: 'relative', width, maxWidth: '60%', flexShrink: 0, borderLeft: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', background: 'var(--ui-sidebar-surface-background, transparent)'}, children: [
         jsx(ResizeHandle, {width, min: minW, max: maxW, onResize: applyWidth}),
