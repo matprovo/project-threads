@@ -50,14 +50,16 @@ TEXT = {
         'done': 'terminé', 'error': 'échoué', 'untitled': 'Nouveau fil',
         'prompt': ('Le fil « {title} » ({bot}) que tu as délégué a {status}. Sa réponse finale est ci-dessous. '
                    'Dis à la personne en 2 à 4 phrases courtes ce qui a été fait, ce qui reste ou ce qu’elle doit décider, '
-                   'et nomme le fil « {title} » pour qu’elle puisse l’ouvrir. Ne recopie pas toute la réponse et ne redélègue pas sauf si une suite est clairement nécessaire.'),
+                   'et nomme le fil « {title} » pour qu’elle puisse l’ouvrir. Ne recopie pas toute la réponse et ne refais pas ni ne revérifie le travail du fil avec tes propres outils. '
+                   'Si ce résultat débloque l’étape suivante du chantier, délègue-la tout de suite dans la même réponse (même « chantier ») sans redemander ; ne demande que pour une action irréversible, la production, une dépense ou un changement d’objectif, avec une question oui/non.'),
         'answer': 'Réponse finale du fil :', 'empty': '(aucun texte dans la réponse finale)',
     },
     'en': {
         'done': 'finished', 'error': 'failed', 'untitled': 'New thread',
         'prompt': ('The thread “{title}” ({bot}) you delegated has {status}. Its final answer is below. '
                    'Tell the person in 2 to 4 short sentences what was done, what is left or what they need to decide, '
-                   'and name the thread “{title}” so they can open it. Do not repeat the whole answer and do not delegate again unless a next step is clearly needed.'),
+                   'and name the thread “{title}” so they can open it. Do not repeat the whole answer and do not redo or re-check the thread’s work with your own tools. '
+                   'If this result unlocks the next step of the workstream, delegate it now in the same reply (same “chantier”) without asking; ask only for an irreversible action, production, an expense or a change of goal, with one yes/no question.'),
         'answer': 'Final answer of the thread:', 'empty': '(no text in the final answer)',
     },
 }
