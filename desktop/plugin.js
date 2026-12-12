@@ -265,6 +265,7 @@ export const MESSAGES = {
     'deleg.refused': 'Delegation refused ({bot}): {reason}',
     'deleg.followup': 'Follow-up handed to {bot}',
     'deleg.handed': 'Handed to {bot}',
+    'deleg.queued': 'Instruction waiting for {bot}: sent when the current turn ends',
     'deleg.open': 'Open thread',
     'deleg.dismiss': 'Hide delegation',
     'list.view': 'View: {name}',
@@ -787,6 +788,7 @@ export const MESSAGES = {
     'deleg.refused': 'Délégation refusée ({bot}) : {reason}',
     'deleg.followup': 'Suivi confié à {bot}',
     'deleg.handed': 'Confié à {bot}',
+    'deleg.queued': 'Consigne en attente pour {bot} : envoyée à la fin du tour en cours',
     'deleg.open': 'Ouvrir le fil',
     'deleg.dismiss': 'Masquer la délégation',
     'list.view': 'Vue : {name}',
@@ -1794,7 +1796,23 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         noteDelegation({key: existingKey, bot: existing.bot, title: existing.title, chantier: slug, error: t('deleg.limit', {n: MAX_AUTO_ROUNDS})});
         return;
       }
-      await api.send(existingKey, d.task, [], [], {fromCoordinator: true}); // follow-up to the thread already on this chantier
+      // The thread is still working: the instruction waits (in project.json, so a reload keeps it)
+      // and goes out when its turn ends — never a « turn already running » refusal.
+      if (await threadBusy(existingKey)) {
+        await update(p => { const r = p.threads[existingKey]; if (r) r.pending_followups = [...(Array.isArray(r.pending_followups) ? r.pending_followups : []), {ref, task: d.task}].slice(-5); });
+        await markDone(ref);
+        noteDelegation({key: existingKey, bot: existing.bot, title: existing.title, chantier: slug, queued: true});
+        return;
+      }
+      try {
+        await api.send(existingKey, d.task, [], [], {fromCoordinator: true}); // follow-up to the thread already on this chantier
+      } catch (e) {
+        if (String(e?.message || e) !== t('err.turnRunning')) throw e;
+        await update(p => { const r = p.threads[existingKey]; if (r) r.pending_followups = [...(Array.isArray(r.pending_followups) ? r.pending_followups : []), {ref, task: d.task}].slice(-5); });
+        await markDone(ref);
+        noteDelegation({key: existingKey, bot: existing.bot, title: existing.title, chantier: slug, queued: true});
+        return;
+      }
       await update(p => { const r = p.threads[existingKey]; if (r) r.auto_rounds = rounds + 1; });
       await markDone(ref);
       noteDelegation({key: existingKey, bot: existing.bot, title: existing.title, chantier: slug, reused: true});
@@ -1805,6 +1823,30 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     if (slug) await update(p => { if (!p.chantiers || typeof p.chantiers !== 'object') p.chantiers = {}; p.chantiers[slug] = key; });
     await markDone(ref);
     noteDelegation({key, bot: d.bot, title: d.title || record(key)?.title || '', chantier: slug, reused: false});
+  }
+  // Server truth (same check as submit): a stale local flag must never hold an instruction forever.
+  async function threadBusy(key) {
+    let v = state.views[key];
+    try { v = await refresh(key, false); } catch {}
+    return !!(v && (v.running || (v.runtime && h.state.busyBySession.get()?.[v.runtime])));
+  }
+  // Instructions that waited for a thread's turn to end: send the oldest one (it counts as a relaunch).
+  async function flushPending(key) {
+    const rec = record(key);
+    const q = Array.isArray(rec?.pending_followups) ? rec.pending_followups : [];
+    if (disposed || !q.length || rec.review === 'resolved' || rec.status === 'resolved' || await threadBusy(key)) return false;
+    const [next] = q;
+    await update(p => { const r = p.threads[key]; if (r) r.pending_followups = (r.pending_followups || []).slice(1); if (r && !r.pending_followups.length) delete r.pending_followups; });
+    try {
+      await api.send(key, next.task, [], [], {fromCoordinator: true});
+      await update(p => { const r = p.threads[key]; if (r) r.auto_rounds = (Number(r.auto_rounds) || 0) + 1; });
+      noteDelegation({key, bot: rec.bot, title: rec.title, reused: true});
+      return true;
+    } catch (e) {
+      // Not sent: put it back first in line for the next end of turn.
+      await update(p => { const r = p.threads[key]; if (r) r.pending_followups = [next, ...(Array.isArray(r.pending_followups) ? r.pending_followups : [])]; }).catch(() => {});
+      return false;
+    }
   }
   // Directives the coordinator wrote while this project was not open (Desktop closed: its answer to a
   // thread report): run the ones not run yet. The first time (no ledger yet), the existing ones are
@@ -1817,6 +1859,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       await update(p => { if (p.main && !Array.isArray(p.main.delegated_refs)) p.main.delegated_refs = refs; });
       return;
     }
+    for (const k of Object.keys(state.project.threads || {})) if (record(k)?.pending_followups?.length) flushPending(k).catch(() => {});
     // Only the coordinator's last 3 answers: older directives are history, never replayed.
     const items = (v.messages || []).filter(m => m.role === 'assistant').slice(-3).flatMap(m => parseDelegations(textOf(m)));
     const todo = items.filter(d => !doneRefs().includes(delegationRef(d)));
@@ -1877,7 +1920,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       // the main chat. A turn the person stopped is not reported.
       if (key !== 'main' && rec?.report_pending && !interrupted)
         queueReport({key, bot: rec.bot || '', title: rec.title || '', status: failed ? 'error' : 'done', text: failed ? (v.error || finalText) : finalText});
-      refresh(key).then(() => { v.live = ''; emit(); if (key === 'main') api.drainReports().then(n => n ? 0 : api.drainInbox()).catch(() => {}); else api.drainReports().catch(() => {}); }).catch(e => { state.error = e.message || String(e); emit(); });
+      refresh(key).then(() => { v.live = ''; emit(); if (key === 'main') api.drainReports().then(n => n ? 0 : api.drainInbox()).catch(() => {}); else api.drainReports().then(() => interrupted ? 0 : flushPending(key)).catch(() => {}); }).catch(e => { state.error = e.message || String(e); emit(); });
     }
     emit();
   });
@@ -3062,7 +3105,7 @@ function DelegationNotices({items, onOpen, onDismiss}) {
       jsx(Icon, {name: d.error ? 'warning' : 'comment-discussion', size: 14, style: d.error ? {color: 'var(--ui-yellow)'} : S.muted}),
       jsx('span', {style: {flex: 1}, children: d.error
         ? t('deleg.refused', {bot: botLabel(d.bot), reason: d.error})
-        : t(d.reused ? 'deleg.followup' : 'deleg.handed', {bot: botLabel(d.bot)}) + (d.title ? ' · ' + d.title : '')}),
+        : t(d.queued ? 'deleg.queued' : d.reused ? 'deleg.followup' : 'deleg.handed', {bot: botLabel(d.bot)}) + (d.title ? ' · ' + d.title : '')}),
       d.key && !d.error ? jsx(Button, {variant: 'link', size: 'xs', ...ND, style: NO_DRAG, onClick: () => onOpen(d.key), children: t('deleg.open')}) : null,
       jsx(Ghost, {icon: 'close', label: t('deleg.dismiss'), onClick: () => onDismiss(i)})
     ]}, (d.key || 'err') + ':' + i))});
