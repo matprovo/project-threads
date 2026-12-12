@@ -51,6 +51,30 @@ function fixture(settings){
 
 const until=async(fn,ms=3000)=>{const t=Date.now();for(;;){let r;try{r=await fn();}catch{r=false;}if(r)return r;if(Date.now()-t>ms)throw Error('timeout');await new Promise(z=>setTimeout(z,5));}};
 
+test('conflit de révision : relu et réappliqué, même sans statut HTTP (pont Desktop) et plusieurs fois de suite', async () => {
+  const bridge='Error invoking remote method \'hermes:api\': Error: 409: {"detail":"Revision conflict; reread before explicit retry"}';
+  assert.ok(mod.isConflict(Error(bridge)));
+  assert.ok(mod.isConflict({status:409}));
+  assert.ok(!mod.isConflict(Error('HTTP 409: {"detail":"project.running"}')),'another 409 is not a revision conflict');
+  assert.ok(!mod.isConflict(Error('boom')));
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const rest=f.ctx.rest;let clashes=3;
+  f.ctx.rest=async(path,o)=>{
+    if(o?.method==='PUT'&&path.endsWith('/project.json')&&clashes>0){
+      clashes--;   // another writer (Desktop-closed job) changed the file just before
+      const cur=JSON.parse(f.files['project.json'].text);cur.ext=(cur.ext||0)+1;
+      f.files['project.json']={name:'project.json',text:JSON.stringify(cur),sha256:'x'+clashes};
+    }
+    try{return await rest(path,o);}catch(e){if(e.status===409)throw Error(bridge);throw e;}
+  };
+  const p=mod.createProjects(sdk.host,f.ctx);await p.load();
+  await p.saveViews([{name:'Urgents',buckets:['waiting']}]);
+  const saved=JSON.parse(f.files['project.json'].text);
+  assert.equal(saved.ext,3,'the other writes are kept');
+  assert.equal(saved.views[0].name,'Urgents','our change is applied');
+  p.dispose();
+});
+
 test('parseDelegations / stripDelegations',()=>{
   const txt='Je confie ça à Alice.\n```hermes-delegate\n{"bot":"alice","chantier":"Export CSV","title":"Corriger l\\u2019export","task":"Analyse le bug."}\n```\nVoilà.';
   const d=mod.parseDelegations(txt);

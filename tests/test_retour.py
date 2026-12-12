@@ -234,5 +234,26 @@ class SansNomFige(unittest.TestCase):
         for name in ('jarvis', 'julien', 'eames', 'sophie', 'gpt-', 'qwen'):
             self.assertNotIn(name, src)
 
+
+class EcritureConcurrente(unittest.TestCase):
+    def test_write_project_reapplies_on_a_concurrent_write_instead_of_overwriting_it(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('retour', SCRIPT)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        pj = Path(tempfile.mkdtemp()) / 'project.json'
+        pj.write_text(json.dumps({'id': 'demo', 'threads': {}}))
+        calls = []
+
+        def change(p):
+            calls.append(1)
+            if len(calls) == 1:   # the Desktop writes while this change is being prepared
+                pj.write_text(json.dumps({'id': 'demo', 'threads': {}, 'desktop': True}))
+            p['script'] = True
+        out = m.write_project(pj, change)
+        self.assertEqual(len(calls), 2, 're-read and re-applied once')
+        self.assertEqual(json.loads(pj.read_text()), {'id': 'demo', 'threads': {}, 'desktop': True, 'script': True})
+        self.assertTrue(out['desktop'])
+
 if __name__ == '__main__':
     unittest.main()

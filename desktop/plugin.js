@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, useEffect, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.6.25';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.6.26';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -1223,6 +1223,10 @@ export function reportRef(text) {
 // executed once, whether Desktop (live, or catching up on open) or the Desktop-closed job runs it.
 export const delegationRef = d => reportRef(String(d?.bot || '') + '\n' + String(d?.chantier || '') + '\n' + String(d?.task || '').trim());
 export const MAX_AUTO_ROUNDS = 6;   // coordinator follow-ups to one thread before the person must step in
+// A revision conflict on a file write. The Desktop bridge does not always keep the HTTP status on the
+// error (« Error invoking remote method 'hermes:api': Error: 409: {"detail":"Revision conflict…"} »).
+export const isConflict = e => e?.status === 409 || e?.statusCode === 409 || /(?:^|\D)409\b[\s\S]*(?:Revision conflict|File appeared)|Revision conflict; reread/.test(String(e?.message || e || ''));
+const CAS_RETRIES = 4;
 export function wrapThreadReport({key, bot, title, status, text}) {
   const st = REPORT_STATUS.includes(status) ? status : 'done';
   const k = THREAD_KEY.test(String(key || '')) ? key : '';
@@ -1398,7 +1402,9 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     if (out.main === undefined) out.main = null;
     return out;
   }
-  // Serialized compare-and-swap on project.json. A conflict re-reads once and re-applies the change.
+  // Serialized compare-and-swap on project.json. A revision conflict (another Desktop, or the
+  // Desktop-closed report job writing the same file) re-reads and re-applies the change, a few times
+  // with a short pause: a plain conflict is never shown to the person.
   function update(mutate) {
     const run = queue.then(async () => {
       for (let attempt = 0; ; attempt++) {
@@ -1409,7 +1415,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
           state.project = next;
           return next;
         } catch (e) {
-          if (e?.status !== 409 || attempt) throw e;
+          if (!isConflict(e) || attempt >= CAS_RETRIES) throw e;
+          if (attempt) await new Promise(r => setTimeout(r, 80 * attempt));
           await reloadFiles();
           state.project = normalize(parseProject());
         }
@@ -3078,7 +3085,7 @@ function SettingsGeneral({ctx, p, setNotice, isPilot, onLeave}) {
     jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('general.goalHint')}),
     jsx(LanguagePicker, {ctx}),
     jsx(KitNote, {}),
-    jsx('div', {children: jsx(Button, {size: 'sm', disabled: !dirty, onClick: async () => { try { await p.saveGeneral({name, icon, goal}); setSaved(t('saved')); } catch (e) { setNotice(e?.status === 409 ? t('conflict') : (e.message || String(e))); } }, children: t('save')})}),
+    jsx('div', {children: jsx(Button, {size: 'sm', disabled: !dirty, onClick: async () => { try { await p.saveGeneral({name, icon, goal}); setSaved(t('saved')); } catch (e) { setNotice(isConflict(e) ? t('conflict') : (e.message || String(e))); } }, children: t('save')})}),
     jsx(DangerZone, {ctx, p, setNotice, onLeave})
   ]});
 }
@@ -3192,11 +3199,11 @@ function SettingsAgents({p, setNotice}) {
       }),
       candidates.length ? null : jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('agents.none')}),
       jsxs('label', {style: {...S.col, gap: 4, ...S.small, marginTop: 4}, children: [t('agents.default'), jsx(Choice, {'aria-label': t('agents.defaultAria'), value: def, disabled: !bots.length, onChange: e => { setDef(e.target.value); setSaved(''); }, children: bots.map(b => jsx('option', {value: b, children: botLabel(b)}, b))})]}),
-      jsx('div', {children: jsx(Button, {size: 'sm', disabled: !dirty || !bots.length, onClick: async () => { try { await p.saveSettings(bots, def); setSaved(t('saved')); } catch (e) { setNotice(e?.status === 409 ? t('conflict') : (e.message || String(e))); } }, children: t('agents.save')})}),
+      jsx('div', {children: jsx(Button, {size: 'sm', disabled: !dirty || !bots.length, onClick: async () => { try { await p.saveSettings(bots, def); setSaved(t('saved')); } catch (e) { setNotice(isConflict(e) ? t('conflict') : (e.message || String(e))); } }, children: t('agents.save')})}),
       jsxs('label', {style: {...S.col, gap: 4, ...S.small, marginTop: 8, borderTop: '1px solid var(--ui-stroke-secondary)', paddingTop: 8}, children: [
         t('coord.bot', {name: p.coordinatorLabel}),
         jsx(Choice, {'aria-label': t('coord.botAria'), value: cbot, disabled: p.isPilot,
-          onChange: async e => { try { await p.setCoordinatorBot(e.target.value); setSaved(t('coord.updated')); await p.openMain(); } catch (err) { setNotice(err?.status === 409 ? t('conflict') : (err.message || String(err))); } },
+          onChange: async e => { try { await p.setCoordinatorBot(e.target.value); setSaved(t('coord.updated')); await p.openMain(); } catch (err) { setNotice(isConflict(err) ? t('conflict') : (err.message || String(err))); } },
           children: cchoices.map(b => jsx('option', {value: b, children: botLabel(b) + ((p.state.coordinatorChoices || []).includes(b) ? '' : t('coord.unavailableHere'))}, b))})
       ]}),
       p.isPilot
@@ -3211,7 +3218,7 @@ function SettingsAgents({p, setNotice}) {
       jsxs('label', {style: S.field, children: [t('models.coordProvider'), jsx(Field, {'aria-label': t('models.coordProvider'), value: coordP, placeholder: 'auto', onChange: e => { setCoordP(e.target.value); setMSaved(''); }})]}),
       jsxs('label', {style: S.field, children: [t('models.thread'), jsx(Field, {'aria-label': t('models.threadAria'), value: tmodel, placeholder: t('models.profileDefault'), onChange: e => { setTModel(e.target.value); setMSaved(''); }})]}),
       jsxs('label', {style: S.field, children: [t('models.threadProvider'), jsx(Field, {'aria-label': t('models.threadProvider'), value: tmodelP, placeholder: 'auto', onChange: e => { setTModelP(e.target.value); setMSaved(''); }})]}),
-      jsx('div', {children: jsx(Button, {size: 'sm', disabled: !mdirty, onClick: async () => { try { await p.saveModels({coordinator_model: coord, thread_model: tmodel, coordinator_provider: coordP, thread_provider: tmodelP}); setMSaved(t('saved')); } catch (e) { setNotice(e?.status === 409 ? t('conflict') : (e.message || String(e))); } }, children: t('models.save')})})
+      jsx('div', {children: jsx(Button, {size: 'sm', disabled: !mdirty, onClick: async () => { try { await p.saveModels({coordinator_model: coord, thread_model: tmodel, coordinator_provider: coordP, thread_provider: tmodelP}); setMSaved(t('saved')); } catch (e) { setNotice(isConflict(e) ? t('conflict') : (e.message || String(e))); } }, children: t('models.save')})})
     ]})
   ]});
 }
@@ -3238,7 +3245,7 @@ function WorkdirSection({ctx, p, setNotice}) {
   const [check, setCheck] = useState(null), [error, setError] = useState(''), [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState(null), [saved, setSaved] = useState('');
   const edit = v => { setPath(v); setCheck(null); setError(''); setSaved(''); setConfirm(null); };
-  const run = async fn => { setBusy(true); try { await fn(); } catch (e) { setError(e?.status === 409 ? t('conflict') : workdirError(e)); } finally { setBusy(false); } };
+  const run = async fn => { setBusy(true); try { await fn(); } catch (e) { setError(isConflict(e) ? t('conflict') : workdirError(e)); } finally { setBusy(false); } };
   const verify = () => run(async () => { setCheck(await p.checkWorkdir(path)); });
   const apply = target => run(async () => {
     const r = await p.setWorkdir(target);
@@ -3296,7 +3303,7 @@ function SettingsEnv({ctx, p, setNotice}) {
       jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [jsx('h2', {style: S.h2, children: t('env.repo')}), saved ? jsx('span', {style: {...S.small, ...S.muted}, children: saved}) : null]}),
       jsxs('label', {style: S.field, children: [t('env.url'), jsx(Field, {'aria-label': t('env.urlAria'), value: url, placeholder: 'https://github.com/owner/repo', onChange: e => { setUrl(e.target.value); setSaved(''); }})]}),
       jsxs('label', {style: S.field, children: [t('env.branch'), jsx(Field, {'aria-label': t('env.branchAria'), value: branch, placeholder: t('env.branchPh'), disabled: !url.trim(), onChange: e => { setBranch(e.target.value); setSaved(''); }})]}),
-      jsx('div', {children: jsx(Button, {size: 'sm', disabled: !dirty, onClick: async () => { try { await p.saveRepo({repo_url: url, repo_branch: branch}); const np = p.state.project || {}; setUrl(np.repo_url || ''); setBranch(np.repo_branch || ''); setSaved((np.repo_url ? t('saved') : t('env.detached'))); } catch (e) { setNotice?.(e?.status === 409 ? t('conflict') : (e.message || String(e))); } }, children: url.trim() ? t('env.saveRepo') : t('env.detach')})}),
+      jsx('div', {children: jsx(Button, {size: 'sm', disabled: !dirty, onClick: async () => { try { await p.saveRepo({repo_url: url, repo_branch: branch}); const np = p.state.project || {}; setUrl(np.repo_url || ''); setBranch(np.repo_branch || ''); setSaved((np.repo_url ? t('saved') : t('env.detached'))); } catch (e) { setNotice?.(isConflict(e) ? t('conflict') : (e.message || String(e))); } }, children: url.trim() ? t('env.saveRepo') : t('env.detach')})}),
       jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('env.repoHint', {name: p.coordinatorLabel})}),
       jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('env.limit')})
     ]}),
@@ -3550,7 +3557,7 @@ function ContextPanel({ctx, p, attachments, onAttach, setNotice}) {
       jsx(Textarea, {'aria-label': 'CONTEXT.md', value: text, rows: 14, onChange: e => { setText(e.target.value); setSaved(''); }, style: {width: '100%', fontFamily: 'var(--portal-font-mono, var(--font-mono, ui-monospace, monospace))', fontSize: 12}}),
       jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: over ? t('ctx.dropHere') : t('ctx.hint')}),
       jsxs('div', {style: {display: 'flex', gap: 8}, children: [
-        jsx(Button, {size: 'sm', disabled: !dirty, onClick: async () => { try { await p.saveContext(text); setSaved(t('saved')); } catch (e) { setNotice(e.status === 409 ? t('ctx.conflict') : e.message); } }, children: t('save')}),
+        jsx(Button, {size: 'sm', disabled: !dirty, onClick: async () => { try { await p.saveContext(text); setSaved(t('saved')); } catch (e) { setNotice(isConflict(e) ? t('ctx.conflict') : e.message); } }, children: t('save')}),
         jsx(Button, {size: 'sm', variant: 'ghost', onClick: async () => { try { await p.rereadContext(); setText(p.state.files['CONTEXT.md']?.text || ''); setSaved(t('ctx.rereadDone')); } catch (e) { setNotice(e.message); } }, children: t('ctx.reread')})
       ]})
     ]}),
@@ -3791,7 +3798,7 @@ export function ProjectsPage({ctx, controller}) {
     if (busy.current) return;
     busy.current = true; setCreating(true); setError('');
     try { const entry = await createProject(ctx, newName, rows?.workdir ? newFolder : ''); setName(''); setFolder(''); setForm(false); setOpened(entry); }
-    catch (err) { setError(err?.status === 409 ? t('err.projectExists') : workdirError(err)); }
+    catch (err) { setError((err?.status === 409 || /(^|\D)409\b/.test(String(err?.message || ''))) ? t('err.projectExists') : workdirError(err)); }
     finally { busy.current = false; setCreating(false); }
   };
   const restore = async entry => {
