@@ -402,8 +402,11 @@ def hermes_cmd():
     try:
         from hermes_cli.chat_launch import hermes_command  # public API of the core, when importable
         cmd = hermes_command()
-        if cmd:
-            return list(cmd) if isinstance(cmd, (list, tuple)) else shlex.split(str(cmd))
+        cmd = (list(cmd) if isinstance(cmd, (list, tuple)) else shlex.split(str(cmd))) if cmd else []
+        # Only when it names a real program: run from a cron's isolated environment, the core can compute
+        # a launcher path that does not exist there (…/environments/<id>/workspace/.hermes/bin/hermes).
+        if cmd and (shutil.which(cmd[0]) or Path(cmd[0]).is_file()):
+            return cmd
     except Exception:
         pass
     found = shutil.which('hermes') or str(Path.home() / '.local' / 'bin' / 'hermes')
