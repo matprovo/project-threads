@@ -18,15 +18,29 @@ Each pass, read-only on the Hermes databases:
     `hermes [-p bot] chat --resume <session> --query-file <file> --oneshot -Q`. The coordinator then
     answers (its summary) like for a message the person typed.
 At most ONE report per pass, so several threads ending together do not wake the coordinator in a loop.
+
+Hermes runs scripts from ~/.hermes/scripts, so the job runs a copy of this file. That copy immediately
+re-executes the plugin's own scripts/project-retour.py when it exists: after one copy, `hermes plugins
+update hermes-projects` alone keeps the job up to date.
+
+Bot inbox (scripts/project-inbox.py) while Desktop is closed: when no report was sent in a pass, the
+oldest task a bot queued in a project's inbox.json more than --inbox-settle seconds ago (default 60,
+well past the Desktop's 15 s poll, so an open Desktop always takes it first) is claimed under the
+same flock as the Desktop backend (.inbox.lock), removed from the queue, and written into the
+coordinator's real session with the same OUT-OF-BAND envelope as the plugin (« Déposé par X en ton
+nom »). If the send fails, the task is put back at the head of the queue. One task per pass; only when
+the inbox is enabled (inbox.token or HERMES_PROJECTS_INBOX_TOKEN).
 Prints nothing on stdout (a no-agent cron job delivers its stdout): a log goes to <data root>/retour.log.
 
 Environment: HERMES_PROJECTS_HOME (data root, default ~/hermes-projects), HERMES_HOME (default ~/.hermes),
 HERMES_CLI (hermes command, default: hermes_cli.chat_launch.hermes_command() or `hermes` in PATH),
 HERMES_PROJECTS_LANG (fr|en, default from settings.json `language`, else fr).
-Options: --dry-run (log what would be sent, send nothing), --settle N (default 90), --once-project ID.
+Options: --dry-run (log what would be sent, send nothing), --settle N (default 90), --inbox-settle N (default 60),
+--no-inbox, --once-project ID.
 Exit code 0 even when nothing is sent; 4 when a send failed (logged).
 """
 import argparse
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -38,6 +52,28 @@ import subprocess
 import sys
 import tempfile
 import time
+
+
+def _run_installed_copy():
+    """The cron job runs a COPY of this file (~/.hermes/scripts/project-retour.py: Hermes scripts must live
+    there). So that `hermes plugins update` is enough, a copy hands over at once to the plugin's own,
+    always up-to-date script; it only runs itself when the plugin's script is missing."""
+    if os.environ.get('HERMES_PROJECTS_RETOUR_DELEGATED') == '1':
+        return
+    home = os.environ.get('HERMES_HOME', '').strip()
+    home = Path(home) if home and Path(home).is_absolute() else Path.home() / '.hermes'
+    target = home / 'plugins' / 'hermes-projects' / 'scripts' / 'project-retour.py'
+    try:
+        if not target.is_file() or os.path.realpath(target) == os.path.realpath(__file__):
+            return
+    except OSError:
+        return
+    os.environ['HERMES_PROJECTS_RETOUR_DELEGATED'] = '1'
+    os.execv(sys.executable, [sys.executable, str(target)] + sys.argv[1:])
+
+
+if __name__ == '__main__':
+    _run_installed_copy()
 
 THREAD_KEY = re.compile(r'^thread-[a-zA-Z0-9-]{8,80}$')
 BOT = re.compile(r'^[a-z0-9][a-z0-9_-]{0,62}$')
@@ -75,9 +111,114 @@ def report_ref(text: str) -> str:
     return '%08x' % h
 
 
-DELEG = re.compile(r'```hermes-delegate[ \t]*\r?\n[\s\S]*?```')
+DELEG = re.compile(r'```hermes-(?:delegate|suggest|memory)[ \t]*\r?\n[\s\S]*?```')   # every plugin block, hidden like PLUGIN_BLOCKS_RE
 DELEG_BODY = re.compile(r'```hermes-delegate[ \t]*\r?\n([\s\S]*?)```')
 MAX_AUTO_ROUNDS = 6   # same as plugin.js
+
+
+# Same rules as extractDeliverables/summarize in desktop/plugin.js: what a finished thread produced
+# (pull requests, links, file paths named in its final answer) and its one-line summary, so the
+# Context tab and the gallery are right even when the thread finished with Desktop closed.
+DELIV_MAX = 12
+DELIV_URL = re.compile(r"""\bhttps?://[^\s<>()`"'\]]+""")
+DELIV_PATH = re.compile(r"""(?:^|[\s`'"(\[])((?:~|/|[A-Za-z]:\\)(?:[^\s`'"()<>\[\]|]*[\\/])?[^\s`'"()<>\[\]|\\/]+\.[A-Za-z0-9]{1,8})(?=$|[\s`'")\],;:!?]|\.(?:\s|$))""", re.M)
+DELIV_PR = re.compile(r'^https://github\.com/[^/]+/[^/]+/pull/\d+')
+DELIV_ORDER = {'pr': 0, 'file': 1, 'link': 2}
+
+
+def extract_deliverables(text):
+    src = DELEG.sub('', str(text or '')).strip()
+    out, seen = [], set()
+
+    def add(kind, ref):
+        if ref and ref not in seen:
+            seen.add(ref)
+            out.append({'kind': kind, 'ref': ref})
+    for m in DELIV_URL.finditer(src):
+        u = re.sub(r'[.,;:!?)\]]+$', '', m.group(0))
+        add('pr' if DELIV_PR.match(u) else 'link', u)
+    for m in DELIV_PATH.finditer(DELIV_URL.sub(' ', src)):
+        add('file', m.group(1))
+    out.sort(key=lambda d: DELIV_ORDER[d['kind']])        # stable, like Array.prototype.sort
+    return out[:DELIV_MAX]
+
+
+def summarize(text, max_len=140):
+    src = re.sub(r'\n{3,}', '\n\n', DELEG.sub('', str(text or ''))).strip()
+    src = re.sub(r'[#*_`>|]', '', re.sub(r'```[\s\S]*?```', ' ', src))
+    line = next((x.strip() for x in re.split(r'\n+', src) if x.strip()), '')
+    return line[:max_len - 1].rstrip() + '…' if len(line) > max_len else line
+
+
+# Project memory: same rules as parseMemoryOps/applyMemoryOps in desktop/plugin.js (shared cases in
+# the tests). A thread that finished with Desktop closed and wrote a hermes-memory block updates the
+# project's MEMORY.md here.
+MEMORY_RE = re.compile(r'```hermes-memory[ \t]*\r?\n([\s\S]*?)```')
+MEMORY_MAX_ITEMS, MEMORY_ITEM_MAX = 100, 500
+
+
+def _mem_clean(x):
+    return re.sub(r'\s+', ' ', str(x or '')).strip()[:MEMORY_ITEM_MAX]
+
+
+def parse_memory_ops(text):
+    out = []
+    for m in MEMORY_RE.finditer(str(text or '')):
+        try:
+            d = json.loads(m.group(1))
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        if isinstance(d.get('remember'), str) and _mem_clean(d['remember']):
+            out.append({'op': 'remember', 'text': _mem_clean(d['remember'])})
+        elif isinstance(d.get('forget'), str) and _mem_clean(d['forget']):
+            out.append({'op': 'forget', 'text': _mem_clean(d['forget'])})
+    return out
+
+
+def memory_items(md):
+    return [y for y in (_mem_clean(l[2:]) for l in re.split(r'\r?\n', str(md or '')) if l.startswith('- ')) if y]
+
+
+def render_memory(items):
+    return '# MEMORY.md\n\n' + '\n'.join('- ' + i for i in items) + ('\n' if items else '')
+
+
+def apply_memory_ops(md, ops):
+    items = memory_items(md)
+    for o in ops or []:
+        k = _mem_clean(o.get('text')).lower()
+        if not k:
+            continue
+        if o.get('op') == 'remember':
+            if not any(i.lower() == k for i in items):
+                items.append(_mem_clean(o['text']))
+        elif o.get('op') == 'forget':
+            items = [i for i in items if i.lower() != k and k not in i.lower()]
+    return render_memory(items[-MEMORY_MAX_ITEMS:])
+
+
+def write_memory(pdir: Path, answer):
+    ops = parse_memory_ops(answer)
+    if not ops:
+        return False
+    path = pdir / 'MEMORY.md'
+    if path.is_symlink():
+        return False
+    try:
+        cur = path.read_text(encoding='utf-8') if path.exists() else ''
+    except (OSError, ValueError):
+        return False
+    nxt = apply_memory_ops(cur, ops)
+    if nxt == cur:
+        return False
+    with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=str(pdir), prefix='.MEMORY.', delete=False) as f:
+        f.write(nxt)
+        tmp = f.name
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    return True
 
 
 def parse_delegations(text):
@@ -322,11 +463,14 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
     return sent
 
 
-def settle_thread(proj, key, state):
+def settle_thread(proj, key, state, answer=''):
     """After its report is sent: the thread is no longer « active » nor waiting to report."""
     r = (proj.get('threads') or {}).get(key)
     if not isinstance(r, dict):
         return
+    if state == 'done' and str(answer or '').strip():
+        r['summary'] = summarize(answer)
+        r['deliverables'] = extract_deliverables(answer)
     r.pop('report_pending', None)
     r.pop('relaunched_at', None)
     if r.get('status') in ('creating', 'active'):
@@ -412,7 +556,7 @@ def candidates(pid, proj, conf, lang, settle, now):
             continue
         pending = rec.get('report_pending') is True or (key in chantiers and rec.get('status') in ('creating', 'active'))
         bot = rec.get('bot') or ''
-        if not pending or not BOT.match(bot) or rec.get('review') == 'resolved':
+        if not pending or not BOT.match(bot) or rec.get('review') == 'resolved' or rec.get('limit'):   # limit: Desktop continues it
             continue
         path = state_db(bot)
         if not path.is_file():
@@ -441,6 +585,129 @@ def candidates(pid, proj, conf, lang, settle, now):
     return found
 
 
+# ---------- bot inbox (same files, lock and envelope as dashboard/plugin_api.py and desktop/plugin.js) ----------
+INBOX_FILE, INBOX_LOCK, INBOX_LIMIT = 'inbox.json', '.inbox.lock', 64 * 1024
+CHANTIER_NOTE = {'fr': '(chantier : {slug})', 'en': '(chantier: {slug})'}
+
+
+def inbox_enabled(root: Path) -> bool:
+    if os.environ.get('HERMES_PROJECTS_INBOX_TOKEN', '').strip():
+        return True
+    p = root / 'inbox.token'
+    try:
+        return not p.is_symlink() and p.is_file() and bool(p.read_text(encoding='utf-8').strip())
+    except OSError:
+        return False
+
+
+def wrap_out_of_band(sender, text):
+    """Same envelope as wrapOutOfBand() in desktop/plugin.js."""
+    return ('[OUT-OF-BAND USER MESSAGE' + (' from=' + sender if BOT.match(str(sender or '')) else '') + ']\n'
+            + str(text) + '\n[/OUT-OF-BAND USER MESSAGE]')
+
+
+def _inbox_rw(pdir: Path, change):
+    """Read-modify-write of inbox.json under the shared flock. change(items) -> (new_items, result)."""
+    d = os.open(str(pdir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        lk = os.open(INBOX_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=d)
+        try:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            try:
+                f = os.open(INBOX_FILE, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=d)
+                with os.fdopen(f, 'rb') as s:
+                    data = json.loads(s.read(INBOX_LIMIT + 1).decode('utf-8') or '{}')
+            except FileNotFoundError:
+                return None
+            data = data if isinstance(data, dict) else {}
+            items = [i for i in data.get('items') or [] if isinstance(i, dict)]
+            new, result = change(items)
+            if new is not items:
+                seq = data.get('seq') if isinstance(data.get('seq'), int) else 0
+                payload = json.dumps({'items': new, 'seq': seq + 1}, ensure_ascii=False, indent=1).encode('utf-8')
+                tmp = '.retour-%d.tmp' % os.getpid()
+                t = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600, dir_fd=d)
+                with os.fdopen(t, 'wb') as s:
+                    s.write(payload)
+                    s.flush()
+                    os.fsync(s.fileno())
+                os.replace(tmp, INBOX_FILE, src_dir_fd=d, dst_dir_fd=d)
+            return result
+        finally:
+            os.close(lk)
+    finally:
+        os.close(d)
+
+
+def inbox_task(pid, pj, proj, conf, lang, settle, now, dry):
+    """Deliver ONE queued bot task to the coordinator while Desktop is closed. Returns 1 sent, 0 none, 4 failure."""
+    main = proj.get('main') or {}
+    msid, mbot = main.get('session_id'), coord_bot(proj, conf)
+    if not msid or not BOT.match(mbot):
+        return 0
+    pdir = pj.parent
+
+    def oldest_ready(items):
+        for i in items:
+            if to_epoch(i.get('at')) is not None and now - to_epoch(i.get('at')) >= settle:
+                return i
+        return None
+
+    try:
+        if _inbox_rw(pdir, lambda items: (items, oldest_ready(items))) is None:
+            return 0
+        with ro(state_db(mbot)) as cdb:
+            cstate, _ = latest_turn(cdb, msid)
+    except (OSError, ValueError, sqlite3.Error) as e:
+        log('%s: boîte d’entrée illisible (%s)' % (pid, e))
+        return 0
+    if cstate == 'running':
+        log('%s: coordinateur occupé, tâche de bot remise au prochain passage' % pid)
+        return 0
+    if dry:
+        log('%s: [dry-run] tâche de bot prête' % pid)
+        return 0
+
+    def claim(items):
+        it = oldest_ready(items)
+        return ([i for i in items if i is not it], it) if it else (items, None)
+    try:
+        item = _inbox_rw(pdir, claim)            # removed under the lock: the Desktop cannot take it too
+    except (OSError, ValueError) as e:
+        log('%s: tâche de bot non retirée (%s)' % (pid, e))
+        return 0
+    if not item:
+        return 0
+    text = str(item.get('text') or '')[:8192]
+    if not text.strip():
+        return 0
+    if item.get('chantier') and BOT.match(str(item['chantier'])):
+        text += '\n\n' + CHANTIER_NOTE.get(lang, CHANTIER_NOTE['fr']).format(slug=item['chantier'])
+    with tempfile.NamedTemporaryFile('w', encoding='utf-8', suffix='.txt', delete=False) as f:
+        f.write(wrap_out_of_band(item.get('from'), text))
+        qpath = f.name
+    cmd = hermes_cmd() + ([] if mbot == 'default' else ['-p', mbot]) + ['chat', '--resume', msid, '--query-file', qpath, '--oneshot', '-Q']
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900, text=True)
+        code, err = r.returncode, (r.stderr or '')[-400:]
+    except (OSError, subprocess.TimeoutExpired) as e:
+        code, err = -1, str(e)
+    finally:
+        try:
+            os.unlink(qpath)
+        except OSError:
+            pass
+    if code in (0, 3):
+        log('%s: tâche de %s (%s) livrée au coordinateur, Desktop fermé (code %s)' % (pid, item.get('from'), item.get('id'), code))
+        return 1
+    try:
+        _inbox_rw(pdir, lambda items: ([item] + items, None))   # back at the head of the queue
+    except (OSError, ValueError) as e:
+        log('%s: tâche %s PERDUE de la file (%s)' % (pid, item.get('id'), e))
+    log('%s: échec de livraison de la tâche %s (code %s) %s' % (pid, item.get('id'), code, err.strip()))
+    return 4
+
+
 LOG = None
 
 
@@ -459,6 +726,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description='Thread reports to the coordinator (Project Threads).')
     ap.add_argument('--dry-run', action='store_true')
     ap.add_argument('--settle', type=float, default=90.0)
+    ap.add_argument('--inbox-settle', type=float, default=60.0)
+    ap.add_argument('--no-inbox', action='store_true')
     ap.add_argument('--once-project')
     a = ap.parse_args(argv)
     root = data_root()
@@ -474,6 +743,8 @@ def main(argv=None):
             proj = json.loads(pj.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             continue
+        if isinstance(proj, dict) and proj.get('paused') is True:
+            continue                                     # paused project: reports, relaunches and bot tasks wait for resume
         try:
             if follow_ups(pid, pj, proj, 60.0, now, a.dry_run, conf):
                 continue                                 # reports of this project: next pass, once the relaunch is admitted
@@ -512,13 +783,41 @@ def main(argv=None):
             # 3 = the coordinator's turn waits for an approval in Desktop: the report itself was submitted.
             if code in (0, 3):
                 log('%s/%s: retour envoyé au coordinateur (ref=%s, code %s)' % (pid, key, ref, code))
+                answer = ''
+                if tstate == 'done':
+                    try:
+                        rec = proj['threads'][key]
+                        with ro(state_db(rec['bot'])) as tdb:
+                            answer = last_answer(tdb, rec['session_id'])
+                    except (KeyError, TypeError, OSError, sqlite3.Error):
+                        answer = ''
                 try:
-                    write_project(pj, lambda p, k=key, st=tstate: settle_thread(p, k, st))
+                    if answer and write_memory(pj.parent, answer):
+                        log('%s/%s: mémoire du projet mise à jour' % (pid, key))
+                except OSError as e:
+                    log('%s/%s: mémoire non mise à jour (%s)' % (pid, key, e))
+                try:
+                    write_project(pj, lambda p, k=key, st=tstate, ans=answer: settle_thread(p, k, st, ans))
                 except (OSError, ValueError) as e:
                     log('%s/%s: état du fil non mis à jour (%s)' % (pid, key, e))
                 return 0
             log('%s/%s: échec d’envoi (code %s) %s' % (pid, key, code, err.strip()))
             return 4
+    # No report this pass: one task a bot queued while Desktop was closed.
+    if a.no_inbox or not inbox_enabled(root):
+        return 0
+    for pid, pj in projects(root):
+        if a.once_project and pid != a.once_project:
+            continue
+        try:
+            proj = json.loads(pj.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        if isinstance(proj, dict) and proj.get('paused') is True:
+            continue                                     # paused project: reports, relaunches and bot tasks wait for resume
+        r = inbox_task(pid, pj, proj, conf, lang, a.inbox_settle, now, a.dry_run)
+        if r:
+            return 0 if r == 1 else r
     return 0
 
 

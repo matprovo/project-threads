@@ -31,7 +31,7 @@ from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 LIMIT = 64 * 1024
-FILES = frozenset(('CONTEXT.md', 'project.json'))
+FILES = frozenset(('CONTEXT.md', 'MEMORY.md', 'project.json'))   # MEMORY.md: project memory, optional
 PID_RE = re.compile(r'^[a-z0-9][a-z0-9-]{0,62}$')  # safe directory name; no dots, no '..', no slashes
 
 
@@ -231,7 +231,7 @@ def _pid(pid: str) -> str:
 
 def _name(name: str) -> str:
     if name not in FILES:
-        raise HTTPException(403, 'Only CONTEXT.md and project.json are permitted')
+        raise HTTPException(403, 'Only CONTEXT.md, MEMORY.md and project.json are permitted')
     return name
 
 
@@ -282,7 +282,7 @@ def _read(dir_fd: int, name: str) -> dict:
 def _validate(name: str, text: str, pid: str) -> None:
     if len(text.encode('utf-8')) > LIMIT:
         raise HTTPException(413, 'File too large')
-    if name == 'CONTEXT.md':
+    if name in ('CONTEXT.md', 'MEMORY.md'):
         return
     try:
         data = json.loads(text)
@@ -825,7 +825,7 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
         return {'goal': _text(doc.get('goal'), 400), 'icon': _text(doc.get('icon'), 16),
                 'workdir': _text(doc.get('workdir'), 400), 'repo_url': _text(doc.get('repo_url'), 300),
                 'repo_branch': _text(doc.get('repo_branch'), 120), 'coordinator_bot': _text(doc.get('coordinator_bot'), 64),
-                'updated_at': max(stamps) if stamps else '', 'threads': rows}
+                'updated_at': max(stamps) if stamps else '', 'threads': rows, 'paused': doc.get('paused') is True}
 
     @router.get('/projects')
     def list_projects():
@@ -892,7 +892,7 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                         seed['workdir'] = workdir
                     _write(pfd, 'project.json', json.dumps(seed, indent=2), None)
                     _write(pfd, 'CONTEXT.md', '# ' + name + '\n', None)
-                    files = {n: _read(pfd, n) for n in sorted(FILES)}
+                    files = {n: _read(pfd, n) if n != 'MEMORY.md' else None for n in sorted(FILES)}
                     os.rename(stage, pid, src_dir_fd=fd, dst_dir_fd=fd)
                     return {'project': pid, 'files': files}
                 finally:
