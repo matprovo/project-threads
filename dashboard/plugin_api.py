@@ -825,7 +825,7 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
         return {'goal': _text(doc.get('goal'), 400), 'icon': _text(doc.get('icon'), 16),
                 'workdir': _text(doc.get('workdir'), 400), 'repo_url': _text(doc.get('repo_url'), 300),
                 'repo_branch': _text(doc.get('repo_branch'), 120), 'coordinator_bot': _text(doc.get('coordinator_bot'), 64),
-                'updated_at': max(stamps) if stamps else '', 'threads': rows}
+                'updated_at': max(stamps) if stamps else '', 'threads': rows, 'paused': doc.get('paused') is True}
 
     @router.get('/projects')
     def list_projects():
