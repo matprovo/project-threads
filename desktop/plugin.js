@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, useEffect, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.7.4';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.7.5';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -153,6 +153,7 @@ export const MESSAGES = {
       + '(2) when the person asks your opinion on a change, give it in 2 or 3 sentences and launch the safe, reversible next step at once (analysis, isolated pilot, preparation) by delegating it; '
       + '(3) when a thread reports back and its result unlocks the next step of that workstream, delegate that step right away (same “chantier”); '
       + '(4) ask the person only before an irreversible action, a change in production or on a live system, an expense, or a change of goal — then end with ONE clear yes/no question. '
+      + 'When the person asks you to propose threads before starting them (or to wait for a go), do not delegate: put each proposal in a ```hermes-suggest``` block with the same JSON; the person starts them with one click. '
       + 'Allowed bots: {roster}.',
     'prompt.botPlaceholder': 'bot-name',
     'prompt.noneYet': 'none yet',
@@ -398,6 +399,12 @@ export const MESSAGES = {
     'wd.backendOld': 'This backend cannot change the folder yet: update the plugin on the machine that runs Hermes.',
     // archive / delete (Settings → General → Danger zone; gallery → Archived)
     'danger.title': 'Danger zone',
+    'suggest.title': 'Threads suggested by {name}',
+    'suggest.start': 'Start',
+    'suggest.startAll': 'Start all ({n})',
+    'suggest.dismiss': 'Dismiss',
+    'suggest.dismissAll': 'Dismiss all',
+    'suggest.started': 'Started: {title}',
     'restart.title': 'Restart the coordinator',
     'restart.hint': 'When {name} stops answering or goes in circles: stops its current turn and starts a NEW {name} conversation for this project. It gets the instructions and the list of threads again; the threads keep running. The old conversation is not deleted (it stays in Hermes Chats).',
     'restart.do': 'Restart {name}',
@@ -703,6 +710,7 @@ export const MESSAGES = {
       + '(2) quand la personne te demande ton avis sur un changement, donne-le en 2 ou 3 phrases et lance aussitôt l’étape sûre et réversible (analyse, pilote isolé, préparation) en la déléguant ; '
       + '(3) quand un fil rend compte et que son résultat débloque l’étape suivante du chantier, délègue-la tout de suite (même « chantier ») ; '
       + '(4) ne demande à la personne qu’avant une action irréversible, un changement en production ou sur un système en service, une dépense, ou un changement d’objectif — termine alors par UNE question claire oui/non. '
+      + 'Quand la personne te demande de proposer des fils avant de les lancer (ou d’attendre son go), ne délègue pas : mets chaque proposition dans un bloc ```hermes-suggest``` avec le même JSON ; la personne les lance d’un clic. '
       + 'Bots autorisés : {roster}.',
     'prompt.botPlaceholder': 'nom-du-bot',
     'prompt.noneYet': 'aucun pour l’instant',
@@ -941,6 +949,12 @@ export const MESSAGES = {
     'wd.pilotLocked': 'Le projet d’origine garde son dossier : il ne peut pas être déplacé.',
     'wd.backendOld': 'Ce backend ne sait pas encore changer de dossier : mets à jour le plugin sur la machine qui fait tourner Hermes.',
     'danger.title': 'Zone de danger',
+    'suggest.title': 'Fils suggérés par {name}',
+    'suggest.start': 'Lancer',
+    'suggest.startAll': 'Tout lancer ({n})',
+    'suggest.dismiss': 'Ignorer',
+    'suggest.dismissAll': 'Tout ignorer',
+    'suggest.started': 'Lancé : {title}',
     'restart.title': 'Redémarrer le coordinateur',
     'restart.hint': 'Quand {name} ne répond plus ou tourne en rond : arrête son tour en cours et démarre une NOUVELLE conversation {name} pour ce projet. Elle reçoit à nouveau les instructions et la liste des fils ; les fils continuent. L’ancienne conversation n’est pas supprimée (elle reste dans les Chats de Hermes).',
     'restart.do': 'Redémarrer {name}',
@@ -1431,10 +1445,13 @@ export function extractDeliverables(text) {
 // host.requestProfile, the same native path the manual « Nouveau fil » uses). No simulation,
 // no hidden sub-agent: the thread is a first-class session visible in the right panel.
 const DELEGATE_RE = /```hermes-delegate[ \t]*\r?\n([\s\S]*?)```/g;
-export function parseDelegations(text) {
+const SUGGEST_RE = /```hermes-suggest[ \t]*\r?\n([\s\S]*?)```/g;
+// Every block the plugin acts on, hidden from the displayed text (same list in project-retour.py).
+const PLUGIN_BLOCKS_RE = /```hermes-(?:delegate|suggest|memory)[ \t]*\r?\n[\s\S]*?```/g;
+export function parseDelegations(text, re = DELEGATE_RE) {
   const out = [];
   const src = String(text || '');
-  for (const m of src.matchAll(DELEGATE_RE)) {
+  for (const m of src.matchAll(re)) {
     let d;
     try { d = JSON.parse(m[1]); } catch { continue; }
     if (!d || typeof d !== 'object' || typeof d.bot !== 'string' || typeof d.task !== 'string' || !d.task.trim()) continue;
@@ -1442,8 +1459,11 @@ export function parseDelegations(text) {
   }
   return out;
 }
+// Suggested threads (Claude Projects « Suggested threads »): same JSON as a delegation, but nothing
+// starts until the person clicks it.
+export const parseSuggestions = text => parseDelegations(text, SUGGEST_RE);
 export function stripDelegations(text) {
-  return String(text || '').replace(DELEGATE_RE, '').replace(/\n{3,}/g, '\n\n').trim();
+  return String(text || '').replace(PLUGIN_BLOCKS_RE, '').replace(/\n{3,}/g, '\n\n').trim();
 }
 
 // Les vignettes d'images envoyées depuis ce composer restent affichées après le rechargement de
@@ -2274,6 +2294,25 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       emit();
       return 1;
     },
+    // Suggestions still open: from the coordinator's last 3 answers, not started (ledger) nor dismissed.
+    suggestions() {
+      const v = state.views.main;
+      if (!v?.messages) return [];
+      const gone = new Set([...doneRefs(), ...(state.suggestOff || []), ...(ctx.storage?.get?.('suggestOff:' + projectId, []) || [])]);
+      const seen = new Set();
+      return v.messages.filter(m => m.role === 'assistant').slice(-3).flatMap(m => parseSuggestions(textOf(m)))
+        .map(d => ({...d, ref: delegationRef(d)})).filter(d => !gone.has(d.ref) && !seen.has(d.ref) && seen.add(d.ref));
+    },
+    startSuggestions(items) {
+      if (state.project?.paused) throw Error(t('err.paused'));
+      runDelegationItems((items || []).map(({ref, ...d}) => d));
+    },
+    dismissSuggestions(refs) {
+      const prev = ctx.storage?.get?.('suggestOff:' + projectId, []) || [];
+      state.suggestOff = [...new Set([...(state.suggestOff || []), ...prev, ...refs])].slice(-200);
+      ctx.storage?.set?.('suggestOff:' + projectId, state.suggestOff);
+      emit();
+    },
     dismissDelegation(i) { state.delegations = (state.delegations || []).filter((_, idx) => idx !== i); emit(); },
     // Project settings persisted in project.json. Agent (bot) roster and model are distinct axes.
     async saveSettings(bots, default_bot) {
@@ -3095,6 +3134,29 @@ function ProjectOverview({p, onOpen}) {
       // Les fils ne se créent jamais à la main : on écrit au coordinateur, qui délègue et ouvre le fil.
       jsx('span', {style: {...S.small, ...S.muted}, children: t('overview.hint', {name: p.coordinatorLabel})})
     ]})})
+  ]});
+}
+
+function SuggestedThreads({p, setNotice}) {
+  const items = p.suggestions();
+  if (!items.length) return null;
+  const start = list => { try { p.startSuggestions(list); } catch (e) { setNotice(e.message || String(e)); } };
+  return jsxs('section', {'aria-label': t('suggest.title', {name: p.coordinatorLabel}), 'data-testid': 'suggested-threads', style: {margin: '4px 16px', padding: '8px 10px', ...S.col, gap: 6, borderRadius: 10,
+    border: '1px solid var(--ui-stroke-secondary)', background: 'var(--ui-bg-card, var(--ui-bg-elevated))', flexShrink: 0}, children: [
+    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [
+      jsx(Icon, {name: 'lightbulb', size: 14, style: S.muted}),
+      jsx('strong', {style: {fontSize: 12, fontWeight: 600, flex: 1}, children: t('suggest.title', {name: p.coordinatorLabel})}),
+      items.length > 1 ? jsx(Button, {size: 'xs', ...ND, style: NO_DRAG, onClick: () => start(items), children: t('suggest.startAll', {n: items.length})}) : null,
+      items.length > 1 ? jsx(Button, {size: 'xs', variant: 'ghost', ...ND, style: NO_DRAG, onClick: () => p.dismissSuggestions(items.map(d => d.ref)), children: t('suggest.dismissAll')}) : null
+    ]}),
+    ...items.map(d => jsxs('div', {'data-testid': 'suggestion', style: {display: 'flex', alignItems: 'center', gap: 8, ...S.small}, children: [
+      jsxs('span', {style: {...S.col, flex: 1, minWidth: 0, gap: 1}, children: [
+        jsx('span', {style: {fontWeight: 500, color: 'var(--ui-text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: (d.title || summarize(d.task, 80)) + ' · ' + botLabel(d.bot)}),
+        jsx('span', {style: {...S.muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: summarize(d.task, 160)})
+      ]}),
+      jsx(Ghost, {icon: 'play', label: t('suggest.start') + ' — ' + (d.title || d.bot), onClick: () => start([d]), children: t('suggest.start')}),
+      jsx(Ghost, {icon: 'close', label: t('suggest.dismiss') + ' — ' + (d.title || d.bot), onClick: () => p.dismissSuggestions([d.ref])})
+    ]}, d.ref))
   ]});
 }
 
@@ -3942,6 +4004,7 @@ function ProjectView({ctx, p, onBack}) {
           jsx(Button, {variant: 'outline', size: 'xs', disabled: !!st.busy.main, onClick: openMain, children: t('page.retry')}),
           p.isPilot ? null : jsx(Button, {variant: 'link', size: 'xs', onClick: () => setSettingsOpen(true), children: t('page.pickCoordinator')})]}) : null,
         mainStatus === 'uncertain' ? jsxs('div', {role: 'alert', style: {padding: '8px 16px', ...S.small}, children: [t('page.mainUnconfirmed'), jsx(Button, {variant: 'link', size: 'xs', onClick: () => p.recreateMain().catch(e => setNotice(e.message)), children: t('page.newConversation')})]}) : null,
+        main && !st.project?.paused ? jsx(SuggestedThreads, {p, setNotice}) : null,
         jsx(DelegationNotices, {items: st.delegations, onOpen: openThread, onDismiss: i => p.dismissDelegation(i)}),
         st.project?.paused ? jsx(PausedBanner, {p, setNotice}) : jsx(Composer, {placeholder: t('page.writeTo', {name: master}), disabled: !main || main.running || main.uncertain, attachments: open ? [] : attachments, onDrop: drop,
           hint: main?.running ? t('page.replying', {name: master}) : t('page.coordinatorHint', {name: master}),
