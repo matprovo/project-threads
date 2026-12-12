@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.7.5';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.7.6';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -410,6 +410,15 @@ export const MESSAGES = {
     'wd.backendOld': 'This backend cannot change the folder yet: update the plugin on the machine that runs Hermes.',
     // archive / delete (Settings → General → Danger zone; gallery → Archived)
     'danger.title': 'Danger zone',
+    'pause.title': 'Pause',
+    'pause.hint': 'Pausing stops the {name} conversation and every running thread, pauses this project’s scheduled tasks, and holds new threads, thread reports and bot tasks until you resume. Nothing is deleted.',
+    'pause.do': 'Pause the project',
+    'pause.resume': 'Resume',
+    'pause.banner': 'Project paused: no new turn, thread or scheduled task runs until you resume.',
+    'pause.done': 'Project paused. {stopped} turn(s) stopped, {jobs} scheduled task(s) paused.',
+    'pause.resumed': 'Project resumed. Waiting reports and bot tasks are delivered now; a stopped thread continues when you write to it.',
+    'pause.tag': 'Paused',
+    'err.paused': 'This project is paused. Resume it first (Settings → General → Pause).',
     'danger.pilot': 'The original project can be neither archived nor deleted.',
     'danger.backendOld': 'This backend cannot archive or delete projects yet: update the plugin on the machine that runs Hermes.',
     'danger.archiveTitle': 'Archive project',
@@ -951,6 +960,15 @@ export const MESSAGES = {
     'wd.pilotLocked': 'Le projet d’origine garde son dossier : il ne peut pas être déplacé.',
     'wd.backendOld': 'Ce backend ne sait pas encore changer de dossier : mets à jour le plugin sur la machine qui fait tourner Hermes.',
     'danger.title': 'Zone de danger',
+    'pause.title': 'Pause',
+    'pause.hint': 'Mettre en pause arrête la conversation {name} et tous les fils en cours, met en pause les tâches planifiées de ce projet, et retient les nouveaux fils, les retours de fil et les tâches des bots jusqu’à la reprise. Rien n’est supprimé.',
+    'pause.do': 'Mettre le projet en pause',
+    'pause.resume': 'Reprendre',
+    'pause.banner': 'Projet en pause : aucun tour, fil ou tâche planifiée ne tourne jusqu’à la reprise.',
+    'pause.done': 'Projet en pause. {stopped} tour(s) arrêté(s), {jobs} tâche(s) planifiée(s) en pause.',
+    'pause.resumed': 'Projet repris. Les retours et tâches de bots en attente partent maintenant ; un fil arrêté reprend quand tu lui écris.',
+    'pause.tag': 'En pause',
+    'err.paused': 'Ce projet est en pause. Reprends-le d’abord (Réglages → Général → Pause).',
     'danger.pilot': 'Le projet d’origine ne peut être ni archivé ni supprimé.',
     'danger.backendOld': 'Ce backend ne sait pas encore archiver ni supprimer un projet : mets à jour le plugin sur la machine qui fait tourner Hermes.',
     'danger.archiveTitle': 'Archiver le projet',
@@ -1515,6 +1533,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     if (typeof out.goal !== 'string') out.goal = '';
     if (typeof out.coordinator_model !== 'string') out.coordinator_model = '';
     if (typeof out.thread_model !== 'string') out.thread_model = '';
+    out.paused = out.paused === true;
     if (typeof out.coordinator_provider !== 'string') out.coordinator_provider = '';
     if (typeof out.thread_provider !== 'string') out.thread_provider = '';
     if (typeof out.repo_url !== 'string') out.repo_url = '';
@@ -1752,6 +1771,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   }
 
   async function submit(key, text, attachments, uploads = []) {
+    if (state.project?.paused) throw Error(t('err.paused'));
     const v = await refresh(key, false), rec = record(key);
     if (v.running || h.state.busyBySession.get()[v.runtime]) throw Error(t('err.turnRunning'));
     const route = await routeFor(botOf(key), rec.route);
@@ -1835,6 +1855,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   const markDone = ref => update(p => { if (!p.main) return; const l = Array.isArray(p.main.delegated_refs) ? p.main.delegated_refs : seedRefs(); p.main.delegated_refs = [...new Set([...l, ref])].slice(-60); });
   async function delegateOne(d) {
     if (disposed || !state.project) return;
+    if (state.project.paused) throw Error(t('err.paused'));     // directive not marked done: it can run after resume
     const ref = delegationRef(d);
     if (doneRefs().includes(ref)) return;                     // already run (here, before a reload, or by the Desktop-closed job)
     const slug = projectSlug(d.chantier);
@@ -2195,7 +2216,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     // next waits for the coordinator's turn to end). Removed once sent; kept on a failed send.
     catchUpDelegations: () => catchUpDelegations().catch(() => {}),
     async drainReports() {
-      if (disposed || !state.project) return 0;
+      if (disposed || !state.project || state.project.paused) return 0;
       const main = state.views.main;
       if (!state.project.main?.session_id || !main || main.running || state.busy.main) return 0;
       const list = loadReports();
@@ -2216,7 +2237,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       return 1;
     },
     async drainInbox() {
-      if (disposed || !state.project || !state.backend?.inbox_enabled) return 0;
+      if (disposed || !state.project || state.project.paused || !state.backend?.inbox_enabled) return 0;
       const main = state.views.main;
       if (!state.project.main?.session_id || !main || main.running || state.busy.main) return 0;
       let data;
@@ -2299,6 +2320,40 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     // CronBridge): it reads ~/.hermes/cron/jobs.json and changes jobs only through the CLI; only jobs
     // tagged `[project:<id>]` are visible/changeable. Delivery = the coordinator bot's Bot Chat
     // (hermes cron has no « session » target).
+    // Pause (Claude Projects → Project settings → Advanced → Pause): the flag is written FIRST so
+    // nothing new starts (here, on another Desktop, and in the Desktop-closed job), then running turns
+    // are interrupted natively and the project's active scheduled tasks are paused through hermes cron.
+    // Resume un-pauses exactly those tasks and lets held reports / bot tasks go. Nothing is deleted.
+    async setPaused(on) {
+      if (on) {
+        await update(p => { p.paused = true; p.paused_at = now(); });
+        emit();
+        const running = ['main', ...Object.entries(state.project?.threads || {}).filter(([, r]) => r && r.session_id && ['creating', 'active'].includes(r.status)).map(([k]) => k)];
+        let stopped = 0;
+        for (const k of running) {
+          if (k === 'main' && !state.project?.main?.session_id) continue;
+          for (let i = 0; state.busy[k] && i < 30; i++) await new Promise(r => setTimeout(r, 100)); // a resume/send on this key ends first
+          try { if (await api.interrupt(k)) stopped++; } catch { /* already ended, or unreachable: nothing to stop */ }
+        }
+        const jobs = [];
+        try {
+          const s = await api.listSchedules();
+          for (const j of (s?.available === false ? [] : s?.jobs || [])) {
+            if (!j || j.paused || !j.id) continue;
+            try { await api.scheduleAction(j.id, 'pause'); jobs.push(String(j.id)); } catch { /* left as is */ }
+          }
+        } catch { /* hermes cron unreachable: no scheduled task to pause */ }
+        await update(p => { p.paused_jobs = jobs; });
+        emit();
+        return {stopped, jobs: jobs.length};
+      }
+      const jobs = Array.isArray(state.project?.paused_jobs) ? state.project.paused_jobs : [];
+      await update(p => { delete p.paused; delete p.paused_at; delete p.paused_jobs; });
+      for (const id of jobs) { try { await api.scheduleAction(id, 'resume'); } catch { /* removed meanwhile */ } }
+      emit();
+      Promise.resolve(api.drainReports()).then(n => n ? 0 : api.drainInbox()).catch(() => {});
+      return {stopped: 0, jobs: jobs.length};
+    },
     listSchedules: () => rest('/projects/' + projectId + '/schedules'),
     // Une image qu'un bot a livrée (MEDIA:<chemin>), lue sur la machine des bots par le backend du plugin.
     readMedia: path => rest('/projects/' + projectId + '/media?path=' + encodeURIComponent(String(path || ''))),
@@ -3363,7 +3418,34 @@ function SettingsGeneral({ctx, p, setNotice, isPilot, onLeave}) {
     jsx(LanguagePicker, {ctx}),
     jsx(KitNote, {}),
     jsx('div', {children: jsx(Button, {size: 'sm', disabled: !dirty, onClick: async () => { try { await p.saveGeneral({name, icon, goal}); setSaved(t('saved')); } catch (e) { setNotice(e?.status === 409 ? t('conflict') : (e.message || String(e))); } }, children: t('save')})}),
+    jsx(PauseSection, {p, setNotice}),
     jsx(DangerZone, {ctx, p, setNotice, onLeave})
+  ]});
+}
+
+function PauseSection({p, setNotice}) {
+  const [busy, setBusy] = useState(false);
+  const paused = !!p.state.project?.paused;
+  const run = async on => {
+    setBusy(true);
+    try { const r = await p.setPaused(on); setNotice(on ? t('pause.done', {stopped: r.stopped, jobs: r.jobs}) : t('pause.resumed')); }
+    catch (e) { setNotice(e?.status === 409 ? t('conflict') : (e.message || String(e))); }
+    finally { setBusy(false); }
+  };
+  return jsxs('section', {'aria-label': t('pause.title'), style: {...S.col, gap: 8, paddingTop: 8, borderTop: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
+    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [jsx('h2', {style: S.h2, children: t('pause.title')}), paused ? jsx(Tag, {children: t('pause.tag')}) : null]}),
+    jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pause.hint', {name: p.coordinatorLabel})}),
+    jsx('div', {children: jsx(Button, {size: 'sm', variant: paused ? 'default' : 'outline', disabled: busy, onClick: () => run(!paused), children: paused ? t('pause.resume') : t('pause.do')})})
+  ]});
+}
+
+function PausedBanner({p, setNotice}) {
+  const [busy, setBusy] = useState(false);
+  return jsxs('div', {role: 'status', 'data-testid': 'paused-banner', style: {margin: '8px 16px 12px', padding: '10px 12px', ...S.small, display: 'flex', gap: 10, alignItems: 'center', borderRadius: 10,
+    border: '1px solid var(--ui-stroke-secondary)', background: 'var(--ui-bg-card, var(--ui-bg-elevated))'}, children: [
+    jsx(Icon, {name: 'debug-pause', style: S.muted}),
+    jsx('span', {style: {flex: 1}, children: t('pause.banner')}),
+    jsx(Button, {size: 'sm', disabled: busy, ...ND, style: NO_DRAG, onClick: async () => { setBusy(true); try { await p.setPaused(false); setNotice(t('pause.resumed')); } catch (e) { setNotice(e.message || String(e)); } finally { setBusy(false); } }, children: t('pause.resume')})
   ]});
 }
 
@@ -3781,7 +3863,7 @@ function ThreadView({p, k, onBack, attachments, onDrop, setNotice}) {
     resolved && !running ? jsx('div', {style: {padding: '4px 16px', ...S.small, ...S.muted}, children: t('thread.resolvedNote')}) : null,
     jsx(Transcript, {view, name: botLabel(rec?.bot), empty: t('thread.loading'), onReact: view ? (m, e) => p.react(k, m, e).catch(err => setNotice(err.message || String(err))) : null}),
     uncertain ? jsxs('div', {role: 'alert', style: {padding: '8px 16px', ...S.small}, children: [t('thread.unconfirmed'), jsx(Button, {variant: 'link', size: 'xs', onClick: () => p.verify(k).catch(e => setNotice(e.message)), children: t('thread.verify')})]}) : null,
-    jsx(Composer, {placeholder: running ? t('thread.steerPh') : t('thread.replyPh', {bot: botLabel(rec?.bot)}), disabled: !view || uncertain, attachments: running ? [] : attachments, onDrop,
+    p.state.project?.paused ? jsx(PausedBanner, {p, setNotice}) : jsx(Composer, {placeholder: running ? t('thread.steerPh') : t('thread.replyPh', {bot: botLabel(rec?.bot)}), disabled: !view || uncertain, attachments: running ? [] : attachments, onDrop,
       submitLabel: running ? t('thread.sendSteer') : t('composer.send'), hint: running ? t('thread.steerHint') : '',
       controls: jsx(ComposerModelBar, {p, k, setNotice}),
       voice: composerVoice(p, k, setNotice),
@@ -3946,6 +4028,7 @@ function ProjectView({ctx, p, onBack}) {
     jsxs('div', {'data-testid': 'project-header', style: {...S.bar, paddingRight: WINDOW_CONTROLS_RESERVE}, children: [
       jsxs(Button, {variant: 'ghost', size: 'sm', ...ND, style: {...NO_DRAG, color: 'var(--ui-text-tertiary)'}, onClick: onBack, 'aria-label': t('page.allProjects'), children: [jsx(Icon, {name: 'folder-library'}), t('page.projects'), jsx(Icon, {name: 'chevron-right', size: 12})]}),
       jsx('strong', {style: {fontSize: 13, fontWeight: 600}, children: (st.project?.icon ? st.project.icon + ' ' : '') + (st.project?.name || '')}),
+      st.project?.paused ? jsx(Tag, {'data-testid': 'paused-tag', children: t('pause.tag')}) : null,
       jsx(Ghost, {icon: 'settings-gear', label: t('settings.title'), onClick: () => setSettingsOpen(true)}),
       pid ? (() => { const on = isProjectPinned(ctx, pid); return jsx(Ghost, {icon: on ? 'pinned' : 'pin', 'aria-pressed': on, label: t(on ? 'pin.unpin' : 'pin.pin', {name: pname}),
         onClick: () => { const r = setProjectPinned(ctx, host, {id: pid, name: pname, session: mainSession}, !on); setNotice(r === 'pending' ? t('pin.pending', {coord: p.coordinatorLabel}) : r === 'unsupported' ? t('pin.unsupported') : ''); }}); })() : null,
@@ -3967,7 +4050,7 @@ function ProjectView({ctx, p, onBack}) {
           p.isPilot ? null : jsx(Button, {variant: 'link', size: 'xs', onClick: () => setSettingsOpen(true), children: t('page.pickCoordinator')})]}) : null,
         mainStatus === 'uncertain' ? jsxs('div', {role: 'alert', style: {padding: '8px 16px', ...S.small}, children: [t('page.mainUnconfirmed'), jsx(Button, {variant: 'link', size: 'xs', onClick: () => p.recreateMain().catch(e => setNotice(e.message)), children: t('page.newConversation')})]}) : null,
         jsx(DelegationNotices, {items: st.delegations, onOpen: openThread, onDismiss: i => p.dismissDelegation(i)}),
-        jsx(Composer, {placeholder: t('page.writeTo', {name: master}), disabled: !main || main.running || main.uncertain, attachments: open ? [] : attachments, onDrop: drop,
+        st.project?.paused ? jsx(PausedBanner, {p, setNotice}) : jsx(Composer, {placeholder: t('page.writeTo', {name: master}), disabled: !main || main.running || main.uncertain, attachments: open ? [] : attachments, onDrop: drop,
           hint: main?.running ? t('page.replying', {name: master}) : t('page.coordinatorHint', {name: master}),
           controls: main ? jsx(ComposerModelBar, {p, k: 'main', setNotice}) : null,
           voice: main ? composerVoice(p, 'main', setNotice) : null,
@@ -4264,6 +4347,7 @@ function ProjectCardButton({entry, onOpen, pinned}) {
           background: 'var(--ui-bg-elevated, var(--ui-control-active-background))', border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', color: 'var(--ui-text-secondary)'},
           children: entry.icon ? entry.icon : jsx(Icon, {name: 'folder', size: 16})}),
         jsx('strong', {style: {fontSize: 15, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: entry.name}),
+        entry.paused ? jsx(Tag, {size: 'xs', 'data-testid': 'card-paused', children: t('pause.tag')}) : null,
       ]}),
       jsx('span', {'data-testid': 'card-goal', style: {fontSize: 13, lineHeight: 1.45, minHeight: 38, color: entry.goal ? 'var(--ui-text-secondary)' : 'var(--ui-text-quaternary)', ...CLAMP2}, children: entry.goal || t('gallery.noGoal')}),
       jsxs('span', {style: {display: 'flex', gap: 12, flexWrap: 'wrap', minWidth: 0}, children: meta}),

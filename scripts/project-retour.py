@@ -675,6 +675,8 @@ def main(argv=None):
             proj = json.loads(pj.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             continue
+        if isinstance(proj, dict) and proj.get('paused') is True:
+            continue                                     # paused project: reports, relaunches and bot tasks wait for resume
         try:
             if follow_ups(pid, pj, proj, 60.0, now, a.dry_run, conf):
                 continue                                 # reports of this project: next pass, once the relaunch is admitted
@@ -738,6 +740,8 @@ def main(argv=None):
             proj = json.loads(pj.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             continue
+        if isinstance(proj, dict) and proj.get('paused') is True:
+            continue                                     # paused project: reports, relaunches and bot tasks wait for resume
         r = inbox_task(pid, pj, proj, conf, lang, a.inbox_settle, now, a.dry_run)
         if r:
             return 0 if r == 1 else r
