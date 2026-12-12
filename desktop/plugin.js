@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.7.4';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.7.5';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -509,6 +509,18 @@ export const MESSAGES = {
     'thread.followUpAria': 'Thread follow-up',
     'thread.auto': 'Automatic',
     'thread.stop': 'Stop this thread',
+    'thread.resolve': 'Mark resolved',
+    'thread.reopen': 'Reopen',
+    'thread.resolvedNote': 'Resolved. Writing in this thread reopens it.',
+    'deliv.title': 'Produced by threads',
+    'deliv.hint': 'Pull requests, links and files named in each thread’s final answer.',
+    'deliv.none': 'Nothing yet. When a thread names a file, a link or a pull request in its final answer, it shows here.',
+    'deliv.open': 'Open the thread',
+    'deliv.copy': 'Copy the path',
+    'deliv.copied': 'Copied',
+    'deliv.pr': 'Pull request',
+    'deliv.link': 'Link',
+    'deliv.file': 'File',
     'thread.loading': 'Loading thread…',
     'thread.unconfirmed': 'Send not confirmed. ',
     'thread.verify': 'Check history',
@@ -1037,6 +1049,18 @@ export const MESSAGES = {
     'thread.followUpAria': 'Suivi du fil',
     'thread.auto': 'Automatique',
     'thread.stop': 'Arrêter ce fil',
+    'thread.resolve': 'Marquer résolu',
+    'thread.reopen': 'Rouvrir',
+    'thread.resolvedNote': 'Résolu. Écrire dans ce fil le rouvre.',
+    'deliv.title': 'Produit par les fils',
+    'deliv.hint': 'Pull requests, liens et fichiers cités dans la réponse finale de chaque fil.',
+    'deliv.none': 'Rien pour l’instant. Quand un fil cite un fichier, un lien ou une pull request dans sa réponse finale, il apparaît ici.',
+    'deliv.open': 'Ouvrir le fil',
+    'deliv.copy': 'Copier le chemin',
+    'deliv.copied': 'Copié',
+    'deliv.pr': 'Pull request',
+    'deliv.link': 'Lien',
+    'deliv.file': 'Fichier',
     'thread.loading': 'Chargement du fil…',
     'thread.unconfirmed': 'Envoi non confirmé. ',
     'thread.verify': 'Vérifier l’historique',
@@ -1369,6 +1393,24 @@ export function splitPrompt(text) {
 export function summarize(text, max = 140) {
   const line = mediaAsNames(stripDelegations(text)).replace(/```[\s\S]*?```/g, ' ').replace(/[#*_`>|]/g, '').split(/\n+/).map(s => s.trim()).find(Boolean) || '';
   return line.length > max ? line.slice(0, max - 1).trimEnd() + '…' : line;
+}
+
+// Livrables d'un fil : liens de pull request, autres liens et chemins de fichiers cités dans sa réponse
+// finale (comme l'onglet Context de Claude Projects, qui liste les fichiers produits par les fils). Le
+// même calcul existe en Python dans scripts/project-retour.py (Desktop fermé).
+const DELIV_MAX = 12;
+const DELIV_URL = /\bhttps?:\/\/[^\s<>()`"'\]]+/g;
+const DELIV_PATH = /(?:^|[\s`'"(\[])((?:~|\/|[A-Za-z]:\\)(?:[^\s`'"()<>\[\]|]*[\\/])?[^\s`'"()<>\[\]|\\/]+\.[A-Za-z0-9]{1,8})(?=$|[\s`'")\],;:!?]|\.(?:\s|$))/gm;
+const DELIV_ORDER = {pr: 0, file: 1, link: 2};
+export function extractDeliverables(text) {
+  const src = stripDelegations(text), out = [], seen = new Set();
+  const add = (kind, ref) => { if (!ref || seen.has(ref)) return; seen.add(ref); out.push({kind, ref}); };
+  for (const m of src.matchAll(DELIV_URL)) {
+    const u = m[0].replace(/[.,;:!?)\]]+$/, '');
+    add(/^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/\d+/.test(u) ? 'pr' : 'link', u);
+  }
+  for (const m of src.replace(DELIV_URL, ' ').matchAll(DELIV_PATH)) add('file', m[1]);
+  return out.sort((a, b) => DELIV_ORDER[a.kind] - DELIV_ORDER[b.kind]).slice(0, DELIV_MAX);
 }
 
 // Delegation bridge (étape 2). The coordinator cannot use the native inter-bot
@@ -1745,7 +1787,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       throw Error(t('err.sendUnconfirmed', {reason: e.message || e}));
     }
     await update(p => { const r = key === 'main' ? p.main : p.threads[key]; const sent = r.context_sha !== sha || (key === 'main' && (r.ctx_turns || 0) >= CONTEXT_EVERY);
-      r.status = 'active'; r.context_sha = sha; r.updated_at = now(); if (key === 'main') r.ctx_turns = sent ? 0 : (r.ctx_turns || 0) + 1; });
+      r.status = 'active'; r.context_sha = sha; r.updated_at = now(); if (key !== 'main' && r.review === 'resolved') r.review = ''; if (key === 'main') r.ctx_turns = sent ? 0 : (r.ctx_turns || 0) + 1; });
     return v.receipt;
   }
 
@@ -1775,7 +1817,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const last = [...(v.messages || [])].reverse().find(m => m.role === 'assistant' && textOf(m).trim());
       const rec = record(key);
       const finalText = last ? textOf(last) : '';
-      await update(p => { const r = p.threads[key]; if (!r) return; if (['creating', 'active'].includes(r.status)) r.status = 'idle'; if (finalText) r.summary = summarize(finalText); r.updated_at = now(); r.unread = !v.focused; delete r.report_pending; delete r.relaunched_at; }).catch(() => {});
+      await update(p => { const r = p.threads[key]; if (!r) return; if (['creating', 'active'].includes(r.status)) r.status = 'idle'; if (finalText) { r.summary = summarize(finalText); r.deliverables = extractDeliverables(finalText); } r.updated_at = now(); r.unread = !v.focused; delete r.report_pending; delete r.relaunched_at; }).catch(() => {});
       const delegated = rec?.report_pending || Object.values(state.project?.chantiers || {}).includes(key);
       if (delegated && (rec?.report_pending || ['creating', 'active'].includes(rec?.status)) && finalText) queueReport({key, bot: rec.bot || '', title: rec.title || '', status: 'done', text: finalText});
     }
@@ -1882,7 +1924,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       v.error = interrupted ? t('msg.interrupted') : failed ? t('msg.failed', {reason: String(p.error || t('msg.hermesError'))}) : '';
       v.completions = (v.completions || 0) + 1;
       const status = failed ? 'error' : interrupted ? 'interrupted' : 'idle';
-      update(r => { const t = key === 'main' ? r.main : r.threads[key]; if (!t) return; t.status = status; t.updated_at = now(); if (key !== 'main') t.unread = !v.focused; if (finalText) t.summary = summarize(finalText); if (!interrupted) delete t.report_pending; })
+      update(r => { const t = key === 'main' ? r.main : r.threads[key]; if (!t) return; t.status = status; t.updated_at = now(); if (key !== 'main') t.unread = !v.focused; if (finalText) t.summary = summarize(finalText); if (key !== 'main' && finalText && !failed) t.deliverables = extractDeliverables(finalText); if (!interrupted) delete t.report_pending; })
         .catch(e => { state.error = t('err.statusNotSaved', {reason: e.message || e}); emit(); });
       // Coordinator reply may carry hermes-delegate blocks → open/continue real threads.
       if (key === 'main' && !failed && !interrupted && finalText) runDelegations(finalText);
@@ -2962,12 +3004,17 @@ function Composer({placeholder, disabled, onSend, attachments, onDrop, hint, con
   ]})});
 }
 
-export function threadBucket(r) {
+// A finished thread with no activity for a week is shown as resolved, like Claude Projects
+// (computed at display time: nothing is written, and any new turn brings it back).
+export const AUTO_RESOLVE_DAYS = 7;
+export function threadBucket(r, nowMs = Date.now()) {
   if (['creating','active'].includes(r.status)) return 'running';
   if (r.status === 'error' || r.status?.startsWith('uncertain')) return 'blocked';
   if (r.review === 'awaiting_input' || (!r.review && r.status === 'awaiting_input')) return 'waiting';
   if (r.review === 'ready_review') return 'review';
   if (r.review === 'resolved') return 'closed';
+  const at = Date.parse(r.updated_at || '');
+  if (!r.review && Number.isFinite(at) && nowMs - at > AUTO_RESOLVE_DAYS * 864e5) return 'closed';
   return 'done';
 }
 
@@ -3710,6 +3757,7 @@ function ThreadView({p, k, onBack, attachments, onDrop, setNotice}) {
   const rec = p.record(k), view = p.state.views[k];
   const running = !!view?.running;
   const uncertain = view?.uncertain || rec?.status === 'uncertain_submission';
+  const resolved = !!rec && threadBucket(rec) === 'closed';
   return jsxs('div', {style: {...S.col, flex: 1}, children: [
     jsxs('div', {style: {...S.bar, padding: '6px 8px'}, children: [
       jsx(Ghost, {icon: 'arrow-left', label: t('thread.back'), onClick: onBack}),
@@ -3724,8 +3772,13 @@ function ThreadView({p, k, onBack, attachments, onDrop, setNotice}) {
         jsx('option',{value:'',children:t('thread.auto')}), jsx('option',{value:'awaiting_input',children:bucketLabel('waiting')}),
         jsx('option',{value:'ready_review',children:bucketLabel('review')}), jsx('option',{value:'resolved',children:bucketLabel('closed')})
       ]})]}),
-      running ? jsx(Ghost, {icon: 'debug-stop', onClick:()=>p.interrupt(k).catch(e=>setNotice(e.message)), children:t('thread.stop')}) : null
+      jsx('span', {style: {flex: 1}}),
+      running ? jsx(Ghost, {icon: 'debug-stop', onClick:()=>p.interrupt(k).catch(e=>setNotice(e.message)), children:t('thread.stop')})
+        : rec?.session_id ? (resolved
+          ? jsx(Ghost, {icon: 'debug-restart', disabled: !!p.state.busy[k], onClick: () => p.setReview(k, '').catch(e => setNotice(e.message)), children: t('thread.reopen')})
+          : jsx(Ghost, {icon: 'check', disabled: !!p.state.busy[k], onClick: () => p.setReview(k, 'resolved').catch(e => setNotice(e.message)), children: t('thread.resolve')})) : null
     ]}),
+    resolved && !running ? jsx('div', {style: {padding: '4px 16px', ...S.small, ...S.muted}, children: t('thread.resolvedNote')}) : null,
     jsx(Transcript, {view, name: botLabel(rec?.bot), empty: t('thread.loading'), onReact: view ? (m, e) => p.react(k, m, e).catch(err => setNotice(err.message || String(err))) : null}),
     uncertain ? jsxs('div', {role: 'alert', style: {padding: '8px 16px', ...S.small}, children: [t('thread.unconfirmed'), jsx(Button, {variant: 'link', size: 'xs', onClick: () => p.verify(k).catch(e => setNotice(e.message)), children: t('thread.verify')})]}) : null,
     jsx(Composer, {placeholder: running ? t('thread.steerPh') : t('thread.replyPh', {bot: botLabel(rec?.bot)}), disabled: !view || uncertain, attachments: running ? [] : attachments, onDrop,
@@ -3742,7 +3795,43 @@ function ThreadView({p, k, onBack, attachments, onDrop, setNotice}) {
   ]});
 }
 
-function ContextPanel({ctx, p, attachments, onAttach, setNotice}) {
+// « Produit par les fils » : les livrables cités dans la réponse finale de chaque fil.
+function DeliverableRow({d}) {
+  const [copied, setCopied] = useState(false);
+  const icon = d.kind === 'pr' ? 'git-pull-request' : d.kind === 'link' ? 'link-external' : 'file';
+  const label = d.kind === 'file' ? d.ref.split(/[\\/]/).pop() : d.ref.replace(/^https?:\/\//, '');
+  const copy = () => Promise.resolve(navigator.clipboard?.writeText?.(d.ref)).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); }).catch(() => {});
+  return jsxs('div', {'data-kind': d.kind, style: {display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, ...S.small}, children: [
+    jsx(Icon, {name: icon, size: 12, style: S.muted}),
+    d.kind === 'file'
+      ? jsx('span', {title: d.ref, style: {flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontFamily: 'var(--portal-font-mono, var(--font-mono, ui-monospace, monospace))'}, children: label})
+      : jsx('a', {href: d.ref, target: '_blank', rel: 'noreferrer', title: d.ref, ...ND, style: {flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--ui-accent)', ...NO_DRAG}, children: label}),
+    jsx(Tag, {size: 'xs', children: t('deliv.' + d.kind)}),
+    d.kind === 'file' ? jsx(Ghost, {icon: copied ? 'check' : 'copy', label: copied ? t('deliv.copied') : t('deliv.copy'), onClick: copy}) : null
+  ]});
+}
+export function threadDeliverables(project) {
+  return Object.entries(project?.threads || {}).filter(([, r]) => r && Array.isArray(r.deliverables) && r.deliverables.length)
+    .sort((a, b) => String(b[1].updated_at || '').localeCompare(String(a[1].updated_at || '')));
+}
+function DeliverablesSection({p, onOpenThread}) {
+  const rows = threadDeliverables(p.state.project);
+  return jsxs('section', {'aria-label': t('deliv.title'), style: {...S.col, gap: 6}, children: [
+    jsx('h2', {style: S.h2, children: t('deliv.title')}),
+    jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: rows.length ? t('deliv.hint') : t('deliv.none')}),
+    ...rows.map(([k, r]) => { const st = statusOf(r.review || r.status); return jsxs('div', {'data-testid': 'deliverables-' + k, style: {...S.col, gap: 4, padding: '6px 8px', borderRadius: 8, border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
+      jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 6, minWidth: 0}, children: [
+        jsx(Dot, {tone: st.tone, title: st.label}),
+        jsx('strong', {style: {fontSize: 13, fontWeight: 500, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: r.title || t('row.thread')}),
+        jsx(Tag, {size: 'xs', children: botLabel(r.bot)}),
+        onOpenThread ? jsx(Button, {variant: 'link', size: 'xs', ...ND, style: NO_DRAG, onClick: () => onOpenThread(k), children: t('deliv.open')}) : null
+      ]}),
+      ...r.deliverables.map(d => jsx(DeliverableRow, {d}, d.kind + ':' + d.ref))
+    ]}, k); })
+  ]});
+}
+
+function ContextPanel({ctx, p, attachments, onAttach, setNotice, onOpenThread}) {
   const [text, setText] = useState(p.state.files['CONTEXT.md']?.text || '');
   const [folders, setFolders] = useState([]);
   const [entries, setEntries] = useState({});
@@ -3781,6 +3870,7 @@ function ContextPanel({ctx, p, attachments, onAttach, setNotice}) {
   useEffect(() => { loadFolders().catch(() => {}); }, []);
   const dirty = text !== (p.state.files['CONTEXT.md']?.text || '');
   return jsx(ScrollPane, {gap: 12, children: [
+    jsx(DeliverablesSection, {p, onOpenThread}),
     jsxs('section', {'aria-label': t('ctx.instructionsAria'), onDragOver, onDragLeave, onDrop,
       style: {...S.col, gap: 8, borderRadius: 10, padding: over ? 8 : 0, outline: over ? '2px dashed var(--ui-accent)' : 'none', transition: 'outline-color .1s'}, children: [
       jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [jsx('h2', {style: S.h2, children: t('ctx.title')}), saved ? jsx('span', {style: {...S.small, ...S.muted}, children: saved}) : null]}),
@@ -3833,7 +3923,7 @@ function ProjectView({ctx, p, onBack}) {
   }, [p, inboxOn]);
   const st = p.state, main = st.views.main;
   const threads = Object.values(st.project?.threads || {}).filter(Boolean);
-  const waiting = threads.filter(r => threadBucket(r) === 'waiting').length;
+  const waiting = threads.filter(r => ['waiting', 'blocked'].includes(threadBucket(r))).length;
   const toggleAttach = a => setAttachments(list => list.some(x => x.folder === a.folder && x.path === a.path) ? list.filter(x => !(x.folder === a.folder && x.path === a.path)) : [...list, a]);
   const drop = a => setAttachments(list => list.filter(x => !(x.folder === a.folder && x.path === a.path)));
   const showPanel = v => { setPanel(v); ctx.storage?.set?.('panel', v); };
@@ -3907,7 +3997,7 @@ function ProjectView({ctx, p, onBack}) {
           jsx(Ghost, {icon: 'layout-sidebar-right-off', label: t('page.hidePanel'), onClick: () => showPanel(false)})
         ]}),
         addView ? jsx(AddViewMenu, {p, setNotice, onClose: () => setAddView(false), onCreated: id => { setAddView(false); if (id) { setOpen(null); p.closeThread(); setTab(id); } }}) : null,
-        knownTab === 'context' ? jsx(ContextPanel, {ctx, p, attachments, onAttach: toggleAttach, setNotice}) :
+        knownTab === 'context' ? jsx(ContextPanel, {ctx, p, attachments, onAttach: toggleAttach, setNotice, onOpenThread: openThread}) :
           currentView?.kind === 'schedules' ? jsx(SchedulesPanel, {p, setNotice}, currentView.id) :
             open ? jsx(ThreadView, {p, k: open, attachments, onDrop: drop, setNotice, onBack: () => { setOpen(null); p.closeThread(); }}) :
               jsx(ThreadList, {p, onOpen: openThread, view: currentView})
