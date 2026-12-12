@@ -1,5 +1,5 @@
 name: hermes-projects
-version: 0.7.9
+version: 0.7.12
 display_name: "Project Threads"
 title: "Project Threads"
 tagline: "A Claude-like project system for Hermes"
