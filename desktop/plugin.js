@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, useEffect, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.6.23';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.6.24';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -200,6 +200,7 @@ export const MESSAGES = {
     'report.empty': '(no text in the final answer)',
     'report.row': 'Update from the thread “{title}” ({bot}) · {status}',
     'report.open': 'Open the thread',
+    'deleg.limit': 'Automatic back-and-forth stopped after {n} relaunches: write to the coordinator or in the thread to continue.',
     'err.reportSend': 'Thread update to the coordinator not confirmed; it will be retried. {reason}',
     'err.inboxSend': 'Bot inbox: send not confirmed, the task stays queued. {reason}',
     'err.inboxAck': 'Bot inbox: task delivered but not acknowledged ({reason}).',
@@ -681,6 +682,7 @@ export const MESSAGES = {
     'report.empty': '(aucun texte dans la réponse finale)',
     'report.row': 'Retour du fil « {title} » ({bot}) · {status}',
     'report.open': 'Ouvrir le fil',
+    'deleg.limit': 'Aller-retour automatique arrêté après {n} relances : écris au coordinateur ou dans le fil pour continuer.',
     'err.reportSend': 'Retour du fil au coordinateur non confirmé ; nouvel essai plus tard. {reason}',
     'err.inboxSend': 'Boîte d’entrée : envoi non confirmé, la tâche reste en file. {reason}',
     'err.inboxAck': 'Boîte d’entrée : tâche livrée mais non acquittée ({reason}).',
@@ -1208,6 +1210,10 @@ export function reportRef(text) {
   for (const b of new TextEncoder().encode(String(text || '').replace(/\r\n/g, '\n').trim())) { h ^= b; h = Math.imul(h, 0x01000193) >>> 0; }
   return h.toString(16).padStart(8, '0');
 }
+// One coordinator directive = one ref (same formula in scripts/project-retour.py): a directive is
+// executed once, whether Desktop (live, or catching up on open) or the Desktop-closed job runs it.
+export const delegationRef = d => reportRef(String(d?.bot || '') + '\n' + String(d?.chantier || '') + '\n' + String(d?.task || '').trim());
+export const MAX_AUTO_ROUNDS = 6;   // coordinator follow-ups to one thread before the person must step in
 export function wrapThreadReport({key, bot, title, status, text}) {
   const st = REPORT_STATUS.includes(status) ? status : 'done';
   const k = THREAD_KEY.test(String(key || '')) ? key : '';
@@ -1670,24 +1676,57 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     emit();
   }
   // Create (or reuse by « chantier ») a real thread for one coordinator directive.
+  const doneRefs = () => Array.isArray(state.project?.main?.delegated_refs) ? state.project.main.delegated_refs : [];
+  // Ledger seed = every directive already in the loaded coordinator conversation (never replayed).
+  const seedRefs = () => (state.views.main?.messages || []).filter(m => m.role === 'assistant').flatMap(m => parseDelegations(textOf(m))).map(delegationRef);
+  const markDone = ref => update(p => { if (!p.main) return; const l = Array.isArray(p.main.delegated_refs) ? p.main.delegated_refs : seedRefs(); p.main.delegated_refs = [...new Set([...l, ref])].slice(-60); });
   async function delegateOne(d) {
     if (disposed || !state.project) return;
+    const ref = delegationRef(d);
+    if (doneRefs().includes(ref)) return;                     // already run (here, before a reload, or by the Desktop-closed job)
     const slug = projectSlug(d.chantier);
     const existingKey = slug ? state.project.chantiers?.[slug] : '';
     const existing = existingKey && record(existingKey);
     if (existing && existing.session_id && existing.review !== 'resolved' && existing.status !== 'resolved') {
+      // Automatic back-and-forth: the coordinator relaunches the same thread, at most MAX_AUTO_ROUNDS
+      // times in a row; the person writing to the coordinator or in the thread resets it.
+      const rounds = Number(existing.auto_rounds) || 0;
+      if (rounds >= MAX_AUTO_ROUNDS) {
+        await markDone(ref);
+        noteDelegation({key: existingKey, bot: existing.bot, title: existing.title, chantier: slug, error: t('deleg.limit', {n: MAX_AUTO_ROUNDS})});
+        return;
+      }
       await api.send(existingKey, d.task, [], [], {fromCoordinator: true}); // follow-up to the thread already on this chantier
+      await update(p => { const r = p.threads[existingKey]; if (r) r.auto_rounds = rounds + 1; });
+      await markDone(ref);
       noteDelegation({key: existingKey, bot: existing.bot, title: existing.title, chantier: slug, reused: true});
       return;
     }
     if (!(state.project.bots || []).includes(d.bot)) throw Error(t('err.botNotAllowed', {bot: botLabel(d.bot)}));
     const key = await api.newThread(d.bot, d.title, d.task, [], {fromCoordinator: true}); // real session.create via host.requestProfile
     if (slug) await update(p => { if (!p.chantiers || typeof p.chantiers !== 'object') p.chantiers = {}; p.chantiers[slug] = key; });
+    await markDone(ref);
     noteDelegation({key, bot: d.bot, title: d.title || record(key)?.title || '', chantier: slug, reused: false});
   }
+  // Directives the coordinator wrote while this project was not open (Desktop closed: its answer to a
+  // thread report): run the ones not run yet. The first time (no ledger yet), the existing ones are
+  // only recorded, never replayed.
+  async function catchUpDelegations() {
+    const v = state.views.main;
+    if (disposed || !state.project?.main || !v?.loaded) return;
+    if (!Array.isArray(state.project.main.delegated_refs)) {
+      const refs = [...new Set(seedRefs())].slice(-60);
+      await update(p => { if (p.main && !Array.isArray(p.main.delegated_refs)) p.main.delegated_refs = refs; });
+      return;
+    }
+    // Only the coordinator's last 3 answers: older directives are history, never replayed.
+    const items = (v.messages || []).filter(m => m.role === 'assistant').slice(-3).flatMap(m => parseDelegations(textOf(m)));
+    const todo = items.filter(d => !doneRefs().includes(delegationRef(d)));
+    if (todo.length) runDelegationItems(todo);
+  }
   // Serialized: one coordinator message may carry several directives.
-  function runDelegations(text) {
-    const items = parseDelegations(text);
+  function runDelegations(text) { runDelegationItems(parseDelegations(text)); }
+  function runDelegationItems(items) {
     if (!items.length) return;
     delegating = delegating.then(async () => {
       for (const d of items) {
@@ -1947,6 +1986,9 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       // A turn the coordinator asked for is reported back to it when it ends (flag kept in project.json,
       // so a Desktop closed during the work still reports on the next open).
       if (key !== 'main' && opts?.fromCoordinator) await markReportPending(key);
+      // The person steps in (writes to the coordinator, or in a thread): the automatic back-and-forth
+      // counters start again from zero; a turn the person types in a thread is not reported back.
+      if (!opts?.fromCoordinator && !opts?.auto) await update(p => { for (const [k, r] of Object.entries(p.threads || {})) if (r && (key === 'main' || k === key) && r.auto_rounds) r.auto_rounds = 0; });
       return submit(key, text, attachments, ups);
     }),
     // Instruction to one open thread: native steer on an active turn, otherwise a new turn in the same thread.
@@ -1998,6 +2040,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     // sent; on a failed send it stays queued and is retried on the next pass. Returns 1 when moved.
     // Thread reports: ONE pending update goes into the coordinator conversation when it is idle (the
     // next waits for the coordinator's turn to end). Removed once sent; kept on a failed send.
+    catchUpDelegations: () => catchUpDelegations().catch(() => {}),
     async drainReports() {
       if (disposed || !state.project) return 0;
       const main = state.views.main;
@@ -2012,7 +2055,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         state.reportsPending = loadReports().length; emit();
         return 0;
       }
-      try { await api.send('main', wrapThreadReport(item), []); }
+      try { await api.send('main', wrapThreadReport(item), [], [], {auto: true}); }
       catch (e) { state.error = t('err.reportSend', {reason: e.message || e}); emit(); return 0; }
       saveReports(loadReports().filter(r => !(r.key === item.key && r.at === item.at)));
       state.reportsPending = loadReports().length;
@@ -2033,7 +2076,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       let text = String(item.text || '').slice(0, 8192);
       if (!text.trim()) { await ack().catch(() => {}); return 0; }
       if (item.chantier && OOB_FROM.test(item.chantier)) text += '\n\n' + t('inbox.chantier', {slug: item.chantier});
-      try { await api.send('main', wrapOutOfBand(sender, text), []); }
+      try { await api.send('main', wrapOutOfBand(sender, text), [], [], {auto: true}); }
       catch (e) { state.error = t('err.inboxSend', {reason: e.message || e}); emit(); return 0; }
       try { const r = await ack(); state.inbox = {pending: Number(r?.pending) || 0}; }
       catch (e) { state.error = t('err.inboxAck', {reason: e.message || e}); }
@@ -3512,7 +3555,7 @@ function ProjectView({ctx, p, onBack}) {
   const pid = p.projectId, mainSession = p.state.project?.main?.session_id || '', pname = p.state.project?.name || pid;
   // A coordinator conversation created (or recreated on another bot) after the pin moves the pin to it.
   useEffect(() => { if (pid && mainSession) syncProjectPin(ctx, host, {id: pid, name: pname, session: mainSession}); }, [pid, mainSession, pname]);
-  const openMain = () => p.openMain().then(async () => { if (p.state.coordNotice) setNotice(p.state.coordNotice); const n = await p.drainReports?.(); return n ? 0 : p.drainInbox?.(); }).catch(e => setNotice(e.message || String(e)));
+  const openMain = () => p.openMain().then(async () => { if (p.state.coordNotice) setNotice(p.state.coordNotice); await p.catchUpDelegations?.(); const n = await p.drainReports?.(); return n ? 0 : p.drainInbox?.(); }).catch(e => setNotice(e.message || String(e)));
   useEffect(() => { openMain(); }, [p]);
   // Bot inbox: while the project is open, keep moving queued bot tasks into the coordinator.
   const inboxOn = !!p.state.backend?.inbox_enabled;
