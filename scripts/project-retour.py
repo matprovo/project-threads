@@ -214,15 +214,22 @@ def recent_answers(db, session_id, n=3):
     return list(reversed(out))
 
 
-def write_project(path: Path, change):
-    """Read-modify-write of project.json (atomic replace). The Desktop plugin writes through the
-    backend with a compare-and-swap: a concurrent change there re-reads and re-applies."""
-    proj = json.loads(path.read_text(encoding='utf-8'))
-    change(proj)
-    tmp = path.with_name('.project.json.retour')
-    tmp.write_text(json.dumps(proj, ensure_ascii=False, indent=2), encoding='utf-8')
-    os.replace(tmp, path)
-    return proj
+def write_project(path: Path, change, tries=5):
+    """Read-modify-write of project.json (atomic replace). If the file changed while the change was
+    prepared (the Desktop plugin writes it too, through the backend's compare-and-swap), re-read and
+    re-apply instead of overwriting the other write. The Desktop side re-reads on its own conflicts."""
+    for attempt in range(tries):
+        before = path.read_bytes()
+        proj = json.loads(before.decode('utf-8'))
+        change(proj)
+        tmp = path.with_name('.project.json.retour')
+        tmp.write_text(json.dumps(proj, ensure_ascii=False, indent=2), encoding='utf-8')
+        if path.read_bytes() == before:
+            os.replace(tmp, path)
+            return proj
+        tmp.unlink(missing_ok=True)
+        time.sleep(0.05 * (attempt + 1))
+    raise OSError('project.json changed during %d attempts' % tries)
 
 
 def coord_bot(proj, conf=None):
