@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, useEffect, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.6.22';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.6.23';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -145,6 +145,11 @@ export const MESSAGES = {
       + 'The plugin then opens a real Hermes thread with that bot, sends it the instruction and opens it on the right. '
       + 'For a follow-up on the same workstream, reuse the same “chantier”: the plugin reopens the same thread instead of creating another one. '
       + 'Do not do the bot’s work yourself: delegate it, then tell the person what you handed over. '
+      + 'Work on your own, like a lead who does not wait to be pushed: '
+      + '(1) any request to do, fix, check, investigate, install or prepare something that takes more than a direct answer is delegated right away in the same reply — do not wait for a “go” and do not run tools yourself for it; '
+      + '(2) when the person asks your opinion on a change, give it in 2 or 3 sentences and launch the safe, reversible next step at once (analysis, isolated pilot, preparation) by delegating it; '
+      + '(3) when a thread reports back and its result unlocks the next step of that workstream, delegate that step right away (same “chantier”); '
+      + '(4) ask the person only before an irreversible action, a change in production or on a live system, an expense, or a change of goal — then end with ONE clear yes/no question. '
       + 'Allowed bots: {roster}.',
     'prompt.botPlaceholder': 'bot-name',
     'prompt.noneYet': 'none yet',
@@ -189,7 +194,8 @@ export const MESSAGES = {
     'report.status.error': 'failed',
     'report.prompt': 'The thread “{title}” ({bot}) you delegated has {status}. Its final answer is below. '
       + 'Tell the person in 2 to 4 short sentences what was done, what is left or what they need to decide, '
-      + 'and name the thread “{title}” so they can open it. Do not repeat the whole answer and do not delegate again unless a next step is clearly needed.',
+      + 'and name the thread “{title}” so they can open it. Do not repeat the whole answer and do not redo or re-check the thread’s work with your own tools. '
+      + 'If this result unlocks the next step of the workstream, delegate it now in the same reply (same “chantier”) without asking; ask only for an irreversible action, production, an expense or a change of goal, with one yes/no question.',
     'report.answer': 'Final answer of the thread:',
     'report.empty': '(no text in the final answer)',
     'report.row': 'Update from the thread “{title}” ({bot}) · {status}',
@@ -623,6 +629,11 @@ export const MESSAGES = {
       + 'Le plugin ouvre alors un vrai fil Hermes avec ce bot, lui transmet la consigne, et l’ouvre à droite. '
       + 'Pour un suivi sur le même chantier, réutilise le même « chantier » : le plugin rouvre le même fil au lieu d’en créer un autre. '
       + 'Ne fais pas le travail du bot à sa place : délègue-le, puis explique à la personne ce que tu as confié. '
+      + 'Avance seul, comme un chef d’équipe qui n’attend pas qu’on le pousse : '
+      + '(1) toute demande de faire, corriger, vérifier, enquêter, installer ou préparer quelque chose qui demande plus qu’une réponse directe est déléguée tout de suite, dans la même réponse — n’attends pas de « go » et ne lance pas d’outils toi-même pour ça ; '
+      + '(2) quand la personne te demande ton avis sur un changement, donne-le en 2 ou 3 phrases et lance aussitôt l’étape sûre et réversible (analyse, pilote isolé, préparation) en la déléguant ; '
+      + '(3) quand un fil rend compte et que son résultat débloque l’étape suivante du chantier, délègue-la tout de suite (même « chantier ») ; '
+      + '(4) ne demande à la personne qu’avant une action irréversible, un changement en production ou sur un système en service, une dépense, ou un changement d’objectif — termine alors par UNE question claire oui/non. '
       + 'Bots autorisés : {roster}.',
     'prompt.botPlaceholder': 'nom-du-bot',
     'prompt.noneYet': 'aucun pour l’instant',
@@ -664,7 +675,8 @@ export const MESSAGES = {
     'report.status.error': 'échoué',
     'report.prompt': 'Le fil « {title} » ({bot}) que tu as délégué a {status}. Sa réponse finale est ci-dessous. '
       + 'Dis à la personne en 2 à 4 phrases courtes ce qui a été fait, ce qui reste ou ce qu’elle doit décider, '
-      + 'et nomme le fil « {title} » pour qu’elle puisse l’ouvrir. Ne recopie pas toute la réponse et ne redélègue pas sauf si une suite est clairement nécessaire.',
+      + 'et nomme le fil « {title} » pour qu’elle puisse l’ouvrir. Ne recopie pas toute la réponse et ne refais pas ni ne revérifie le travail du fil avec tes propres outils. '
+      + 'Si ce résultat débloque l’étape suivante du chantier, délègue-la tout de suite dans la même réponse (même « chantier ») sans redemander ; ne demande que pour une action irréversible, la production, une dépense ou un changement d’objectif, avec une question oui/non.',
     'report.answer': 'Réponse finale du fil :',
     'report.empty': '(aucun texte dans la réponse finale)',
     'report.row': 'Retour du fil « {title} » ({bot}) · {status}',
@@ -1207,6 +1219,7 @@ export function wrapThreadReport({key, bot, title, status, text}) {
   return '[THREAD REPORT thread=' + k + ' bot=' + b + ' status=' + st + ' ref=' + reportRef(text) + ' title=' + name + ']\n' + body + '\n[/THREAD REPORT]';
 }
 const REPORT_MAX = 4000;
+const CONTEXT_EVERY = 12;   // coordinator turns between two re-sends of the project context + rules
 export function unwrapThreadReport(text) {
   const m = String(text || '').match(/^\[THREAD REPORT thread=([^ \]]*) bot=([^ \]]*) status=([a-z]+)(?: ref=([0-9a-f]{8}))? title=([^\]\n]*)\][ \t]*\r?\n[\s\S]*\[\/THREAD REPORT\]\s*$/);
   if (!m) return null;
@@ -1509,9 +1522,14 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     return t('prompt.ctxOpen') + projectName + ' — CONTEXT.md]\n' + role + extra + '\n\n' + (text || t('prompt.emptyContext')) + '\n' + t('prompt.ctxClose') + '\n\n';
   }
   async function compose(key, text, attachments) {
-    const rec = record(key), sha = state.files['CONTEXT.md']?.sha256 || 'empty';
+    const rec = record(key), block = contextBlock(key === 'main');
+    // The context goes again when CONTEXT.md, the role/roster or the coordinator rules change (a new
+    // plugin version re-sends its rules once), and every CONTEXT_EVERY coordinator turns so a long
+    // conversation does not drift away from the delegation protocol.
+    const sha = (state.files['CONTEXT.md']?.sha256 || 'empty') + ':' + reportRef(block);
     let out = '';
-    if (rec.context_sha !== sha) out += contextBlock(key === 'main');
+    const due = key === 'main' && (rec.ctx_turns || 0) >= CONTEXT_EVERY;
+    if (rec.context_sha !== sha || due) out += block;
     for (const a of attachments || []) {
       const r = await ctx.files.readText(a.folder, a.path);
       if (!r?.ok) throw Error(t('err.fileUnreadable', {path: a.path, reason: r?.message || r?.error}));
@@ -1609,7 +1627,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       await update(p => { const r = key === 'main' ? p.main : p.threads[key]; r.status = 'uncertain_submission'; }).catch(() => {});
       throw Error(t('err.sendUnconfirmed', {reason: e.message || e}));
     }
-    await update(p => { const r = key === 'main' ? p.main : p.threads[key]; r.status = 'active'; r.context_sha = sha; r.updated_at = now(); });
+    await update(p => { const r = key === 'main' ? p.main : p.threads[key]; const sent = r.context_sha !== sha || (key === 'main' && (r.ctx_turns || 0) >= CONTEXT_EVERY);
+      r.status = 'active'; r.context_sha = sha; r.updated_at = now(); if (key === 'main') r.ctx_turns = sent ? 0 : (r.ctx_turns || 0) + 1; });
     return v.receipt;
   }
 

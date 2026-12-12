@@ -64,3 +64,16 @@ Aucun redémarrage (ni gateway, ni :9122/:9135), aucune permission ni config de 
 - « Attend ta réponse » n'est pas détecté automatiquement : le gateway n'expose pas d'événement
   d'attente fiable au plugin ; l'état reste réglable à la main dans le fil.
 - Un tour arrêté par la personne (interruption) n'est pas rapporté.
+
+## Coordinateur autonome (0.6.23)
+Constat (session réelle de Jarvis, projet hermes-dev, 2026-12-12) : la délégation marchait (2 blocs → 2 fils
+ouverts en 1–2 s), mais Jarvis attendait un « go » à chaque étape et faisait lui-même des vérifications
+(terminal) au lieu de déléguer ; à « qu'est-ce que t'en penses ? » il proposait sans lancer. La consigne
+n'était envoyée qu'au premier message (150 messages plus tôt), et le retour de fil disait « ne redélègue pas ».
+- Consigne coordinateur : déléguer d'office toute demande de faire/corriger/vérifier/enquêter/installer/préparer,
+  sans attendre de « go » ni lancer ses propres outils ; à une demande d'avis, répondre en 2–3 phrases et lancer
+  l'étape sûre et réversible ; enchaîner l'étape suivante quand un fil rend compte ; ne demander qu'avant
+  une action irréversible, la production, une dépense ou un changement d'objectif, par UNE question oui/non.
+- Retour de fil : « ne refais pas le travail du fil » + « enchaîne l'étape suivante sans redemander ».
+- Le contexte (avec ces règles) repart quand les règles ou la liste de bots changent (une nouvelle version les
+  renvoie donc une fois) et toutes les 12 réponses du coordinateur.

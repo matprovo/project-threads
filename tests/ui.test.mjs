@@ -1850,3 +1850,18 @@ test('thread report ref: same hash as scripts/project-retour.py; a report alread
   assert.equal(f.sessions['stored-main'].messages.filter(m=>/THREAD REPORT/.test(m.content)).length,1,'not posted twice');
   p.dispose();
 });
+
+test('coordinator autonomy: rules say delegate without waiting for a go; context re-sent every 12 turns and when the rules change',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const p=mod.createProjects(sdk.host,f.ctx,()=>'auto'+Math.random().toString(16).slice(2,10));
+  await p.load();await p.openMain();
+  const sess=()=>f.sessions[p.record('main').session_id].messages;
+  let seq=100;
+  const turn=async txt=>{await p.send('main',txt);f.emit({type:'message.complete',session_id:p.state.views.main.runtime,profile:'default',seq:++seq,payload:{text:'ok'}});await until(()=>p.state.views.main.running===false&&!p.state.busy.main);};
+  await turn('t0');
+  assert.match(sess()[0].content,/n’attends pas de « go »/);assert.match(sess()[0].content,/UNE question claire oui\/non/);
+  for(let i=1;i<=13;i++) await turn('t'+i);
+  const withCtx=sess().map((m,i)=>/\[Contexte du projet/.test(m.content)?i:-1).filter(i=>i>=0);
+  assert.deepEqual(withCtx,[0,13],'context at the first turn, then again after 12 turns without it');
+  p.dispose();
+});
