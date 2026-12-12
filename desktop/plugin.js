@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.7.11';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.7.12';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -394,6 +394,16 @@ export const MESSAGES = {
     'import.shown': 'Imported session: {title} ({n} messages)',
     'import.prompt': 'The person brings the work of an existing Hermes session into this project: « {title} » ({n} messages, transcript below, most recent last). Pick up where it left off: sum up in 3 to 5 lines where it stands, then give setup recommendations — what to keep in the project instructions or memory (hermes-memory blocks) and the threads to start, as hermes-suggest blocks. Do not start a thread before the person agrees.',
     'import.withSession': 'Then bring in an existing Hermes session',
+    'notif.title': 'Notifications',
+    'notif.hint': 'System notifications (when you are away from Hermes; also governed by Hermes Settings → Notifications → Plugin notifications).',
+    'notif.default': 'When {name} replies, or a thread fails',
+    'notif.all': 'Also each time a thread finishes a turn',
+    'notif.off': 'Off for this project',
+    'notif.unsupported': 'This Hermes Desktop has no plugin notifications.',
+    'notif.failed': '{title} failed',
+    'notif.finished': '{title} finished',
+    'deliv.reveal': 'Show in its folder',
+    'deliv.notHere': 'This file is on the Hermes machine, not on this computer.',
     'limit.title': 'Usage limits',
     'limit.auto': 'Continue automatically when a usage limit resets',
     'limit.hint': 'A turn stopped by a usage or rate limit (coordinator or thread) is continued in the same session after 15 min, then 30 min, 1 h, 2 h… (8 tries at most), while this project is open in Desktop and not paused.',
@@ -993,6 +1003,16 @@ export const MESSAGES = {
     'import.shown': 'Session importée : {title} ({n} messages)',
     'import.prompt': 'La personne amène dans ce projet le travail d’une session Hermes existante : « {title} » ({n} messages, transcription ci-dessous, la plus récente en dernier). Reprends là où elle s’est arrêtée : résume en 3 à 5 lignes où elle en est, puis donne des recommandations de mise en place — ce qu’il faut garder dans les instructions ou la mémoire du projet (blocs hermes-memory) et les fils à lancer, en blocs hermes-suggest. Ne lance aucun fil avant l’accord de la personne.',
     'import.withSession': 'Puis y amener une session Hermes existante',
+    'notif.title': 'Notifications',
+    'notif.hint': 'Notifications du système (quand tu n’es pas dans Hermes ; réglées aussi par Hermes → Réglages → Notifications → Notifications des plugins).',
+    'notif.default': 'Quand {name} répond, ou qu’un fil échoue',
+    'notif.all': 'Aussi à chaque tour terminé par un fil',
+    'notif.off': 'Désactivées pour ce projet',
+    'notif.unsupported': 'Ce Hermes Desktop n’a pas de notifications pour les plugins.',
+    'notif.failed': '{title} a échoué',
+    'notif.finished': '{title} a terminé',
+    'deliv.reveal': 'Afficher dans son dossier',
+    'deliv.notHere': 'Ce fichier est sur la machine Hermes, pas sur cet ordinateur.',
     'limit.title': 'Limites d’usage',
     'limit.auto': 'Continuer automatiquement quand une limite d’usage se lève',
     'limit.hint': 'Un tour arrêté par une limite d’usage ou de débit (coordinateur ou fil) reprend dans la même session après 15 min, puis 30 min, 1 h, 2 h… (8 essais au plus), tant que ce projet est ouvert dans Desktop et pas en pause.',
@@ -2040,6 +2060,16 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       }
     }
   }
+  // System notification (Claude Projects: coordinator posts, a thread errors; optionally every finished
+  // thread turn). ctx.os.notify fires only while the person is away from Hermes; older builds lack it.
+  function notifyPerson(kind, key, text) {
+    const mode = state.project?.notify || 'default';
+    if (!ctx.os?.notify || mode === 'off' || (kind === 'finished' && mode !== 'all')) return;
+    const rec = record(key);
+    const who = key === 'main' ? coordinatorLabel() : (rec?.title || botLabel(rec?.bot));
+    const title = projectName + ' · ' + (kind === 'failed' ? t('notif.failed', {title: who}) : kind === 'finished' ? t('notif.finished', {title: who}) : who);
+    try { ctx.os.notify({title, body: summarize(text || '', 180), activate: PATH + '?project=' + encodeURIComponent(projectId)}); } catch { /* best effort */ }
+  }
   function ownSessions() {
     const p = state.project || {};
     return new Set([p.main?.session_id, ...Object.values(p.threads || {}).map(r => r?.session_id), ...(p.previous_mains || []).map(x => x?.session_id)].filter(Boolean));
@@ -2163,6 +2193,12 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         else if (!failed && !interrupted) delete t.limit;
         if (!interrupted && !(limited && t.limit)) delete t.report_pending; })
         .catch(e => { state.error = t('err.statusNotSaved', {reason: e.message || e}); emit(); });
+      if (!interrupted && !limited) {
+        const visible = splitPrompt(finalText || '').body;
+        if (failed) notifyPerson('failed', key, v.error);
+        else if (key === 'main') { if (stripDelegations(visible)) notifyPerson('coordinator', key, stripDelegations(visible)); }
+        else notifyPerson('finished', key, finalText);
+      }
       // Coordinator reply may carry hermes-delegate blocks → open/continue real threads.
       if (key === 'main' && !failed && !interrupted && finalText) runDelegations(finalText);
       if (!failed && finalText) {
@@ -2449,6 +2485,11 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       }
       return 0;
     },
+    async setNotify(mode) { if (!['default', 'all', 'off'].includes(mode)) throw Error(t('err.badReview')); await update(p => { if (mode === 'default') delete p.notify; else p.notify = mode; }); emit(); },
+    canNotify: () => !!ctx.os?.notify,
+    openExternal: url => (ctx.os?.openExternal ? ctx.os.openExternal(url) : Promise.resolve(false)),
+    revealPath: path => (ctx.os?.revealPath ? ctx.os.revealPath(path) : Promise.resolve(false)),
+    canReveal: () => !!ctx.os?.revealPath,
     async setAutoResume(on) { await update(p => { if (on) delete p.auto_resume; else { p.auto_resume = false; for (const r of [p.main, ...Object.values(p.threads || {})]) if (r) delete r.limit; } }); emit(); },
     // Hermes sessions the person can bring in (native session.list, stored scope), minus this project's own.
     async listSessions(query = '') {
@@ -3747,6 +3788,7 @@ function SettingsGeneral({ctx, p, setNotice, isPilot, onLeave}) {
     jsx(LanguagePicker, {ctx}),
     jsx(KitNote, {}),
     jsx('div', {children: jsx(Button, {size: 'sm', disabled: !dirty, onClick: async () => { try { await p.saveGeneral({name, icon, goal}); setSaved(t('saved')); } catch (e) { setNotice(e?.status === 409 ? t('conflict') : (e.message || String(e))); } }, children: t('save')})}),
+    jsx(NotifySection, {p, setNotice}),
     jsx(LimitSection, {p, setNotice}),
     jsx(RestartSection, {p, setNotice}),
     jsx(PauseSection, {p, setNotice}),
@@ -3785,6 +3827,20 @@ function ImportSessionDialog({p, onClose, setNotice}) {
       jsx(Button, {size: 'sm', disabled: busy || !manual.trim(), onClick: () => go(manual.trim()), children: t('import.do')})
     ]})
   ]})});
+}
+
+function NotifySection({p, setNotice}) {
+  const mode = p.state.project?.notify || 'default';
+  return jsxs('section', {'aria-label': t('notif.title'), style: {...S.col, gap: 6, paddingTop: 8, borderTop: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
+    jsx('h2', {style: S.h2, children: t('notif.title')}),
+    p.canNotify()
+      ? jsx(Choice, {'aria-label': t('notif.title'), value: mode, onChange: e => p.setNotify(e.target.value).catch(err => setNotice(err?.status === 409 ? t('conflict') : (err.message || String(err)))), children: [
+          jsx('option', {value: 'default', children: t('notif.default', {name: p.coordinatorLabel})}, 'd'),
+          jsx('option', {value: 'all', children: t('notif.all')}, 'a'),
+          jsx('option', {value: 'off', children: t('notif.off')}, 'o')]})
+      : null,
+    jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: p.canNotify() ? t('notif.hint') : t('notif.unsupported')})
+  ]});
 }
 
 function LimitSection({p, setNotice}) {
@@ -4272,7 +4328,7 @@ function ThreadView({p, k, onBack, attachments, onDrop, setNotice}) {
 }
 
 // « Produit par les fils » : les livrables cités dans la réponse finale de chaque fil.
-function DeliverableRow({d}) {
+function DeliverableRow({d, p, setNotice}) {
   const [copied, setCopied] = useState(false);
   const icon = d.kind === 'pr' ? 'git-pull-request' : d.kind === 'link' ? 'link-external' : 'file';
   const label = d.kind === 'file' ? d.ref.split(/[\\/]/).pop() : d.ref.replace(/^https?:\/\//, '');
@@ -4281,8 +4337,10 @@ function DeliverableRow({d}) {
     jsx(Icon, {name: icon, size: 12, style: S.muted}),
     d.kind === 'file'
       ? jsx('span', {title: d.ref, style: {flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontFamily: 'var(--portal-font-mono, var(--font-mono, ui-monospace, monospace))'}, children: label})
-      : jsx('a', {href: d.ref, target: '_blank', rel: 'noreferrer', title: d.ref, ...ND, style: {flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--ui-accent)', ...NO_DRAG}, children: label}),
+      : jsx('a', {href: d.ref, target: '_blank', rel: 'noreferrer', title: d.ref, ...ND,
+          onClick: e => { if (p?.openExternal) { e.preventDefault(); p.openExternal(d.ref).then(ok => { if (!ok && typeof window !== 'undefined') window.open(d.ref, '_blank', 'noreferrer'); }).catch(() => {}); } }, style: {flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--ui-accent)', ...NO_DRAG}, children: label}),
     jsx(Tag, {size: 'xs', children: t('deliv.' + d.kind)}),
+    d.kind === 'file' && p?.canReveal?.() ? jsx(Ghost, {icon: 'folder-opened', label: t('deliv.reveal'), onClick: () => p.revealPath(d.ref).then(ok => { if (!ok) setNotice?.(t('deliv.notHere')); }).catch(() => setNotice?.(t('deliv.notHere')))}) : null,
     d.kind === 'file' ? jsx(Ghost, {icon: copied ? 'check' : 'copy', label: copied ? t('deliv.copied') : t('deliv.copy'), onClick: copy}) : null
   ]});
 }
@@ -4290,7 +4348,7 @@ export function threadDeliverables(project) {
   return Object.entries(project?.threads || {}).filter(([, r]) => r && Array.isArray(r.deliverables) && r.deliverables.length)
     .sort((a, b) => String(b[1].updated_at || '').localeCompare(String(a[1].updated_at || '')));
 }
-function DeliverablesSection({p, onOpenThread}) {
+function DeliverablesSection({p, onOpenThread, setNotice}) {
   const rows = threadDeliverables(p.state.project);
   return jsxs('section', {'aria-label': t('deliv.title'), style: {...S.col, gap: 6}, children: [
     jsx('h2', {style: S.h2, children: t('deliv.title')}),
@@ -4302,7 +4360,7 @@ function DeliverablesSection({p, onOpenThread}) {
         jsx(Tag, {size: 'xs', children: botLabel(r.bot)}),
         onOpenThread ? jsx(Button, {variant: 'link', size: 'xs', ...ND, style: NO_DRAG, onClick: () => onOpenThread(k), children: t('deliv.open')}) : null
       ]}),
-      ...r.deliverables.map(d => jsx(DeliverableRow, {d}, d.kind + ':' + d.ref))
+      ...r.deliverables.map(d => jsx(DeliverableRow, {d, p, setNotice}, d.kind + ':' + d.ref))
     ]}, k); })
   ]});
 }
@@ -4365,7 +4423,7 @@ function ContextPanel({ctx, p, attachments, onAttach, setNotice, onOpenThread}) 
   useEffect(() => { loadFolders().catch(() => {}); }, []);
   const dirty = text !== (p.state.files['CONTEXT.md']?.text || '');
   return jsx(ScrollPane, {gap: 12, children: [
-    jsx(DeliverablesSection, {p, onOpenThread}),
+    jsx(DeliverablesSection, {p, onOpenThread, setNotice}),
     jsx(MemorySection, {p, setNotice}),
     jsxs('section', {'aria-label': t('ctx.instructionsAria'), onDragOver, onDragLeave, onDrop,
       style: {...S.col, gap: 8, borderRadius: 10, padding: over ? 8 : 0, outline: over ? '2px dashed var(--ui-accent)' : 'none', transition: 'outline-color .1s'}, children: [
