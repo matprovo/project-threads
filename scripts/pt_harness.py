@@ -444,7 +444,7 @@ class Adapter:
     label = ''
     kind = 'external'          # 'native' | 'external'
     BINARY_NAMES = ()          # executable names to look for
-    INSTALL = ()               # official install commands, shown to copy (never run here)
+    INSTALL = ()               # official install commands or pages, shown to copy (never run here, never piped to a shell)
     LOGIN = ''                 # official sign-in command, shown to copy
 
     def __init__(self, options=None, env=None):
