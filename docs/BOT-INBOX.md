@@ -150,14 +150,31 @@ Instruction: relay this result to <A> with message_agent (expects_reply=false), 
   delegating, that answer is the result (after 20 min).
 - **When.** No thread creating, active, waiting to report or holding queued instructions, and the last
   one idle for 5 minutes. A thread in error makes the result `failed`.
-- **Transport.** The same native CLI path Bot Mode uses for its own DMs:
-  `hermes -p <B> chat --in ~ -c "Bot Chat" -Q --query-file …`, **without** `--create-if-missing`: a bot
-  with no Bot Chat (not a Bot Mode install) gets no return (`return.state = failed`), never a new
-  conversation. B relays to A with the native `message_agent`, `expects_reply=false`; the native hop
-  limit (`gateway.bot_loop_guard.max_hops`) applies on top.
-- **Once.** `return.state` goes `sending → sent | failed | uncertain` under the inbox lock. `failed`
-  (CLI error) is retried at most 3 times, 10 min apart; `uncertain` (timeout, it may have gone through)
-  is never resent. Without `source`, B is told to inform the person and not to call `message_agent`.
+- **Transport (Hermes ≥ v0.23.6).** The gateway's own Bot Chat door, the one `hermes cron --deliver
+  bot-chat:<B>` uses: `bots.live_delivery.deliver_to_live_owner` → RPC `bot_relay.deliver` to B's profile
+  authority. The **delivery id** (64 hex) is derived from the mandate id and pinned, with the exact
+  message, in the mandate record **before** the first dial; every later pass re-drives that same
+  identity and the owner answers with its receipt, never a second admission. No author on the turn
+  (trusted producer, like cron): B's relay to A starts its chain at hop 1, so the native hop limit
+  (`gateway.bot_loop_guard.max_hops`) and the reply rule apply unchanged. B with no Bot Chat (not a
+  Bot Mode install) gets no return (`failed`), never a new conversation. B relays to A with the native
+  `message_agent`, `expects_reply=false`; this plugin never messages A itself.
+- **Fallback, explicit and visible** (`return.transport`, `return.pending`, `return.fallback`, log
+  `retour.log`):
+  - core without `bots.live_delivery` (Hermes < v0.23.6): the CLI lane
+    `hermes -p <B> chat --in ~ -c "Bot Chat" -Q --query-file …` (without `--create-if-missing`);
+  - B's authority not reachable or its Bot Chat held by another writer, nothing admitted:
+    `return.state = waiting` (`pending = down | held`), retried every pass under the **same** id;
+  - optional: `"mandates": {"cli_fallback_after": 900}` sends through the CLI once after that many
+    seconds of `down`, only when no dial under the id could have admitted it and B's store does not
+    already hold it. Default `0` = never;
+  - answer lost after the dial: `uncertain`, re-inspected 10 min later under the same id, never via the CLI;
+  - admitted but B's turn ended failed: `uncertain` with the receipt shown, never resent;
+  - `"mandates": {"return_transport": "cli" | "gateway"}` forces one lane (`auto` by default).
+- **Once.** `return.state` goes `sending → sent | waiting | failed | uncertain` under the inbox lock.
+  `failed` (nothing admitted) is retried at most 3 times, 10 min apart. A CLI `uncertain` (timeout, it
+  may have gone through) is never resent. Without `source`, B is told to inform the person and not to
+  call `message_agent`.
 - **Off switch.** `"mandates": {"return_to_bot_chat": false}` in `settings.json`.
 - `--status <mandate_id>` shows `return` and `returned_to`.
 

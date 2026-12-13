@@ -232,8 +232,9 @@ def _event(rec: dict, event: str, t: float, **extra) -> None:
     rec.setdefault('history', []).append({'at': now_iso(t), 'event': event, **extra})
 
 
-def update_record(pfd: int, mid: str, status: str, t: float | None = None, **fields) -> dict | None:
-    """Caller holds the lock. Missing record (legacy in-… item) = nothing to update."""
+def update_record(pfd: int, mid: str, status: str, t: float | None = None, *, quiet: bool = False, **fields) -> dict | None:
+    """Caller holds the lock. Missing record (legacy in-… item) = nothing to update. quiet: no history
+    event (bookkeeping a pass repeats, e.g. a return waiting for its Bot Chat owner)."""
     rec = read_record(pfd, mid)
     if rec is None:
         return None
@@ -242,7 +243,8 @@ def update_record(pfd: int, mid: str, status: str, t: float | None = None, **fie
     rec['updated_at'] = now_iso(t)
     for k, v in fields.items():
         rec[k] = v
-    _event(rec, status, t, **{k: v for k, v in fields.items() if isinstance(v, (str, int)) and k != 'text'})
+    if not quiet:
+        _event(rec, status, t, **{k: v for k, v in fields.items() if isinstance(v, (str, int)) and k != 'text'})
     _save_record(pfd, rec)
     return rec
 
@@ -383,6 +385,7 @@ def mentions_mandate(text: str, mid: str) -> bool:
 # moves pending → sending → sent | failed under the lock: never sent twice by two passes.
 RETURN_TRIES = 3
 RETURN_RETRY_SECONDS = 600
+RETURN_REDRIVE_SECONDS = 600   # a gateway return in doubt is re-inspected under its same delivery id
 RESULT_TEXT = 6 * 1024
 RESULT_TEXTS = {
     'fr': {'head': 'Résultat du mandat {mid} (projet « {name} ») : {status}.',
@@ -427,34 +430,71 @@ def list_records(pfd: int, statuses=('delivered',)) -> list[dict]:
     return out
 
 
+def return_due(ret: dict, now: float) -> bool:
+    """Whether a pass may (re)drive this return. sent/skipped: never. waiting (the Bot Chat owner was not
+    reachable, nothing admitted): every pass, under the same delivery id. sending/uncertain: only a
+    gateway return that pinned its delivery id and message, re-inspected later under that SAME id (the
+    owner answers with its receipt, never a second admission). A CLI return in doubt is never resent."""
+    st, tries = ret.get('state'), int(ret.get('tries') or 0)
+    at = to_epoch(ret.get('at')) or 0
+    if st in ('sent', 'skipped'):
+        return False
+    if st == 'waiting':
+        return True
+    if st in ('sending', 'uncertain'):
+        # A receipt already read (turn failed, payload conflict) is the id's final answer: shown, not re-asked.
+        return ret.get('transport') == 'gateway' and bool(ret.get('delivery_id')) and bool(ret.get('message')) \
+            and not ret.get('receipt') and now - at >= RETURN_REDRIVE_SECONDS
+    if st == 'failed':
+        return tries < RETURN_TRIES and now - at >= RETURN_RETRY_SECONDS
+    return True
+
+
 def begin_return(pfd: int, mid: str, now: float | None = None) -> dict | None:
     """Caller holds the lock. Reserve the return of this mandate: None when it was sent, is being sent,
-    or failed too often / too recently. Otherwise return.state = sending and the record is returned."""
+    or failed too often / too recently (see return_due). Otherwise return.state = sending and the record
+    is returned; its pinned delivery id and message (gateway transport) are kept."""
     now = time.time() if now is None else now
     rec = read_record(pfd, mid)
     if rec is None:
         return None
     ret = rec.get('return') if isinstance(rec.get('return'), dict) else {}
-    st, tries = ret.get('state'), int(ret.get('tries') or 0)
-    if st in ('sending', 'sent', 'skipped'):
+    if not return_due(ret, now):
         return None
-    if st == 'failed' and (tries >= RETURN_TRIES or now - (to_epoch(ret.get('at')) or 0) < RETURN_RETRY_SECONDS):
+    tries = int(ret.get('tries') or 0) + (0 if ret.get('state') in ('waiting', 'sending', 'uncertain') else 1)
+    ret = {**ret, 'state': 'sending', 'tries': max(tries, 1), 'at': now_iso(now)}
+    return update_record(pfd, mid, rec.get('status') or 'delivered', now, quiet=True, **{'return': ret})
+
+
+def pin_return(pfd: int, mid: str, now: float | None = None, **fields) -> dict | None:
+    """Caller holds the lock. Record, BEFORE any send, what identifies this return (transport, delivery
+    id, exact message): a later pass re-drives the same identity, never a new one."""
+    now = time.time() if now is None else now
+    rec = read_record(pfd, mid)
+    if rec is None:
         return None
-    ret = {**ret, 'state': 'sending', 'tries': tries + 1, 'at': now_iso(now)}
-    return update_record(pfd, mid, rec.get('status') or 'delivered', now, **{'return': ret})
+    ret = {**(rec.get('return') if isinstance(rec.get('return'), dict) else {}), **fields}
+    return update_record(pfd, mid, rec.get('status') or 'delivered', now, quiet=True, **{'return': ret})
 
 
 def end_return(pfd: int, mid: str, state: str, now: float | None = None, *, status: str = '', error: str = '',
-               **fields) -> dict | None:
-    """Caller holds the lock. state: sent | failed | skipped. `status` (done/failed/blocked) is the
+               ret_fields: dict | None = None, **fields) -> dict | None:
+    """Caller holds the lock. state: sent | failed | skipped | uncertain | waiting. `status` (done/failed/blocked) is the
     mandate's own end state, set with the return."""
     now = time.time() if now is None else now
     rec = read_record(pfd, mid)
     if rec is None:
         return None
-    ret = {**(rec.get('return') if isinstance(rec.get('return'), dict) else {}), 'state': state, 'at': now_iso(now)}
+    old = rec.get('return') if isinstance(rec.get('return'), dict) else {}
+    ret = {**old, **(ret_fields or {}), 'state': state, 'at': now_iso(now)}
     if error:
         ret['error'] = str(error)[:300]
     else:
         ret.pop('error', None)
-    return update_record(pfd, mid, status or rec.get('status') or 'delivered', now, **{'return': ret}, **fields)
+    if state == 'waiting':
+        ret.setdefault('waiting_since', now_iso(now))
+    else:
+        ret.pop('waiting_since', None)
+    # A return still waiting pass after pass records one history event, not one every two minutes.
+    quiet = state == 'waiting' and 'waiting_since' in old
+    return update_record(pfd, mid, status or rec.get('status') or 'delivered', now, quiet=quiet, **{'return': ret}, **fields)

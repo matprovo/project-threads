@@ -41,6 +41,7 @@ Exit code 0 even when nothing is sent; 4 when a send failed (logged).
 """
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -69,6 +70,16 @@ def _run_installed_copy():
     except OSError:
         return
     os.environ['HERMES_PROJECTS_RETOUR_DELEGATED'] = '1'
+    # The cron bootstrap put the core checkout on THIS interpreter's sys.path only (no PYTHONPATH):
+    # hand it to the plugin's copy so it still reaches the gateway door (bots.live_delivery).
+    if not os.environ.get('HERMES_AGENT_ROOT'):
+        for entry in sys.path:
+            try:
+                if entry and (Path(entry) / 'bots' / 'live_delivery.py').is_file():
+                    os.environ['HERMES_AGENT_ROOT'] = entry
+                    break
+            except OSError:
+                continue
     os.execv(sys.executable, [sys.executable, str(target)] + sys.argv[1:])
 
 
@@ -1409,10 +1420,21 @@ def inbox_task(pid, pj, proj, conf, lang, settle, now, dry):
 
 # ---------- return to the source Bot Chat (lot 2c) ----------
 # A delivered mandate whose threads are all finished gets ONE [MANDATE RESULT] envelope in the Bot Chat
-# of the bot that dropped it (B, `via`), sent with the same native transport as Bot Mode's own DMs
-# (`hermes -p B chat --in ~ -c "Bot Chat" -Q --query-file`). B relays it to the bot that asked (A) with
-# message_agent, expects_reply=false. No Bot Chat for B (not a Bot Mode install) = return failed, never
-# a new conversation. pt_mandates.begin_return/end_return keep it to one send.
+# of the bot that dropped it (B, `via`). B relays it to the bot that asked (A) with message_agent,
+# expects_reply=false (the native Bot Mode lane: this script never messages A itself).
+#
+# Transport (Hermes >= v0.23.6): the gateway's own door, `bots.live_delivery.deliver_to_live_owner`
+# (RPC `bot_relay.deliver` to B's profile authority), the one cron's `--deliver bot-chat:<B>` uses. The
+# delivery id is derived from the mandate id and pinned with the exact message in the mandate record
+# BEFORE the first dial: every later pass re-drives that same identity and the owner answers with its
+# receipt, never a second admission. Like cron, no author: a trusted producer turn, so B's relay to A
+# starts its chain at hop 1 (gateway.bot_loop_guard.max_hops unchanged).
+# Fallback, explicit and recorded in the record (return.transport / return.fallback):
+#   - core without bots.live_delivery (Hermes < v0.23.6): the CLI lane `hermes -p B chat -c "Bot Chat" -Q`;
+#   - B's authority not reachable, nothing admitted: return.state = waiting, retried every pass under the
+#     same id; after mandates.cli_fallback_after seconds (default 0 = never) the CLI lane once, only if no
+#     earlier dial may have admitted it and B's store does not already hold it;
+#   - outcome unknown after a dial: uncertain, re-inspected later under the SAME id, never via the CLI.
 RESULT_SETTLE = 300.0       # every thread of the mandate idle this long after its last report
 NO_THREAD_WAIT = 1200.0     # delivered, no thread tagged: the coordinator answered it itself
 RETURN_GIVE_UP = 7 * 86400.0
@@ -1447,6 +1469,195 @@ def coordinator_reply_after(db, session_id, mid):
         if isinstance(r[0], str) and r[0].strip():
             return r[0]
     return ''
+
+
+def result_admitted(bot, mid):
+    """True when B's store already holds this mandate's [MANDATE RESULT] as a user turn: the CLI admitted it
+    (whatever its exit code), so it must never be sent again. Unreadable store = False."""
+    try:
+        with ro(state_db(bot)) as db:
+            if 'content' not in cols(db, 'messages'):
+                return False
+            return db.execute("SELECT 1 FROM messages WHERE role='user' AND content LIKE ? LIMIT 1",
+                              ('%[MANDATE RESULT id=' + mid + ' %',)).fetchone() is not None
+    except (sqlite3.Error, OSError):
+        return False
+
+
+# ---------- Bot Chat transport: the gateway door (Hermes >= v0.23.6), CLI only as explicit fallback ----------
+RETURN_KEY_NS = 'project-threads/mandate-result/v1'
+_CORE = {}
+
+
+def profile_home(bot):
+    home = hermes_home()
+    return home if bot in ('', 'default') else home / 'profiles' / bot
+
+
+def return_delivery_id(pid, mid, via, generation=0):
+    """The gateway delivery id of one mandate's return: 64 lowercase hex derived from the mandate id (the
+    form bot_relay.deliver requires). Same mandate, same target = same id on every pass and machine
+    restart; `generation` moves only after the owner refused the id for good (nothing admitted)."""
+    raw = json.dumps([RETURN_KEY_NS, str(hermes_home()), pid, mid, via, int(generation)], separators=(',', ':'))
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()
+
+
+def core_live_delivery():
+    """The core's bots.live_delivery, or None when this Hermes has no gateway Bot Chat door (< v0.23.6) or
+    the core is not importable. A cron script runs with the core checkout on sys.path; HERMES_AGENT_ROOT
+    names it otherwise (set for the plugin's own copy before the hand-over, see _run_installed_copy)."""
+    if 'mod' in _CORE:
+        return _CORE['mod']
+    root = os.environ.get('HERMES_AGENT_ROOT', '').strip()
+    if root and (Path(root) / 'bots' / 'live_delivery.py').is_file() and root not in sys.path:
+        sys.path.insert(0, root)
+    mod = None
+    try:
+        import importlib
+        mod = importlib.import_module('bots.live_delivery')
+        if not all(hasattr(mod, n) for n in ('deliver_to_live_owner', 'find_canonical_live_owner',
+                                              'read_delivery_result', 'PreDialError')):
+            mod = None
+    except Exception as e:  # noqa: BLE001 — any import failure = no gateway door here
+        log('transport Bot Chat : porte gateway indisponible (%s: %s)' % (type(e).__name__, str(e)[:160]))
+        mod = None
+    _CORE['mod'] = mod
+    return mod
+
+
+def gateway_deliver(LD, via, key, message):
+    """One call of the gateway door. Returns (outcome, detail, receipt_status):
+      admitted  — the owner holds it (queued/claimed) or ran it (settled): never send again;
+      done_bad  — admitted, its turn ended failed/cancelled/ambiguous: visible, never resent;
+      refused   — terminal refusal receipt, nothing admitted under this id;
+      down      — owner not reachable / dial died before the RPC: nothing admitted by THIS call;
+      held      — another session writer holds B's Bot Chat, nothing admitted: same id later;
+      no_store  — B has no Hermes store at all;
+      unknown   — the RPC went out and its answer was lost: the same id must be re-inspected."""
+    home = profile_home(via)
+    try:
+        receipt = LD.read_delivery_result(home, key)
+    except Exception as e:  # noqa: BLE001
+        return 'unknown', 'receipt unreadable: %s' % e, ''
+    if receipt is None:
+        try:
+            owner = LD.find_canonical_live_owner(home)
+        except ValueError as e:
+            return 'down', str(e) or 'profile authority is not ready', ''
+        except Exception as e:  # noqa: BLE001 — discovery never admits
+            return 'down', '%s: %s' % (type(e).__name__, e), ''
+        if owner is None:
+            return 'no_store', 'profile %s has no Hermes store' % via, ''
+        if not owner.get('session_id'):
+            # The door would create a Bot Chat; a return never opens a new conversation (unchanged rule).
+            return 'no_store', 'profile %s has no Bot Chat (not a Bot Mode install?)' % via, ''
+        try:
+            receipt = LD.deliver_to_live_owner(home, owner, message, delivery_id=key)
+        except LD.PreDialError as e:
+            return 'down', 'dial failed before the request: %s' % e, ''
+        except Exception as e:  # noqa: BLE001
+            data = getattr(e, 'data', None)
+            if isinstance(data, dict) and data.get('admitted') is False:
+                return 'held', str(e) or 'Bot Chat held by another session writer', ''
+            return 'unknown', '%s: %s' % (type(e).__name__, e), ''
+    if not isinstance(receipt, dict):
+        return 'unknown', 'no receipt', ''
+    if receipt.get('message') != message:
+        return 'unknown', 'delivery id already belongs to a different payload', str(receipt.get('status') or '')
+    st = str(receipt.get('status') or '')
+    if st in ('queued', 'claimed', 'settled'):
+        return 'admitted', st, st
+    if receipt.get('refused') is True:
+        return 'refused', str(receipt.get('error') or receipt.get('reason') or 'refused'), st
+    return 'done_bad', '%s: %s' % (st, receipt.get('error') or receipt.get('reason') or ''), st
+
+
+def cli_deliver(via, message):
+    """The pre-v0.23.6 lane: one CLI turn in B's existing Bot Chat. (state, error)."""
+    with tempfile.NamedTemporaryFile('w', encoding='utf-8', suffix='.txt', delete=False) as f:
+        f.write(message)
+        qpath = f.name
+    cmd = hermes_cmd() + ([] if via == 'default' else ['-p', via]) + [
+        'chat', '--in', str(Path.home()), '-c', BOT_CHAT_TITLE, '-Q', '--query-file', qpath]
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900, text=True)
+        code, err = r.returncode, (r.stderr or '')[-300:]
+    except subprocess.TimeoutExpired:
+        code, err = None, 'timeout'
+    except OSError as e:
+        code, err = -1, str(e)
+    finally:
+        try:
+            os.unlink(qpath)
+        except OSError:
+            pass
+    return code, err
+
+
+def send_result(pid, pfd, rec, got, via, status, summary, proj, conf, lang, now):
+    """Send (or re-inspect) one mandate's return. Returns (state, error, return_fields)."""
+    mid = rec['id']
+    ret = got.get('return') if isinstance(got.get('return'), dict) else {}
+    mconf = conf.get('mandates') if isinstance(conf.get('mandates'), dict) else {}
+    mode = str(mconf.get('return_transport') or 'auto')          # auto | gateway | cli
+    try:
+        fallback_after = float(mconf.get('cli_fallback_after') or 0)
+    except (TypeError, ValueError):
+        fallback_after = 0.0
+    message = ret.get('message') if isinstance(ret.get('message'), str) and ret.get('message') else \
+        M.wrap_result(mid, pid, proj.get('name') or pid, status, str((rec.get('source') or {}).get('agent') or ''), via, summary, lang)
+    LD = None if mode == 'cli' else core_live_delivery()
+    pinned_gateway = ret.get('transport') == 'gateway' and ret.get('delivery_id')
+
+    def via_cli(reason):
+        if result_admitted(via, mid):
+            return 'sent', '', {'transport': 'cli', 'fallback': reason}
+        with M.Locked(pfd):
+            M.pin_return(pfd, mid, now, transport='cli', fallback=reason, message=message)
+        code, err = cli_deliver(via, message)
+        # 0 = admitted; a timeout may have gone through: never resent (state uncertain, visible).
+        # A non-zero exit AFTER admission (turn error, reply linger) is not a failure to retry.
+        state = 'sent' if code in (0, 3) else 'uncertain' if code is None or result_admitted(via, mid) else 'failed'
+        return state, err, {'transport': 'cli', 'fallback': reason}
+
+    if LD is None:
+        if mode == 'gateway':
+            return 'waiting', 'gateway transport required (mandates.return_transport=gateway) but the core has no bots.live_delivery', \
+                {'transport': 'gateway', 'pending': 'no_core'}
+        if pinned_gateway:
+            # An earlier pass dialed the gateway: only that same id may decide, never a second lane.
+            return 'uncertain', 'core no longer importable; the gateway delivery %s is re-inspected later' % ret['delivery_id'], {}
+        return via_cli('mode=cli' if mode == 'cli' else 'core without bots.live_delivery (Hermes < v0.23.6)')
+
+    gen = int(ret.get('generation') or 0)
+    key = ret.get('delivery_id') if pinned_gateway else return_delivery_id(pid, mid, via, gen)
+    if not pinned_gateway:
+        with M.Locked(pfd):
+            M.pin_return(pfd, mid, now, transport='gateway', delivery_id=key, message=message, generation=gen)
+    outcome, detail, rstatus = gateway_deliver(LD, via, key, message)
+    fields = {'transport': 'gateway', 'delivery_id': key, 'receipt': rstatus, 'pending': ''}
+    if outcome == 'admitted':
+        return 'sent', '', {**fields, 'dialed': True}
+    if outcome == 'done_bad':
+        return 'uncertain', 'admitted in the Bot Chat of %s, turn ended %s; not resent' % (via, detail), {**fields, 'dialed': True}
+    if outcome == 'unknown':
+        return 'uncertain', detail, {**fields, 'dialed': True}
+    if outcome == 'refused':
+        # Terminal refusal receipt for this id, nothing admitted: a later retry uses the next generation.
+        return 'failed', detail, {**fields, 'dialed': True, 'generation': gen + 1, 'message': '', 'delivery_id': ''}
+    if outcome == 'no_store':
+        return 'failed', detail, fields
+    # down / held: nothing admitted by this call. Waiting, visible, retried every pass with the same id.
+    fields['pending'] = outcome
+    if outcome == 'held':
+        fields['dialed'] = True
+    since = to_epoch(ret.get('waiting_since')) or now
+    if fallback_after > 0 and mode == 'auto' and outcome == 'down' and not ret.get('dialed') \
+            and now - since >= fallback_after:
+        # The owner was never reached under this id: no admission can exist anywhere for it.
+        state, err, extra = via_cli('gateway of %s unreachable for %ds (%s)' % (via, int(now - since), detail))
+        return state, err, {**fields, **extra}
+    return 'waiting', 'gateway of %s: %s' % (via, detail), fields
 
 
 def _clean_answer(text, n=THREAD_RESULT_MAX):
@@ -1513,7 +1724,7 @@ def mandate_returns(pid, pj, proj, conf, lang, now, dry):
     try:
         for rec in M.list_records(pfd, ('delivered',)):
             ret = rec.get('return') if isinstance(rec.get('return'), dict) else {}
-            if ret.get('state') in ('sending', 'sent', 'skipped'):
+            if ret and not M.return_due(ret, now):
                 continue
             src = rec.get('source') if isinstance(rec.get('source'), dict) else {}
             via = str(src.get('via') or rec.get('from') or '')
@@ -1533,30 +1744,26 @@ def mandate_returns(pid, pj, proj, conf, lang, now, dry):
                     M.end_return(pfd, rec['id'], 'skipped', now, status=status, error='no source bot', result=summary[:2000])
                 log('%s: mandat %s terminé (%s), pas de bot source' % (pid, rec['id'], status))
                 continue
-            env = M.wrap_result(rec['id'], pid, proj.get('name') or pid, status, str(src.get('agent') or ''), via, summary, lang)
-            with tempfile.NamedTemporaryFile('w', encoding='utf-8', suffix='.txt', delete=False) as f:
-                f.write(env)
-                qpath = f.name
-            cmd = hermes_cmd() + ([] if via == 'default' else ['-p', via]) + [
-                'chat', '--in', str(Path.home()), '-c', BOT_CHAT_TITLE, '-Q', '--query-file', qpath]
-            try:
-                r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900, text=True)
-                code, err = r.returncode, (r.stderr or '')[-300:]
-            except subprocess.TimeoutExpired:
-                code, err = None, 'timeout'
-            except OSError as e:
-                code, err = -1, str(e)
-            finally:
-                try:
-                    os.unlink(qpath)
-                except OSError:
-                    pass
-            # 0 = admitted; a timeout may have gone through: never resent (state uncertain, visible).
-            state = 'sent' if code in (0, 3) else 'uncertain' if code is None else 'failed'
+            ret = got.get('return') or {}
+            if ret.get('transport') != 'gateway' and result_admitted(via, rec['id']):
+                # A previous CLI pass admitted it but died before recording: never a second relay.
+                with M.Locked(pfd):
+                    M.end_return(pfd, rec['id'], 'sent', now, status=status, result=summary[:2000], returned_to=via)
+                log('%s: résultat du mandat %s déjà dans le Bot Chat de %s' % (pid, rec['id'], via))
+                continue
+            state, err, extra = send_result(pid, pfd, rec, got, via, status, summary, proj, conf, lang, now)
+            merged = {**ret, **extra}
+            # A gateway return in doubt with no receipt read yet stays 'delivered' (listed, re-inspected
+            # under its same id); every other outcome closes the mandate with its own end state.
+            redrive = state == 'uncertain' and merged.get('transport') == 'gateway' and not merged.get('receipt')
             with M.Locked(pfd):
-                M.end_return(pfd, rec['id'], state, now, status=status if state != 'failed' else '',
-                             error='' if state == 'sent' else err.strip(), result=summary[:2000], returned_to=via)
-            log('%s: résultat du mandat %s → Bot Chat de %s : %s%s' % (pid, rec['id'], via, state, '' if state == 'sent' else ' (%s)' % err.strip()))
+                M.end_return(pfd, rec['id'], state, now, status=status if state not in ('failed', 'waiting') and not redrive else '',
+                             error='' if state == 'sent' else err.strip(), result=summary[:2000], returned_to=via,
+                             ret_fields=extra)
+            log('%s: résultat du mandat %s → Bot Chat de %s [%s] : %s%s' % (
+                pid, rec['id'], via, extra.get('transport', '?'), state, '' if state == 'sent' else ' (%s)' % err.strip()))
+            if state == 'waiting':
+                continue        # one unreachable Bot Chat never holds back the other mandates' results
             return 1 if state == 'sent' else 4
     finally:
         os.close(pfd)
