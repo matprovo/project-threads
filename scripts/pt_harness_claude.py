@@ -42,7 +42,7 @@ class ClaudeCode(Adapter):
     bypassPermissions, prompts denied (`--permission-prompts none`) since nobody answers a background run."""
     id, label = 'claude-code', 'Claude Code'
     BINARY_NAMES = ('claude',)
-    INSTALL = ('curl -fsSL https://claude.ai/install.sh | bash', 'npm install -g @anthropic-ai/claude-code@latest')
+    INSTALL = ('npm install -g @anthropic-ai/claude-code@latest', 'https://docs.anthropic.com/en/docs/claude-code/setup')
     LOGIN = 'claude auth login'
     MIN_VERSION = (2, 0, 0)
     PERMISSION_MODE = {'read-only': 'plan', 'workspace-write': 'acceptEdits', 'full': 'auto'}

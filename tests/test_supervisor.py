@@ -162,6 +162,41 @@ class Supervisor(Base):
         self.assertEqual((self.root / 'projects' / 'demo' / 'project.json').read_bytes(), before)
         self.assertIn('[dry-run]', (self.root / 'retour.log').read_text())
 
+    def test_session_id_line_printed_at_the_end_of_the_turn_is_recognised(self):
+        # Real GX10 (Hermes 1.0.3): `chat -c … --create-if-missing -Q` prints "session_id: <id>" at the END
+        # of the turn, never "Session: <id>": every thread the supervisor created stayed `creating`.
+        self.directive()
+        self.env['FAKE_NO_SESSION'] = '1'
+        __import__('subprocess').run([sys.executable, '-I', str(SCRIPT), '--new-thread-settle', '1'],
+                                     env={**self.env, 'FAKE_CODE': '0'}, capture_output=True, text=True, timeout=90)
+        (key, rec), = self.proj()['threads'].items()
+        self.assertTrue(rec['session_title'].startswith('Démo · '))
+        (self.root / '.retour-queue' / (key + '.err')).write_text(
+            'Session local-44a1 found but has no messages. Starting fresh\n\nsession_id: local-44a1f023\n')
+        self.env.pop('FAKE_NO_SESSION')
+        self.run_script()
+        rec = self.proj()['threads'][key]
+        self.assertEqual((rec['session_id'], rec['status']), ('local-44a1f023', 'active'))
+
+    def test_session_found_by_its_title_while_the_first_turn_runs_and_uncertain_threads_are_recovered(self):
+        self.alice.execute('CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT)')
+        self.alice.execute("INSERT INTO sessions VALUES ('old-same-title', 'Démo · Export')")
+        self.alice.execute("INSERT INTO sessions VALUES ('stored-by-title', 'Démo · Export (2)')")
+        self.alice.commit()
+        stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 3600))
+        self.write({'thread-runs00000001': {'session_id': None, 'bot': 'alice', 'status': 'creating', 'title': 'Export',
+                                            'created_by': 'supervisor', 'ref': 'r1', 'created_at': stamp, 'updated_at': stamp,
+                                            'report_pending': True, 'session_title': 'Démo · Export (2)'},
+                    'thread-lost00000002': {'session_id': None, 'bot': 'alice', 'status': 'uncertain_create', 'title': 'Export',
+                                            'created_by': 'supervisor', 'ref': 'r2', 'created_at': stamp, 'updated_at': stamp}},
+                   refs=['r1', 'r2'])
+        self.run_script('--no-inbox')
+        t = self.proj()['threads']
+        self.assertEqual((t['thread-runs00000001']['session_id'], t['thread-runs00000001']['status']), ('stored-by-title', 'active'))
+        # an older record without session_title: the newest session with that title (or "title (n)")
+        self.assertEqual((t['thread-lost00000002']['session_id'], t['thread-lost00000002']['status']), ('stored-by-title', 'active'))
+        self.assertTrue(t['thread-lost00000002']['report_pending'], 'a recovered thread reports to the coordinator')
+
     def test_bot_not_allowed_in_the_project_is_never_launched(self):
         self.directive(text='```hermes-delegate\n{"bot":"mallory","task":"Fais X."}\n```')
         self.run_script()

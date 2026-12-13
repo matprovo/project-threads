@@ -32,7 +32,7 @@ THREAD_ID = re.compile(r'^[0-9A-Za-z][0-9A-Za-z-]{7,63}$')
 class Codex(H.Adapter):
     id, label = 'codex', 'Codex'
     BINARY_NAMES = ('codex',)
-    INSTALL = ('curl -fsSL https://chatgpt.com/codex/install.sh | sh', 'npm install -g @openai/codex')
+    INSTALL = ('npm install -g @openai/codex', 'https://github.com/openai/codex')
     LOGIN = 'codex login'
     MIN_VERSION = (0, 30, 0)
     SANDBOX = {'read-only': 'read-only', 'workspace-write': 'workspace-write'}

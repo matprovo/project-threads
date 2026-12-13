@@ -41,7 +41,7 @@ API_PROVIDERS = {'gemini', 'gemini-api-key', 'agent-platform', 'vertex', 'vertex
 class Antigravity(H.Adapter):
     id, label = 'antigravity', 'Antigravity'
     BINARY_NAMES = ('agy',)
-    INSTALL = ('curl -fsSL https://antigravity.google/cli/install.sh | bash',)
+    INSTALL = ('https://antigravity.google/',)   # official page; never a piped shell installer (Hermes scan)
     LOGIN = 'agy'
     MIN_VERSION = (1, 5, 7)            # `agy -p` in auto-or-pinned mode, stream-json in/out
     MODES = {'read-only': 'plan', 'workspace-write': 'accept-edits', 'full': 'auto'}

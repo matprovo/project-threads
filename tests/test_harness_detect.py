@@ -64,7 +64,7 @@ class Find(unittest.TestCase):
             self.skipTest('a real claude is installed in a system folder of this machine')
         self.assertFalse(d['installed'])
         self.assertIn('claude auth login', d['login'])
-        self.assertTrue(any('install.sh' in c for c in d['install']))
+        self.assertTrue(any('npm install -g @anthropic-ai/claude-code' in c for c in d['install']))
         self.assertTrue(d['searched'])
 
     def test_adapter_detects_the_local_bin_cli(self):

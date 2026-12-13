@@ -56,7 +56,7 @@ would use and whether the project allows it; the supervisor stays the authority 
 capabilities). Saving never touches an existing thread: its engine is fixed when it starts. Clearing a
 setting removes its key (additive, reversible).
 
-## Thread details: cited work and linked Kanban cards (0.8.15)
+## Thread details: cited work and linked Kanban cards (0.8.18)
 - PRs, branches and commits shown on a thread come **word for word** from the thread's own agent
   messages (and its stored final answer). A bare `PR #N` is linked only when the project's repository
   is on GitHub; otherwise it stays a plain label. A name after the word "branch/branche" counts only in

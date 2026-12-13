@@ -639,7 +639,9 @@ def already_reported(db, session_id, key, ref):
 LEASE_FILE, STATUS_FILE, LEASE_SECONDS = 'supervisor.lease', 'supervisor.status.json', 300
 INFLIGHT_SECONDS = 600          # a delegation claimed by someone (Desktop or a pass) is theirs for this long
 NEW_THREAD_SETTLE = 180.0       # an open Desktop creates a thread within seconds: only older directives here
-SESSION_LINE = re.compile(r'^Session: (\S+)\s*$', re.M)
+# Hermes prints the id as 'Session: <id>' (older CLIs, /new) or 'session_id: <id>' at the END of a -Q
+# turn (Hermes 1.0.x, hermes_cli/cli_single_query.py): accept both.
+SESSION_LINE = re.compile(r'^(?:Session|session_id): (\S+)\s*$', re.M)
 # What `hermes chat -c <title> --create-if-missing` prints when it exits BEFORE any session exists
 # (hermes_cli/main.py: the gateway refused or timed out the create, no local fallback): definitive.
 CREATE_FAILED = re.compile(r'(?:a new titled session could not be created|Failed to create titled session)[^\n]*', re.I)
@@ -807,6 +809,39 @@ def _session_from(err_path: Path):
     return m.group(1) if m else None
 
 
+def _session_by_title(bot, title, base=''):
+    """The id of the session this pass created, read from the bot's own store by its exact title (set by
+    _unique_title at launch, so unique): no dependence on what the CLI prints, and known while the first
+    turn still runs. Without a recorded title (older record), the newest session titled `base` or
+    `base (n)`."""
+    try:
+        with ro(state_db(bot)) as db:
+            c = cols(db, 'sessions')
+            idc = pick(c, 'id', 'session_id')
+            if not idc or 'title' not in c:
+                return None
+            if title:
+                row = db.execute('SELECT %s FROM sessions WHERE title=? ORDER BY rowid DESC LIMIT 1' % idc, (title,)).fetchone()
+                return row[0] if row else None
+            if not base:
+                return None
+            for (sid, t) in db.execute('SELECT %s, title FROM sessions WHERE title=? OR title LIKE ? ORDER BY rowid DESC LIMIT 20'
+                                       % idc, (base, base + ' (%)')):
+                if t == base or re.fullmatch(re.escape(base) + r' \(\d+\)', str(t or '')):
+                    return sid
+    except (sqlite3.Error, OSError):
+        return None
+    return None
+
+
+def _thread_session(pid, proj, key, rec, qdir):
+    sid = _session_from(qdir / ('%s.err' % key))
+    if sid:
+        return sid
+    base = '%s · %s' % (proj.get('name') or pid, str(rec.get('title') or '').strip())
+    return _session_by_title(rec.get('bot') or '', rec.get('session_title') or '', '' if rec.get('session_title') else base)
+
+
 def _create_failure(err_path: Path):
     """The CLI's own 'nothing was created' line from the launch log, or None."""
     try:
@@ -837,16 +872,22 @@ def reconcile_creating(pid, pj, proj, now, dry=False):
         if not isinstance(rec, dict) or rec.get('created_by') != 'supervisor' or rec.get('session_id'):
             continue
         if rec.get('status') == 'uncertain_create':
-            # Marked uncertain by an older pass: the launch log may still prove nothing was created.
-            failed = _create_failure(qdir / ('%s.err' % key))
-            if failed:
+            # Marked uncertain by an older pass: the session may exist after all (older CLIs' id line was not
+            # recognised), or the launch log may prove nothing was created.
+            sid = _thread_session(pid, proj, key, rec, qdir)
+            failed = None if sid else _create_failure(qdir / ('%s.err' % key))
+            if sid:
+                _write(pj, lambda p, k=key, r=rec, s=sid: (_finish_delegation(p, r.get('ref') or '', k, r.get('chantier') or '', s, 'active'),
+                                                           (p.get('threads') or {}).get(k, {}).__setitem__('report_pending', True)))
+                log(('[dry-run] ' if dry else '') + '%s/%s: fil incertain retrouvé, session %s' % (pid, key, sid))
+            elif failed:
                 _write(pj, lambda p, k=key, r=rec, w=failed: (_finish_delegation(p, r.get('ref') or '', k, '', None, 'error'),
                                                               _thread_not_created(p, k, 'error', w)))
                 log(('[dry-run] ' if dry else '') + '%s/%s: création du fil refusée par Hermes (journal relu), fil en erreur (%s)' % (pid, key, failed))
             continue
         if rec.get('status') != 'creating':
             continue
-        sid = _session_from(qdir / ('%s.err' % key))
+        sid = _thread_session(pid, proj, key, rec, qdir)
         age = now - (to_epoch(rec.get('created_at')) or now)
         failed = None if sid else _create_failure(qdir / ('%s.err' % key))
         if sid:
@@ -1198,19 +1239,19 @@ def new_threads(pid, pj, proj, conf, lang, settle, now, dry, wait=20.0):
                 p.setdefault('threads', {})[key] = {'session_id': None, 'bot': d['bot'], 'status': 'creating', 'title': title,
                                                     'request_id': key, 'summary': '', 'cwd': workdir, 'created_at': stamp,
                                                     'updated_at': stamp, 'created_by': 'supervisor', 'ref': ref,
-                                                    'chantier': slug, 'report_pending': True}
+                                                    'chantier': slug, 'report_pending': True, 'session_title': session_title}
                 tag_mandate(p['threads'][key], d.get('mandate'))
+            session_title = _unique_title(d['bot'], '%s · %s' % (proj.get('name') or pid, title))
             write_project(pj, add)
             qdir = queue_dir()
             qfile, err = qdir / ('%s.txt' % key), qdir / ('%s.err' % key)
             write_private(qfile, context_block(pid, proj, pj.parent, lang) + d['task'])
-            session_title = _unique_title(d['bot'], '%s · %s' % (proj.get('name') or pid, title))
             cmd = hermes_cmd() + ([] if d['bot'] == 'default' else ['-p', d['bot']]) + [
                 'chat', '-c', session_title, '--create-if-missing', '--source', 'desktop', '--in', workdir,
                 '--query-file', str(qfile), '-Q']
             try:
                 with os.fdopen(os.open(str(err), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), 'wb') as ef:
-                    # Detached: the thread works in the gateway; the session id is printed first on stderr.
+                    # Detached: the thread works in the gateway; its session is found by its title (or the id line on stderr).
                     subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=ef, start_new_session=True)
             except OSError as e:
                 write_project(pj, lambda p: _finish_delegation(p, ref, key, '', None, 'error'))
@@ -1219,7 +1260,7 @@ def new_threads(pid, pj, proj, conf, lang, settle, now, dry, wait=20.0):
             sid, t0 = None, time.time()
             while time.time() - t0 < wait and not sid:
                 time.sleep(0.2)
-                sid = _session_from(err)
+                sid = _session_from(err) or _session_by_title(d['bot'], session_title)
             if sid:
                 write_project(pj, lambda p: _finish_delegation(p, ref, key, slug, sid, 'active'))
                 log('%s/%s: nouveau fil %s créé Desktop fermé (session %s, ref=%s)' % (pid, key, d['bot'], sid, ref))
