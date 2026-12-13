@@ -379,6 +379,9 @@ class Adapter:
     def command(self, manifest, *, session_id, resume, permission, model=None) -> list:
         raise NotImplementedError
 
+    def stdin_payload(self, prompt: str) -> str:    # what the tool reads on stdin (default: the prompt itself)
+        return prompt
+
     @staticmethod
     def normalize(line: dict) -> list:              # one JSON line of the tool → [(kind, data)]
         return []
@@ -619,7 +622,7 @@ def start(pdir: Path, ad: Adapter, manifest: dict, *, thread: str, bot: str, pro
     pfile = d / ('%s.prompt' % rid)
     fd = os.open(str(pfile), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'w', encoding='utf-8') as f:
-        f.write(prompt)
+        f.write(ad.stdin_payload(prompt))
     wrapper = wrapper or [sys.executable, str(Path(__file__).resolve()), 'exec']
     try:
         p = subprocess.Popen(wrapper + [str(run_path(pdir, rid))], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

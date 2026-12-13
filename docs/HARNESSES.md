@@ -129,3 +129,39 @@ Module `scripts/pt_harness_codex.py`. Niveau « run » : un processus `codex exe
 2. `codex exec resume <id> -` lit bien le prompt sur l'entrée standard.
 3. Le message exact d'une limite d'usage ChatGPT (détection `blocked_quota`).
 4. Un SIGINT pendant `codex exec` termine le tour proprement et garde la session reprenable.
+
+## Antigravity CLI (`antigravity`)
+
+Module `scripts/pt_harness_antigravity.py`. Niveau « run » : un processus
+`agy -p "" --input-format stream-json --output-format stream-json --mode … [--sandbox]` par tour. Le prompt
+est envoyé sur l'entrée standard en **une** ligne stream-json, puis l'entrée est fermée (fin après ce tour) :
+il n'apparaît jamais sur la ligne de commande.
+
+- **Compte Google, sans frais API** (`auth_mode: "subscription"`, défaut) : la connexion est celle d'`agy`
+  sur la machine (gardée par agy dans le trousseau du système). agy ne documente pas de commande de statut ;
+  le plugin lit `agy usage --json` (demande une connexion, ne lance aucune tâche). Si les réglages d'agy
+  choisissent un fournisseur facturé à l'API (`modelProvider: "gemini"`, plateforme Google Cloud), le moteur
+  est **bloqué** (`not_subscription`). `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `AGY_ADC_AUTH`,
+  `GOOGLE_APPLICATION_CREDENTIALS` ne sont pas transmis.
+- **Permissions** : `read-only` → `--mode plan --sandbox`, `workspace-write` → `--mode accept-edits --sandbox`,
+  `full` → `--mode auto`. Jamais `--dangerously-skip-permissions`. Sans `--sandbox`, seul `full` est proposé.
+  Le réseau n'est pas restreint de façon prouvée : un projet « sans réseau » ne choisit jamais Antigravity.
+- **Refus silencieux** : en mode sans interface, agy refuse ce qu'il ne peut pas demander mais finit en
+  succès (code 0) avec une notice sur stderr. L'adaptateur compte ces notices (`denials` du run) pour qu'un
+  tour « réussi » ne cache pas un travail non fait.
+- **Session** : `conversation_id` lu dans le premier événement ; suite du même chantier = `--conversation <id>`.
+  Les conversations de l'app/IDE Antigravity ne sont pas reprenables depuis le CLI.
+- **Annulation** : marqueur puis SIGINT (`INTERRUPTED`, affiché comme annulé quand c'est la personne qui arrête).
+- **Erreurs** : `authentication required` → `blocked_auth` ; quota → `blocked_quota` ; modèle inconnu →
+  `failed (model_not_found)`.
+- **Passer à Antigravity par défaut** : `harnesses.default: "antigravity"` dans les réglages (et l'ajouter à
+  `enabled`). Projets, fils et historiques restent ; un chantier commencé avec un autre moteur continue dans un
+  nouveau fil lié (`continues_from`).
+
+### À vérifier sur une vraie machine avec abonnement
+
+1. `agy -p ""` avec `--input-format stream-json` : la valeur de `-p` est bien ignorée et le prompt lu sur stdin.
+2. `agy usage --json` sans connexion : message exact (`authentication required` attendu) ; version minimale 1.5.22.
+3. `agy --version` (non documenté) ; sinon la détection passe par `agy --help`.
+4. Le texte exact des notices de refus sur stderr et du message de quota épuisé.
+5. SIGINT pendant un outil : statut `INTERRUPTED` et conversation reprenable.

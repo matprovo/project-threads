@@ -25,7 +25,7 @@ PLUGIN_DIR="${PLUGIN_DIR:-$HOME/.hermes/plugins/hermes-projects}"
 DESKTOP_PLUGIN_DIR="${DESKTOP_PLUGIN_DIR:-$HOME/.hermes/desktop-plugins/hermes-projects}"
 STATUS_URL="${HERMES_STATUS_URL:-http://127.0.0.1:9122/api/plugins/hermes-projects/status}"
 ASSETS="plugin_api.py plugin.js manifest.json plugin.yaml"
-OPTIONAL_ASSETS="project-inbox.py project-retour.py pt_mandates.py pt_harness.py pt_harness_claude.py pt_harness_codex.py"   # absents des Releases antérieures à 0.6.11 / 0.6.22
+OPTIONAL_ASSETS="project-inbox.py project-retour.py pt_mandates.py pt_harness.py pt_harness_claude.py pt_harness_codex.py pt_harness_antigravity.py"   # absents des Releases antérieures à 0.6.11 / 0.6.22
 CHECK_ONLY=0
 [ "${1:-}" = "--check" ] && CHECK_ONLY=1
 
@@ -112,6 +112,7 @@ if [ -f "$tmp/pt_mandates.py" ]; then mkdir -p "$PLUGIN_DIR/scripts"; cp "$tmp/p
 if [ -f "$tmp/pt_harness.py" ]; then mkdir -p "$PLUGIN_DIR/scripts"; cp "$tmp/pt_harness.py" "$PLUGIN_DIR/scripts/pt_harness.py"; fi   # contrat des moteurs (0.8.1)
 if [ -f "$tmp/pt_harness_claude.py" ]; then mkdir -p "$PLUGIN_DIR/scripts"; cp "$tmp/pt_harness_claude.py" "$PLUGIN_DIR/scripts/pt_harness_claude.py"; fi   # moteur Claude Code (0.8.2)
 if [ -f "$tmp/pt_harness_codex.py" ]; then mkdir -p "$PLUGIN_DIR/scripts"; cp "$tmp/pt_harness_codex.py" "$PLUGIN_DIR/scripts/pt_harness_codex.py"; fi   # moteur Codex CLI (0.8.4)
+if [ -f "$tmp/pt_harness_antigravity.py" ]; then mkdir -p "$PLUGIN_DIR/scripts"; cp "$tmp/pt_harness_antigravity.py" "$PLUGIN_DIR/scripts/pt_harness_antigravity.py"; fi   # moteur Antigravity CLI (0.8.4)
 if [ -f "$tmp/project-inbox.py" ]; then mkdir -p "$PLUGIN_DIR/scripts"; cp "$tmp/project-inbox.py" "$PLUGIN_DIR/scripts/project-inbox.py"; chmod 755 "$PLUGIN_DIR/scripts/project-inbox.py"; fi
 # Retour des fils Desktop fermé : posé avec le plugin ; si la tâche planifiée l'utilise déjà
 # (~/.hermes/scripts/project-retour.py existe), la copie y est rafraîchie. La tâche elle-même n'est

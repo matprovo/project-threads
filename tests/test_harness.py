@@ -208,10 +208,10 @@ class Runs(unittest.TestCase):
 class Availability(unittest.TestCase):
     def test_cache_and_public_status(self):
         root = Path(tempfile.mkdtemp())
-        conf = {'harnesses': {'enabled': ['fake-harness', 'antigravity']}}
+        conf = {'harnesses': {'enabled': ['fake-harness', 'future-engine']}}
         av = H.availability(conf, root, env={'PATH': ''})
         self.assertEqual(av['fake-harness']['auth']['state'], 'ok')
-        self.assertEqual(av['antigravity']['error'], 'not_implemented')
+        self.assertEqual(av['future-engine']['error'], 'not_implemented')
         pub = H.public_status(root)
         self.assertEqual(pub['contract'], H.CONTRACT)
         self.assertIn('fake-harness', pub['engines'])

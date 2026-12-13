@@ -10,6 +10,7 @@ import test_supervisor as TS
 
 FAKE_CLAUDE = str(Path(__file__).resolve().parent / 'fake_claude.py')
 FAKE_CODEX = str(Path(__file__).resolve().parent / 'fake_codex.py')
+FAKE_AGY = str(Path(__file__).resolve().parent / 'fake_agy.py')
 DIRECTIVE = 'Je confie ça.\n```hermes-delegate\n{"bot":"alice","chantier":"Export CSV","title":"Export","task":"Corrige l’export."}\n```'
 FOLLOW = 'Suite.\n```hermes-delegate\n{"bot":"alice","chantier":"Export CSV","title":"Export","task":"Ajoute un test."}\n```'
 
@@ -146,6 +147,46 @@ class Interchangeable(External):
         self.wait_run(3)
         codex_calls = [json.loads(l) for l in (self.tmp / 'codex-argv.log').read_text().splitlines() if '"exec"' in l and '--json' in l]
         self.assertNotIn('resume', codex_calls[-1]['argv'], 'a new provider session, explicitly a continuation')
+
+    def test_move_to_antigravity_by_changing_only_the_default(self):
+        engines = {'claude-code': {'binary': FAKE_CLAUDE}, 'codex': {'binary': FAKE_CODEX}, 'antigravity': {'binary': FAKE_AGY}}
+        both = ['claude-code', 'codex', 'antigravity']
+        self.settings({'harnesses': {'enabled': both, 'default': 'codex', 'engines': engines}})
+        self.directive()
+        self.run_script()
+        self.wait_run()
+        self.run_script()
+        (k1, r1), = self.proj()['threads'].items()
+        codex_sid = r1['harness_session']['session_id']
+        # end of December: one setting changes, nothing else
+        self.settings({'harnesses': {'enabled': both, 'default': 'antigravity', 'engines': engines}})
+        self.directive(text='```hermes-delegate\n{"bot":"alice","chantier":"Doc","title":"Doc","task":"Écris la doc."}\n```')
+        self.run_script()
+        self.wait_run(2)
+        self.run_script()
+        threads = self.proj()['threads']
+        k2 = next(k for k in threads if k != k1)
+        self.assertEqual((threads[k2]['harness'], threads[k2]['status']), ('antigravity', 'idle'))
+        self.assertTrue(threads[k2]['harness_session']['session_id'])
+        self.assertEqual(threads[k1]['harness_session']['session_id'], codex_sid, 'the Codex thread keeps its session')
+        agy = [json.loads(l) for l in (self.tmp / 'agy-argv.log').read_text().splitlines() if '"-p"' in l]
+        self.assertTrue(agy and '--conversation' not in agy[-1]['argv'])
+        # the same chantier goes on with Antigravity: same conversation resumed
+        self.directive(text='```hermes-delegate\n{"bot":"alice","chantier":"Doc","task":"Ajoute un exemple."}\n```')
+        self.run_script()
+        self.wait_run(3)
+        self.run_script()
+        agy = [json.loads(l) for l in (self.tmp / 'agy-argv.log').read_text().splitlines() if '"-p"' in l]
+        self.assertEqual(agy[-1]['argv'][agy[-1]['argv'].index('--conversation') + 1],
+                         self.proj()['threads'][k2]['harness_session']['session_id'])
+        # and back to Hermes Native as default: new work goes the native way, external threads stay
+        self.settings({'harnesses': {'enabled': both, 'default': 'hermes-native', 'engines': engines}})
+        self.directive(text='```hermes-delegate\n{"bot":"alice","chantier":"Tests","title":"Tests","task":"Ajoute des tests."}\n```')
+        self.run_script()
+        threads = self.proj()['threads']
+        k4 = next(k for k in threads if k not in (k1, k2))
+        self.assertNotIn('harness', threads[k4])
+        self.assertEqual((threads[k1]['harness'], threads[k2]['harness']), ('codex', 'antigravity'))
 
 
 class NativeUntouched(TS.Supervisor):
