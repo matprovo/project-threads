@@ -55,3 +55,17 @@ the same keys `scripts/pt_harness.py` reads. Each agent shows a preview of the e
 would use and whether the project allows it; the supervisor stays the authority (detection, sign-in,
 capabilities). Saving never touches an existing thread: its engine is fixed when it starts. Clearing a
 setting removes its key (additive, reversible).
+
+## Thread details: cited work and linked Kanban cards (0.8.18)
+- PRs, branches and commits shown on a thread come **word for word** from the thread's own agent
+  messages (and its stored final answer). A bare `PR #N` is linked only when the project's repository
+  is on GitHub; otherwise it stays a plain label. A name after the word "branch/branche" counts only in
+  backticks or when branch-shaped (`/ - _ .`); `git push origin X`, `checkout -b X`, `switch -c X` and
+  `--head X` always count. Nothing is checked against GitHub (the chip's tooltip says so).
+- Kanban cards: only the exact native ids (`t_` + 8 hex) cited in the thread. `POST /kanban/lookup`
+  opens each native board database `mode=ro` (boards from `hermes_cli.kanban_db.list_boards()`), never
+  initialises, migrates or writes, and returns id, title, column, assignee, branch and board. Unknown ids
+  and an unreadable Kanban show nothing. "Open Kanban" opens the native `/kanban` page (the route takes no
+  card id in v0.23.6). When the thread session is idle but a linked card is still active, the details say
+  the work continues on the board instead of pretending the thread is running.
+- A turn visibly running in the thread's session now shows as running even if the stored state is idle.
