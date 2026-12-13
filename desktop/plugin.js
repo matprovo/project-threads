@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.8.2';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.8.3';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -740,7 +740,7 @@ export const MESSAGES = {
     'ps.page.appearance': 'Appearance',
     'ps.page.security': 'Security',
     'ps.page.diagnostics': 'Diagnostics',
-    'ps.err.oldBackend': 'This plugin backend predates the settings page (0.8.2). Update the plugin on the machine that runs the sessions; the values below are read-only until then.',
+    'ps.err.oldBackend': 'This plugin backend predates the settings page (0.8.3). Update the plugin on the machine that runs the sessions; the values below are read-only until then.',
     'ps.err.save': 'Not saved: {error}',
     'ps.err.secret': 'Not saved: settings never hold a token, key or password. Sign in with the engine’s own command instead.',
     'ps.err.labels': 'Not saved: a display name is invalid (40 characters, no control characters).',
@@ -1539,7 +1539,7 @@ export const MESSAGES = {
     'ps.page.appearance': 'Apparence',
     'ps.page.security': 'Sécurité',
     'ps.page.diagnostics': 'Diagnostics',
-    'ps.err.oldBackend': 'Le backend du plugin est antérieur à la page de réglages (0.8.2). Mets le plugin à jour sur la machine qui fait tourner les sessions ; d’ici là, les valeurs ci-dessous sont en lecture seule.',
+    'ps.err.oldBackend': 'Le backend du plugin est antérieur à la page de réglages (0.8.3). Mets le plugin à jour sur la machine qui fait tourner les sessions ; d’ici là, les valeurs ci-dessous sont en lecture seule.',
     'ps.err.save': 'Non enregistré : {error}',
     'ps.err.secret': 'Non enregistré : les réglages ne contiennent jamais de jeton, clé ou mot de passe. Connecte-toi avec la commande propre au moteur.',
     'ps.err.labels': 'Non enregistré : un nom affiché est invalide (40 caractères, sans caractère de contrôle).',
@@ -5803,8 +5803,8 @@ const META = {display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12
 export const SETTINGS_PAGES = ['general', 'harnesses', 'agents', 'execution', 'appearance', 'security', 'diagnostics'];
 const PAGE_ICONS = {general: 'settings-gear', harnesses: 'server-process', agents: 'organization', execution: 'run-all', appearance: 'symbol-color', security: 'shield', diagnostics: 'pulse'};
 export const NATIVE_ENGINE = 'hermes-native';
-const ENGINE_LABELS = {'hermes-native': 'Hermes Native', 'claude-code': 'Claude Code', codex: 'Codex', antigravity: 'Antigravity'};
-export const engineLabel = id => ENGINE_LABELS[id] || String(id || '');
+const HARNESS_LABELS = {'hermes-native': 'Hermes Native', 'claude-code': 'Claude Code', codex: 'Codex', antigravity: 'Antigravity'};
+export const harnessLabel = id => HARNESS_LABELS[id] || String(id || '');
 const AUTH_STATES = ['ok', 'missing', 'expired', 'unknown'];
 const AUTH_TONE = {ok: 'good', missing: 'bad', expired: 'warn', unknown: 'muted'};
 const PERMISSIONS = ['read-only', 'workspace-write', 'full'];
@@ -5824,7 +5824,7 @@ export function normalizeRegistry(raw, known = []) {
     const auth = e.auth && typeof e.auth === 'object' ? e.auth : {};
     const caps = e.capabilities && typeof e.capabilities === 'object' ? e.capabilities : {};
     const probed = id in src.engines;
-    return {id, label: engineLabel(id), native: id === NATIVE_ENGINE, probed,
+    return {id, label: harnessLabel(id), native: id === NATIVE_ENGINE, probed,
       implemented: id === NATIVE_ENGINE || (Array.isArray(src.implemented) && src.implemented.includes(id)),
       installed: id === NATIVE_ENGINE ? true : probed && e.installed === true ? true : probed && e.installed === false ? false : null,
       version: typeof e.version === 'string' ? e.version : null,
@@ -5864,7 +5864,7 @@ export function toggleEngine(doc, id, on) {
 }
 export function setDefaultEngine(doc, id) {
   const cur = harnessConf(doc);
-  if (!cur.enabled.includes(id)) throw Error(t('ps.h.notEnabled', {engine: engineLabel(id)}));
+  if (!cur.enabled.includes(id)) throw Error(t('ps.h.notEnabled', {engine: harnessLabel(id)}));
   return {...doc, harnesses: {...(doc.harnesses || {}), default: id}};
 }
 const setPath = (doc, path, value) => {
@@ -6076,7 +6076,7 @@ function PSHarnesses({ctx}) {
   const store = useSettingsStore(ctx), st = store.get(), conf = harnessConf(st.doc || {}), reg = st.registry;
   const [probing, setProbing] = useState(false);
   const choices = reg.engines.filter(e => conf.enabled.includes(e.id));
-  if (!choices.some(e => e.id === conf.default)) choices.push({id: conf.default, label: engineLabel(conf.default)});
+  if (!choices.some(e => e.id === conf.default)) choices.push({id: conf.default, label: harnessLabel(conf.default)});
   return jsx(PageFrame, {page: 'harnesses', store, intro: t('ps.harnesses.intro'), children: [
     jsx(NoContractBanner, {registry: reg}),
     jsx(Row, {testid: 'ps-default-engine', title: t('ps.h.default'), description: t('ps.h.defaultHint'), action:
@@ -6118,7 +6118,7 @@ function PSAgents({ctx}) {
           jsxs('label', {style: {display: 'inline-flex', alignItems: 'center', gap: 6}, children: [jsx(Check, {label: t('ps.agents.hidden') + ' — ' + bot, checked: hiddenList.includes(bot), disabled: !st.meta, onChange: () => toggleIn('hidden_bots', bot, !hiddenList.includes(bot))}), t('ps.agents.hidden')]}),
           jsxs('label', {style: {display: 'inline-flex', alignItems: 'center', gap: 6}, children: [t('ps.agents.engine'),
             jsx(Choice, {'aria-label': t('ps.agents.engine') + ' — ' + bot, value: pref, disabled: !st.meta, style: {width: 'auto'}, onChange: e => save(d => setPath(d, ['agents', bot, 'harness'], e.target.value)), children: [
-              jsx('option', {value: '', children: t('ps.agents.inherit', {engine: engineLabel(conf.default)})}, ''),
+              jsx('option', {value: '', children: t('ps.agents.inherit', {engine: harnessLabel(conf.default)})}, ''),
               ...engines.map(e => jsx('option', {value: e.id, children: e.label}, e.id))]})]})]})]});
     }),
     jsx(Note, {children: t('ps.agents.nativeNote')}),
@@ -6184,7 +6184,7 @@ function PSSecurity({ctx}) {
   return jsx(PageFrame, {page: 'security', store, intro: t('ps.security.intro'), children: [
     jsx('div', {'data-testid': 'ps-security-banner', role: 'note', style: {padding: '8px 10px', borderRadius: 6, background: 'var(--ui-bg-tertiary, var(--ui-control-active-background))', ...S.small, color: 'var(--ui-text-secondary)'}, children: t('ps.sec.banner')}),
     jsx(Heading, {children: t('ps.sec.engines')}),
-    jsx(Row, {title: t('ps.sec.allowed'), description: t('ps.sec.allowedHint'), action: jsx('span', {'data-testid': 'ps-allowed', style: {...S.small, ...S.muted, textAlign: 'right'}, children: conf.enabled.map(engineLabel).join(', ')})}),
+    jsx(Row, {title: t('ps.sec.allowed'), description: t('ps.sec.allowedHint'), action: jsx('span', {'data-testid': 'ps-allowed', style: {...S.small, ...S.muted, textAlign: 'right'}, children: conf.enabled.map(harnessLabel).join(', ')})}),
     jsx(Row, {testid: 'ps-permission', title: t('ps.sec.permission'), description: t('ps.sec.permissionHint'), action: jsx(Segmented, {label: t('ps.sec.permission'), value: conf.permission, disabled: !st.meta,
       onChange: v => save(d => setPath(d, ['harnesses', 'permission'], v)), options: [{id: '', label: t('ps.defaultOf', {value: t('ps.perm.workspace-write')})}, ...PERMISSIONS.map(id => ({id, label: t('ps.perm.' + id)}))]})}),
     jsx(Row, {testid: 'ps-on-unavailable', title: t('ps.sec.unavailable'), description: t('ps.sec.unavailableHint'), action: jsx(Segmented, {label: t('ps.sec.unavailable'), value: conf.on_unavailable || 'ask', disabled: !st.meta,
