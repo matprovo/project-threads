@@ -363,7 +363,7 @@ test('Harnesses: a missing engine says where it looked, gives the official insta
   const codex=v.getByTestId('ps-engine-codex');
   const miss=codex.querySelector('[data-testid="ps-engine-missing"]');
   assert.match(miss.textContent,/Codex was not found/);
-  assert.match(miss.textContent,/chatgpt\.com\/codex\/install\.sh/);
+  assert.match(miss.textContent,/npm install -g @openai\/codex/);
   assert.match(miss.textContent,/codex login/);
   fireEvent.click(within(miss).getByRole('button',{name:/Where I looked \(3\)/}));
   assert.match(codex.querySelector('[data-testid="ps-engine-searched"]').textContent,/\.nvm\/versions\/node\/v22\.11\.0\/bin/);
