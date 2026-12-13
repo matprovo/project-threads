@@ -374,3 +374,87 @@ def mentions_mandate(text: str, mid: str) -> bool:
     if not MANDATE_ID.fullmatch(str(mid or '')):
         return False
     return re.search(r'\[OUT-OF-BAND USER MESSAGE[^\]\n]*\bmandate=' + re.escape(mid) + r'\]', str(text or '')) is not None
+
+
+# -- return to the source Bot Chat (lot 2c) -------------------------------------------------------
+# When every thread of a delivered mandate is finished, the supervisor sends ONE [MANDATE RESULT]
+# envelope into the Bot Chat of the bot that dropped it (B, `via`). B relays it to the bot that asked
+# (A, `source`) with the native message_agent, expects_reply=false. The record's `return.state`
+# moves pending → sending → sent | failed under the lock: never sent twice by two passes.
+RETURN_TRIES = 3
+RETURN_RETRY_SECONDS = 600
+RESULT_TEXT = 6 * 1024
+RESULT_TEXTS = {
+    'fr': {'head': 'Résultat du mandat {mid} (projet « {name} ») : {status}.',
+           'relay': 'Consigne : relaie ce résultat à {source} avec message_agent (expects_reply=false), une seule fois, '
+                    'puis ne fais rien d’autre. Ne le dépose pas comme nouveau mandat.',
+           'self': 'Consigne : informe la personne de ce résultat si utile. N’appelle pas message_agent et ne le dépose pas comme nouveau mandat.',
+           'done': 'terminé', 'failed': 'en échec', 'blocked': 'bloqué, une décision est attendue'},
+    'en': {'head': 'Result of mandate {mid} (project “{name}”): {status}.',
+           'relay': 'Instruction: relay this result to {source} with message_agent (expects_reply=false), once, '
+                    'then do nothing else. Do not drop it as a new mandate.',
+           'self': 'Instruction: tell the person about this result if useful. Do not call message_agent and do not drop it as a new mandate.',
+           'done': 'done', 'failed': 'failed', 'blocked': 'blocked, a decision is needed'},
+}
+RESULT_STATUS = ('done', 'failed', 'blocked')
+
+
+def wrap_result(mid: str, project: str, name: str, status: str, source: str, via: str, summary: str, lang: str = 'fr') -> str:
+    T = RESULT_TEXTS.get(lang, RESULT_TEXTS['fr'])
+    st = status if status in RESULT_STATUS else 'done'
+    src = source if SLUG.fullmatch(str(source or '')) else ''
+    attrs = ' id=' + mid + ' project=' + project + ' status=' + st + (' source=' + src if src else '')
+    relay = T['relay'].format(source=src) if src and src != via else T['self']
+    body = T['head'].format(mid=mid, name=str(name or project).replace('\n', ' ')[:80], status=T[st]) + '\n\n' \
+        + str(summary or '').strip()[:RESULT_TEXT] + '\n\n' + relay
+    return '[MANDATE RESULT' + attrs + ']\n' + body + '\n[/MANDATE RESULT]'
+
+
+def list_records(pfd: int, statuses=('delivered',)) -> list[dict]:
+    mfd = _mandates_fd(pfd, False)
+    if mfd is None:
+        return []
+    out = []
+    try:
+        for name in sorted(os.listdir(mfd)):
+            if not name.endswith('.json') or not MANDATE_ID.fullmatch(name[:-5]):
+                continue
+            rec = _read_json(mfd, name)
+            if isinstance(rec, dict) and rec.get('status') in statuses:
+                out.append(rec)
+    finally:
+        os.close(mfd)
+    return out
+
+
+def begin_return(pfd: int, mid: str, now: float | None = None) -> dict | None:
+    """Caller holds the lock. Reserve the return of this mandate: None when it was sent, is being sent,
+    or failed too often / too recently. Otherwise return.state = sending and the record is returned."""
+    now = time.time() if now is None else now
+    rec = read_record(pfd, mid)
+    if rec is None:
+        return None
+    ret = rec.get('return') if isinstance(rec.get('return'), dict) else {}
+    st, tries = ret.get('state'), int(ret.get('tries') or 0)
+    if st in ('sending', 'sent', 'skipped'):
+        return None
+    if st == 'failed' and (tries >= RETURN_TRIES or now - (to_epoch(ret.get('at')) or 0) < RETURN_RETRY_SECONDS):
+        return None
+    ret = {**ret, 'state': 'sending', 'tries': tries + 1, 'at': now_iso(now)}
+    return update_record(pfd, mid, rec.get('status') or 'delivered', now, **{'return': ret})
+
+
+def end_return(pfd: int, mid: str, state: str, now: float | None = None, *, status: str = '', error: str = '',
+               **fields) -> dict | None:
+    """Caller holds the lock. state: sent | failed | skipped. `status` (done/failed/blocked) is the
+    mandate's own end state, set with the return."""
+    now = time.time() if now is None else now
+    rec = read_record(pfd, mid)
+    if rec is None:
+        return None
+    ret = {**(rec.get('return') if isinstance(rec.get('return'), dict) else {}), 'state': state, 'at': now_iso(now)}
+    if error:
+        ret['error'] = str(error)[:300]
+    else:
+        ret.pop('error', None)
+    return update_record(pfd, mid, status or rec.get('status') or 'delivered', now, **{'return': ret}, **fields)

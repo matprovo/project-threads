@@ -155,6 +155,7 @@ export const MESSAGES = {
       + '(3) when a thread reports back and its result unlocks the next step of that workstream, delegate that step right away (same “chantier”); '
       + '(4) ask the person only before an irreversible action, a change in production or on a live system, an expense, or a change of goal — then end with ONE clear yes/no question. '
       + 'When the person asks you to propose threads before starting them (or to wait for a go), do not delegate: put each proposal in a ```hermes-suggest``` block with the same JSON; the person starts them with one click. '
+      + 'When a request arrives in a message marked “mandate=<id>”, add "mandate":"<id>" to every hermes-delegate block that handles it: the result then goes back to the bot that dropped it. '
       + 'Allowed bots: {roster}.',
     'prompt.botPlaceholder': 'bot-name',
     'prompt.noneYet': 'none yet',
@@ -794,6 +795,7 @@ export const MESSAGES = {
       + '(3) quand un fil rend compte et que son résultat débloque l’étape suivante du chantier, délègue-la tout de suite (même « chantier ») ; '
       + '(4) ne demande à la personne qu’avant une action irréversible, un changement en production ou sur un système en service, une dépense, ou un changement d’objectif — termine alors par UNE question claire oui/non. '
       + 'Quand la personne te demande de proposer des fils avant de les lancer (ou d’attendre son go), ne délègue pas : mets chaque proposition dans un bloc ```hermes-suggest``` avec le même JSON ; la personne les lance d’un clic. '
+      + 'Quand une demande arrive dans un message marqué « mandate=<id> », ajoute "mandate":"<id>" à chaque bloc hermes-delegate qui la traite : le résultat repartira vers le bot qui l’a déposée. '
       + 'Bots autorisés : {roster}.',
     'prompt.botPlaceholder': 'nom-du-bot',
     'prompt.noneYet': 'aucun pour l’instant',
@@ -1656,7 +1658,9 @@ export function parseDelegations(text, re = DELEGATE_RE) {
     let d;
     try { d = JSON.parse(m[1]); } catch { continue; }
     if (!d || typeof d !== 'object' || typeof d.bot !== 'string' || typeof d.task !== 'string' || !d.task.trim()) continue;
-    out.push({bot: d.bot, task: String(d.task), title: typeof d.title === 'string' ? d.title.trim() : '', chantier: typeof d.chantier === 'string' ? d.chantier.trim() : ''});
+    const item = {bot: d.bot, task: String(d.task), title: typeof d.title === 'string' ? d.title.trim() : '', chantier: typeof d.chantier === 'string' ? d.chantier.trim() : ''};
+    if (typeof d.mandate === 'string' && MANDATE_ID.test(d.mandate.trim())) item.mandate = d.mandate.trim();  // not part of delegationRef
+    out.push(item);
   }
   return out;
 }
@@ -2184,6 +2188,17 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       if (inf && inf[ref] && inf[ref].by === inboxHolder) delete inf[ref];
     });
   }
+  // A thread working for a bot's mandate carries its id: the Desktop-closed task sends the result back
+  // to the source Bot Chat once every thread of the mandate is finished (scripts/project-retour.py).
+  async function tagMandate(key, mid) {
+    if (!key || !mid) return;
+    await update(p => {
+      const r = p.threads?.[key];
+      if (!r) return;
+      const list = Array.isArray(r.mandates) ? r.mandates : [];
+      if (!list.includes(mid)) r.mandates = [...list, mid].slice(-8);
+    });
+  }
   async function delegateOne(d) {
     if (disposed || !state.project) return;
     if (state.project.paused) throw Error(t('err.paused'));     // directive not marked done: it can run after resume
@@ -2207,6 +2222,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       if (await threadBusy(existingKey)) {
         await update(p => { const r = p.threads[existingKey]; if (r) r.pending_followups = [...(Array.isArray(r.pending_followups) ? r.pending_followups : []), {ref, task: d.task}].slice(-5); });
         await markDone(ref);
+        await tagMandate(existingKey, d.mandate);
         noteDelegation({key: existingKey, bot: existing.bot, title: existing.title, chantier: slug, queued: true});
         return;
       }
@@ -2216,11 +2232,13 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         if (String(e?.message || e) !== t('err.turnRunning')) throw e;
         await update(p => { const r = p.threads[existingKey]; if (r) r.pending_followups = [...(Array.isArray(r.pending_followups) ? r.pending_followups : []), {ref, task: d.task}].slice(-5); });
         await markDone(ref);
+        await tagMandate(existingKey, d.mandate);
         noteDelegation({key: existingKey, bot: existing.bot, title: existing.title, chantier: slug, queued: true});
         return;
       }
       await update(p => { const r = p.threads[existingKey]; if (r) r.auto_rounds = rounds + 1; });
       await markDone(ref);
+      await tagMandate(existingKey, d.mandate);
       noteDelegation({key: existingKey, bot: existing.bot, title: existing.title, chantier: slug, reused: true});
       return;
     }
@@ -2228,6 +2246,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     const key = await api.newThread(d.bot, d.title, d.task, [], {fromCoordinator: true}); // real session.create via host.requestProfile
     if (slug) await update(p => { if (!p.chantiers || typeof p.chantiers !== 'object') p.chantiers = {}; p.chantiers[slug] = key; });
     await markDone(ref);
+    await tagMandate(key, d.mandate);
     noteDelegation({key, bot: d.bot, title: d.title || record(key)?.title || '', chantier: slug, reused: false});
   }
   // Server truth (same check as submit): a stale local flag must never hold an instruction forever.

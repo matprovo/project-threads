@@ -142,7 +142,7 @@ def mandate_status(project: dict, mid: str) -> dict:
     if not rec:
         die(2, f'unknown mandate {mid} in {project["id"]}')
     return {k: rec.get(k) for k in ('id', 'project', 'status', 'source', 'from', 'chantier', 'created_at', 'updated_at',
-                                    'coordinator_ref', 'threads', 'result', 'return') if k in rec}
+                                    'coordinator_ref', 'threads', 'result', 'return', 'returned_to') if k in rec}
 
 
 def queue_http(pid: str, item: dict, tok: str) -> dict:

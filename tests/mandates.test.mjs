@@ -133,3 +133,21 @@ test('délégations : une consigne réservée par la tâche Desktop fermé n’e
   assert.ok(saved.delegations_inflight?.[ref1],'the other holder’s reservation is left alone');
   p.dispose();
 });
+
+test('mandats : une consigne portant "mandate" marque le fil (retour au Bot Chat source), sans changer sa référence',async()=>{
+  const withId=mod.parseDelegations('```hermes-delegate\n{"bot":"alice","chantier":"x","task":"T","mandate":"m-0123456789ab"}\n```')[0];
+  const bad=mod.parseDelegations('```hermes-delegate\n{"bot":"alice","chantier":"x","task":"T","mandate":"pas-un-id"}\n```')[0];
+  assert.equal(withId.mandate,'m-0123456789ab');assert.equal(bad.mandate,undefined);
+  assert.equal(mod.delegationRef(withId),mod.delegationRef(bad));
+  const f=fixture();Object.assign(sdk.host,f.h);
+  let n=0;const p=mod.createProjects(sdk.host,f.ctx,()=>'delegkey-'+(++n));
+  await p.load();await p.openMain();
+  await p.send('main','Salut');
+  assert.match(f.sessions[p.record('main').session_id].messages[0].content,/mandate=<id>/,'the coordinator is told to copy the mandate id');
+  const mainRt=p.state.views.main.runtime;
+  f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:30,payload:{text:'```hermes-delegate\n{"bot":"alice","chantier":"export","title":"Export","task":"Corrige.","mandate":"m-0123456789ab"}\n```'}});
+  const key=await until(()=>{const t=Object.keys(p.state.project.threads);return t.length===1&&p.record(t[0]).mandates?.length&&t[0];});
+  assert.deepEqual(p.record(key).mandates,['m-0123456789ab']);
+  assert.deepEqual(JSON.parse(f.files['project.json'].text).threads[key].mandates,['m-0123456789ab']);
+  p.dispose();
+});

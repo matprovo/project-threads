@@ -120,6 +120,7 @@ def report_ref(text: str) -> str:
 DELEG = re.compile(r'```hermes-(?:delegate|suggest|memory)[ \t]*\r?\n[\s\S]*?```')   # every plugin block, hidden like PLUGIN_BLOCKS_RE
 DELEG_BODY = re.compile(r'```hermes-delegate[ \t]*\r?\n([\s\S]*?)```')
 MAX_AUTO_ROUNDS = 6   # same as plugin.js
+MANDATE_RE = re.compile(r'(?:m|in)-[0-9a-f]{12}')
 
 
 # Same rules as extractDeliverables/summarize in desktop/plugin.js: what a finished thread produced
@@ -236,8 +237,11 @@ def parse_delegations(text):
             continue
         if not isinstance(d, dict) or not isinstance(d.get('bot'), str) or not isinstance(d.get('task'), str) or not d['task'].strip():
             continue
-        out.append({'bot': d['bot'], 'task': d['task'], 'title': (d.get('title') or '').strip() if isinstance(d.get('title'), str) else '',
-                    'chantier': d['chantier'].strip() if isinstance(d.get('chantier'), str) else ''})
+        item = {'bot': d['bot'], 'task': d['task'], 'title': (d.get('title') or '').strip() if isinstance(d.get('title'), str) else '',
+                'chantier': d['chantier'].strip() if isinstance(d.get('chantier'), str) else ''}
+        if isinstance(d.get('mandate'), str) and MANDATE_RE.fullmatch(d['mandate'].strip()):
+            item['mandate'] = d['mandate'].strip()        # not part of delegation_ref (same as plugin.js)
+        out.append(item)
     return out
 
 
@@ -451,6 +455,7 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
                 # finished answer is the OLD one and must not be reported (see candidates()).
                 r['relaunched_at'] = now
                 r['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+                tag_mandate(r, d.get('mandate'))
         if rounds >= MAX_AUTO_ROUNDS:
             if not dry:
                 write_project(pj, lambda p: mark(p, False))
@@ -521,6 +526,14 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
         except OSError:
             pass
     return sent
+
+
+def tag_mandate(rec, mid):
+    """A thread working for a bot's mandate carries its id (same as tagMandate() in plugin.js)."""
+    if isinstance(rec, dict) and isinstance(mid, str) and MANDATE_RE.fullmatch(mid):
+        lst = rec.get('mandates') if isinstance(rec.get('mandates'), list) else []
+        if mid not in lst:
+            rec['mandates'] = (lst + [mid])[-8:]
 
 
 def settle_thread(proj, key, state, answer=''):
@@ -793,6 +806,7 @@ def new_threads(pid, pj, proj, conf, lang, settle, now, dry, wait=20.0):
                                                     'request_id': key, 'summary': '', 'cwd': workdir, 'created_at': stamp,
                                                     'updated_at': stamp, 'created_by': 'supervisor', 'ref': ref,
                                                     'chantier': slug, 'report_pending': True}
+                tag_mandate(p['threads'][key], d.get('mandate'))
             write_project(pj, add)
             qdir = data_root() / '.retour-queue'
             qdir.mkdir(exist_ok=True)
@@ -1092,6 +1106,162 @@ def inbox_task(pid, pj, proj, conf, lang, settle, now, dry):
     return 4
 
 
+# ---------- return to the source Bot Chat (lot 2c) ----------
+# A delivered mandate whose threads are all finished gets ONE [MANDATE RESULT] envelope in the Bot Chat
+# of the bot that dropped it (B, `via`), sent with the same native transport as Bot Mode's own DMs
+# (`hermes -p B chat --in ~ -c "Bot Chat" -Q --query-file`). B relays it to the bot that asked (A) with
+# message_agent, expects_reply=false. No Bot Chat for B (not a Bot Mode install) = return failed, never
+# a new conversation. pt_mandates.begin_return/end_return keep it to one send.
+RESULT_SETTLE = 300.0       # every thread of the mandate idle this long after its last report
+NO_THREAD_WAIT = 1200.0     # delivered, no thread tagged: the coordinator answered it itself
+RETURN_GIVE_UP = 7 * 86400.0
+THREAD_RESULT_MAX = 1500
+BOT_CHAT_TITLE = 'Bot Chat'  # title Bot Mode gives its DM conversation (hermes-agent bots/dm_delivery.py)
+
+
+def _delivered_at(rec):
+    for h in reversed(rec.get('history') or []):
+        if isinstance(h, dict) and h.get('event') == 'delivered':
+            return to_epoch(h.get('at'))
+    return to_epoch(rec.get('updated_at'))
+
+
+def coordinator_reply_after(db, session_id, mid):
+    """First final coordinator answer after this mandate's envelope: None = envelope not found."""
+    c = cols(db, 'messages')
+    if not c:
+        return None
+    order = pick(c, 'id', 'timestamp') or 'rowid'
+    pat = '%[OUT-OF-BAND USER MESSAGE%mandate=' + mid + ']%'
+    row = db.execute("SELECT %s FROM messages WHERE session_id=? AND role='user' AND content LIKE ? ORDER BY %s LIMIT 1"
+                     % (order, order), (session_id, pat)).fetchone()
+    if not row:
+        return None
+    fin = 'finish_reason' in c
+    q = "SELECT content%s FROM messages WHERE session_id=? AND role='assistant' AND %s > ? ORDER BY %s LIMIT 20" % (
+        ', finish_reason' if fin else '', order, order)
+    for r in db.execute(q, (session_id, row[0])):
+        if fin and r[1] not in (None, 'stop', 'end_turn'):
+            continue
+        if isinstance(r[0], str) and r[0].strip():
+            return r[0]
+    return ''
+
+
+def _clean_answer(text, n=THREAD_RESULT_MAX):
+    t = DELEG.sub('', str(text or '')).strip()
+    return t if len(t) <= n else t[:n].rstrip() + ' …'
+
+
+def mandate_outcome(pid, pj, proj, rec, conf, now):
+    """(status, summary) when the mandate is finished, else None. status: done | failed."""
+    mid = rec['id']
+    threads = {k: r for k, r in (proj.get('threads') or {}).items() if isinstance(r, dict) and mid in (r.get('mandates') or [])}
+    if not threads:
+        delivered = _delivered_at(rec) or now
+        if now - delivered < NO_THREAD_WAIT:
+            return None
+        main = proj.get('main') or {}
+        msid, mbot = main.get('session_id'), coord_bot(proj, conf)
+        if not msid or not BOT.match(mbot):
+            return None
+        try:
+            with ro(state_db(mbot)) as db:
+                reply = coordinator_reply_after(db, msid, mid)
+        except sqlite3.Error:
+            return None
+        if not reply:
+            return ('failed', '') if now - delivered > RETURN_GIVE_UP else None
+        # The coordinator delegated without copying the mandate id: the threads of those chantiers work for it.
+        keys = [k for k in ((proj.get('chantiers') or {}).get(project_slug(d['chantier'])) for d in parse_delegations(reply) if d['chantier']) if k]
+        if keys:
+            write_project(pj, lambda p: [tag_mandate((p.get('threads') or {}).get(k), mid) for k in keys])
+            log('%s: mandat %s rattaché à %d fil(s) de la réponse du coordinateur' % (pid, mid, len(keys)))
+            return None
+        return 'done', _clean_answer(reply, 4000)
+    last = 0.0
+    for r in threads.values():
+        if not r.get('session_id') or r.get('report_pending') or str(r.get('status') or '') in ('creating', 'active') \
+                or r.get('pending_followups'):
+            return None
+        last = max(last, to_epoch(r.get('updated_at')) or now)
+    if now - last < RESULT_SETTLE:
+        return None
+    failed = any(str(r.get('status') or '') in ('error', 'uncertain_create') for r in threads.values())
+    parts = []
+    for r in threads.values():
+        answer = ''
+        try:
+            with ro(state_db(r.get('bot') or '')) as db:
+                answer = last_answer(db, r['session_id'])
+        except (sqlite3.Error, TypeError):
+            answer = ''
+        head = '### %s (%s, %s)' % (str(r.get('title') or '').strip() or '—', r.get('bot') or '?', r.get('status') or '?')
+        parts.append(head + '\n' + (_clean_answer(answer) or str(r.get('summary') or '').strip() or '—'))
+    return ('failed' if failed else 'done'), '\n\n'.join(parts)
+
+
+def mandate_returns(pid, pj, proj, conf, lang, now, dry):
+    """Send at most one mandate result per call. Returns 1 sent, 0 nothing, 4 failure."""
+    if M is None or (conf.get('mandates') or {}).get('return_to_bot_chat') is False:
+        return 0
+    try:
+        pfd = M.open_dir(pj.parent)
+    except OSError:
+        return 0
+    try:
+        for rec in M.list_records(pfd, ('delivered',)):
+            ret = rec.get('return') if isinstance(rec.get('return'), dict) else {}
+            if ret.get('state') in ('sending', 'sent', 'skipped'):
+                continue
+            src = rec.get('source') if isinstance(rec.get('source'), dict) else {}
+            via = str(src.get('via') or rec.get('from') or '')
+            out = mandate_outcome(pid, pj, proj, rec, conf, now)
+            if out is None:
+                continue
+            status, summary = out
+            if dry:
+                log('%s: [dry-run] résultat du mandat %s prêt pour %s (%s)' % (pid, rec['id'], via or '?', status))
+                return 0
+            with M.Locked(pfd):
+                got = M.begin_return(pfd, rec['id'], now)
+            if got is None:
+                continue
+            if not BOT.match(via):
+                with M.Locked(pfd):
+                    M.end_return(pfd, rec['id'], 'skipped', now, status=status, error='no source bot', result=summary[:2000])
+                log('%s: mandat %s terminé (%s), pas de bot source' % (pid, rec['id'], status))
+                continue
+            env = M.wrap_result(rec['id'], pid, proj.get('name') or pid, status, str(src.get('agent') or ''), via, summary, lang)
+            with tempfile.NamedTemporaryFile('w', encoding='utf-8', suffix='.txt', delete=False) as f:
+                f.write(env)
+                qpath = f.name
+            cmd = hermes_cmd() + ([] if via == 'default' else ['-p', via]) + [
+                'chat', '--in', str(Path.home()), '-c', BOT_CHAT_TITLE, '-Q', '--query-file', qpath]
+            try:
+                r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900, text=True)
+                code, err = r.returncode, (r.stderr or '')[-300:]
+            except subprocess.TimeoutExpired:
+                code, err = None, 'timeout'
+            except OSError as e:
+                code, err = -1, str(e)
+            finally:
+                try:
+                    os.unlink(qpath)
+                except OSError:
+                    pass
+            # 0 = admitted; a timeout may have gone through: never resent (state uncertain, visible).
+            state = 'sent' if code in (0, 3) else 'uncertain' if code is None else 'failed'
+            with M.Locked(pfd):
+                M.end_return(pfd, rec['id'], state, now, status=status if state != 'failed' else '',
+                             error='' if state == 'sent' else err.strip(), result=summary[:2000], returned_to=via)
+            log('%s: résultat du mandat %s → Bot Chat de %s : %s%s' % (pid, rec['id'], via, state, '' if state == 'sent' else ' (%s)' % err.strip()))
+            return 1 if state == 'sent' else 4
+    finally:
+        os.close(pfd)
+    return 0
+
+
 LOG = None
 
 
@@ -1206,7 +1376,25 @@ def _pass(a, root, summary):
                 return 0
             log('%s/%s: échec d’envoi (code %s) %s' % (pid, key, code, err.strip()))
             return 4
-    # No report this pass: one task a bot queued while Desktop was closed.
+    # No report this pass: one mandate result back to the source Bot Chat.
+    for pid, pj in projects(root):
+        if a.once_project and pid != a.once_project:
+            continue
+        try:
+            proj = json.loads(pj.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(proj, dict) or proj.get('paused') is True:
+            continue
+        try:
+            r = mandate_returns(pid, pj, proj, conf, lang, now, a.dry_run)
+        except (OSError, ValueError) as e:
+            log('%s: retours de mandat non traités (%s)' % (pid, e))
+            r = 0
+        if r:
+            summary['mandate_results'] = summary.get('mandate_results', 0) + (r == 1)
+            return 0 if r == 1 else r
+    # Nothing else this pass: one task a bot queued while Desktop was closed.
     if a.no_inbox or not inbox_enabled(root):
         return 0
     for pid, pj in projects(root):
