@@ -2,7 +2,7 @@
 name: project-threads-mandate
 description: "Drop a task into a Project Threads project as a mandate, and relay its result back."
 version: 0.1.0
-author: matek-solutions
+author: matprovo
 license: MIT
 platforms: [linux, macos]
 metadata:
