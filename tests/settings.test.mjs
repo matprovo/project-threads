@@ -339,3 +339,8 @@ test('conversation text is selectable and a long instruction can be copied whole
   fireEvent.click(v.getByRole('button',{name:'Copy'}));
   await waitFor(()=>assert.deepEqual(copied,[text]));
 });
+
+test('conversation typography follows the native chat text scale (same scope as the native thread)',()=>{
+  for(const k of ['--conversation-text-font-size','--conversation-caption-font-size','--conversation-line-height'])
+    assert.match(mod.CONVERSATION_SCOPE[k],/var\(--chat-text-scale, 1\)/,k);
+});

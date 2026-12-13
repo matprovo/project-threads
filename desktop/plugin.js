@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.8.9';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.8.10';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -3723,11 +3723,22 @@ const NO_DRAG_ATTR = {'data-app-region': 'no-drag'}; // marqueur testable de l'i
 export const SELECTABLE = {userSelect: 'text', WebkitUserSelect: 'text', cursor: 'auto'};
 // Netteté : lissage des polices du système, comme les vues de conversation de Hermes.
 const CRISP = {WebkitFontSmoothing: 'antialiased', MozOsxFontSmoothing: 'grayscale', textRendering: 'optimizeLegibility'};
+// Même portée typographique que le fil natif ([data-slot=aui_thread-content]) : le texte suit le
+// réglage « taille du texte du chat » de Hermes au lieu de rester figé en pixels.
+export const CONVERSATION_SCOPE = {
+  '--conversation-text-scale': 'var(--chat-text-scale, 1)',
+  '--conversation-text-font-size': 'calc(var(--conversation-text-base-size, 0.8125rem) * var(--chat-text-scale, 1))',
+  '--conversation-caption-font-size': 'calc(var(--conversation-caption-base-size, 0.75rem) * var(--chat-text-scale, 1))',
+  '--conversation-line-height': 'calc(var(--conversation-base-line-height, 1.125rem) * var(--chat-text-scale, 1))',
+  '--conversation-caption-line-height': 'calc(var(--conversation-caption-base-line-height, 1rem) * var(--chat-text-scale, 1))'
+};
 const S = {
   page: {display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, color: 'var(--ui-text-primary)', background: 'var(--ui-chat-surface-background, transparent)', ...CRISP},
   bar: {display: 'flex', alignItems: 'center', gap: 8, padding: '0 12px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', flexShrink: 0, minHeight: 'var(--titlebar-control-height, 40px)'},
   muted: {color: 'var(--ui-text-tertiary)'},
   small: {fontSize: 12},
+  // Légendes des conversations : jetons natifs (0.75rem, suivent la taille du texte du chat).
+  caption: {fontSize: 'var(--conversation-caption-font-size, 0.75rem)', lineHeight: 'var(--conversation-caption-line-height, 1rem)'},
   col: {display: 'flex', flexDirection: 'column', minHeight: 0, minWidth: 0},
   h2: {margin: 0, fontSize: 13, fontWeight: 600, flex: 1, color: 'var(--ui-text-primary)'},
   field: {...{display: 'flex', flexDirection: 'column'}, gap: 4, fontSize: 12, color: 'var(--ui-text-secondary)'},
@@ -4130,18 +4141,18 @@ function MessageRow({m, align, onReact, onReply, children}) {
 }
 
 function NewDivider() {
-  return jsxs('div', {'data-testid': 'new-divider', role: 'separator', 'aria-label': t('tr.new'), style: {display: 'flex', alignItems: 'center', gap: 10, margin: '14px 0', color: 'var(--ui-red)', ...S.small}, children: [
+  return jsxs('div', {'data-testid': 'new-divider', role: 'separator', 'aria-label': t('tr.new'), style: {display: 'flex', alignItems: 'center', gap: 10, margin: '14px 0', color: 'var(--ui-red)', ...S.caption}, children: [
     jsx('span', {style: {flex: 1, height: 1, background: 'currentColor', opacity: .5}}), t('tr.new'), jsx('span', {style: {flex: 1, height: 1, background: 'currentColor', opacity: .5}})]});
 }
 
 function Asides({items, name, onDismiss}) {
   if (!items?.length) return null;
   return jsx('div', {'data-testid': 'asides', children: items.map(a => jsxs('div', {'data-testid': 'aside', style: {margin: '12px 0', padding: '10px 12px', borderRadius: 10, border: '1px dashed var(--ui-stroke-secondary)', background: 'color-mix(in srgb, var(--ui-bg-elevated) 60%, transparent)'}, children: [
-    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 6, ...S.small, ...S.muted}, children: [jsx(Icon, {name: 'comment-discussion', size: 12}), jsx('span', {style: {flex: 1}, children: t('aside.title')}),
+    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 6, ...S.caption, ...S.muted}, children: [jsx(Icon, {name: 'comment-discussion', size: 12}), jsx('span', {style: {flex: 1}, children: t('aside.title')}),
       jsx(Ghost, {icon: 'close', label: t('aside.dismiss'), onClick: () => onDismiss(a.id)})]}),
-    a.quote ? jsx('div', {style: {...S.small, ...S.muted, borderLeft: '2px solid var(--ui-stroke-secondary)', paddingLeft: 8, margin: '4px 0', whiteSpace: 'pre-wrap'}, children: a.quote}) : null,
+    a.quote ? jsx('div', {style: {...S.caption, ...S.muted, borderLeft: '2px solid var(--ui-stroke-secondary)', paddingLeft: 8, margin: '4px 0', whiteSpace: 'pre-wrap'}, children: a.quote}) : null,
     jsx('div', {style: {fontWeight: 500, margin: '4px 0', whiteSpace: 'pre-wrap'}, children: a.question}),
-    a.answer == null ? jsxs('div', {role: 'status', style: {...S.small, ...S.muted, display: 'flex', gap: 6, alignItems: 'center'}, children: [jsx(Icon, {name: 'loading', spin: true}), t('aside.waiting', {name})]}) : jsx(Markdown, {text: a.answer})
+    a.answer == null ? jsxs('div', {role: 'status', style: {...S.caption, ...S.muted, display: 'flex', gap: 6, alignItems: 'center'}, children: [jsx(Icon, {name: 'loading', spin: true}), t('aside.waiting', {name})]}) : jsx(Markdown, {text: a.answer})
   ]}, a.id))});
 }
 
@@ -4162,7 +4173,7 @@ export function mentionedThreads(text, threads, skip = []) {
     .map(([k, r]) => ({key: k, title: r.title || k}));
 }
 const openUrl = url => { try { window.open?.(url, '_blank', 'noopener'); } catch {} };
-const chipStyle = {...S.small, ...S.muted, border: '1px solid var(--ui-stroke-secondary)', borderRadius: 999, padding: '0 8px', textDecoration: 'none', flexShrink: 0};
+const chipStyle = {...S.caption, ...S.muted, border: '1px solid var(--ui-stroke-secondary)', borderRadius: 999, padding: '0 8px', textDecoration: 'none', flexShrink: 0};
 
 // Hover bubble of a thread (like Claude's thread preview): state, title, bot and model, the last
 // words of the thread, links found there, « Review PR » and « Open the thread ». Built from what the
@@ -4176,13 +4187,13 @@ export function ThreadPeek({threadKey, title, record, statusKey, bot, gist, prs 
     style: {position: 'absolute', zIndex: 30, top: '100%', left: 0, marginTop: 4, width: 380, maxWidth: '80vw', padding: '12px 14px', borderRadius: 12, border: '1px solid var(--ui-stroke-secondary)', background: 'var(--ui-bg-elevated)', boxShadow: '0 8px 28px color-mix(in srgb, var(--ui-base, black) 40%, transparent)', ...NO_DRAG}, ...ND, children: [
       jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [
         busy ? jsx(Icon, {name: 'loading', spin: true, size: 14, style: {color: TONE_COLOR[st.tone]}}) : jsx(Dot, {tone: st.tone}),
-        jsx('span', {'data-testid': 'peek-status', style: {...S.small, ...S.muted}, children: st.label}),
+        jsx('span', {'data-testid': 'peek-status', style: {...S.caption, ...S.muted}, children: st.label}),
         jsx('span', {style: {flex: 1}}),
         first ? jsx('a', {'data-testid': 'card-pr', href: first.url, target: '_blank', rel: 'noopener noreferrer', 'aria-label': t('card.prAria', {label: first.label}), style: chipStyle, children: first.label}) : null,
         prs.length > 1 ? jsx('span', {'data-testid': 'card-more', title: prs.slice(1).map(x => x.label).join(' '), 'aria-label': t('card.more', {n: prs.length - 1}), style: chipStyle, children: '+' + (prs.length - 1)}) : null]}),
       jsx('div', {style: {fontWeight: 500, margin: '6px 0 2px'}, children: title}),
-      who ? jsx('div', {style: {...S.small, ...S.muted}, children: who}) : null,
-      gist ? jsx('div', {'data-testid': 'peek-gist', style: {...S.small, marginTop: 6, maxHeight: 96, overflow: 'auto', whiteSpace: 'pre-wrap'}, children: gist}) : null,
+      who ? jsx('div', {style: {...S.caption, ...S.muted}, children: who}) : null,
+      gist ? jsx('div', {'data-testid': 'peek-gist', style: {...S.caption, marginTop: 6, maxHeight: 96, overflow: 'auto', whiteSpace: 'pre-wrap'}, children: gist}) : null,
       first || (threadKey && onOpenThread) ? jsxs('div', {style: {display: 'flex', gap: 6, marginTop: 10, flexWrap: 'wrap'}, children: [
         first ? jsx(Button, {size: 'xs', variant: 'secondary', ...ND, onClick: () => openUrl(first.url), children: t('card.pr')}) : null,
         threadKey && onOpenThread ? jsx(Button, {size: 'xs', variant: 'secondary', ...ND, onClick: () => onOpenThread(threadKey), children: t('report.open')}) : null]}) : null]});
@@ -4201,8 +4212,8 @@ export function ThreadLink({threadKey, title, onOpenThread, tone, ...peek}) {
     style: {position: 'relative', display: 'inline-block', maxWidth: '100%'}, children: [
       jsx('a', {href: '#', 'aria-label': t('card.mentionAria', {title}), 'aria-haspopup': 'dialog', 'aria-expanded': show,
         onClick: e => { e.preventDefault(); if (e.nativeEvent?.pointerType === 'touch' && !show) return setShow(true); if (can) onOpenThread(threadKey); },
-        style: {...S.small, color: tone ? TONE_COLOR[tone] : 'var(--ui-text-secondary)', textDecoration: 'none', display: 'inline-flex', gap: 6, alignItems: 'center', cursor: can ? 'pointer' : 'default', maxWidth: '100%'}, ...ND,
-        children: [jsx('span', {'aria-hidden': true, style: {opacity: .7}, children: '⌒'}, 'arc'), jsx('span', {style: {overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: title}, 'title')]}),
+        style: {...S.caption, color: tone ? TONE_COLOR[tone] : 'var(--ui-text-secondary)', textDecoration: 'none', display: 'inline-flex', gap: 6, alignItems: 'center', cursor: can ? 'pointer' : 'default', maxWidth: '100%'}, ...ND,
+        children: [jsx('span', {'aria-hidden': true, style: {color: 'var(--ui-text-quaternary)'}, children: '⌒'}, 'arc'), jsx('span', {style: {overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: title}, 'title')]}),
       show ? jsx(ThreadPeek, {threadKey, title, onOpenThread, ...peek}) : null]});
 }
 
@@ -4216,11 +4227,11 @@ export function DelegationCard({threadKey, title, onOpenThread, bot, statusKey, 
       border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', background: 'color-mix(in srgb, var(--ui-bg-elevated) 50%, transparent)'}, children: [
       jsx(Icon, {name: 'arrow-right', size: 12, style: S.muted}),
       jsxs('span', {style: {...S.col, flex: 1, minWidth: 0, gap: 0}, children: [
-        jsx('span', {style: {...S.small, ...S.muted}, children: t('deleg.to', {bot: botLabel(bot)})}),
+        jsx('span', {style: {...S.caption, ...S.muted}, children: t('deleg.to', {bot: botLabel(bot)})}),
         jsx(ThreadLink, {threadKey, title, onOpenThread, bot, statusKey, ...peek})]}),
       jsx(Dot, {tone: st.tone, title: st.label}),
       can ? jsx(Button, {variant: 'link', size: 'xs', ...ND, style: NO_DRAG, onClick: () => onOpenThread(threadKey), children: t('deleg.open')})
-        : jsx('span', {style: {...S.small, ...S.muted}, children: t('deleg.starting')})]});
+        : jsx('span', {style: {...S.caption, ...S.muted}, children: t('deleg.starting')})]});
 }
 
 // Consigne longue dans un fil : une ligne cliquable (en-tête + début du texte), dépliée pour tout lire.
@@ -4237,9 +4248,9 @@ export function CompactPrompt({text, label}) {
       jsxs('button', {type: 'button', 'aria-expanded': open, 'aria-label': t(open ? 'tr.collapse' : 'tr.expand'), onClick: () => setOpen(v => !v), ...ND,
         style: {all: 'unset', ...NO_DRAG, boxSizing: 'border-box', cursor: 'pointer', width: '100%', display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px'}, children: [
           jsx(Icon, {name: open ? 'chevron-down' : 'chevron-right', size: 12, style: S.muted}),
-          jsx('span', {style: {...S.small, ...S.muted, flexShrink: 0}, children: label}),
-          open ? jsx('span', {style: {flex: 1}}) : jsx('span', {style: {flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 13}, children: first}),
-          jsx('span', {style: {...S.small, ...S.muted, flexShrink: 0}, children: t(open ? 'tr.collapse' : 'tr.expand')})]}),
+          jsx('span', {style: {...S.caption, ...S.muted, flexShrink: 0}, children: label}),
+          open ? jsx('span', {style: {flex: 1}}) : jsx('span', {style: {flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 'var(--conversation-text-font-size, 13px)'}, children: first}),
+          jsx('span', {style: {...S.caption, ...S.muted, flexShrink: 0}, children: t(open ? 'tr.collapse' : 'tr.expand')})]}),
       open ? jsxs('div', {style: {padding: '0 14px 10px'}, children: [
         jsx('div', {'data-testid': 'compact-prompt-body', style: {whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', wordBreak: 'break-word', ...SELECTABLE}, children: text}),
         jsx('div', {style: {display: 'flex', justifyContent: 'flex-end', marginTop: 4}, children: jsx(Ghost, {icon: copied ? 'check' : 'copy', label: copied ? t('tr.copied') : t('tr.copy'), onClick: copy})})]}) : null]});
@@ -4250,7 +4261,7 @@ function CommandNotes({items, onDismiss}) {
   if (!items?.length) return null;
   return jsx('div', {'data-testid': 'command-notes', children: items.map(c => jsxs('div', {'data-testid': 'command-note', role: 'group', 'aria-label': t('slash.title', {cmd: c.command}),
     style: {margin: '12px 0', padding: '8px 12px', borderRadius: 10, border: '1px solid var(--ui-stroke-secondary)', background: 'color-mix(in srgb, var(--ui-bg-elevated) 60%, transparent)'}, children: [
-    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 6, ...S.small, ...S.muted}, children: [jsx(Icon, {name: c.error ? 'warning' : 'terminal', size: 12, style: c.error ? {color: 'var(--ui-yellow)'} : undefined}),
+    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 6, ...S.caption, ...S.muted}, children: [jsx(Icon, {name: c.error ? 'warning' : 'terminal', size: 12, style: c.error ? {color: 'var(--ui-yellow)'} : undefined}),
       jsx('span', {style: {flex: 1, fontFamily: 'var(--font-mono, ui-monospace, monospace)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: c.command}),
       jsx(Ghost, {icon: 'close', label: t('slash.dismiss'), onClick: () => onDismiss(c.id)})]}),
     jsx('pre', {style: {margin: '6px 0 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontFamily: 'var(--font-mono, ui-monospace, monospace)', fontSize: 12, maxHeight: 360, overflow: 'auto'}, children: c.text})]}, c.id))});
@@ -4270,9 +4281,9 @@ export function ReportCard({report, onOpenThread, defaultOpen = false, record}) 
       jsx(ThreadLink, {threadKey: report.key, title, onOpenThread, record, bot: report.bot, tone: failed ? 'bad' : undefined,
         statusKey: failed ? 'error' : record?.status, gist: text ? summarize(text, 400) : t('report.empty'), prs: prLinks(text)}),
       jsxs('div', {'data-testid': 'report-body', style: {marginTop: 4}, children: [
-        failed ? jsx('div', {style: {...S.small, color: TONE_COLOR.bad}, children: t('report.meta', {bot: botLabel(report.bot), status: t('report.status.error')})}) : null,
+        failed ? jsx('div', {style: {...S.caption, color: TONE_COLOR.bad}, children: t('report.meta', {bot: botLabel(report.bot), status: t('report.status.error')})}) : null,
         text ? jsx('div', {'data-testid': 'report-answer', children: jsx(Markdown, {text: long && !open ? text.slice(0, REPORT_FOLD).trimEnd() + '…' : text})})
-          : jsx('div', {style: {...S.small, ...S.muted}, children: t('report.empty')}),
+          : jsx('div', {style: {...S.caption, ...S.muted}, children: t('report.empty')}),
         long ? jsx(Ghost, {icon: open ? 'chevron-up' : 'chevron-down', 'aria-expanded': open, onClick: () => setOpen(v => !v), style: {marginTop: 2}, children: t(open ? 'report.hide' : 'report.show')}) : null]})]});
 }
 
@@ -4314,8 +4325,8 @@ function Transcript({view, name, empty, onReact, onReply, storage, asides, onDis
       if (report) return [...divider, jsx(ReportCard, {report, onOpenThread, record: project?.threads?.[report.key]}, i)];
       const {quote, rest: body} = splitQuote(full);
       return [...divider, jsxs(MessageRow, {m, align: 'end', onReact, onReply, children: [
-        quote ? jsx('div', {'data-testid': 'message-quote', style: {...S.small, ...S.muted, borderLeft: '2px solid var(--ui-stroke-secondary)', padding: '2px 0 2px 8px', marginBottom: 4, maxWidth: '85%', whiteSpace: 'pre-wrap'}, children: quote}) : null,
-        (context || files.length || m.steer || via) ? jsx('div', {style: {...S.muted, ...S.small, marginBottom: 4}, children: [m.steer ? t('tr.steer') : '', via ? t('tr.via', {bot: botLabel(via)}) : '', context ? t('tr.context') : '', ...files.map(f => t('tr.file', {name: f}))].filter(Boolean).join(' · ')}) : null,
+        quote ? jsx('div', {'data-testid': 'message-quote', style: {...S.caption, ...S.muted, borderLeft: '2px solid var(--ui-stroke-secondary)', padding: '2px 0 2px 8px', marginBottom: 4, maxWidth: '85%', whiteSpace: 'pre-wrap'}, children: quote}) : null,
+        (context || files.length || m.steer || via) ? jsx('div', {style: {...S.muted, ...S.caption, marginBottom: 4}, children: [m.steer ? t('tr.steer') : '', via ? t('tr.via', {bot: botLabel(via)}) : '', context ? t('tr.context') : '', ...files.map(f => t('tr.file', {name: f}))].filter(Boolean).join(' · ')}) : null,
         m.images?.length ? jsx('div', {'data-testid': 'message-images', style: {display: 'flex', flexWrap: 'wrap', gap: 6, justifyContent: 'flex-end', marginBottom: 6, maxWidth: '85%'}, children: m.images.map((im, j) =>
           jsx('img', {src: im.src, alt: im.name, title: im.name, style: {maxWidth: 220, maxHeight: 160, borderRadius: 10, border: '1px solid var(--ui-stroke-secondary)', objectFit: 'cover'}}, j))}) : null,
         compactPrompts && isLongPrompt(body)
@@ -4324,19 +4335,19 @@ function Transcript({view, name, empty, onReact, onReply, storage, asides, onDis
       ]}, i)];
     }
     return [...divider, jsxs(MessageRow, {m, onReact, onReply, children: [
-      jsx('div', {style: {...S.muted, ...S.small, marginBottom: 4}, children: name}),
+      jsx('div', {style: {...S.muted, ...S.caption, marginBottom: 4}, children: name}),
       jsx(Markdown, {text: stripDelegations(textOf(m))}),
       jsx(CoordinatorLinks, {text: textOf(m), project, prsOf, onOpenThread})
     ]}, i)];
   });
-  return jsxs('div', {'data-deltas': view?.deltas || 0, 'data-session': view?.stored || '', 'data-selectable': '', style: {flex: 1, overflowY: 'auto', minHeight: 0, ...SELECTABLE}, children: [
-    jsxs('div', {style: {...S.column, padding: '8px 24px 24px', fontSize: 'var(--conversation-text-font-size, 14px)', lineHeight: 'var(--conversation-line-height, 1.55)'}, children: [
-      rows.length || view?.live ? null : jsx('p', {style: {...S.muted, ...S.small, marginTop: 40, textAlign: 'center'}, children: empty}),
+  return jsxs('div', {'data-deltas': view?.deltas || 0, 'data-session': view?.stored || '', 'data-selectable-text': 'true', style: {flex: 1, overflowY: 'auto', minHeight: 0, ...SELECTABLE, ...CONVERSATION_SCOPE}, children: [
+    jsxs('div', {style: {...S.column, padding: '8px 24px 24px', fontSize: 'var(--conversation-text-font-size, 0.8125rem)', lineHeight: 'var(--conversation-line-height, 1.125rem)'}, children: [
+      rows.length || view?.live ? null : jsx('p', {style: {...S.muted, ...S.caption, marginTop: 40, textAlign: 'center'}, children: empty}),
       ...rows,
-      live.text ? jsxs('div', {style: {margin: '18px 0'}, children: [jsx('div', {style: {...S.muted, ...S.small, marginBottom: 4}, children: name}), jsx('div', {style: {whiteSpace: 'pre-wrap', overflowWrap: 'anywhere'}, children: live.text})]}) : null,
-      live.pending === 'delegate' || live.pending === 'suggest' ? jsxs('div', {'data-testid': 'delegation-pending', role: 'status', style: {...S.small, ...S.muted, display: 'flex', gap: 6, alignItems: 'center', margin: '4px 0'}, children: [
+      live.text ? jsxs('div', {style: {margin: '18px 0'}, children: [jsx('div', {style: {...S.muted, ...S.caption, marginBottom: 4}, children: name}), jsx('div', {style: {whiteSpace: 'pre-wrap', overflowWrap: 'anywhere'}, children: live.text})]}) : null,
+      live.pending === 'delegate' || live.pending === 'suggest' ? jsxs('div', {'data-testid': 'delegation-pending', role: 'status', style: {...S.caption, ...S.muted, display: 'flex', gap: 6, alignItems: 'center', margin: '4px 0'}, children: [
         jsx(Icon, {name: 'arrow-right', size: 12}), t(live.pending === 'suggest' ? 'deleg.suggesting' : 'deleg.preparing')]}) : null,
-      view?.running ? jsxs('div', {role: 'status', style: {...S.muted, ...S.small, display: 'flex', gap: 6, alignItems: 'center'}, children: [sdk.GlyphSpinner ? jsx(sdk.GlyphSpinner, {}) : jsx(Icon, {name: 'loading', spin: true}), t('tr.working', {name})]}) : null,
+      view?.running ? jsxs('div', {role: 'status', style: {...S.muted, ...S.caption, display: 'flex', gap: 6, alignItems: 'center'}, children: [sdk.GlyphSpinner ? jsx(sdk.GlyphSpinner, {}) : jsx(Icon, {name: 'loading', spin: true}), t('tr.working', {name})]}) : null,
       view?.error ? jsx('p', {role: 'alert', style: {color: 'var(--ui-red)'}, children: view.error}) : null,
       jsx(Asides, {items: asides, name, onDismiss: onDismissAside || (() => {})}),
       jsx(CommandNotes, {items: commands, onDismiss: onDismissCommand || (() => {})}),
@@ -4485,7 +4496,7 @@ function CompletionMenu({menu, onPick, onHover}) {
     jsx('div', {ref: listRef, role: 'listbox', 'aria-label': label, 'aria-activedescendant': active ? 'cmp-' + menu.sel : undefined, style: {overflowY: 'auto', padding: 4, flex: 1, minHeight: 0}, children:
       rows.length ? rows : jsx('div', {role: 'status', style: {...S.small, ...S.muted, padding: '6px 10px'}, children: menu.loading ? t('slash.loading') : t('slash.empty')})}),
     active?.meta ? jsx('div', {'data-testid': 'completion-preview', style: {...S.small, ...S.muted, padding: '6px 10px', borderTop: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', whiteSpace: 'pre-wrap', maxHeight: 72, overflow: 'auto'}, children: active.meta}) : null,
-    jsx('div', {style: {...S.small, ...S.muted, padding: '4px 10px 6px', fontSize: 11, opacity: .8}, children: t('slash.hint')})
+    jsx('div', {style: {...S.small, ...S.muted, padding: '4px 10px 6px', fontSize: 11, color: 'var(--ui-text-quaternary)'}, children: t('slash.hint')})
   ]});
 }
 
@@ -5364,7 +5375,7 @@ function WorkdirSection({ctx, p, setNotice}) {
   const git = check?.git, repoUrl = project.repo_url || '';
   const head = [
     jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [jsx('h2', {style: S.h2, children: t('wd.title')}), saved ? jsx('span', {role: 'status', style: {...S.small, ...S.muted}, children: saved}) : null]}),
-    jsxs('label', {style: S.field, children: [t('env.cwd'), jsx(Field, {'aria-label': t('env.cwdAria'), value: current, readOnly: true, style: {opacity: 0.8}})]}),
+    jsxs('label', {style: S.field, children: [t('env.cwd'), jsx(Field, {'aria-label': t('env.cwdAria'), value: current, readOnly: true, style: {color: 'var(--ui-text-tertiary)'}})]}),
     jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: chosen ? t('wd.isChosen') : t('wd.isManaged')})
   ];
   if (p.isPilot) return jsxs('section', {'aria-label': t('wd.title'), style: {...S.col, gap: 8}, children: [...head, jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('wd.pilotLocked')})]});
@@ -5703,7 +5714,7 @@ function ThreadMeta({rec, view, project}) {
   const [copied, setCopied] = useState('');
   const chips = threadMeta(rec, view, project);
   const copy = v => Promise.resolve(navigator.clipboard?.writeText?.(v)).then(() => { setCopied(v); setTimeout(() => setCopied(''), 1200); }).catch(() => {});
-  return jsx('div', {'data-testid': 'thread-meta', role: 'list', 'aria-label': t('tm.title'), style: {...SELECTABLE, display: 'flex', flexWrap: 'wrap', gap: 6, padding: '4px 12px 6px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'},
+  return jsx('div', {'data-testid': 'thread-meta', 'data-selectable-text': 'true', role: 'list', 'aria-label': t('tm.title'), style: {...SELECTABLE, display: 'flex', flexWrap: 'wrap', gap: 6, padding: '4px 12px 6px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'},
     children: chips.map((c, i) => {
       const color = c.tone === 'bad' ? 'var(--ui-red, var(--ui-text-secondary))' : c.tone === 'warn' ? 'var(--ui-yellow, var(--ui-text-secondary))' : 'var(--ui-text-secondary)';
       const body = [c.tone && !c.icon ? jsx(Dot, {tone: c.tone}, 'd') : jsx(Icon, {name: c.icon, size: 12}, 'i'),
