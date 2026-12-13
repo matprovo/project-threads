@@ -344,6 +344,20 @@ def latest_turn(db, session_id):
     return 'stopped', ended
 
 
+def turn_seq(db, session_id):
+    """Order number of the session's latest admission (0 if none). The real Hermes table has no time
+    column, so a relaunch is matched by this number, never by a time."""
+    c = cols(db, 'session_admissions')
+    if not c or 'target_session_id' not in c:
+        return 0
+    order = pick(c, 'seq', 'id') or 'rowid'
+    row = db.execute('SELECT MAX(%s) FROM session_admissions WHERE target_session_id=?' % order, (session_id,)).fetchone()
+    try:
+        return int(row[0] or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def last_answer(db, session_id):
     c = cols(db, 'messages')
     if not c:
@@ -458,6 +472,7 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
         try:
             with ro(state_db(d['bot'])) as tdb:
                 tstate, _ = latest_turn(tdb, rec['session_id'])
+                seq0 = turn_seq(tdb, rec['session_id'])
         except sqlite3.Error:
             continue
         if tstate == 'running':
@@ -470,9 +485,10 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
             if relaunch:
                 r = p['threads'][key]
                 r['report_pending'], r['status'], r['auto_rounds'] = True, 'active', rounds + 1
-                # The relaunched turn is not admitted yet: until a turn ends after this time, the last
-                # finished answer is the OLD one and must not be reported (see candidates()).
-                r['relaunched_at'] = now
+                # The relaunched turn is not admitted yet: until an admission newer than seq0 ends, the
+                # last finished answer is the OLD one and must not be reported (see candidates()).
+                r['relaunch_seq'] = seq0
+                r.pop('relaunched_at', None)
                 r['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
                 tag_mandate(r, d.get('mandate'))
         if rounds >= MAX_AUTO_ROUNDS:
@@ -508,6 +524,7 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
             try:
                 with ro(state_db(rec['bot'])) as tdb:
                     tstate, _ = latest_turn(tdb, rec['session_id'])
+                    seq0 = turn_seq(tdb, rec['session_id'])
             except sqlite3.Error:
                 continue
             if tstate == 'running':
@@ -517,14 +534,15 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
                 log('%s/%s: [dry-run] consigne en attente prête' % (pid, key))
                 continue
 
-            def pop(p, k=key, r0=rounds):
+            def pop(p, k=key, r0=rounds, s0=seq0):
                 r = p['threads'][k]
                 rest = (r.get('pending_followups') or [])[1:]
                 if rest:
                     r['pending_followups'] = rest
                 else:
                     r.pop('pending_followups', None)
-                r['report_pending'], r['status'], r['auto_rounds'], r['relaunched_at'] = True, 'active', r0 + 1, now
+                r['report_pending'], r['status'], r['auto_rounds'], r['relaunch_seq'] = True, 'active', r0 + 1, s0
+                r.pop('relaunched_at', None)
                 r['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
             qdir = data_root() / '.retour-queue'
             qdir.mkdir(exist_ok=True)
@@ -565,6 +583,7 @@ def settle_thread(proj, key, state, answer=''):
         r['deliverables'] = extract_deliverables(answer)
     r.pop('report_pending', None)
     r.pop('relaunched_at', None)
+    r.pop('relaunch_seq', None)
     if r.get('status') in ('creating', 'active'):
         r['status'] = 'error' if state == 'error' else 'idle'
     r['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
@@ -1231,9 +1250,15 @@ def candidates(pid, proj, conf, lang, settle, now):
                 state, ended = latest_turn(db, rec['session_id'])
                 if state not in ('done', 'error') or (ended is not None and now - ended < settle):
                     continue
+                # Relaunch not finished yet (its admission is not newer than the one seen at relaunch):
+                # the last answer is the OLD one. Older installs wrote relaunched_at (a time): only
+                # trusted when the table really has a time column.
+                seq0 = rec.get('relaunch_seq')
+                if isinstance(seq0, int) and not isinstance(seq0, bool) and turn_seq(db, rec['session_id']) <= seq0:
+                    continue
                 relaunched = rec.get('relaunched_at')
-                if isinstance(relaunched, (int, float)) and (ended is None or ended < relaunched):
-                    continue                             # relaunch not finished yet: old answer
+                if seq0 is None and isinstance(relaunched, (int, float)) and ended is not None and ended < relaunched:
+                    continue
                 # A failed turn has no final answer of its own: report the failure (ref = its end time,
                 # so a later failure of the same thread is reported again).
                 text = last_answer(db, rec['session_id']) if state == 'done' else ''

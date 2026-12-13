@@ -240,6 +240,37 @@ class AllerRetour(Base):
         self.assertEqual(len(self.sent()), 1, 'once')
 
 
+
+def mkdb_real(path):
+    """Same columns as the real Hermes state.db (no time column in session_admissions)."""
+    if path.exists():
+        path.unlink()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path)
+    db.execute('CREATE TABLE session_admissions (seq INTEGER PRIMARY KEY, admission_id TEXT, request_id TEXT, principal_id TEXT, '
+               'target_session_id TEXT, lineage_json TEXT, payload_json TEXT, payload_digest TEXT, intent TEXT, status TEXT, '
+               'outcome TEXT, owner_epoch INTEGER, generation INTEGER)')
+    db.execute('CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, finish_reason TEXT, timestamp REAL)')
+    db.commit()
+    return db
+
+
+class AllerRetourVraieTable(AllerRetour):
+    """The same back-and-forth on the real Hermes schema (GX10 recette 2026-12-13: no time column in
+    session_admissions, so a relaunched thread was never reported again)."""
+    def setUp(self):
+        super().setUp()
+        self.coord.close()
+        self.alice.close()
+        self.coord = mkdb_real(self.home / 'state.db')
+        self.alice = mkdb_real(self.home / 'profiles' / 'alice' / 'state.db')
+
+    def turn(self, db, sid, status='terminal', outcome='completed', age=600, text=None):
+        db.execute('INSERT INTO session_admissions (target_session_id, status, outcome) VALUES (?,?,?)', (sid, status, outcome))
+        if text is not None:
+            db.execute('INSERT INTO messages (session_id, role, content, finish_reason) VALUES (?,?,?,?)', (sid, 'assistant', text, 'stop'))
+        db.commit()
+
 class SansNomFige(unittest.TestCase):
     def test_coordinator_comes_from_project_then_settings_then_hermes_root_profile(self):
         import importlib.util
