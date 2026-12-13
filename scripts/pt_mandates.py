@@ -273,9 +273,49 @@ class QueueFull(Exception):
     pass
 
 
+class SenderNotAllowed(Exception):
+    pass
+
+
+# Per-project list of the bots allowed to drop mandates (project.json `inbox_allowed_from`). Absent or
+# empty = every sender is accepted (behaviour before 0.8.12; the settings show a warning). A value that
+# is present but malformed refuses everyone: a broken allow-list never opens the door.
+ALLOWED_MAX = 32
+
+
+def clean_allowed(value) -> list | None:
+    """Valid allow-list (lowercase profile ids, unique, at most ALLOWED_MAX), or None when malformed."""
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > ALLOWED_MAX:
+        return None
+    out = []
+    for v in value:
+        if not isinstance(v, str) or not SLUG.fullmatch(v.strip().lower()):
+            return None
+        if v.strip().lower() not in out:
+            out.append(v.strip().lower())
+    return out
+
+
+def allowed_senders(pfd: int) -> list | None:
+    """The project's allow-list: [] = open, None = malformed (refuse all), else the ids."""
+    doc = _read_json(pfd, 'project.json')
+    if not isinstance(doc, dict):
+        return []
+    return clean_allowed(doc.get('inbox_allowed_from'))
+
+
+def check_sender(pfd: int, sender: str) -> None:
+    allowed = allowed_senders(pfd)
+    if allowed is None or (allowed and str(sender or '').lower() not in allowed):
+        raise SenderNotAllowed(sender)
+
+
 def submit(pfd: int, project: str, item: dict, now: float | None = None) -> dict:
     """Queue a mandate unless its key is already known. Returns {mandate_id, duplicate, status, pending}."""
     now = time.time() if now is None else now
+    check_sender(pfd, item.get('from') or '')
     q = read_queue(pfd)
     key = item.get('key') or ''
     if key:
