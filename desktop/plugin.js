@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.8.8';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.8.9';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -311,6 +311,15 @@ export const MESSAGES = {
     'err.reportSend': 'Thread update to the coordinator not confirmed; it will be retried. {reason}',
     'err.inboxSend': 'Bot inbox: send not confirmed, the task stays queued. {reason}',
     'err.inboxAck': 'Bot inbox: task delivered but not acknowledged ({reason}).',
+    'deleg.card': 'Delegated to {bot}: {title}',
+    'deleg.to': 'Delegated to {bot}',
+    'deleg.starting': 'Starting…',
+    'deleg.preparing': 'Preparing a delegation…',
+    'deleg.suggesting': 'Preparing a suggestion…',
+    'tr.instruction': 'Instruction',
+    'tr.from': 'From {bot}',
+    'tr.expand': 'Show all',
+    'tr.collapse': 'Collapse',
     'tr.working': '{name} is working…',
     'tr.new': 'New',
     'tr.react': 'Add a reaction',
@@ -1185,6 +1194,15 @@ export const MESSAGES = {
     'err.reportSend': 'Retour du fil au coordinateur non confirmé ; nouvel essai plus tard. {reason}',
     'err.inboxSend': 'Boîte d’entrée : envoi non confirmé, la tâche reste en file. {reason}',
     'err.inboxAck': 'Boîte d’entrée : tâche livrée mais non acquittée ({reason}).',
+    'deleg.card': 'Délégué à {bot} : {title}',
+    'deleg.to': 'Délégué à {bot}',
+    'deleg.starting': 'Démarrage…',
+    'deleg.preparing': 'Délégation en préparation…',
+    'deleg.suggesting': 'Suggestion en préparation…',
+    'tr.instruction': 'Consigne',
+    'tr.from': 'De {bot}',
+    'tr.expand': 'Tout afficher',
+    'tr.collapse': 'Réduire',
     'tr.working': '{name} travaille…',
     'tr.new': 'Nouveau',
     'tr.react': 'Ajouter une réaction',
@@ -2254,6 +2272,23 @@ export function applyMemoryOps(md, ops) {
 }
 export function stripDelegations(text) {
   return String(text || '').replace(PLUGIN_BLOCKS_RE, '').replace(/\n{3,}/g, '\n\n').trim();
+}
+// Texte en cours d'écriture : un bloc hermes-* pas encore fermé (ou sa clôture « ``` » à moitié
+// tapée) n'est jamais montré brut. `pending` = un bloc de délégation est en train de s'écrire.
+const OPEN_BLOCK_RE = /```hermes-(delegate|suggest|memory)?[\s\S]*$/;
+export function liveText(text) {
+  let src = stripDelegations(text);
+  let pending = '';
+  const m = src.match(OPEN_BLOCK_RE);
+  if (m) { pending = m[1] || 'delegate'; src = src.slice(0, m.index); }
+  else {
+    // Début de clôture tapé : « ` », « `` », « ```h »… préfixe de ```hermes-
+    const tail = src.match(/`{1,3}[a-z-]*$/);
+    // … sauf la clôture d'un bloc de code ordinaire (nombre pair de « ``` »).
+    const closing = tail && tail[0] === '```' && (src.match(/```/g) || []).length % 2 === 0;
+    if (tail && !closing && '```hermes-'.startsWith(tail[0].slice(0, 10))) src = src.slice(0, tail.index);
+  }
+  return {text: src.replace(/\n{3,}/g, '\n\n').trim(), pending};
 }
 
 // Les vignettes d'images envoyées depuis ce composer restent affichées après le rechargement de
@@ -3683,8 +3718,13 @@ const NO_DRAG_ATTR = {'data-app-region': 'no-drag'}; // marqueur testable de l'i
 // Mise en page : uniquement des variables de thème Hermes (--ui-*, documentées pour les plugins et
 // valables dans les deux coques, classique et redesign). Aucune couleur, police ni rayon codé en dur :
 // le plugin se repeint avec chaque thème clair/sombre comme le reste de l'app.
+// Texte sélectionnable : la coque Electron coupe la sélection sur le chrome (user-select: none) ;
+// les conversations, rapports et fiches du plugin la rétablissent explicitement.
+export const SELECTABLE = {userSelect: 'text', WebkitUserSelect: 'text', cursor: 'auto'};
+// Netteté : lissage des polices du système, comme les vues de conversation de Hermes.
+const CRISP = {WebkitFontSmoothing: 'antialiased', MozOsxFontSmoothing: 'grayscale', textRendering: 'optimizeLegibility'};
 const S = {
-  page: {display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, color: 'var(--ui-text-primary)', background: 'var(--ui-chat-surface-background, transparent)'},
+  page: {display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, color: 'var(--ui-text-primary)', background: 'var(--ui-chat-surface-background, transparent)', ...CRISP},
   bar: {display: 'flex', alignItems: 'center', gap: 8, padding: '0 12px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', flexShrink: 0, minHeight: 'var(--titlebar-control-height, 40px)'},
   muted: {color: 'var(--ui-text-tertiary)'},
   small: {fontSize: 12},
@@ -4166,6 +4206,45 @@ export function ThreadLink({threadKey, title, onOpenThread, tone, ...peek}) {
       show ? jsx(ThreadPeek, {threadKey, title, onOpenThread, ...peek}) : null]});
 }
 
+// Délégation du coordinateur : une carte discrète qui reste dans la conversation (« Délégué à
+// <bot> · titre » + état du fil + Ouvrir le fil), à la place du bloc JSON qui s'écrivait puis s'effaçait.
+export function DelegationCard({threadKey, title, onOpenThread, bot, statusKey, ...peek}) {
+  const st = statusOf(statusKey || 'creating');
+  const can = !!(threadKey && onOpenThread);
+  return jsxs('div', {'data-testid': 'delegation-card', 'data-thread': threadKey || '', role: 'group', 'aria-label': t('deleg.card', {bot: botLabel(bot), title}),
+    style: {display: 'flex', alignItems: 'center', gap: 8, width: '100%', maxWidth: 520, boxSizing: 'border-box', margin: '4px 0', padding: '6px 10px', borderRadius: 10,
+      border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', background: 'color-mix(in srgb, var(--ui-bg-elevated) 50%, transparent)'}, children: [
+      jsx(Icon, {name: 'arrow-right', size: 12, style: S.muted}),
+      jsxs('span', {style: {...S.col, flex: 1, minWidth: 0, gap: 0}, children: [
+        jsx('span', {style: {...S.small, ...S.muted}, children: t('deleg.to', {bot: botLabel(bot)})}),
+        jsx(ThreadLink, {threadKey, title, onOpenThread, bot, statusKey, ...peek})]}),
+      jsx(Dot, {tone: st.tone, title: st.label}),
+      can ? jsx(Button, {variant: 'link', size: 'xs', ...ND, style: NO_DRAG, onClick: () => onOpenThread(threadKey), children: t('deleg.open')})
+        : jsx('span', {style: {...S.small, ...S.muted}, children: t('deleg.starting')})]});
+}
+
+// Consigne longue dans un fil : une ligne cliquable (en-tête + début du texte), dépliée pour tout lire.
+// Le texte complet est toujours rendu (pas tronqué), avec retour à la ligne des mots longs.
+export const LONG_PROMPT = 280;
+export const isLongPrompt = text => String(text || '').length > LONG_PROMPT || String(text || '').split('\n').length > 5;
+export function CompactPrompt({text, label}) {
+  const [open, setOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const copy = () => Promise.resolve(navigator.clipboard?.writeText?.(text)).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); }).catch(() => {});
+  const first = String(text || '').split('\n').map(x => x.trim()).find(Boolean) || '';
+  return jsxs('div', {'data-testid': 'compact-prompt', 'data-open': open, style: {maxWidth: '85%', width: '100%', boxSizing: 'border-box', borderRadius: 12,
+    background: 'var(--ui-chat-bubble-background, var(--ui-bg-elevated))', border: '1px solid var(--ui-stroke-tertiary, transparent)'}, children: [
+      jsxs('button', {type: 'button', 'aria-expanded': open, 'aria-label': t(open ? 'tr.collapse' : 'tr.expand'), onClick: () => setOpen(v => !v), ...ND,
+        style: {all: 'unset', ...NO_DRAG, boxSizing: 'border-box', cursor: 'pointer', width: '100%', display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px'}, children: [
+          jsx(Icon, {name: open ? 'chevron-down' : 'chevron-right', size: 12, style: S.muted}),
+          jsx('span', {style: {...S.small, ...S.muted, flexShrink: 0}, children: label}),
+          open ? jsx('span', {style: {flex: 1}}) : jsx('span', {style: {flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 13}, children: first}),
+          jsx('span', {style: {...S.small, ...S.muted, flexShrink: 0}, children: t(open ? 'tr.collapse' : 'tr.expand')})]}),
+      open ? jsxs('div', {style: {padding: '0 14px 10px'}, children: [
+        jsx('div', {'data-testid': 'compact-prompt-body', style: {whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', wordBreak: 'break-word', ...SELECTABLE}, children: text}),
+        jsx('div', {style: {display: 'flex', justifyContent: 'flex-end', marginTop: 4}, children: jsx(Ghost, {icon: copied ? 'check' : 'copy', label: copied ? t('tr.copied') : t('tr.copy'), onClick: copy})})]}) : null]});
+}
+
 // Résultat d'une commande « / » : carte locale (jamais dans l'historique de la session).
 function CommandNotes({items, onDismiss}) {
   if (!items?.length) return null;
@@ -4208,7 +4287,7 @@ function CoordinatorLinks({text, project, prsOf, onOpenThread}) {
     if (key && keys.includes(key)) continue;
     const rec = key ? threads[key] : null;
     if (key) keys.push(key);
-    links.push(jsx(ThreadLink, {threadKey: rec ? key : '', title: rec?.title || d.title || d.chantier || summarize(d.task, 60), onOpenThread, record: rec, bot: d.bot,
+    links.push(jsx(DelegationCard, {threadKey: rec ? key : '', title: rec?.title || d.title || d.chantier || summarize(d.task, 60), onOpenThread, record: rec, bot: d.bot,
       statusKey: rec?.status || 'creating', gist: rec?.summary || summarize(d.task, 400), prs: rec ? prsOf(key) : []}, 'd' + links.length));
   }
   for (const n of mentionedThreads(stripDelegations(text), threads, keys))
@@ -4217,7 +4296,7 @@ function CoordinatorLinks({text, project, prsOf, onOpenThread}) {
   return jsx('div', {'data-testid': 'thread-mentions', 'aria-label': t('card.mentions'), style: {display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 2, marginTop: 6}, children: links});
 }
 
-function Transcript({view, name, empty, onReact, onReply, storage, asides, onDismissAside, onOpenThread, project, commands, onDismissCommand}) {
+function Transcript({view, name, empty, onReact, onReply, storage, asides, onDismissAside, onOpenThread, project, commands, onDismissCommand, compactPrompts}) {
   const end = useRef(null);
   // Links found in each thread's reports in this conversation (for the « Review PR » of the bubbles).
   const prsBy = {};
@@ -4227,6 +4306,7 @@ function Transcript({view, name, empty, onReact, onReply, storage, asides, onDis
   useEffect(() => { end.current?.scrollIntoView?.({block: 'end'}); }, [count, asides?.length, commands?.length]);
   const mark = useSeenMarker(storage, view?.stored, view?.messages?.length || 0);
   const total = view?.messages?.length || 0;
+  const live = liveText(view?.live || '');
   const rows = (view?.messages || []).flatMap((m, i) => {
     const divider = mark != null && mark > 0 && mark < total && i === mark ? [jsx(NewDivider, {}, 'new')] : [];
     if (m.role === 'user') {
@@ -4238,7 +4318,9 @@ function Transcript({view, name, empty, onReact, onReply, storage, asides, onDis
         (context || files.length || m.steer || via) ? jsx('div', {style: {...S.muted, ...S.small, marginBottom: 4}, children: [m.steer ? t('tr.steer') : '', via ? t('tr.via', {bot: botLabel(via)}) : '', context ? t('tr.context') : '', ...files.map(f => t('tr.file', {name: f}))].filter(Boolean).join(' · ')}) : null,
         m.images?.length ? jsx('div', {'data-testid': 'message-images', style: {display: 'flex', flexWrap: 'wrap', gap: 6, justifyContent: 'flex-end', marginBottom: 6, maxWidth: '85%'}, children: m.images.map((im, j) =>
           jsx('img', {src: im.src, alt: im.name, title: im.name, style: {maxWidth: 220, maxHeight: 160, borderRadius: 10, border: '1px solid var(--ui-stroke-secondary)', objectFit: 'cover'}}, j))}) : null,
-        jsx('div', {style: {background: 'var(--ui-chat-bubble-background, var(--ui-bg-elevated))', borderRadius: 12, padding: '10px 14px', maxWidth: '85%', whiteSpace: 'pre-wrap'}, children: body})
+        compactPrompts && isLongPrompt(body)
+          ? jsx(CompactPrompt, {text: body, label: via ? t('tr.from', {bot: botLabel(via)}) : t('tr.instruction')})
+          : jsx('div', {style: {background: 'var(--ui-chat-bubble-background, var(--ui-bg-elevated))', borderRadius: 12, padding: '10px 14px', maxWidth: '85%', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', wordBreak: 'break-word'}, children: body})
       ]}, i)];
     }
     return [...divider, jsxs(MessageRow, {m, onReact, onReply, children: [
@@ -4247,11 +4329,13 @@ function Transcript({view, name, empty, onReact, onReply, storage, asides, onDis
       jsx(CoordinatorLinks, {text: textOf(m), project, prsOf, onOpenThread})
     ]}, i)];
   });
-  return jsxs('div', {'data-deltas': view?.deltas || 0, 'data-session': view?.stored || '', style: {flex: 1, overflowY: 'auto', minHeight: 0}, children: [
-    jsxs('div', {style: {...S.column, padding: '8px 24px 24px', fontSize: 'var(--conversation-text-font-size, 14px)'}, children: [
+  return jsxs('div', {'data-deltas': view?.deltas || 0, 'data-session': view?.stored || '', 'data-selectable': '', style: {flex: 1, overflowY: 'auto', minHeight: 0, ...SELECTABLE}, children: [
+    jsxs('div', {style: {...S.column, padding: '8px 24px 24px', fontSize: 'var(--conversation-text-font-size, 14px)', lineHeight: 'var(--conversation-line-height, 1.55)'}, children: [
       rows.length || view?.live ? null : jsx('p', {style: {...S.muted, ...S.small, marginTop: 40, textAlign: 'center'}, children: empty}),
       ...rows,
-      view?.live && stripDelegations(view.live) ? jsxs('div', {style: {margin: '18px 0'}, children: [jsx('div', {style: {...S.muted, ...S.small, marginBottom: 4}, children: name}), jsx('div', {style: {whiteSpace: 'pre-wrap'}, children: stripDelegations(view.live)})]}) : null,
+      live.text ? jsxs('div', {style: {margin: '18px 0'}, children: [jsx('div', {style: {...S.muted, ...S.small, marginBottom: 4}, children: name}), jsx('div', {style: {whiteSpace: 'pre-wrap', overflowWrap: 'anywhere'}, children: live.text})]}) : null,
+      live.pending === 'delegate' || live.pending === 'suggest' ? jsxs('div', {'data-testid': 'delegation-pending', role: 'status', style: {...S.small, ...S.muted, display: 'flex', gap: 6, alignItems: 'center', margin: '4px 0'}, children: [
+        jsx(Icon, {name: 'arrow-right', size: 12}), t(live.pending === 'suggest' ? 'deleg.suggesting' : 'deleg.preparing')]}) : null,
       view?.running ? jsxs('div', {role: 'status', style: {...S.muted, ...S.small, display: 'flex', gap: 6, alignItems: 'center'}, children: [sdk.GlyphSpinner ? jsx(sdk.GlyphSpinner, {}) : jsx(Icon, {name: 'loading', spin: true}), t('tr.working', {name})]}) : null,
       view?.error ? jsx('p', {role: 'alert', style: {color: 'var(--ui-red)'}, children: view.error}) : null,
       jsx(Asides, {items: asides, name, onDismiss: onDismissAside || (() => {})}),
@@ -5574,7 +5658,7 @@ function ThreadView({p, k, onBack, attachments, onDrop, setNotice}) {
     ]}),
     resolved && !running ? jsx('div', {style: {padding: '4px 16px', ...S.small, ...S.muted}, children: t('thread.resolvedNote')}) : null,
     rec?.limit && !running ? jsx('div', {role: 'status', 'data-testid': 'limit-note', style: {padding: '4px 16px', ...S.small, ...S.muted}, children: t('limit.waiting', {at: new Date(Date.parse(rec.limit.at) + limitDelay(rec.limit.tries)).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})})}) : null,
-    jsx(Transcript, {view, name: botLabel(rec?.bot), empty: t('thread.loading'), onReact: view ? (m, e) => p.react(k, m, e).catch(err => setNotice(err.message || String(err))) : null,
+    jsx(Transcript, {view, name: botLabel(rec?.bot), compactPrompts: true, empty: t('thread.loading'), onReact: view ? (m, e) => p.react(k, m, e).catch(err => setNotice(err.message || String(err))) : null,
       commands: view ? p.commandNotes(k) : [], onDismissCommand: idv => p.dismissCommand(k, idv)}),
     uncertain ? jsxs('div', {role: 'alert', style: {padding: '8px 16px', ...S.small}, children: [t('thread.unconfirmed'), jsx(Button, {variant: 'link', size: 'xs', onClick: () => p.verify(k).catch(e => setNotice(e.message)), children: t('thread.verify')})]}) : null,
     p.state.project?.paused ? jsx(PausedBanner, {p, setNotice}) : jsx(Composer, {placeholder: running ? t('thread.steerPh') : t('thread.replyPh', {bot: botLabel(rec?.bot)}), disabled: !view || uncertain, attachments: running ? [] : attachments, onDrop,
@@ -5619,7 +5703,7 @@ function ThreadMeta({rec, view, project}) {
   const [copied, setCopied] = useState('');
   const chips = threadMeta(rec, view, project);
   const copy = v => Promise.resolve(navigator.clipboard?.writeText?.(v)).then(() => { setCopied(v); setTimeout(() => setCopied(''), 1200); }).catch(() => {});
-  return jsx('div', {'data-testid': 'thread-meta', role: 'list', 'aria-label': t('tm.title'), style: {display: 'flex', flexWrap: 'wrap', gap: 6, padding: '4px 12px 6px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'},
+  return jsx('div', {'data-testid': 'thread-meta', role: 'list', 'aria-label': t('tm.title'), style: {...SELECTABLE, display: 'flex', flexWrap: 'wrap', gap: 6, padding: '4px 12px 6px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'},
     children: chips.map((c, i) => {
       const color = c.tone === 'bad' ? 'var(--ui-red, var(--ui-text-secondary))' : c.tone === 'warn' ? 'var(--ui-yellow, var(--ui-text-secondary))' : 'var(--ui-text-secondary)';
       const body = [c.tone && !c.icon ? jsx(Dot, {tone: c.tone}, 'd') : jsx(Icon, {name: c.icon, size: 12}, 'i'),

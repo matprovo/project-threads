@@ -293,3 +293,49 @@ test('switching profile or connection reloads the settings and refuses a write o
     assert.equal(b.doc().language,'fr');
   }finally{sdk.host.state.profile=prev;}
 });
+
+test('live answer: a hermes block being written is never shown raw, a pending delegation shows a quiet status',()=>{
+  const fence='```';
+  assert.deepEqual(mod.liveText('Je confie ça.\n'+fence+'hermes-delegate\n{"bot":"ops","ta'),{text:'Je confie ça.',pending:'delegate'});
+  assert.deepEqual(mod.liveText('Je confie ça.\n'+fence+'herm'),{text:'Je confie ça.',pending:''});
+  assert.deepEqual(mod.liveText('Je confie ça.\n``'),{text:'Je confie ça.',pending:''});
+  assert.deepEqual(mod.liveText('Fini.\n'+fence+'hermes-delegate\n{"bot":"ops","task":"x"}\n'+fence+'\nSuite'),{text:'Fini.\n\nSuite',pending:''});
+  assert.deepEqual(mod.liveText('Un bloc '+fence+'js\nlet a\n'+fence),{text:'Un bloc '+fence+'js\nlet a\n'+fence,pending:''});
+  assert.equal(mod.liveText(fence+'hermes-memory\n{"remember":"x').pending,'memory');
+});
+
+test('delegation card stays in the conversation: who, which thread, its state, Open thread',()=>{
+  const opened=[];
+  const v=render(React.createElement(mod.DelegationCard,{threadKey:'thread-a1',title:'Export CSV',bot:'ops',statusKey:'active',onOpenThread:k=>opened.push(k)}));
+  const card=v.getByTestId('delegation-card');
+  assert.match(card.textContent,/Delegated to Ops/);assert.match(card.textContent,/Export CSV/);
+  fireEvent.click(v.getByRole('button',{name:'Open thread'}));
+  assert.deepEqual(opened,['thread-a1']);
+  cleanup();
+  const w=render(React.createElement(mod.DelegationCard,{threadKey:'',title:'Nouveau',bot:'scout',onOpenThread(){}}));
+  assert.equal(w.queryByRole('button',{name:'Open thread'}),null);
+  assert.match(w.getByTestId('delegation-card').textContent,/Starting…/);
+});
+
+test('long instruction in a thread: one clickable line, expanded to the full untruncated text',()=>{
+  const long='Exécute le raccord sous le go conditionnel.\n'+'Vérifie le déploiement et la configuration, sans rien pousser. '.repeat(12)+'FIN-'+'x'.repeat(120);
+  assert.equal(mod.isLongPrompt(long),true);assert.equal(mod.isLongPrompt('court'),false);
+  const v=render(React.createElement(mod.CompactPrompt,{text:long,label:'Instruction'}));
+  const box=v.getByTestId('compact-prompt');
+  assert.equal(v.queryByTestId('compact-prompt-body'),null);
+  assert.match(box.textContent,/Exécute le raccord sous le go conditionnel\./);
+  fireEvent.click(v.getByRole('button',{name:'Show all'}));
+  assert.equal(v.getByTestId('compact-prompt-body').textContent,long,'full text, nothing cut');
+  fireEvent.click(v.getByRole('button',{name:'Collapse'}));
+  assert.equal(v.queryByTestId('compact-prompt-body'),null);
+});
+
+test('conversation text is selectable and a long instruction can be copied whole',async()=>{
+  assert.equal(mod.SELECTABLE.userSelect,'text');
+  const copied=[];Object.defineProperty(globalThis.navigator,'clipboard',{value:{writeText:async x=>{copied.push(x);}},configurable:true});
+  const text='Ligne une\n'+'mot '.repeat(120);
+  const v=render(React.createElement(mod.CompactPrompt,{text,label:'Instruction'}));
+  fireEvent.click(v.getByRole('button',{name:'Show all'}));
+  fireEvent.click(v.getByRole('button',{name:'Copy'}));
+  await waitFor(()=>assert.deepEqual(copied,[text]));
+});
