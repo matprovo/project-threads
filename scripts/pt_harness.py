@@ -283,15 +283,22 @@ def resolve(conf, project, bot, requested=None, availability=None) -> dict:
         gaps = security_gaps(project, st.get('manifest'))
         if gaps:
             return 'security:' + ','.join(gaps)
-        levels = ((st.get('manifest') or {}).get('capabilities') or {}).get('permission.levels') or []
-        if perm not in levels:
+        if engine_permission(h) is None:
             return 'permission_level'
         return None
+
+    def engine_permission(h):
+        # The effective level is a CEILING: the engine runs at the highest level it supports under it.
+        if h == NATIVE:
+            return perm
+        levels = (((availability.get(h) or {}).get('manifest') or {}).get('capabilities') or {}).get('permission.levels') or []
+        ok = [lv for lv in PERMISSION_LEVELS[:PERMISSION_LEVELS.index(perm) + 1] if lv in levels]
+        return ok[-1] if ok else None
 
     for i, (h, how) in enumerate(chain):
         why = unavailable(h)
         if why is None:
-            return {'harness': h, 'resolved_by': how, 'permission': perm, 'skipped': skipped, 'refused': None, 'decision': 'run'}
+            return {'harness': h, 'resolved_by': how, 'permission': engine_permission(h), 'skipped': skipped, 'refused': None, 'decision': 'run'}
         if how == 'thread':
             # Explicit choice: refused with its reason, never replaced.
             return {'harness': None, 'resolved_by': how, 'permission': perm, 'skipped': skipped,
@@ -371,6 +378,9 @@ class Adapter:
 
     def command(self, manifest, *, session_id, resume, permission, model=None) -> list:
         raise NotImplementedError
+
+    def stdin_payload(self, prompt: str) -> str:    # what the tool reads on stdin (default: the prompt itself)
+        return prompt
 
     @staticmethod
     def normalize(line: dict) -> list:              # one JSON line of the tool → [(kind, data)]
@@ -612,7 +622,7 @@ def start(pdir: Path, ad: Adapter, manifest: dict, *, thread: str, bot: str, pro
     pfile = d / ('%s.prompt' % rid)
     fd = os.open(str(pfile), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'w', encoding='utf-8') as f:
-        f.write(prompt)
+        f.write(ad.stdin_payload(prompt))
     wrapper = wrapper or [sys.executable, str(Path(__file__).resolve()), 'exec']
     try:
         p = subprocess.Popen(wrapper + [str(run_path(pdir, rid))], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -719,7 +729,14 @@ def poll(pdir: Path, rid: str, ad: Adapter) -> dict | None:
             run['last_retry'] = data.get('category')
         elif kind == 'usage':
             run['usage'] = data
+        elif kind == 'message':
+            run['last_message'] = data.get('text') or ''
+        elif kind == 'error':
+            run['last_error'] = data.get('message') or ''
         elif kind == 'turn.completed':
+            data = dict(data)
+            if not data.get('result') and not data.get('is_error') and run.get('last_message'):
+                data['result'] = run['last_message']          # engines whose final text is the last agent message
             run['result'] = data
             if data.get('session_id') and not run.get('session_id'):
                 run['session_id'] = data['session_id']

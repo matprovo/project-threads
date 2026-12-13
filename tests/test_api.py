@@ -627,14 +627,14 @@ class HarnessDiagnostics(unittest.TestCase):
             h = c.get('/status').json()['settings']['harnesses']
             self.assertEqual((h['enabled'], h['default']), (['hermes-native'], 'hermes-native'))
             (home / 'hermes-projects' / 'settings.json').write_text(json.dumps({'harnesses': {
-                'enabled': ['codex'], 'default': 'codex', 'on_unavailable': 'next',
+                'enabled': ['future-engine'], 'default': 'future-engine', 'on_unavailable': 'next',
                 'engines': {'claude-code': {'mcp_servers': {'docs': {'command': 'x', 'env': {'TOKEN': 'secret-value'}}}}}}}))
             h = c.get('/status').json()['settings']['harnesses']
-            self.assertEqual(h['enabled'], ['hermes-native', 'codex'])
+            self.assertEqual(h['enabled'], ['hermes-native', 'future-engine'])
             self.assertEqual(h['engines']['claude-code']['mcp_servers'], ['docs'])
             self.assertNotIn('secret-value', json.dumps(c.get('/status').json()))
             self.assertEqual(c.get('/harnesses').json()['engines'], {})
             probed = c.post('/harnesses/probe').json()
-            self.assertEqual(probed['engines']['codex']['error'], 'not_implemented')
+            self.assertEqual(probed['engines']['future-engine']['error'], 'not_implemented')
             self.assertIn('hermes-native', probed['implemented'])
             self.assertTrue((home / 'hermes-projects' / 'harnesses.status.json').is_file())
