@@ -182,6 +182,29 @@ class MandateReturn(Base):
         p = json.loads((self.pdir / 'project.json').read_text())
         self.assertEqual(p['threads']['thread-aaaa1111']['mandates'], [self.mid])
 
+    def test_coordinator_hand_off_without_any_thread_is_never_reported_done(self):
+        # Real GX10: the coordinator delegated, no thread was ever created, and its "Je confie…" answer was
+        # sent back as the mandate's result with status=done after NO_THREAD_WAIT.
+        self.project({})
+        env = M.wrap_out_of_band('carol', 'Prépare l’export du mois.', self.mid)
+        self.coord.execute('INSERT INTO messages (session_id, role, content) VALUES (?,?,?)', ('main-1', 'user', env))
+        self.coord.execute('INSERT INTO messages (session_id, role, content, finish_reason) VALUES (?,?,?,?)',
+                           ('main-1', 'assistant', 'Je confie ça.\n```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Fais-le."}\n```', 'stop'))
+        self.coord.commit()
+        self.run_script('--no-inbox')
+        self.assertEqual(self.results(), [], 'a hand-off is not a result')
+        self.mid = self.drop('Autre export.', age=8 * 86400)
+        env = M.wrap_out_of_band('carol', 'Autre export.', self.mid)
+        self.coord.execute('INSERT INTO messages (session_id, role, content) VALUES (?,?,?)', ('main-1', 'user', env))
+        self.coord.execute('INSERT INTO messages (session_id, role, content, finish_reason) VALUES (?,?,?,?)',
+                           ('main-1', 'assistant', '```hermes-delegate\n{"bot":"alice","chantier":"autre","task":"Fais-le."}\n```', 'stop'))
+        self.coord.commit()
+        self.run_script('--no-inbox')
+        r = [x for x in self.results() if 'id=%s ' % self.mid in x['text']]
+        self.assertEqual(len(r), 1)
+        self.assertIn('status=failed', r[0]['text'])
+        self.assertIn('aucun fil', r[0]['text'])
+
     def test_parse_delegations_keeps_the_mandate_out_of_the_ref(self):
         from importlib import util
         from test_retour import SCRIPT

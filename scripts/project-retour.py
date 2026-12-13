@@ -806,7 +806,17 @@ def reconcile_creating(pid, pj, proj, now):
     log; after INFLIGHT_SECONDS with none, the thread is marked uncertain (never created twice)."""
     qdir = data_root() / '.retour-queue'
     for key, rec in list((proj.get('threads') or {}).items()):
-        if not isinstance(rec, dict) or rec.get('created_by') != 'supervisor' or rec.get('status') != 'creating' or rec.get('session_id'):
+        if not isinstance(rec, dict) or rec.get('created_by') != 'supervisor' or rec.get('session_id'):
+            continue
+        if rec.get('status') == 'uncertain_create':
+            # Marked uncertain by an older pass: the launch log may still prove nothing was created.
+            failed = _create_failure(qdir / ('%s.err' % key))
+            if failed:
+                write_project(pj, lambda p, k=key, r=rec, w=failed: (_finish_delegation(p, r.get('ref') or '', k, '', None, 'error'),
+                                                              _thread_not_created(p, k, 'error', w)))
+                log('%s/%s: création du fil refusée par Hermes (journal relu), fil en erreur (%s)' % (pid, key, failed))
+            continue
+        if rec.get('status') != 'creating':
             continue
         sid = _session_from(qdir / ('%s.err' % key))
         age = now - (to_epoch(rec.get('created_at')) or now)
@@ -1757,10 +1767,17 @@ def mandate_outcome(pid, pj, proj, rec, conf, now):
         if not reply:
             return ('failed', '') if now - delivered > RETURN_GIVE_UP else None
         # The coordinator delegated without copying the mandate id: the threads of those chantiers work for it.
-        keys = [k for k in ((proj.get('chantiers') or {}).get(project_slug(d['chantier'])) for d in parse_delegations(reply) if d['chantier']) if k]
+        delegs = parse_delegations(reply)
+        keys = [k for k in ((proj.get('chantiers') or {}).get(project_slug(d['chantier'])) for d in delegs if d['chantier']) if k]
         if keys:
             write_project(pj, lambda p: [tag_mandate((p.get('threads') or {}).get(k), mid) for k in keys])
             log('%s: mandat %s rattaché à %d fil(s) de la réponse du coordinateur' % (pid, mid, len(keys)))
+            return None
+        if delegs:
+            # The coordinator handed the work to a thread that does not exist (yet): its answer is a hand-off,
+            # never the result. Wait for the thread; past the deadline the mandate failed, with the reason.
+            if now - delivered > RETURN_GIVE_UP:
+                return 'failed', 'Délégué par le coordinateur, mais aucun fil n’a été créé.\n\n' + _clean_answer(reply, 2000)
             return None
         return 'done', _clean_answer(reply, 4000)
     last = 0.0
