@@ -45,3 +45,13 @@ session keeps the engine it was created with.
 
 The page is tested in jsdom with doubles of the native components. Its real rendering inside Hermes
 Desktop (rail entry, sub-pages, light and dark themes, native rows) must be checked on a real Desktop.
+
+## Per project (project gear ▸ Engines, 0.8.4)
+
+A project narrows the install settings, never widens them: allowed engines (`access.harnesses`,
+Hermes Native always in), project default (`defaults.harness`), engine per agent in this project
+(`agent_prefs.<profile>.harness`) and security requirements (`security.permission|network|data|approvals|on_unavailable`),
+the same keys `scripts/pt_harness.py` reads. Each agent shows a preview of the engine its next thread
+would use and whether the project allows it; the supervisor stays the authority (detection, sign-in,
+capabilities). Saving never touches an existing thread: its engine is fixed when it starts. Clearing a
+setting removes its key (additive, reversible).
