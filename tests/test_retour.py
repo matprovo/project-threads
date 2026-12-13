@@ -256,7 +256,7 @@ def mkdb_real(path):
 
 
 class AllerRetourVraieTable(AllerRetour):
-    """The same back-and-forth on the real Hermes schema (GX10 recette 2026-12-13: no time column in
+    """The same back-and-forth on the real Hermes schema (real install, 2026-12-13: no time column in
     session_admissions, so a relaunched thread was never reported again)."""
     def setUp(self):
         super().setUp()
@@ -271,6 +271,14 @@ class AllerRetourVraieTable(AllerRetour):
             db.execute('INSERT INTO messages (session_id, role, content, finish_reason) VALUES (?,?,?,?)', (sid, 'assistant', text, 'stop'))
         db.commit()
 
+PERSONAL_NAME_DIGESTS = (
+    (6, 'dda820158d142a0b73380cd3efa9ff7d9fa11336e9ba4b3693098964537d61a3'),
+    (6, 'e23c3d7ff76f6e6235ce091f2fcd5fd35748677799d1637acf5ba2bca350e258'),
+    (5, '41fdd3314341c016d11a8f63bbd66a3bc1f2e3115cfb64824fb875fc79ab41d3'),
+    (6, '5e0176c9d2070a5a2a22bf74b4abed303654690d58d64221ccbd022af827abc4'),
+)
+
+
 class SansNomFige(unittest.TestCase):
     def test_coordinator_comes_from_project_then_settings_then_hermes_root_profile(self):
         import importlib.util
@@ -282,8 +290,14 @@ class SansNomFige(unittest.TestCase):
         self.assertEqual(m.coord_bot({}, {'default_coordinator_bot': 'cy'}), 'cy')
         self.assertEqual(m.coord_bot({}, {}), 'default')
         src = SCRIPT.read_text(encoding='utf-8').lower()
-        for name in ('jarvis', 'julien', 'eames', 'sophie', 'gpt-', 'qwen'):
+        for name in ('gpt-', 'qwen'):
             self.assertNotIn(name, src)
+        # Names of one real installation's agents, kept out of the public repository as SHA-256 digests.
+        import hashlib
+        for size, digest in PERSONAL_NAME_DIGESTS:
+            hits = {src[i:i + size] for i in range(len(src) - size + 1)
+                    if hashlib.sha256(src[i:i + size].encode()).hexdigest() == digest}
+            self.assertFalse(hits, 'nom figé dans le script')
 
 
 class LimiteRelances(unittest.TestCase):

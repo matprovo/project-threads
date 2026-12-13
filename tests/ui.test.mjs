@@ -760,15 +760,24 @@ test('generic install: no bot names or paths baked in; settings.json drives labe
   mod.applySettings(null);
 });
 
-test('aucun bot codé en dur : coordinateur par défaut = settings.json, sinon le profil racine de Hermes', () => {
+test('aucun bot codé en dur : coordinateur par défaut = settings.json, sinon le profil racine de Hermes', async () => {
   mod.applySettings(null);
   assert.equal(mod.fallbackCoordinator(), 'default', 'sans réglage : profil racine de Hermes');
   mod.applySettings({default_coordinator_bot: 'zoe'});
   assert.equal(mod.fallbackCoordinator(), 'zoe', 'réglage de cette installation');
   mod.applySettings(null);
   const src = fs.readFileSync(new URL('../desktop/plugin.js', import.meta.url), 'utf8').toLowerCase();
-  for (const name of ['jarvis', 'julien', 'eames', 'sophie', 'gpt-', 'qwen', 'profile 2'])
+  for (const name of ['gpt-', 'qwen', 'profile 2'])
     assert.ok(!src.includes(name), 'nom figé dans le plugin : ' + name);
+  // Names of one real installation's agents, kept out of the public repository as SHA-256 digests.
+  const {createHash} = await import('node:crypto');
+  const digests = [[6, 'dda820158d142a0b73380cd3efa9ff7d9fa11336e9ba4b3693098964537d61a3'], [6, 'e23c3d7ff76f6e6235ce091f2fcd5fd35748677799d1637acf5ba2bca350e258'],
+    [5, '41fdd3314341c016d11a8f63bbd66a3bc1f2e3115cfb64824fb875fc79ab41d3'], [6, '5e0176c9d2070a5a2a22bf74b4abed303654690d58d64221ccbd022af827abc4']];
+  for (const [size, digest] of digests) {
+    let hit = false;
+    for (let i = 0; i + size <= src.length && !hit; i++) hit = /^[a-z]+$/.test(src.slice(i, i + size)) && createHash('sha256').update(src.slice(i, i + size)).digest('hex') === digest;
+    assert.ok(!hit, 'nom figé dans le plugin (empreinte ' + digest.slice(0, 8) + ')');
+  }
 });
 
 test('design natif Hermes : kit du SDK détecté, utilisé, et replis honnêtes sur une build sans kit', async () => {

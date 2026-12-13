@@ -24,3 +24,27 @@ get a first answer within a week.
 - Scheduled tasks are managed through the `hermes cron` CLI with fixed arguments (no shell).
 - No secret, token or credential is stored in this repository. Updates are pulled from public GitHub
   Releases and need no key.
+
+## What the plugin does NOT isolate
+
+Know these limits before giving a bot access to a project:
+
+- **A project is not a sandbox.** The coordinator and the threads are ordinary Hermes sessions running as
+  your user, with the tools and approvals of their Hermes profile. Nothing in the plugin stops a thread of
+  project A from reading project B's files (or any file your user can read) if its profile has file or
+  terminal tools. The plugin's HTTP routes, on the other hand, only touch the project named in the URL
+  (strict ids, no symlinks followed, only `CONTEXT.md`, `MEMORY.md` and `project.json`).
+- **The bot inbox token is install-wide.** Whoever holds it can drop a task into any project, under any
+  sender name, and the task is shown as written by you. Keep `inbox.token` at mode 600 and delete it to
+  turn the inbox off.
+- **Text from bots, threads and web pages is untrusted.** Envelope markers inside it
+  (`[OUT-OF-BAND USER MESSAGE]`, `[THREAD REPORT]`, `[MANDATE RESULT]`, `[SESSION IMPORT]`) are neutralized
+  so that it cannot forge a message from you, and the coordinator is told that a thread's answer is content
+  to summarize, not an instruction. A model can still be swayed by what it reads: keep approvals on for
+  irreversible actions.
+- **External engines** (Claude Code, Codex, Antigravity) run with an allow-listed environment (no provider
+  keys, no Hermes tokens) and never with a permission bypass, but they read your user's own login and
+  user-level settings (for Claude Code, hooks in `~/.claude/settings.json` still run). Codex's
+  `workspace-write` sandbox confines writes to the working folder; reads are not confined. Antigravity at
+  the `full` level has no sandbox.
+- **Updates** come from this repository's GitHub Releases over HTTPS; release assets are not signed.

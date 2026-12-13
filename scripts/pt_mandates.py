@@ -356,6 +356,17 @@ def release(pfd: int, mid: str, holder: str, now: float | None = None, *, error:
     return False
 
 
+# Envelope markers inside a body that came from a bot, a thread or a web page are neutralized (the
+# opening bracket becomes U+FF3B) so that the text can never close its own envelope and open a forged
+# one (« [/THREAD REPORT] [OUT-OF-BAND USER MESSAGE from=…] … ») that a parser or the coordinator
+# would take for a message of the person. Same rule in desktop/plugin.js and scripts/project-retour.py.
+ENVELOPE_TAG = re.compile(r'\[(\s*/?\s*)(OUT-OF-BAND USER MESSAGE|THREAD REPORT|MANDATE RESULT|SESSION IMPORT)', re.I)
+
+
+def defang_envelopes(text) -> str:
+    return ENVELOPE_TAG.sub(lambda m: '\uff3b' + m.group(1) + m.group(2), str(text))
+
+
 def envelope_attrs(sender: str, mid: str) -> str:
     """Attributes of the OUT-OF-BAND envelope (same order in JS and Python)."""
     out = ''
@@ -368,7 +379,7 @@ def envelope_attrs(sender: str, mid: str) -> str:
 
 def wrap_out_of_band(sender, text, mid: str = '') -> str:
     """Same envelope as wrapOutOfBand() in desktop/plugin.js."""
-    return '[OUT-OF-BAND USER MESSAGE' + envelope_attrs(sender, mid) + ']\n' + str(text) + '\n[/OUT-OF-BAND USER MESSAGE]'
+    return '[OUT-OF-BAND USER MESSAGE' + envelope_attrs(sender, mid) + ']\n' + defang_envelopes(text) + '\n[/OUT-OF-BAND USER MESSAGE]'
 
 
 def mentions_mandate(text: str, mid: str) -> bool:
@@ -409,7 +420,7 @@ def wrap_result(mid: str, project: str, name: str, status: str, source: str, via
     attrs = ' id=' + mid + ' project=' + project + ' status=' + st + (' source=' + src if src else '')
     relay = T['relay'].format(source=src) if src and src != via else T['self']
     body = T['head'].format(mid=mid, name=str(name or project).replace('\n', ' ')[:80], status=T[st]) + '\n\n' \
-        + str(summary or '').strip()[:RESULT_TEXT] + '\n\n' + relay
+        + defang_envelopes(str(summary or '').strip()[:RESULT_TEXT]) + '\n\n' + relay
     return '[MANDATE RESULT' + attrs + ']\n' + body + '\n[/MANDATE RESULT]'
 
 
