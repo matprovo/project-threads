@@ -121,6 +121,21 @@ class GatewayReturn(Base):
         self.assertNotIn('waiting_since', ret)
         self.assertEqual(len(self.admissions()), 1)
 
+    def test_a_waiting_bot_chat_does_not_block_other_mandates(self):
+        dave = mkdb(self.home / 'profiles' / 'dave' / 'state.db')
+        first = self.mid
+        second = TMR.MandateReturn.drop(self, 'Autre tâche.', age=3600, via='dave')
+        self.threads(mandates=[first, second])
+        self.env['FAKE_GW'] = 'up'
+        # make carol unreachable only: a 'down' carol and a healthy dave
+        self.env['FAKE_GW_DOWN_PROFILES'] = 'carol'
+        for _ in range(2):
+            self.run_script()
+        self.assertEqual(self.record(first)['return']['state'], 'waiting')
+        self.assertEqual(self.record(second)['return']['state'], 'sent')
+        self.assertEqual([a['profile'] for a in self.admissions()], ['dave'])
+        dave.close()
+
     def test_predial_failure_is_a_definite_no_send(self):
         self.env['FAKE_GW'] = 'predial'
         self.run_script()

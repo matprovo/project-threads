@@ -11,7 +11,8 @@ Same public surface and contract as the real module (read at tag v0.23.6):
 - read_delivery_result(profile_home, delivery_id): the receipt under runtime/bot_live_delivery, or None.
 Admission writes the message as a user turn in the profile's 'Bot Chat' (state.db), like the owner.
 Behaviour switches (env): FAKE_GW = up | down | predial | held | lost ; FAKE_GW_STATUS = receipt status ;
-FAKE_GW_NO_CHAT=1 = the profile has a store but no Bot Chat yet.
+FAKE_GW_NO_CHAT=1 = the profile has a store but no Bot Chat yet ;
+FAKE_GW_DOWN_PROFILES=a,b = only these profiles' authorities are down.
 FAKE_GW_LOG: one JSON line per RPC that reached the owner."""
 import json
 import os
@@ -46,7 +47,8 @@ def _log(entry):
 
 
 def find_canonical_live_owner(profile_home):
-    if _mode() == 'down':
+    down = [x for x in os.environ.get('FAKE_GW_DOWN_PROFILES', '').split(',') if x]
+    if _mode() == 'down' or Path(profile_home).name in down:
         raise ValueError('profile authority is not ready')
     home = Path(profile_home).resolve()
     if not (home / 'state.db').is_file():

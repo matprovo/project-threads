@@ -1461,7 +1461,9 @@ def mandate_returns(pid, pj, proj, conf, lang, now, dry):
                              ret_fields=extra)
             log('%s: résultat du mandat %s → Bot Chat de %s [%s] : %s%s' % (
                 pid, rec['id'], via, extra.get('transport', '?'), state, '' if state == 'sent' else ' (%s)' % err.strip()))
-            return 1 if state == 'sent' else 0 if state == 'waiting' else 4
+            if state == 'waiting':
+                continue        # one unreachable Bot Chat never holds back the other mandates' results
+            return 1 if state == 'sent' else 4
     finally:
         os.close(pfd)
     return 0
