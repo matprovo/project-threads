@@ -678,6 +678,9 @@ def poll(pdir: Path, rid: str, ad: Adapter) -> dict | None:
     if not run or run.get('state') in TERMINAL:
         return run
     d = runs_dir(pdir)
+    if (d / ('%s.cancel' % rid)).exists() and not run.get('cancel_requested'):
+        cancel(pdir, rid)                                 # asked from the Desktop (backend wrote the marker)
+        run = load_run(pdir, rid) or run
     if not run.get('pid'):
         try:
             run['pid'] = int((d / ('%s.pid' % rid)).read_text().strip())
@@ -768,6 +771,20 @@ def cancel(pdir: Path, rid: str) -> str:
             except OSError:
                 pass
     return 'requested'
+
+
+def public_run(run: dict, events: list | None = None) -> dict:
+    """What the Desktop may show of a run: state, provider session id, result or error, usage. Never argv/env."""
+    keys = ('id', 'thread', 'bot', 'harness', 'harness_version', 'session_id', 'resumed', 'permission', 'state', 'model',
+            'started_at', 'ended_at', 'updated_at', 'usage', 'denials', 'error', 'cancel_requested', 'exit_code')
+    out = {k: run.get(k) for k in keys if run.get(k) is not None}
+    res = run.get('result') or {}
+    if res.get('result'):
+        out['result'] = redact(res['result'], TEXT_MAX)
+    out['cancelable'] = run.get('state') in ('starting', 'running') and not run.get('cancel_requested')
+    if events is not None:
+        out['events'] = events[-40:]
+    return out
 
 
 def result_text(run: dict, lang='fr') -> str:

@@ -80,6 +80,10 @@ try:
     import pt_mandates as M   # shared with project-inbox.py and the plugin backend
 except ImportError:           # a stale copy in ~/.hermes/scripts without the plugin next to it
     M = None
+try:
+    import pt_harness as HX   # engines contract (external harnesses); Hermes Native never goes through it
+except ImportError:
+    HX = None
 
 THREAD_KEY = re.compile(r'^thread-[a-zA-Z0-9-]{8,80}$')
 BOT = re.compile(r'^[a-z0-9][a-z0-9_-]{0,62}$')
@@ -121,6 +125,8 @@ DELEG = re.compile(r'```hermes-(?:delegate|suggest|memory)[ \t]*\r?\n[\s\S]*?```
 DELEG_BODY = re.compile(r'```hermes-delegate[ \t]*\r?\n([\s\S]*?)```')
 MAX_AUTO_ROUNDS = 6   # same as plugin.js
 MANDATE_RE = re.compile(r'(?:m|in)-[0-9a-f]{12}')
+HARNESS_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,39}')
+NATIVE = 'hermes-native'
 
 
 # Same rules as extractDeliverables/summarize in desktop/plugin.js: what a finished thread produced
@@ -241,6 +247,8 @@ def parse_delegations(text):
                 'chantier': d['chantier'].strip() if isinstance(d.get('chantier'), str) else ''}
         if isinstance(d.get('mandate'), str) and MANDATE_RE.fullmatch(d['mandate'].strip()):
             item['mandate'] = d['mandate'].strip()        # not part of delegation_ref (same as plugin.js)
+        if isinstance(d.get('harness'), str) and HARNESS_RE.fullmatch(d['harness'].strip()):
+            item['harness'] = d['harness'].strip()        # explicit engine for this thread (not part of the ref)
         out.append(item)
     return out
 
@@ -748,6 +756,281 @@ def reconcile_creating(pid, pj, proj, now):
             log('%s/%s: création du fil non confirmée, marqué incertain (pas de nouvel essai)' % (pid, key))
 
 
+# ---------- external engines (harness contract, scripts/pt_harness.py) ----------
+# A thread whose engine is not Hermes Native runs HERE (service side), never in the Desktop: the
+# Desktop hands such directives over and only shows their state. Hermes Native threads keep their
+# native path untouched (Desktop session.create / follow_ups / new_threads below).
+EXT_TEXT = {
+    'fr': {'refused': 'Moteur « {h} » refusé pour ce fil ({why}). Rien n’a été lancé.',
+           'ask': 'Le moteur prévu « {h} » n’est pas disponible ({why}). Le fil attend ta décision : connecte le moteur ou choisis-en un autre dans les réglages.',
+           'continues': 'Suite du fil « {title} » (moteur précédent : {h}). Résumé du travail déjà fait :\n{summary}\n\n'},
+    'en': {'refused': 'Engine “{h}” refused for this thread ({why}). Nothing was started.',
+           'ask': 'The planned engine “{h}” is not available ({why}). The thread waits for your decision: sign the engine in or choose another one in settings.',
+           'continues': 'Continuation of the thread “{title}” (previous engine: {h}). Summary of the work already done:\n{summary}\n\n'},
+}
+EXT_RUN_STATUS = {'completed': 'idle', 'canceled': 'idle'}
+
+
+def thread_harness(rec):
+    h = rec.get('harness') if isinstance(rec, dict) else None
+    return h if isinstance(h, str) and HARNESS_RE.fullmatch(h) else NATIVE
+
+
+def harness_route(proj, ref):
+    """A decision already taken for this directive (e.g. fallback to native): honoured by everyone."""
+    routes = (proj.get('main') or {}).get('harness_routes')
+    return routes.get(ref) if isinstance(routes, dict) else None
+
+
+def wants_external(proj, conf, d):
+    """True when this directive belongs to an external engine (same rule as the Desktop hand-off)."""
+    if HX is None:
+        return False
+    ref = delegation_ref(d)
+    route = harness_route(proj, ref)
+    if route:
+        return route != NATIVE
+    slug = project_slug(d['chantier']) if d['chantier'] else ''
+    key = (proj.get('chantiers') or {}).get(slug) if slug else None
+    rec = (proj.get('threads') or {}).get(key) if key else None
+    if rec and thread_harness(rec) != NATIVE and 'resolved' not in (rec.get('review'), rec.get('status')):
+        return True
+    return HX.preferred(conf, proj, d['bot'], d.get('harness'))[0] != NATIVE
+
+
+def _route(p, ref, harness):
+    m = p.setdefault('main', {})
+    r = m.get('harness_routes') if isinstance(m.get('harness_routes'), dict) else {}
+    r[ref] = harness
+    m['harness_routes'] = dict(list(r.items())[-60:])
+
+
+def _ext_record(rec, run, res=None):
+    rec['run'] = run['id']
+    rec['runs'] = ((rec.get('runs') or []) + [run['id']])[-20:]
+    rec['harness_session'] = {'harness': run['harness'], 'session_id': run.get('session_id'), 'version': run.get('harness_version')}
+    rec['status'] = 'error' if run['state'] in HX.TERMINAL and run['state'] not in EXT_RUN_STATUS else 'active'
+    rec['report_pending'] = True
+    rec['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    if res:
+        rec['resolved_by'], rec['permission'] = res['resolved_by'], res['permission']
+        if res.get('skipped'):
+            rec['harness_skipped'] = res['skipped'][:6]
+
+
+def _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, session_id=None, mandate=None):
+    ad = HX.adapter(harness, conf)
+    st = HX.availability(conf, data_root()).get(harness) or {}
+    workdir = proj.get('workdir') if isinstance(proj.get('workdir'), str) and proj.get('workdir') else str(pj.parent)
+    rec = (proj.get('threads') or {}).get(key) or {}
+    perm = (res or {}).get('permission') or rec.get('permission') or HX.effective_permission(conf, proj, rec.get('bot'))
+    return HX.start(pj.parent, ad, st.get('manifest') or {}, thread=key, bot=rec.get('bot') or '', prompt=prompt,
+                    cwd=workdir, permission=perm, session_id=session_id, mandate=mandate)
+
+
+def external_threads(pid, pj, proj, conf, lang, now, dry):
+    """One pass for external engines in this project: settle finished runs, then at most one new
+    directive (new thread, follow-up in the same provider session, or refusal stated honestly).
+    Returns 1 when something was started."""
+    if HX is None:
+        return 0
+    T = EXT_TEXT.get(lang, EXT_TEXT['fr'])
+    # 1) runs in flight
+    for key, rec in list((proj.get('threads') or {}).items()):
+        if not isinstance(rec, dict) or thread_harness(rec) == NATIVE or not rec.get('run') or rec.get('status') != 'active':
+            continue
+        try:
+            ad = HX.adapter(thread_harness(rec), conf)
+        except HX.HarnessError:
+            continue
+        run = HX.poll(pj.parent, rec['run'], ad)
+        if not run:
+            continue
+        if run['state'] in HX.TERMINAL and not dry:
+            def settle(p, k=key, r=run):
+                t = p['threads'][k]
+                t['status'] = EXT_RUN_STATUS.get(r['state'], 'error')
+                t['run_state'] = r['state']
+                t['harness_session'] = {'harness': r['harness'], 'session_id': r.get('session_id'), 'version': r.get('harness_version')}
+                if r.get('error'):
+                    t['harness_block'] = {'state': r['state'], 'category': r['error'].get('category')}
+                else:
+                    t.pop('harness_block', None)
+                t['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+            write_project(pj, settle)
+            log('%s/%s: run %s terminé (%s)' % (pid, key, run['id'], run['state']))
+        elif run.get('session_id') and run['session_id'] != (rec.get('harness_session') or {}).get('session_id') and not dry:
+            write_project(pj, lambda p, k=key, r=run: (p['threads'][k].setdefault('harness_session', {}).update(session_id=r['session_id'])))
+    proj = json.loads(pj.read_text(encoding='utf-8'))
+    # 2) queued follow-ups of idle external threads
+    for key, rec in list((proj.get('threads') or {}).items()):
+        q = rec.get('pending_followups') if isinstance(rec, dict) else None
+        if thread_harness(rec) == NATIVE or not isinstance(q, list) or not q or rec.get('status') == 'active':
+            continue
+        sid = (rec.get('harness_session') or {}).get('session_id')
+        if not sid or dry or not isinstance(q[0], dict) or not isinstance(q[0].get('task'), str):
+            continue
+        try:
+            run = _ext_start(pid, pj, proj, conf, lang, key, thread_harness(rec), None, q[0]['task'], session_id=sid)
+        except HX.HarnessError as e:
+            log('%s/%s: consigne en attente non envoyée (%s)' % (pid, key, e))
+            continue
+
+        def pop(p, k=key, r=run):
+            t = p['threads'][k]
+            t['pending_followups'] = (t.get('pending_followups') or [])[1:] or None
+            if not t['pending_followups']:
+                t.pop('pending_followups')
+            t['auto_rounds'] = int(t.get('auto_rounds') or 0) + 1
+            _ext_record(t, r)
+        write_project(pj, pop)
+        log('%s/%s: consigne en attente envoyée (session %s conservée)' % (pid, key, sid))
+        return 1
+    # 3) one new directive for an external engine
+    main = proj.get('main') or {}
+    msid, mbot = main.get('session_id'), coord_bot(proj, conf)
+    if not msid or not BOT.match(mbot) or not isinstance(main.get('delegated_refs'), list):
+        return 0
+    try:
+        with ro(state_db(mbot)) as cdb:
+            answers = recent_answers(cdb, msid)
+    except sqlite3.Error:
+        return 0
+    done = set(main['delegated_refs'])
+    allowed = [b for b in (proj.get('bots') or []) if isinstance(b, str)]
+    for text, ts in answers:
+        for d in parse_delegations(text):
+            ref = delegation_ref(d)
+            if ref in done or not wants_external(proj, conf, d):
+                continue
+            if d['bot'] not in allowed or not BOT.match(d['bot']):
+                log('%s: consigne pour %s ignorée (bot non autorisé dans ce projet)' % (pid, d['bot']))
+                if not dry:
+                    write_project(pj, lambda p, r=ref: _finish_delegation(p, r))
+                continue
+            held = ((main.get('delegations_inflight') or {}).get(ref) or {}) if isinstance(main.get('delegations_inflight'), dict) else {}
+            if held.get('by') and (to_epoch(held.get('until')) or 0) > now:
+                log('%s: consigne %s réservée par %s' % (pid, ref, held.get('by')))
+                continue
+            slug = project_slug(d['chantier']) if d['chantier'] else ''
+            old_key = (proj.get('chantiers') or {}).get(slug) if slug else None
+            old = (proj.get('threads') or {}).get(old_key) if old_key else None
+            if old and 'resolved' in (old.get('review'), old.get('status')):
+                old = old_key = None
+            explicit = d.get('harness')
+            same_engine = old is not None and (not explicit or explicit == thread_harness(old))
+            if same_engine and thread_harness(old) != NATIVE:
+                # Follow-up on the same chantier: the SAME provider session is resumed.
+                if dry:
+                    log('%s/%s: [dry-run] suite prête (%s)' % (pid, old_key, ref))
+                    return 0
+                if old.get('status') == 'active':
+                    def queue(p, k=old_key, r=ref, task=d['task']):
+                        t = p['threads'][k]
+                        t['pending_followups'] = ((t.get('pending_followups') if isinstance(t.get('pending_followups'), list) else []) + [{'ref': r, 'task': task}])[-5:]
+                        _finish_delegation(p, r)
+                        tag_mandate(t, d.get('mandate'))
+                    write_project(pj, queue)
+                    log('%s/%s: suite mise en attente (tour en cours)' % (pid, old_key))
+                    return 0
+                if int(old.get('auto_rounds') or 0) >= MAX_AUTO_ROUNDS:
+                    write_project(pj, lambda p, r=ref: _finish_delegation(p, r))
+                    log('%s/%s: aller-retour automatique arrêté (%d relances)' % (pid, old_key, MAX_AUTO_ROUNDS))
+                    continue
+                sid = (old.get('harness_session') or {}).get('session_id')
+                try:
+                    run = _ext_start(pid, pj, proj, conf, lang, old_key, thread_harness(old), None, d['task'], session_id=sid,
+                                     mandate=d.get('mandate'))
+                except HX.HarnessError as e:
+                    log('%s/%s: suite non lancée (%s)' % (pid, old_key, e))
+                    write_project(pj, lambda p, r=ref: _finish_delegation(p, r))
+                    continue
+
+                def relaunch(p, k=old_key, r=run):
+                    t = p['threads'][k]
+                    t['auto_rounds'] = int(t.get('auto_rounds') or 0) + 1
+                    _ext_record(t, r)
+                    tag_mandate(t, d.get('mandate'))
+                    _finish_delegation(p, ref)
+                write_project(pj, relaunch)
+                log('%s/%s: suite envoyée à %s (session %s conservée)' % (pid, old_key, thread_harness(old), sid))
+                return 1
+            # New thread (or explicit switch of engine: a NEW thread linked to the old one).
+            res = HX.resolve(conf, proj, d['bot'], explicit, HX.availability(conf, data_root()))
+            if dry:
+                log('%s: [dry-run] moteur résolu %s (%s)' % (pid, res['harness'], ref))
+                return 0
+            if res['decision'] == 'run' and res['harness'] == NATIVE:
+                write_project(pj, lambda p, r=ref: _route(p, r, NATIVE))
+                log('%s: consigne %s confiée à Hermes Native (%s)' % (pid, ref, ', '.join('%s:%s' % (x['harness'], x['reason']) for x in res['skipped']) or res['resolved_by']))
+                continue                                  # the native path (Desktop or new_threads) runs it
+            import uuid
+            key = 'thread-' + uuid.uuid4().hex[:12]
+            title = (d['title'] or summarize(d['task'], 60) or 'Thread').strip()
+            stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))
+            workdir = proj.get('workdir') if isinstance(proj.get('workdir'), str) and proj.get('workdir') else str(pj.parent)
+            harness = res['harness'] or res['refused']['harness']
+            rec = {'session_id': None, 'bot': d['bot'], 'harness': harness, 'status': 'creating', 'title': title, 'summary': '',
+                   'cwd': workdir, 'created_at': stamp, 'updated_at': stamp, 'created_by': 'supervisor', 'ref': ref,
+                   'chantier': slug, 'report_pending': True, 'resolved_by': res['resolved_by'], 'permission': res['permission']}
+            if old_key:
+                rec['continues_from'] = old_key
+            if res['decision'] != 'run':
+                why = res['refused']['reason']
+                rec.update(status='error' if res['decision'] == 'fail' else 'idle',
+                           harness_block={'state': 'harness_unavailable', 'category': why, 'decision': res['decision']},
+                           summary=T['refused' if res['decision'] == 'fail' else 'ask'].format(h=harness, why=why))
+                if res['decision'] == 'ask':
+                    rec['review'] = 'awaiting_input'
+
+                def refuse(p, k=key, r=rec):
+                    p.setdefault('threads', {})[k] = r
+                    tag_mandate(r, d.get('mandate'))
+                    if slug:
+                        p.setdefault('chantiers', {})[slug] = k
+                    _finish_delegation(p, ref)
+                write_project(pj, refuse)
+                log('%s/%s: moteur %s non lancé (%s, %s)' % (pid, key, harness, res['decision'], why))
+                return 0
+            prompt = context_block(pid, proj, pj.parent, lang)
+            if old:
+                prompt += T['continues'].format(title=old.get('title') or old_key, h=thread_harness(old),
+                                               summary=old.get('summary') or '-')
+            prompt += d['task']
+
+            def add(p, k=key, r=rec):
+                p.setdefault('threads', {})[k] = r
+                tag_mandate(r, d.get('mandate'))
+                if slug:
+                    p.setdefault('chantiers', {})[slug] = k
+                _finish_delegation(p, ref)
+            write_project(pj, add)                        # recorded BEFORE the process starts
+            proj = json.loads(pj.read_text(encoding='utf-8'))
+            try:
+                run = _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, mandate=d.get('mandate'))
+            except HX.HarnessError as e:
+                write_project(pj, lambda p, k=key, m=str(e): p['threads'][k].update(status='error', summary=m[:300],
+                                                                                  harness_block={'state': 'harness_unavailable', 'category': 'invalid_request'}))
+                log('%s/%s: moteur %s non lancé (%s)' % (pid, key, harness, e))
+                return 0
+            write_project(pj, lambda p, k=key, r=run, rs=res: _ext_record(p['threads'][k], r, rs))
+            log('%s/%s: nouveau fil %s sur %s (session %s, ref=%s)' % (pid, key, d['bot'], harness, run.get('session_id'), ref))
+            return 1
+    return 0
+
+
+def external_report(rec, pdir, lang):
+    """(state, text) of an external thread's last finished run, for the coordinator report."""
+    if HX is None:
+        return None
+    if rec.get('harness_block', {}).get('state') == 'harness_unavailable' and not rec.get('run'):
+        return 'error', rec.get('summary') or ''
+    run = HX.load_run(pdir, rec['run']) if rec.get('run') else None
+    if not run or run.get('state') not in HX.TERMINAL:
+        return None
+    return ('done' if run['state'] in ('completed', 'canceled') else 'error'), HX.result_text(run, lang)
+
+
 def new_threads(pid, pj, proj, conf, lang, settle, now, dry, wait=20.0):
     """Desktop closed: a coordinator directive for a NEW thread (no thread yet on its chantier) is run
     here, through the canonical gateway path `hermes -p <bot> chat -c <title> --create-if-missing`. At
@@ -772,7 +1055,10 @@ def new_threads(pid, pj, proj, conf, lang, settle, now, dry, wait=20.0):
             ref, slug = delegation_ref(d), project_slug(d['chantier']) if d['chantier'] else ''
             if ref in done:
                 continue
-            if slug and (proj.get('chantiers') or {}).get(slug):
+            if wants_external(proj, conf, d):
+                continue                                  # external engine: external_threads() runs it
+            if slug and (proj.get('chantiers') or {}).get(slug) and not (
+                    harness_route(proj, ref) == NATIVE and thread_harness((proj.get('threads') or {}).get(proj['chantiers'][slug])) != NATIVE):
                 continue                                  # existing chantier: follow_ups() relaunches it
             title0 = (d['title'] or summarize(d['task'], 60) or 'Thread').strip()
             if any(isinstance(r, dict) and r.get('bot') == d['bot'] and (r.get('ref') == ref or (
@@ -881,6 +1167,10 @@ def projects(root: Path):
     return out
 
 
+def project_dir(proj, pid) -> Path:
+    return data_root() / 'projects' / pid
+
+
 def settings(root: Path):
     try:
         return json.loads((root / 'settings.json').read_text(encoding='utf-8'))
@@ -905,6 +1195,17 @@ def candidates(pid, proj, conf, lang, settle, now):
     chantiers = set(v for v in (proj.get('chantiers') or {}).values() if isinstance(v, str))
     found = []
     for key, rec in (proj.get('threads') or {}).items():
+        if isinstance(rec, dict) and THREAD_KEY.match(key) and thread_harness(rec) != NATIVE:
+            # External engine: the run's own result (or the honest refusal), once it is finished.
+            if rec.get('report_pending') is not True or rec.get('status') in ('creating', 'active') or not BOT.match(rec.get('bot') or ''):
+                continue
+            rep = external_report(rec, project_dir(proj, pid), lang)
+            if not rep:
+                continue
+            state, text = rep
+            lab = '%s · %s' % (label(rec['bot'], conf), thread_harness(rec))
+            found.append((mbot, msid, key, report_ref(text), wrap_report(lang, key, rec['bot'], lab, rec.get('title'), state, text), state))
+            continue
         if not isinstance(rec, dict) or not THREAD_KEY.match(key) or not rec.get('session_id'):
             continue
         pending = rec.get('report_pending') is True or (key in chantiers and rec.get('status') in ('creating', 'active'))
@@ -1315,6 +1616,10 @@ def _pass(a, root, summary):
             continue                                     # paused project: reports, relaunches and bot tasks wait for resume
         try:
             reconcile_creating(pid, pj, proj, now)
+            if external_threads(pid, pj, proj, conf, lang, now, a.dry_run):
+                summary['external_runs'] = summary.get('external_runs', 0) + 1
+                continue
+            proj = json.loads(pj.read_text(encoding='utf-8'))
             if follow_ups(pid, pj, proj, 60.0, now, a.dry_run, conf):
                 continue                                 # reports of this project: next pass, once the relaunch is admitted
             proj = json.loads(pj.read_text(encoding='utf-8'))
@@ -1360,8 +1665,11 @@ def _pass(a, root, summary):
                 if tstate == 'done':
                     try:
                         rec = proj['threads'][key]
-                        with ro(state_db(rec['bot'])) as tdb:
-                            answer = last_answer(tdb, rec['session_id'])
+                        if thread_harness(rec) != NATIVE:
+                            answer = (external_report(rec, pj.parent, lang) or ('', ''))[1]
+                        else:
+                            with ro(state_db(rec['bot'])) as tdb:
+                                answer = last_answer(tdb, rec['session_id'])
                     except (KeyError, TypeError, OSError, sqlite3.Error):
                         answer = ''
                 try:
