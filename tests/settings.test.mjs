@@ -451,3 +451,36 @@ test('thread Kanban: active cards are re-read while the thread stays idle, and p
   assert.equal(n,after,'no polling once every card is done');
   mod.setKanbanRefreshMs(30000);
 });
+
+test('shared coordinator session: cards it cites are tied to the delegated thread by exact id, and the thread shows as working while its card runs',async()=>{
+  const deleg=(o)=>'```hermes-delegate\n'+JSON.stringify(o)+'\n```';
+  const main={messages:[
+    {role:'assistant',content:'Je crée la carte t_8171f55e et je délègue.\n'+deleg({bot:'ops',chantier:'login',title:'Fix login',task:'Corrige le login (carte t_8171f55e).'})},
+    {role:'assistant',content:'Carte t_55c01c3c ouverte, je la garde pour moi.'},
+    {role:'assistant',content:deleg({bot:'scout',chantier:'ghost',title:'X',task:'t_00000001'})}   // chantier without a thread → not linked
+  ]};
+  const project={chantiers:{login:'th1'},threads:{th1:{bot:'ops',title:'Fix login',status:'idle',updated_at:new Date().toISOString()},th2:{bot:'scout',title:'Other',status:'idle',updated_at:new Date().toISOString()}}};
+  const w=mod.coordinatorCardLinks(main,project);
+  assert.deepEqual(w.cards,['t_8171f55e','t_55c01c3c','t_00000001']);
+  assert.deepEqual(w.links,{t_8171f55e:'th1'});
+  const p={state:{project,views:{main},kanban:{}}};
+  assert.deepEqual(mod.threadCardIds(p,'th1'),['t_8171f55e']);
+  assert.equal(mod.liveBucket(p,'th1',project.threads.th1),'done');
+  p.state.kanban={t_8171f55e:{id:'t_8171f55e',status:'running'}};
+  assert.equal(mod.liveBucket(p,'th1',project.threads.th1),'running');
+  assert.match(mod.liveReason(p,'th1'),/t_8171f55e/);
+  assert.equal(mod.liveBucket(p,'th2',project.threads.th2),'done');          // no card of its own → stays idle
+  p.state.views.th2={running:true};
+  assert.equal(mod.liveBucket(p,'th2',project.threads.th2),'running');       // a live turn in its session
+  // thread details: state chip says running with the Kanban reason
+  const chip=mod.threadMeta(project.threads.th1,null,project,mod.liveReason(p,'th1')).find(c=>c.id==='state');
+  assert.equal(chip.label,mod.bucketLabel('running')); assert.match(chip.title,/t_8171f55e/);
+  // coordinator view: each card shows the thread that carries it, or « no thread »
+  const opened=[];
+  const store={kanbanCards:async()=>({available:true,tasks:[{id:'t_8171f55e',title:'Fix login',status:'running'},{id:'t_55c01c3c',title:'Audit',status:'todo'}]})};
+  const v=render(React.createElement(mod.ThreadKanban,{p:store,view:main,project,ids:w.cards,links:w.links,onOpenThread:k=>opened.push(k),title:'Cards',testid:'coordinator-kanban'}));
+  const box=await v.findByTestId('coordinator-kanban');
+  const linked=box.querySelector('[data-card="t_8171f55e"] [data-card-thread="th1"]'); assert.ok(linked);
+  fireEvent.click(linked); assert.deepEqual(opened,['th1']);
+  assert.equal(box.querySelector('[data-card="t_55c01c3c"] [data-card-thread]').textContent,'no thread');
+});

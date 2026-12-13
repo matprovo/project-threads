@@ -69,3 +69,13 @@ setting removes its key (additive, reversible).
   card id in v0.23.6). When the thread session is idle but a linked card is still active, the details say
   the work continues on the board instead of pretending the thread is running.
 - A turn visibly running in the thread's session now shows as running even if the stored state is idle.
+
+## Shared coordinator session (0.8.19)
+- When the coordination runs in one session, the coordinator's own messages are read too: a Kanban card
+  cited in the SAME message as a `hermes-delegate` block is tied to that block's thread (via
+  `project.chantiers`), and so is a card cited in the delegated task. Exact ids only.
+- The coordinator view lists the cards it cited ("Kanban cards cited by …"), each with the thread that
+  carries it or "no thread".
+- Live state: a thread shows as running when its session has a turn in progress, or when one of its
+  linked cards is Running or in Review on the native board (read every 30 s while a card is not done).
+  The overview also says when the coordinator itself is working. Nothing is written to project.json.
