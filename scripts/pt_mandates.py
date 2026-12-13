@@ -1,0 +1,376 @@
+"""Project Threads mandates: one bot request = one mandate, delivered to the coordinator exactly once.
+
+Shared, stdlib-only logic used by the three writers of a project's inbox:
+  * scripts/project-inbox.py   (a Hermes bot drops a mandate, locally or over HTTP),
+  * dashboard/plugin_api.py    (the plugin backend; Desktop claims and acknowledges through it),
+  * scripts/project-retour.py  (the Desktop-closed scheduled task).
+
+A mandate lives in two places:
+  * as an item of the project's queue (inbox.json, under the shared flock .inbox.lock) until it is
+    delivered to the coordinator conversation;
+  * as its own record, mandates/<id>.json, kept after delivery: source, idempotency key, state, history.
+
+Exactly once:
+  * submit: the idempotency key (given by the bot, else derived from project + source + text +
+    chantier) is looked up among queued items and recent mandate records (24 h). A known key returns the
+    existing mandate (duplicate=True) and adds nothing.
+  * deliver: an item is CLAIMED under the lock with a lease (holder + until) before it is sent. Nobody
+    else can claim it while the lease runs. After a successful send it is acknowledged (removed from the
+    queue, record marked delivered). After a failed send it is released. A lease that expired without an
+    acknowledgement (crash) can be claimed again, but the claimer gets attempt > 1 and must first look
+    for the envelope `mandate=<id>` in the coordinator conversation (already delivered → acknowledge only).
+
+Project lookup is strict: exact id, exact name or exact alias (case and accents ignored). Never a
+substring: an ambiguous or unknown name is refused with the candidates.
+"""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+import stat
+import time
+import unicodedata
+import uuid
+from pathlib import Path
+
+INBOX_FILE = 'inbox.json'
+INBOX_LOCK = '.inbox.lock'
+MANDATES_DIR = 'mandates'
+INBOX_MAX = 50
+INBOX_TEXT = 8 * 1024
+LIMIT = 64 * 1024
+DEDUPE_SECONDS = 24 * 3600
+LEASE_SECONDS = 180
+HISTORY_MAX = 40
+
+SLUG = re.compile(r'^[a-z0-9][a-z0-9_-]{0,62}$')
+MANDATE_ID = re.compile(r'^(?:m|in)-[0-9a-f]{12}$')
+KEY = re.compile(r'^[A-Za-z0-9._:/-]{1,128}$')
+HOLDER = re.compile(r'^[A-Za-z0-9._:@/-]{1,80}$')
+
+
+def now_iso(t: float | None = None) -> str:
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() if t is None else t))
+
+
+def to_epoch(v) -> float | None:
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v)
+    if isinstance(v, str):
+        try:
+            import calendar
+            return float(calendar.timegm(time.strptime(v, '%Y-%m-%dT%H:%M:%SZ')))
+        except ValueError:
+            return None
+    return None
+
+
+# -- project lookup -------------------------------------------------------------------------------
+
+def norm_name(s) -> str:
+    """Case, accents and spacing ignored: « Tes Électros  CRM » == « tes electros crm »."""
+    s = unicodedata.normalize('NFKD', str(s or ''))
+    s = ''.join(c for c in s if not unicodedata.combining(c))
+    return ' '.join(s.casefold().split())
+
+
+def project_aliases(doc) -> list[str]:
+    raw = doc.get('aliases') if isinstance(doc, dict) else None
+    if not isinstance(raw, list):
+        return []
+    return [a.strip() for a in raw[:16] if isinstance(a, str) and a.strip() and len(a) <= 80]
+
+
+def resolve_project(rows: list[dict], want: str):
+    """rows: [{id, name, aliases}]. Returns ('ok', row) | ('ambiguous', [rows]) | ('not_found', []).
+    Exact id first, then exact name or alias (normalized). Never a partial match."""
+    w = str(want or '').strip()
+    if not w:
+        return 'not_found', []
+    for r in rows:
+        if r['id'] == w:
+            return 'ok', r
+    n = norm_name(w)
+    hits = [r for r in rows if norm_name(r.get('name')) == n or n in {norm_name(a) for a in r.get('aliases') or []}]
+    if len(hits) == 1:
+        return 'ok', hits[0]
+    return ('ambiguous', hits) if hits else ('not_found', [])
+
+
+# -- idempotency ----------------------------------------------------------------------------------
+
+def derive_key(project: str, source: str, text: str, chantier: str = '') -> str:
+    norm = ' '.join(str(text or '').split())
+    h = hashlib.sha256('\x1f'.join([project, source or '', norm, chantier or '']).encode('utf-8')).hexdigest()
+    return 'auto:' + h[:32]
+
+
+def clean_key(key) -> str:
+    k = str(key or '').strip()
+    return k if KEY.fullmatch(k) else ''
+
+
+def new_item(sender: str, text: str, chantier: str = '', *, key: str, source: str = '', via: str = '',
+             at: float | None = None) -> dict:
+    return {'id': 'm-' + uuid.uuid4().hex[:12], 'v': 2, 'from': sender, 'text': text, 'chantier': chantier,
+            'at': now_iso(at), 'key': key, 'source': source or '', 'via': via or sender}
+
+
+def is_mandate_result(text: str) -> bool:
+    """A mandate result relayed back to a Bot Chat must never come back as a new mandate (no loop)."""
+    return bool(re.match(r'^\s*\[MANDATE RESULT\b', str(text or '')))
+
+
+# -- file access (dir_fd based, no symlinks) ------------------------------------------------------
+
+def _read_json(dir_fd: int, name: str):
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, 'rb') as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            return None
+        raw = f.read(LIMIT + 1)
+    try:
+        data = json.loads(raw.decode('utf-8') or 'null')
+    except ValueError:
+        return None
+    return data
+
+
+def _write_json(dir_fd: int, name: str, data) -> None:
+    payload = json.dumps(data, ensure_ascii=False, indent=1).encode('utf-8')
+    if len(payload) > LIMIT:
+        raise ValueError(name + ' too large')
+    tmp = '.pt-' + uuid.uuid4().hex + '.tmp'
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
+        try:
+            os.unlink(tmp, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+
+
+class Locked:
+    """flock on <project>/.inbox.lock, shared by every writer. Yields the project dir fd."""
+
+    def __init__(self, project_dir_fd: int):
+        self.pfd = project_dir_fd
+
+    def __enter__(self):
+        self.lk = os.open(INBOX_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=self.pfd)
+        fcntl.flock(self.lk, fcntl.LOCK_EX)
+        return self.pfd
+
+    def __exit__(self, *exc):
+        try:
+            fcntl.flock(self.lk, fcntl.LOCK_UN)
+        finally:
+            os.close(self.lk)
+
+
+def open_dir(path) -> int:
+    return os.open(str(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def read_queue(pfd: int) -> dict:
+    data = _read_json(pfd, INBOX_FILE)
+    data = data if isinstance(data, dict) else {}
+    items = [i for i in data.get('items') or [] if isinstance(i, dict) and isinstance(i.get('id'), str)]
+    seq = data.get('seq')
+    return {'items': items, 'seq': seq if isinstance(seq, int) else 0}
+
+
+def write_queue(pfd: int, q: dict) -> None:
+    _write_json(pfd, INBOX_FILE, {'items': q['items'], 'seq': q['seq'] + 1})
+
+
+def _mandates_fd(pfd: int, create: bool) -> int | None:
+    try:
+        return os.open(MANDATES_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=pfd)
+    except FileNotFoundError:
+        if not create:
+            return None
+        os.mkdir(MANDATES_DIR, 0o700, dir_fd=pfd)
+        return os.open(MANDATES_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=pfd)
+
+
+def read_record(pfd: int, mid: str) -> dict | None:
+    if not MANDATE_ID.fullmatch(str(mid or '')):
+        return None
+    mfd = _mandates_fd(pfd, False)
+    if mfd is None:
+        return None
+    try:
+        rec = _read_json(mfd, mid + '.json')
+    finally:
+        os.close(mfd)
+    return rec if isinstance(rec, dict) else None
+
+
+def _save_record(pfd: int, rec: dict) -> None:
+    mfd = _mandates_fd(pfd, True)
+    try:
+        rec['history'] = (rec.get('history') or [])[-HISTORY_MAX:]
+        _write_json(mfd, rec['id'] + '.json', rec)
+    finally:
+        os.close(mfd)
+
+
+def _event(rec: dict, event: str, t: float, **extra) -> None:
+    rec.setdefault('history', []).append({'at': now_iso(t), 'event': event, **extra})
+
+
+def update_record(pfd: int, mid: str, status: str, t: float | None = None, **fields) -> dict | None:
+    """Caller holds the lock. Missing record (legacy in-… item) = nothing to update."""
+    rec = read_record(pfd, mid)
+    if rec is None:
+        return None
+    t = time.time() if t is None else t
+    rec['status'] = status
+    rec['updated_at'] = now_iso(t)
+    for k, v in fields.items():
+        rec[k] = v
+    _event(rec, status, t, **{k: v for k, v in fields.items() if isinstance(v, (str, int)) and k != 'text'})
+    _save_record(pfd, rec)
+    return rec
+
+
+def _recent_record_by_key(pfd: int, key: str, now: float) -> dict | None:
+    mfd = _mandates_fd(pfd, False)
+    if mfd is None:
+        return None
+    try:
+        for name in os.listdir(mfd):
+            if not name.endswith('.json') or not MANDATE_ID.fullmatch(name[:-5]):
+                continue
+            rec = _read_json(mfd, name)
+            if isinstance(rec, dict) and rec.get('key') == key:
+                at = to_epoch(rec.get('created_at'))
+                if at is not None and now - at <= DEDUPE_SECONDS:
+                    return rec
+    finally:
+        os.close(mfd)
+    return None
+
+
+# -- operations (caller holds Locked) -------------------------------------------------------------
+
+class QueueFull(Exception):
+    pass
+
+
+def submit(pfd: int, project: str, item: dict, now: float | None = None) -> dict:
+    """Queue a mandate unless its key is already known. Returns {mandate_id, duplicate, status, pending}."""
+    now = time.time() if now is None else now
+    q = read_queue(pfd)
+    key = item.get('key') or ''
+    if key:
+        for i in q['items']:
+            if i.get('key') == key:
+                return {'mandate_id': i['id'], 'duplicate': True, 'status': 'claimed' if i.get('claim') else 'queued',
+                        'pending': len(q['items'])}
+        rec = _recent_record_by_key(pfd, key, now)
+        if rec:
+            return {'mandate_id': rec['id'], 'duplicate': True, 'status': rec.get('status') or 'queued', 'pending': len(q['items'])}
+    if len(q['items']) >= INBOX_MAX:
+        raise QueueFull('project inbox full')
+    q['items'].append(item)
+    write_queue(pfd, q)
+    rec = {'id': item['id'], 'project': project, 'key': key, 'status': 'queued',
+           'source': {'agent': item.get('source') or '', 'via': item.get('via') or item.get('from') or ''},
+           'from': item.get('from') or '', 'chantier': item.get('chantier') or '', 'text': item.get('text') or '',
+           'created_at': item.get('at') or now_iso(now), 'updated_at': now_iso(now)}
+    _event(rec, 'queued', now)
+    _save_record(pfd, rec)
+    return {'mandate_id': item['id'], 'duplicate': False, 'status': 'queued', 'pending': len(q['items'])}
+
+
+def claim(pfd: int, holder: str, now: float | None = None, *, settle: float = 0, lease: float = LEASE_SECONDS) -> dict | None:
+    """Claim the oldest deliverable item (unclaimed or lease expired, older than `settle` seconds).
+    Returns a copy of the item with `attempt` (1 = first time; > 1 = an earlier claim may have sent it:
+    check the coordinator conversation for its envelope first)."""
+    now = time.time() if now is None else now
+    q = read_queue(pfd)
+    for it in q['items']:
+        at = to_epoch(it.get('at'))
+        if settle and (at is None or now - at < settle):
+            continue
+        c = it.get('claim') if isinstance(it.get('claim'), dict) else None
+        if c and (to_epoch(c.get('until')) or 0) > now:
+            continue
+        # attempts survives a release: any later claim knows a send may already have happened (timeout,
+        # crash) and checks the coordinator conversation first.
+        n = int(it.get('attempts') or 0) + 1
+        it['attempts'] = n
+        it['claim'] = {'by': holder, 'until': now_iso(now + lease), 'n': n}
+        write_queue(pfd, q)
+        update_record(pfd, it['id'], 'claimed', now, claimed_by=holder, attempt=n)
+        return {**it, 'attempt': n}
+    return None
+
+
+def _owned(it: dict, holder: str) -> bool:
+    c = it.get('claim') if isinstance(it.get('claim'), dict) else None
+    return bool(c) and c.get('by') == holder
+
+
+def ack(pfd: int, ids, holder: str | None = None, now: float | None = None, *, ref: str = '') -> dict:
+    """Delivered: remove from the queue, record → delivered. With `holder`, only items it claimed
+    (a stale claimer cannot acknowledge an item somebody else re-claimed)."""
+    now = time.time() if now is None else now
+    ids = set(ids)
+    q = read_queue(pfd)
+    gone = [i for i in q['items'] if i['id'] in ids and (holder is None or _owned(i, holder) or not i.get('claim'))]
+    if gone:
+        q['items'] = [i for i in q['items'] if i not in gone]
+        write_queue(pfd, q)
+    for i in gone:
+        update_record(pfd, i['id'], 'delivered', now, delivered_by=holder or 'desktop', coordinator_ref=ref or '')
+    return {'acked': len(gone), 'pending': len(q['items'])}
+
+
+def release(pfd: int, mid: str, holder: str, now: float | None = None, *, error: str = '') -> bool:
+    """Send failed: drop the claim so the item can be delivered later (by anyone)."""
+    now = time.time() if now is None else now
+    q = read_queue(pfd)
+    for it in q['items']:
+        if it['id'] == mid and _owned(it, holder):
+            it.pop('claim', None)
+            write_queue(pfd, q)
+            update_record(pfd, mid, 'queued', now, error=str(error)[:300])
+            return True
+    return False
+
+
+def envelope_attrs(sender: str, mid: str) -> str:
+    """Attributes of the OUT-OF-BAND envelope (same order in JS and Python)."""
+    out = ''
+    if SLUG.fullmatch(str(sender or '')):
+        out += ' from=' + sender
+    if MANDATE_ID.fullmatch(str(mid or '')):
+        out += ' mandate=' + mid
+    return out
+
+
+def wrap_out_of_band(sender, text, mid: str = '') -> str:
+    """Same envelope as wrapOutOfBand() in desktop/plugin.js."""
+    return '[OUT-OF-BAND USER MESSAGE' + envelope_attrs(sender, mid) + ']\n' + str(text) + '\n[/OUT-OF-BAND USER MESSAGE]'
+
+
+def mentions_mandate(text: str, mid: str) -> bool:
+    """True when a coordinator message carries the envelope of this mandate (already delivered)."""
+    if not MANDATE_ID.fullmatch(str(mid or '')):
+        return False
+    return re.search(r'\[OUT-OF-BAND USER MESSAGE[^\]\n]*\bmandate=' + re.escape(mid) + r'\]', str(text or '')) is not None

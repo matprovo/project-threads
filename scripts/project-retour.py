@@ -75,6 +75,12 @@ def _run_installed_copy():
 if __name__ == '__main__':
     _run_installed_copy()
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    import pt_mandates as M   # shared with project-inbox.py and the plugin backend
+except ImportError:           # a stale copy in ~/.hermes/scripts without the plugin next to it
+    M = None
+
 THREAD_KEY = re.compile(r'^thread-[a-zA-Z0-9-]{8,80}$')
 BOT = re.compile(r'^[a-z0-9][a-z0-9_-]{0,62}$')
 PID = re.compile(r'^[a-z0-9][a-z0-9-]{0,62}$')
@@ -651,10 +657,22 @@ def inbox_enabled(root: Path) -> bool:
         return False
 
 
-def wrap_out_of_band(sender, text):
-    """Same envelope as wrapOutOfBand() in desktop/plugin.js."""
-    return ('[OUT-OF-BAND USER MESSAGE' + (' from=' + sender if BOT.match(str(sender or '')) else '') + ']\n'
-            + str(text) + '\n[/OUT-OF-BAND USER MESSAGE]')
+def wrap_out_of_band(sender, text, mid=''):
+    """Same envelope as wrapOutOfBand() in desktop/plugin.js (attributes: from=, then mandate=)."""
+    attrs = (' from=' + sender if BOT.match(str(sender or '')) else '')
+    if mid and re.fullmatch(r'(?:m|in)-[0-9a-f]{12}', str(mid)):
+        attrs += ' mandate=' + mid
+    return '[OUT-OF-BAND USER MESSAGE' + attrs + ']\n' + str(text) + '\n[/OUT-OF-BAND USER MESSAGE]'
+
+
+def already_delivered(db, session_id, mid):
+    """The coordinator conversation already holds this mandate's envelope (a previous pass, or Desktop,
+    sent it and crashed before acknowledging): acknowledge only, never send twice."""
+    if not cols(db, 'messages') or not mid:
+        return False
+    pat = '%[OUT-OF-BAND USER MESSAGE%mandate=' + mid + ']%'
+    return db.execute("SELECT 1 FROM messages WHERE session_id=? AND role='user' AND content LIKE ? LIMIT 1",
+                      (session_id, pat)).fetchone() is not None
 
 
 def _inbox_rw(pdir: Path, change):
@@ -691,21 +709,30 @@ def _inbox_rw(pdir: Path, change):
 
 
 def inbox_task(pid, pj, proj, conf, lang, settle, now, dry):
-    """Deliver ONE queued bot task to the coordinator while Desktop is closed. Returns 1 sent, 0 none, 4 failure."""
+    """Deliver ONE queued mandate to the coordinator while Desktop is closed. Returns 1 sent, 0 none, 4 failure.
+    Exactly once: the mandate is CLAIMED (lease) under the shared lock before it is sent, acknowledged after
+    the send, released after a failure. A re-claimed mandate (attempt > 1: an earlier claimer crashed) is
+    first looked up in the coordinator conversation and only acknowledged if it is already there."""
     main = proj.get('main') or {}
     msid, mbot = main.get('session_id'), coord_bot(proj, conf)
     if not msid or not BOT.match(mbot):
         return 0
+    if M is None:
+        log('%s: module pt_mandates absent, boîte d’entrée ignorée (mettre à jour le plugin)' % pid)
+        return 0
     pdir = pj.parent
+    holder = 'supervisor:%s' % os.getpid()
 
-    def oldest_ready(items):
+    def ready(items):
         for i in items:
-            if to_epoch(i.get('at')) is not None and now - to_epoch(i.get('at')) >= settle:
+            at = to_epoch(i.get('at'))
+            c = i.get('claim') if isinstance(i.get('claim'), dict) else None
+            if at is not None and now - at >= settle and not (c and (to_epoch(c.get('until')) or 0) > now):
                 return i
         return None
 
     try:
-        if _inbox_rw(pdir, lambda items: (items, oldest_ready(items))) is None:
+        if _inbox_rw(pdir, lambda items: (items, ready(items))) is None:
             return 0
         with ro(state_db(mbot)) as cdb:
             cstate, _ = latest_turn(cdb, msid)
@@ -713,29 +740,55 @@ def inbox_task(pid, pj, proj, conf, lang, settle, now, dry):
         log('%s: boîte d’entrée illisible (%s)' % (pid, e))
         return 0
     if cstate == 'running':
-        log('%s: coordinateur occupé, tâche de bot remise au prochain passage' % pid)
+        log('%s: coordinateur occupé, mandat remis au prochain passage' % pid)
         return 0
     if dry:
-        log('%s: [dry-run] tâche de bot prête' % pid)
+        log('%s: [dry-run] mandat prêt' % pid)
         return 0
-
-    def claim(items):
-        it = oldest_ready(items)
-        return ([i for i in items if i is not it], it) if it else (items, None)
     try:
-        item = _inbox_rw(pdir, claim)            # removed under the lock: the Desktop cannot take it too
+        d = M.open_dir(pdir)
+        try:
+            with M.Locked(d):
+                item = M.claim(d, holder, now, settle=settle)
+        finally:
+            os.close(d)
     except (OSError, ValueError) as e:
-        log('%s: tâche de bot non retirée (%s)' % (pid, e))
+        log('%s: mandat non réservé (%s)' % (pid, e))
         return 0
     if not item:
         return 0
+    mid = str(item.get('id') or '')
+
+    def finish(op, **kw):
+        try:
+            d2 = M.open_dir(pdir)
+            try:
+                with M.Locked(d2):
+                    return op(d2, **kw)
+            finally:
+                os.close(d2)
+        except (OSError, ValueError) as e:
+            log('%s: mise à jour du mandat %s impossible (%s)' % (pid, mid, e))
+            return None
+
+    if item.get('attempt', 1) > 1:
+        try:
+            with ro(state_db(mbot)) as cdb:
+                seen = already_delivered(cdb, msid, mid)
+        except sqlite3.Error:
+            seen = False
+        if seen:
+            finish(lambda d2: M.ack(d2, [mid], holder, now, ref='found-in-session'))
+            log('%s: mandat %s déjà livré (trouvé dans la conversation), acquitté sans renvoi' % (pid, mid))
+            return 0
     text = str(item.get('text') or '')[:8192]
     if not text.strip():
+        finish(lambda d2: M.ack(d2, [mid], holder, now, ref='empty'))
         return 0
     if item.get('chantier') and BOT.match(str(item['chantier'])):
         text += '\n\n' + CHANTIER_NOTE.get(lang, CHANTIER_NOTE['fr']).format(slug=item['chantier'])
     with tempfile.NamedTemporaryFile('w', encoding='utf-8', suffix='.txt', delete=False) as f:
-        f.write(wrap_out_of_band(item.get('from'), text))
+        f.write(wrap_out_of_band(item.get('from'), text, mid))
         qpath = f.name
     cmd = hermes_cmd() + ([] if mbot == 'default' else ['-p', mbot]) + ['chat', '--resume', msid, '--query-file', qpath, '--oneshot', '-Q']
     try:
@@ -749,13 +802,11 @@ def inbox_task(pid, pj, proj, conf, lang, settle, now, dry):
         except OSError:
             pass
     if code in (0, 3):
-        log('%s: tâche de %s (%s) livrée au coordinateur, Desktop fermé (code %s)' % (pid, item.get('from'), item.get('id'), code))
+        finish(lambda d2: M.ack(d2, [mid], holder, now, ref='supervisor'))
+        log('%s: mandat %s de %s livré au coordinateur, Desktop fermé (code %s)' % (pid, mid, item.get('from'), code))
         return 1
-    try:
-        _inbox_rw(pdir, lambda items: ([item] + items, None))   # back at the head of the queue
-    except (OSError, ValueError) as e:
-        log('%s: tâche %s PERDUE de la file (%s)' % (pid, item.get('id'), e))
-    log('%s: échec de livraison de la tâche %s (code %s) %s' % (pid, item.get('id'), code, err.strip()))
+    finish(lambda d2: M.release(d2, mid, holder, now, error='code %s' % code))
+    log('%s: échec de livraison du mandat %s (code %s) %s' % (pid, mid, code, err.strip()))
     return 4
 
 

@@ -1500,8 +1500,20 @@ export function textOf(row) {
 // conversation wrapped like this. splitPrompt unwraps it and shows it as the person's message with
 // the relaying bot's name. A real message in the real session: nothing is simulated.
 const OOB_FROM = /^[a-z0-9][a-z0-9_-]{0,62}$/;
-export function wrapOutOfBand(sender, text) {
-  return '[OUT-OF-BAND USER MESSAGE' + (OOB_FROM.test(String(sender || '')) ? ' from=' + sender : '') + ']\n' + String(text) + '\n[/OUT-OF-BAND USER MESSAGE]';
+// A bot task is a MANDATE (scripts/pt_mandates.py): its id rides in the envelope (`mandate=m-…`) so
+// that a later claimer can see it was already delivered and never send it twice.
+const MANDATE_ID = /^(?:m|in)-[0-9a-f]{12}$/;
+export function wrapOutOfBand(sender, text, mandate = '') {
+  const attrs = (OOB_FROM.test(String(sender || '')) ? ' from=' + sender : '') + (MANDATE_ID.test(String(mandate || '')) ? ' mandate=' + mandate : '');
+  return '[OUT-OF-BAND USER MESSAGE' + attrs + ']\n' + String(text) + '\n[/OUT-OF-BAND USER MESSAGE]';
+}
+// True when one of these messages already carries the envelope of mandate `id`.
+export function mandateDelivered(messages, id) {
+  if (!MANDATE_ID.test(String(id || ''))) return false;
+  // The envelope may come after the project context the coordinator path prefixes: look at the whole
+  // message, but only at an envelope header line.
+  const re = new RegExp('\\[OUT-OF-BAND USER MESSAGE[^\\]\\n]*\\bmandate=' + id + '\\]');
+  return (messages || []).some(m => m?.role === 'user' && re.test(textOf(m)));
 }
 const unwrapOutOfBand = body => {
   const m = body.match(/^\[OUT-OF-BAND USER MESSAGE([^\]\n]*)\][ \t]*\r?\n([\s\S]*?)\r?\n\[\/OUT-OF-BAND USER MESSAGE\]\s*$/);
@@ -1727,6 +1739,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   // ce profil pour que project.json ne soit jamais lu sur un backend et écrit sur un autre.
   const activeProfile = h.state.profile.get() ?? null;
   let disposed = false, connection = '', qualified = false, queue = Promise.resolve(), delegating = Promise.resolve();
+  // Holder of inbox claims for this Desktop instance (lease owner in scripts/pt_mandates.py).
+  const inboxHolder = 'desktop:' + Math.random().toString(16).slice(2, 10);
   const subscribers = new Set(), leases = new Map(), seen = new Map();
   const state = {phase: 'idle', error: '', project: null, files: {}, views: {}, busy: {}, backend: null};
   const emit = () => { if (!disposed) for (const fn of subscribers) fn(); };
@@ -2750,21 +2764,36 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       if (disposed || !state.project || state.project.paused || !state.backend?.inbox_enabled) return 0;
       const main = state.views.main;
       if (!state.project.main?.session_id || !main || main.running || state.busy.main) return 0;
-      let data;
-      try { data = await rest('/projects/' + projectId + '/inbox'); } catch { return 0; }
-      state.inbox = {pending: Number(data?.pending) || 0};
-      const item = Array.isArray(data?.items) ? data.items[0] : null;
+      // Exactly once: with a backend that supports it, the mandate is CLAIMED (lease) before it is sent,
+      // so another Desktop or the Desktop-closed task cannot send it too. Older backend: list + ack.
+      const claimMode = state.backend?.inbox_claim === true;
+      let item = null, attempt = 1;
+      try {
+        if (claimMode) {
+          const r = await rest('/projects/' + projectId + '/inbox/claim', {method: 'POST', body: {holder: inboxHolder}});
+          state.inbox = {pending: Number(r?.pending) || 0};
+          item = r?.item || null;
+          attempt = Number(item?.attempt) || 1;
+        } else {
+          const data = await rest('/projects/' + projectId + '/inbox');
+          state.inbox = {pending: Number(data?.pending) || 0};
+          item = Array.isArray(data?.items) ? data.items[0] : null;
+        }
+      } catch { return 0; }
       if (!item) { emit(); return 0; }
-      const ack = () => rest('/projects/' + projectId + '/inbox/ack', {method: 'POST', body: {ids: [item.id]}});
+      const ack = ref => rest('/projects/' + projectId + '/inbox/ack', {method: 'POST', body: claimMode ? {ids: [item.id], holder: inboxHolder, ref} : {ids: [item.id]}});
+      const release = reason => claimMode ? rest('/projects/' + projectId + '/inbox/release', {method: 'POST', body: {id: item.id, holder: inboxHolder, error: String(reason || '').slice(0, 300)}}).catch(() => {}) : Promise.resolve();
+      // A previous claim expired (crash, timeout): it may already be in the conversation.
+      if (attempt > 1 && mandateDelivered(main.messages, item.id)) { await ack('found-in-session').catch(() => {}); emit(); return 0; }
       const sender = OOB_FROM.test(String(item.from || '')) ? item.from : '';
       let text = String(item.text || '').slice(0, 8192);
-      if (!text.trim()) { await ack().catch(() => {}); return 0; }
+      if (!text.trim()) { await ack('empty').catch(() => {}); return 0; }
       if (item.chantier && OOB_FROM.test(item.chantier)) text += '\n\n' + t('inbox.chantier', {slug: item.chantier});
-      try { await api.send('main', wrapOutOfBand(sender, text), [], [], {auto: true}); }
-      catch (e) { state.error = t('err.inboxSend', {reason: e.message || e}); emit(); return 0; }
-      try { const r = await ack(); state.inbox = {pending: Number(r?.pending) || 0}; }
+      try { await api.send('main', wrapOutOfBand(sender, text, item.id), [], [], {auto: true}); }
+      catch (e) { await release(e.message || e); state.error = t('err.inboxSend', {reason: e.message || e}); emit(); return 0; }
+      try { const r = await ack('desktop'); state.inbox = {pending: Number(r?.pending) || 0}; }
       catch (e) { state.error = t('err.inboxAck', {reason: e.message || e}); }
-      state.lastInbox = {from: sender, at: now()};
+      state.lastInbox = {from: sender, at: now(), mandate: item.id};
       emit();
       return 1;
     },

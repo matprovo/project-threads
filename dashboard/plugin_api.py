@@ -29,6 +29,7 @@ import threading
 import time
 import uuid
 from fastapi import APIRouter, Header, HTTPException, Query
+import importlib.util as _ilu
 from pydantic import BaseModel, ConfigDict, Field
 
 LIMIT = 64 * 1024
@@ -697,6 +698,16 @@ def project_sessions(doc: dict) -> list[dict]:
 # (HERMES_PROJECTS_INBOX_TOKEN) or in <data root>/inbox.token (mode 0600). The queue lives in a
 # separate managed file (inbox.json, never served by get_file/put_file) and every read-modify-write
 # holds an flock on .inbox.lock, shared with scripts/project-inbox.py which writes it locally.
+def _load_mandates():
+    # Shared with scripts/project-inbox.py and scripts/project-retour.py (one logic, three writers).
+    path = Path(__file__).resolve().parent.parent / 'scripts' / 'pt_mandates.py'
+    spec = _ilu.spec_from_file_location('hermes_projects_pt_mandates', path)
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+M = _load_mandates()
 INBOX_FILE = 'inbox.json'
 INBOX_LOCK = '.inbox.lock'
 INBOX_MAX = 50
@@ -770,11 +781,27 @@ class InboxPost(BaseModel):
     sender: str = Field(alias='from', min_length=1, max_length=63)
     text: str = Field(min_length=1, max_length=INBOX_TEXT)
     chantier: str | None = Field(default=None, max_length=63)
+    idempotency_key: str | None = Field(default=None, max_length=128)
+    source: str | None = Field(default=None, max_length=63)
+
+
+class InboxClaim(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    holder: str = Field(min_length=1, max_length=80)
+
+
+class InboxRelease(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    id: str = Field(min_length=1, max_length=40)
+    holder: str = Field(min_length=1, max_length=80)
+    error: str | None = Field(default=None, max_length=300)
 
 
 class InboxAck(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     ids: list[str] = Field(max_length=INBOX_MAX)
+    holder: str | None = Field(default=None, max_length=80)
+    ref: str | None = Field(default=None, max_length=80)
 
 
 def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | None = None,
@@ -827,7 +854,7 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
         return {'plugin': 'hermes-projects', 'version': PLUGIN_VERSION, 'multiproject': True, 'machine': socket.gethostname(),
                 'update_url': PLUGIN_UPDATE_URL,
                 'root': str(base), 'legacy_root': str(pilot) if has_pilot() else None, 'files': sorted(FILES), 'projects': ids,
-                'settings': settings(), 'workdir': True, 'lifecycle': True, 'media': True, 'inbox_enabled': inbox_token(base.parent) is not None}
+                'settings': settings(), 'workdir': True, 'lifecycle': True, 'media': True, 'inbox_enabled': inbox_token(base.parent) is not None, 'inbox_claim': True}
 
     @router.post('/workdir/check')
     def check_folder(body: CheckFolder):
@@ -1286,16 +1313,23 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
         chantier = (body.chantier or '').strip().lower()
         if chantier and not INBOX_FROM_RE.fullmatch(chantier):
             raise HTTPException(422, 'Invalid chantier (lowercase slug).')
+        source = (body.source or '').strip().lower()
+        if source and not INBOX_FROM_RE.fullmatch(source):
+            raise HTTPException(422, 'Invalid source (lowercase profile id).')
+        key = (body.idempotency_key or '').strip()
+        if key and not M.clean_key(key):
+            raise HTTPException(422, 'Invalid idempotency key.')
+        if M.is_mandate_result(body.text):
+            raise HTTPException(422, 'A mandate result is never queued again as a new mandate.')
+        item = M.new_item(sender, body.text, chantier, key=key or M.derive_key(pid, source or sender, body.text, chantier),
+                          source=source, via=sender)
 
         def add(pfd):
-            inbox = read_inbox(pfd)
-            if len(inbox['items']) >= INBOX_MAX:
+            try:
+                res = M.submit(pfd, pid, item)
+            except M.QueueFull:
                 raise HTTPException(429, 'Project inbox full; retry later.')
-            item = inbox_item(sender, body.text, chantier)
-            inbox['items'].append(item)
-            inbox['seq'] += 1
-            write_inbox(pfd, inbox)
-            return {'queued': True, 'id': item['id'], 'pending': len(inbox['items'])}
+            return {'queued': not res['duplicate'], 'id': res['mandate_id'], **res}
         return with_inbox(pid, add)
 
     @router.get('/projects/{project}/inbox')
@@ -1307,17 +1341,35 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
 
     @router.post('/projects/{project}/inbox/ack')
     def inbox_ack(project: str, body: InboxAck):
-        remove = set(body.ids)
+        # Delivered to the coordinator: removed from the queue, mandate record → delivered. With a
+        # holder, only items it claimed (or unclaimed legacy items) are acknowledged.
+        return with_inbox(_pid(project), lambda pfd: M.ack(pfd, body.ids, body.holder, ref=body.ref or ''))
 
-        def ack(pfd):
-            inbox = read_inbox(pfd)
-            kept = [i for i in inbox['items'] if i['id'] not in remove]
-            acked = len(inbox['items']) - len(kept)
-            if acked:
-                inbox['items'] = kept
-                write_inbox(pfd, inbox)
-            return {'acked': acked, 'pending': len(kept)}
-        return with_inbox(_pid(project), ack)
+    @router.post('/projects/{project}/inbox/claim')
+    def inbox_claim(project: str, body: InboxClaim):
+        # Exactly-once delivery: the oldest deliverable mandate is reserved for `holder` (lease) before
+        # it is sent. attempt > 1 = a previous claim expired without acknowledgement: the claimer checks
+        # the coordinator conversation for `mandate=<id>` before sending it again.
+        if not M.HOLDER.fullmatch(body.holder):
+            raise HTTPException(422, 'Invalid holder.')
+
+        def take(pfd):
+            item = M.claim(pfd, body.holder)
+            return {'item': item, 'pending': len(M.read_queue(pfd)['items'])}
+        return with_inbox(_pid(project), take)
+
+    @router.post('/projects/{project}/inbox/release')
+    def inbox_release(project: str, body: InboxRelease):
+        return with_inbox(_pid(project), lambda pfd: {'released': M.release(pfd, body.id, body.holder, error=body.error or '')})
+
+    @router.get('/projects/{project}/mandates/{mandate}')
+    def mandate_get(project: str, mandate: str):
+        def get(pfd):
+            rec = M.read_record(pfd, mandate)
+            if rec is None:
+                raise HTTPException(404, 'Unknown mandate')
+            return rec
+        return with_inbox(_pid(project), get)
 
     return router
 
