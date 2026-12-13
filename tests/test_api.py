@@ -608,3 +608,30 @@ class BotImages(unittest.TestCase):
             r = c.get('/projects/proj/media', params={'path': str(big)})
             self.assertEqual((r.status_code, r.json()['detail']), (413, 'media.tooLarge'))
             self.assertEqual(c.get('/projects/nope/media', params={'path': str(work / 'x.png')}).status_code, 404)
+
+
+class HarnessDiagnostics(unittest.TestCase):
+    """Harness contract seen from the backend: settings exposed without MCP definitions, status read
+    from the supervisor's cache, a forced probe never runs a task."""
+
+    def test_settings_status_and_probe(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            app = FastAPI()
+            app.include_router(make_router(home / 'hermes-projects' / 'projects', bootstrap_from=home))
+            c = TestClient(app)
+            h = c.get('/status').json()['settings']['harnesses']
+            self.assertEqual((h['enabled'], h['default']), (['hermes-native'], 'hermes-native'))
+            (home / 'hermes-projects' / 'settings.json').write_text(json.dumps({'harnesses': {
+                'enabled': ['codex'], 'default': 'codex', 'on_unavailable': 'next',
+                'engines': {'claude-code': {'mcp_servers': {'docs': {'command': 'x', 'env': {'TOKEN': 'secret-value'}}}}}}}))
+            h = c.get('/status').json()['settings']['harnesses']
+            self.assertEqual(h['enabled'], ['hermes-native', 'codex'])
+            self.assertEqual(h['engines']['claude-code']['mcp_servers'], ['docs'])
+            self.assertNotIn('secret-value', json.dumps(c.get('/status').json()))
+            self.assertEqual(c.get('/harnesses').json()['engines'], {})
+            probed = c.post('/harnesses/probe').json()
+            self.assertEqual(probed['engines']['codex']['error'], 'not_implemented')
+            self.assertIn('hermes-native', probed['implemented'])
+            self.assertTrue((home / 'hermes-projects' / 'harnesses.status.json').is_file())
