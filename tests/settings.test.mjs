@@ -237,7 +237,7 @@ test('project engines: policy validated, narrows the install, previews the next 
 });
 
 test('thread details: agent, engine, model, state, activity, session, repo, PR and error, each only when the data exists',()=>{
-  const rec={bot:'ops',status:'idle',updated_at:'2026-12-13T20:00:00Z',session_id:'sess-0123456789abcdef',
+  const rec={bot:'ops',status:'idle',updated_at:new Date(Date.now()-3600e3).toISOString(),session_id:'sess-0123456789abcdef',
     deliverables:[{kind:'pr',ref:'https://github.com/owner/repo/pull/42'},{kind:'file',ref:'/tmp/x'}]};
   const ids=l=>l.map(c=>c.id);
   const full=mod.threadMeta(rec,{model:'model-x'},{repo_url:'https://github.com/owner/repo.git',repo_branch:'dev'});
@@ -268,4 +268,28 @@ test('thread details: agent, engine, model, state, activity, session, repo, PR a
 test('thread states use the Claude Projects vocabulary, waiting on you first',()=>{
   assert.deepEqual(mod.GROUPS.slice(0,3),['waiting','blocked','review']);
   assert.deepEqual(mod.GROUPS.map(mod.bucketLabel),['Waiting on you','Blocked','Ready for review','In progress','Idle','Resolved']);
+});
+
+test('switching profile or connection reloads the settings and refuses a write on the old document',async()=>{
+  const b=backend({settings:{labels:{}}});
+  let prof='ops';
+  sdk.host.state=sdk.host.state||{};
+  const prev=sdk.host.state.profile;
+  sdk.host.state.profile={get:()=>prof};
+  try{
+    const store=mod.settingsStore(b.ctx);
+    store.loadStarted=true;await store.load();
+    assert.equal(store.get().loading,false);assert.ok(store.get().meta);
+    const gets=()=>b.calls.filter(c=>c[0]==='GET'&&c[1]==='/settings').length;
+    const before=gets();
+    prof='scout';                       // the active profile changed: ctx.rest now targets another backend
+    assert.equal(store.stale(),true);
+    await assert.rejects(()=>store.save(d=>({...d,language:'fr'})),/profile or connection changed/);
+    assert.equal(b.puts().length,0,'nothing written with the old document');
+    await waitFor(()=>assert.equal(store.get().loading,false));
+    assert.ok(gets()>before,'reloaded from the new backend');
+    assert.equal(store.stale(),false);
+    await store.save(d=>({...d,language:'fr'}));
+    assert.equal(b.doc().language,'fr');
+  }finally{sdk.host.state.profile=prev;}
 });

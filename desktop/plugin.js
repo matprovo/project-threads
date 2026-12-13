@@ -809,6 +809,8 @@ export const MESSAGES = {
     'ps.page.appearance': 'Appearance',
     'ps.page.security': 'Security',
     'ps.page.diagnostics': 'Diagnostics',
+    'ps.err.backendChanged': 'The active profile or connection changed: the settings of the new backend are being reloaded. Nothing was saved; try again once they appear.',
+    'ps.err.loading': 'The settings are still loading; nothing was saved.',
     'ps.err.oldBackend': 'This plugin backend predates the settings page (0.8.3). Update the plugin on the machine that runs the sessions; the values below are read-only until then.',
     'ps.err.save': 'Not saved: {error}',
     'ps.err.secret': 'Not saved: settings never hold a token, key or password. Sign in with the engine’s own command instead.',
@@ -1674,6 +1676,8 @@ export const MESSAGES = {
     'ps.page.appearance': 'Apparence',
     'ps.page.security': 'Sécurité',
     'ps.page.diagnostics': 'Diagnostics',
+    'ps.err.backendChanged': 'Le profil ou la connexion active a changé : les réglages du nouveau backend se rechargent. Rien n’a été enregistré ; réessaie quand ils apparaissent.',
+    'ps.err.loading': 'Les réglages se chargent encore ; rien n’a été enregistré.',
     'ps.err.oldBackend': 'Le backend du plugin est antérieur à la page de réglages (0.8.3). Mets le plugin à jour sur la machine qui fait tourner les sessions ; d’ici là, les valeurs ci-dessous sont en lecture seule.',
     'ps.err.save': 'Non enregistré : {error}',
     'ps.err.secret': 'Non enregistré : les réglages ne contiennent jamais de jeton, clé ou mot de passe. Connecte-toi avec la commande propre au moteur.',
@@ -6251,6 +6255,9 @@ export function settingsStore(ctx, h = host) {
   let state = {loading: true, error: '', saved: '', doc: {}, meta: null, status: null, registry: normalizeRegistry(null), roster: [], exported: null};
   const emit = patch => { state = {...state, ...patch}; for (const f of subs) f(); };
   const errText = e => String(e?.message || e || '');
+  // ctx.rest suit le profil et la connexion actifs : le document affiché n'est valable que pour le
+  // backend qui l'a servi. Changement de profil/connexion → rechargement, et aucune écriture avant.
+  const backendKey = () => String(h?.state?.connectionId?.get?.() ?? '') + '|' + String(h?.state?.profile?.get?.() ?? '');
   async function loadRoster() {
     try {
       const conn = h?.state?.connectionId?.get?.();
@@ -6262,20 +6269,26 @@ export function settingsStore(ctx, h = host) {
     try { return normalizeRegistry(await ctx.rest('/harnesses'), harnessConf(doc).enabled); } catch { return normalizeRegistry(null); }
   }
   async function load() {
-    emit({loading: true, error: ''});
+    const key = backendKey();
+    store.loadedKey = key;
+    emit({loading: true, error: '', meta: null, doc: {}});
     try {
       const [status, meta, roster] = await Promise.all([ctx.rest('/status'), ctx.rest('/settings').catch(e => ({unsupported: true, error: errText(e)})), loadRoster()]);
       const registry = await loadRegistry(meta?.settings || {});
       if (status?.settings) applySettings(status.settings);
+      if (store.loadedKey !== key) return;   // un autre chargement (nouveau backend) a pris le relais
       emit({loading: false, status, meta: meta?.unsupported ? null : meta, doc: meta?.unsupported ? {} : (meta.settings || {}), registry, roster,
         error: meta?.unsupported ? t('ps.err.oldBackend') : ''});
-    } catch (e) { emit({loading: false, error: errText(e)}); }
+    } catch (e) { if (store.loadedKey === key) emit({loading: false, error: errText(e)}); }
   }
+  const stale = () => store.loadStarted && store.loadedKey !== backendKey();
   async function refreshStatus() {
     try { const status = await ctx.rest('/status'); if (status?.settings) applySettings(status.settings); emit({status}); } catch { /* the page keeps its last view */ }
   }
   // Écrit le document modifié par `change(doc)` ; conflit (autre écrivain) → relit et réapplique.
   async function save(change) {
+    if (stale()) { load(); throw Error(t('ps.err.backendChanged')); }
+    if (state.loading) throw Error(t('ps.err.loading'));
     if (!state.meta) throw Error(t('ps.err.oldBackend'));
     for (let attempt = 0; ; attempt++) {
       const next = change(JSON.parse(JSON.stringify(state.doc || {})));
@@ -6295,6 +6308,7 @@ export function settingsStore(ctx, h = host) {
     }
   }
   async function restore(backup) {
+    if (stale()) { load(); emit({error: t('ps.err.backendChanged')}); return; }
     try {
       const out = await ctx.rest('/settings/restore', {method: 'POST', body: {backup, expected_sha256: state.meta?.sha256 ?? null}});
       emit({meta: out, doc: out.settings || {}, saved: t('ps.diag.restored'), error: ''});
@@ -6309,7 +6323,7 @@ export function settingsStore(ctx, h = host) {
     try { const out = await ctx.rest('/settings/export'); emit({exported: JSON.stringify(out, null, 2)}); return out; }
     catch (e) { emit({error: settingsError(e)}); return null; }
   }
-  const store = {get: () => state, subscribe: f => { subs.add(f); return () => subs.delete(f); }, load, save, restore, probe, exportConfig, refreshStatus};
+  const store = {get: () => state, subscribe: f => { subs.add(f); return () => subs.delete(f); }, load, save, restore, probe, exportConfig, refreshStatus, stale};
   STORES.set(ctx, store);
   return store;
 }
@@ -6323,6 +6337,8 @@ function useSettingsStore(ctx) {
   const [, paint] = useState(0);
   useEffect(() => store.subscribe(() => paint(x => x + 1)), [store]);
   useEffect(() => { if (store.get().loading && !store.loadStarted) { store.loadStarted = true; store.load(); } }, [store]);
+  // Page rouverte (ou repeinte) après un changement de profil/connexion : on recharge.
+  useEffect(() => { if (store.stale()) store.load(); });
   const [, setLang] = useState(() => applyLocalePref(ctx));
   useEffect(() => onLocaleChange(setLang), []);
   return store;

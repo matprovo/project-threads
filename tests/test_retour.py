@@ -255,6 +255,19 @@ class SansNomFige(unittest.TestCase):
             self.assertNotIn(name, src)
 
 
+class LimiteRelances(unittest.TestCase):
+    def test_supervisor_uses_the_installation_follow_up_limit(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('retour', SCRIPT)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        self.assertEqual(m.max_rounds({}), m.MAX_AUTO_ROUNDS)
+        self.assertEqual(m.max_rounds({'delegation': {'max_auto_rounds': 1}}), 1)
+        self.assertEqual(m.max_rounds({'delegation': {'max_auto_rounds': 12}}), 12)
+        for bad in (0, 21, True, '3', None):
+            self.assertEqual(m.max_rounds({'delegation': {'max_auto_rounds': bad}}), m.MAX_AUTO_ROUNDS)
+
+
 class EcritureConcurrente(unittest.TestCase):
     def test_write_project_reapplies_on_a_concurrent_write_instead_of_overwriting_it(self):
         import importlib.util
