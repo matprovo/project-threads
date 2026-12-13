@@ -696,6 +696,9 @@ export const MESSAGES = {
     'tm.liveTurn': 'A turn is running in this thread right now',
     'kb.title': 'Linked Kanban cards',
     'kb.open': 'Open Kanban',
+    'deleg.pendingShort': 'instruction waiting for the end of its turn',
+    'deleg.handedShort': 'handed off',
+    'deleg.followups': '{n} follow-ups',
     'live.kanban': 'Working on the Kanban: card {id} is {col}',
     'live.coordinator': '{name} is working now',
     'kb.coordTitle': 'Kanban cards cited by {name}',
@@ -1612,6 +1615,9 @@ export const MESSAGES = {
     'tm.liveTurn': 'Un tour est en cours dans ce fil',
     'kb.title': 'Cartes Kanban liées',
     'kb.open': 'Ouvrir le Kanban',
+    'deleg.pendingShort': 'consigne en attente de la fin du tour',
+    'deleg.handedShort': 'confié',
+    'deleg.followups': '{n} relances',
     'live.kanban': 'Travail sur le Kanban : la carte {id} est {col}',
     'live.coordinator': '{name} travaille en ce moment',
     'kb.coordTitle': 'Cartes Kanban citées par {name}',
@@ -3581,7 +3587,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       ctx.storage?.set?.('suggestOff:' + projectId, state.suggestOff);
       emit();
     },
-    dismissDelegation(i) { state.delegations = (state.delegations || []).filter((_, idx) => idx !== i); emit(); },
+    dismissDelegation(i) { const drop = new Set(Array.isArray(i) ? i : [i]); state.delegations = (state.delegations || []).filter((_, idx) => !drop.has(idx)); emit(); },
     // Project settings persisted in project.json. Agent (bot) roster and model are distinct axes.
     async saveSettings(bots, default_bot) {
       const allowed = [...new Set((bots || []).filter(b => typeof b === 'string' && b !== coordinatorBot() && !hidden(b)))];
@@ -4312,15 +4318,18 @@ export function ThreadLink({threadKey, title, onOpenThread, tone, ...peek}) {
 
 // Délégation du coordinateur : une carte discrète qui reste dans la conversation (« Délégué à
 // <bot> · titre » + état du fil + Ouvrir le fil), à la place du bloc JSON qui s'écrivait puis s'effaçait.
+// Raison « en cours » d'un fil (tour en cours, carte Kanban en cours), fournie par la page projet.
+export const LiveCtx = createContext(null);
 export function DelegationCard({threadKey, title, onOpenThread, bot, statusKey, ...peek}) {
-  const st = statusOf(statusKey || 'creating');
+  const why = useContext(LiveCtx)?.(threadKey) || '';
+  const st = why ? {tone: 'warn', label: why} : statusOf(statusKey || 'creating');
   const can = !!(threadKey && onOpenThread);
   return jsxs('div', {'data-testid': 'delegation-card', 'data-thread': threadKey || '', role: 'group', 'aria-label': t('deleg.card', {bot: botLabel(bot), title}),
     style: {display: 'flex', alignItems: 'center', gap: 8, width: '100%', maxWidth: 520, boxSizing: 'border-box', margin: '4px 0', padding: '6px 10px', borderRadius: 10,
       border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', background: 'color-mix(in srgb, var(--ui-bg-elevated) 50%, transparent)'}, children: [
       jsx(Icon, {name: 'arrow-right', size: 12, style: S.muted}),
       jsxs('span', {style: {...S.col, flex: 1, minWidth: 0, gap: 0}, children: [
-        jsx('span', {style: {...S.caption, ...S.muted}, children: t('deleg.to', {bot: botLabel(bot)})}),
+        jsx('span', {style: {...S.caption, ...S.muted}, children: t('deleg.to', {bot: botLabel(bot)}) + (why ? ' · ' + bucketLabel('running') : '')}),
         jsx(ThreadLink, {threadKey, title, onOpenThread, bot, statusKey, ...peek})]}),
       jsx(Dot, {tone: st.tone, title: st.label}),
       can ? jsx(Button, {variant: 'link', size: 'xs', ...ND, style: NO_DRAG, onClick: () => onOpenThread(threadKey), children: t('deleg.open')})
@@ -4988,18 +4997,43 @@ function SuggestedThreads({p, setNotice}) {
   ]});
 }
 
-function DelegationNotices({items, onOpen, onDismiss}) {
-  if (!items?.length) return null;
-  return jsx('div', {'aria-label': t('deleg.aria'), style: {padding: '6px 16px', display: 'flex', flexDirection: 'column', gap: 6, flexShrink: 0}, children: items.map((d, i) =>
-    jsxs('div', {role: 'note', style: {...S.small, ...S.column, display: 'flex', gap: 8, alignItems: 'center', background: 'var(--ui-bg-card, var(--ui-bg-elevated))', border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', borderRadius: 8, padding: '4px 6px 4px 10px'}, children: [
-      jsx(Icon, {name: d.error ? 'warning' : 'comment-discussion', size: 14, style: d.error ? {color: 'var(--ui-yellow)'} : S.muted}),
-      jsx('span', {style: {flex: 1}, children: d.error
-        ? t('deleg.refused', {bot: botLabel(d.bot), reason: d.error})
-        : (d.handoff ? t('deleg.handoff', {bot: botLabel(d.bot), engine: engineLabel(d.handoff)})
-          : t(d.queued ? 'deleg.queued' : d.reused ? 'deleg.followup' : 'deleg.handed', {bot: botLabel(d.bot)})) + (d.title ? ' · ' + d.title : '')}),
-      d.key && !d.error ? jsx(Button, {variant: 'link', size: 'xs', ...ND, style: NO_DRAG, onClick: () => onOpen(d.key), children: t('deleg.open')}) : null,
-      jsx(Ghost, {icon: 'close', label: t('deleg.dismiss'), onClick: () => onDismiss(i)})
-    ]}, (d.key || 'err') + ':' + i))});
+// Délégations en cours, façon Claude Projects : UNE ligne vivante par fil (pas un bandeau par relance).
+// Les avis successifs d'un même fil (confié, relance, consigne en attente) se fondent : on garde le
+// dernier, le nombre de relances, et l'état réel du fil (tour en cours, consigne en attente dans
+// project.json, carte Kanban en cours). Les refus restent à part, un par bot + raison.
+export function groupDelegations(items) {
+  const out = [], byKey = new Map();
+  (items || []).forEach((d, i) => {
+    const id = d.key && !d.error ? 'k:' + d.key : 'e:' + (d.bot || '') + ':' + (d.error || d.handoff || '');
+    let g = byKey.get(id);
+    if (!g) { g = {id, key: d.key && !d.error ? d.key : '', idx: [], followups: 0, queued: false, last: d}; byKey.set(id, g); out.push(g); }
+    g.idx.push(i); g.last = d;
+    if (d.reused || d.queued) g.followups++;
+    g.queued = !!d.queued;   // the latest notice decides; the record's pending_followups refines it at render
+  });
+  return out;
+}
+function DelegationNotices({items, p, onOpen, onDismiss}) {
+  const groups = groupDelegations(items);
+  if (!groups.length) return null;
+  return jsx('div', {'aria-label': t('deleg.aria'), 'data-testid': 'delegation-notices', style: {padding: '6px 16px', display: 'flex', flexDirection: 'column', gap: 4, flexShrink: 0}, children: groups.map(g => {
+    const d = g.last, rec = g.key ? p?.state?.project?.threads?.[g.key] : null;
+    const pending = rec ? (Array.isArray(rec.pending_followups) && rec.pending_followups.length > 0) : g.queued;
+    const bucket = rec ? liveBucket(p, g.key, rec) : '';
+    const tone = d.error ? 'bad' : bucket === 'running' ? 'warn' : bucket === 'waiting' || bucket === 'blocked' ? 'bad' : bucket ? 'good' : 'muted';
+    const state = d.error ? t('deleg.refused', {bot: botLabel(d.bot), reason: d.error})
+      : d.handoff ? t('deleg.handoff', {bot: botLabel(d.bot), engine: engineLabel(d.handoff)})
+      : [pending ? t('deleg.pendingShort') : bucket ? bucketLabel(bucket) : t('deleg.handedShort'),
+         g.followups ? t('deleg.followups', {n: g.followups}) : ''].filter(Boolean).join(' · ');
+    return jsxs('div', {role: 'note', 'data-deleg': g.key || g.id, style: {...S.small, display: 'flex', gap: 8, alignItems: 'center', minWidth: 0, background: 'var(--ui-bg-card, var(--ui-bg-elevated))', border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', borderRadius: 8, padding: '3px 6px 3px 10px'}, children: [
+      jsx(Dot, {tone, title: state}),
+      jsx('span', {style: {color: 'var(--ui-text-primary)', whiteSpace: 'nowrap'}, children: botLabel(d.bot)}),
+      jsx('span', {title: rec?.title || d.title || '', style: {flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--ui-text-secondary)'}, children: rec?.title || d.title || ''}),
+      jsx('span', {'data-testid': 'deleg-state', style: {...S.muted, whiteSpace: 'nowrap'}, children: state}),
+      g.key ? jsx(Button, {variant: 'link', size: 'xs', ...ND, style: NO_DRAG, onClick: () => onOpen(g.key), children: t('deleg.open')}) : null,
+      jsx(Ghost, {icon: 'close', label: t('deleg.dismiss'), onClick: () => onDismiss(g.idx)})
+    ]}, g.id);
+  })});
 }
 
 // Liste des fils. `view` (facultatif) = vue personnalisée : restreint aux états cochés.
@@ -6169,7 +6203,8 @@ function ProjectView({ctx, p, onBack}) {
   const [look, setLook] = useState(() => appearance(ctx));
   useEffect(() => onAppearanceChange(() => setLook(appearance(ctx))), []);
   useProjectKanban(p);
-  return jsx(AppearanceCtx.Provider, {value: look, children: jsx(MediaContext.Provider, {value: mediaReader, children: jsxs('div', {style: S.page, children: [
+  const liveOf = k => (k ? liveReason(p, k) : '');
+  return jsx(AppearanceCtx.Provider, {value: look, children: jsx(LiveCtx.Provider, {value: liveOf, children: jsx(MediaContext.Provider, {value: mediaReader, children: jsxs('div', {style: S.page, children: [
     jsxs('div', {'data-testid': 'project-header', style: {...S.bar, paddingRight: WINDOW_CONTROLS_RESERVE}, children: [
       jsxs(Button, {variant: 'ghost', size: 'sm', ...ND, style: {...NO_DRAG, color: 'var(--ui-text-tertiary)'}, onClick: onBack, 'aria-label': t('page.allProjects'), children: [jsx(Icon, {name: 'folder-library'}), t('page.projects'), jsx(Icon, {name: 'chevron-right', size: 12})]}),
       jsx('strong', {style: {fontSize: 13, fontWeight: 600}, children: (st.project?.icon ? st.project.icon + ' ' : '') + (st.project?.name || '')}),
@@ -6198,7 +6233,7 @@ function ProjectView({ctx, p, onBack}) {
           p.isPilot ? null : jsx(Button, {variant: 'link', size: 'xs', onClick: () => setSettingsOpen(true), children: t('page.pickCoordinator')})]}) : null,
         mainStatus === 'uncertain' ? jsxs('div', {role: 'alert', style: {padding: '8px 16px', ...S.small}, children: [t('page.mainUnconfirmed'), jsx(Button, {variant: 'link', size: 'xs', onClick: () => p.recreateMain().catch(e => setNotice(e.message)), children: t('page.newConversation')})]}) : null,
         main && !st.project?.paused ? jsx(SuggestedThreads, {p, setNotice}) : null,
-        jsx(DelegationNotices, {items: st.delegations, onOpen: openThread, onDismiss: i => p.dismissDelegation(i)}),
+        jsx(DelegationNotices, {items: st.delegations, p, onOpen: openThread, onDismiss: i => p.dismissDelegation(i)}),
         st.project?.paused ? jsx(PausedBanner, {p, setNotice}) : jsx(Composer, {placeholder: t('page.writeTo', {name: master}), disabled: !main || main.running || main.uncertain, attachments: open ? [] : attachments, onDrop: drop,
           hint: main?.running ? t('page.replying', {name: master}) : t('page.coordinatorHint', {name: master}),
           controls: main ? jsx(ComposerModelBar, {p, k: 'main', setNotice}) : null,
@@ -6240,7 +6275,7 @@ function ProjectView({ctx, p, onBack}) {
     importing ? jsx(ImportSessionDialog, {p, setNotice, onClose: () => setImporting(false)}) : null,
     settingsOpen ? jsx(Modal, {title: t('settings.title'), onClose: () => setSettingsOpen(false),
       children: jsx(Settings, {ctx, p, setNotice, attachments, onAttach: toggleAttach, onLeave: note => { setSettingsOpen(false); onBack(note); }})}) : null
-  ]})})});
+  ]})})})});
 }
 
 export function projectSlug(name) {

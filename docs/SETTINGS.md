@@ -79,3 +79,6 @@ setting removes its key (additive, reversible).
 - Live state: a thread shows as running when its session has a turn in progress, or when one of its
   linked cards is Running or in Review on the native board (read every 30 s while a card is not done).
   The overview also says when the coordinator itself is working. Nothing is written to project.json.
+- Delegation notices above the coordinator composer are grouped: one live line per thread (agent, title,
+  real state, number of follow-ups, "instruction waiting" while `pending_followups` is not empty) instead
+  of one banner per follow-up. The "Delegated to …" card in the conversation shows the same live state.

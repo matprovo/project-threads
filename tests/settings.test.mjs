@@ -484,3 +484,17 @@ test('shared coordinator session: cards it cites are tied to the delegated threa
   fireEvent.click(linked); assert.deepEqual(opened,['th1']);
   assert.equal(box.querySelector('[data-card="t_55c01c3c"] [data-card-thread]').textContent,'no thread');
 });
+
+test('delegation notices: one live line per thread instead of a banner per follow-up',()=>{
+  const items=[
+    {key:'th1',bot:'ops',title:'Fix login',reused:false},
+    {key:'th1',bot:'ops',title:'Fix login',reused:true},
+    {key:'th1',bot:'ops',title:'Fix login',reused:true},
+    {key:'th1',bot:'ops',title:'Fix login',queued:true},
+    {key:'th2',bot:'scout',title:'Audit'},
+    {bot:'ghost',error:'not allowed'},{bot:'ghost',error:'not allowed'}];
+  const g=mod.groupDelegations(items);
+  assert.deepEqual(g.map(x=>x.id),['k:th1','k:th2','e:ghost:not allowed']);
+  assert.equal(g[0].followups,3); assert.equal(g[0].queued,true); assert.deepEqual(g[0].idx,[0,1,2,3]);
+  assert.deepEqual(g[2].idx,[5,6]);
+});
