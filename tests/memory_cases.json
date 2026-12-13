@@ -1,0 +1,6 @@
+[
+  {"md": "", "text": "Noté.\n```hermes-memory\n{\"remember\":\"Toujours  viser la branche main.\"}\n```", "want": "# MEMORY.md\n\n- Toujours viser la branche main.\n"},
+  {"md": "# MEMORY.md\n\n- Toujours viser la branche main.\n", "text": "```hermes-memory\n{\"remember\":\"toujours viser la branche MAIN.\"}\n```\n```hermes-memory\n{\"remember\":\"Pas de merge sans accord.\"}\n```", "want": "# MEMORY.md\n\n- Toujours viser la branche main.\n- Pas de merge sans accord.\n"},
+  {"md": "# MEMORY.md\n\n- Toujours viser la branche main.\n- Pas de merge sans accord.\n", "text": "```hermes-memory\n{\"forget\":\"branche main\"}\n```\n```hermes-memory\nnot json\n```", "want": "# MEMORY.md\n\n- Pas de merge sans accord.\n"},
+  {"md": "# MEMORY.md\n\n- Seule note\n", "text": "```hermes-memory\n{\"forget\":\"seule note\"}\n```", "want": "# MEMORY.md\n\n"}
+]
