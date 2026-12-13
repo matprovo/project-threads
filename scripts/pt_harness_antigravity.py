@@ -40,6 +40,9 @@ API_PROVIDERS = {'gemini', 'gemini-api-key', 'agent-platform', 'vertex', 'vertex
 
 class Antigravity(H.Adapter):
     id, label = 'antigravity', 'Antigravity'
+    BINARY_NAMES = ('agy',)
+    INSTALL = ('curl -fsSL https://antigravity.google/cli/install.sh | bash',)
+    LOGIN = 'agy'
     MIN_VERSION = (1, 5, 7)            # `agy -p` in auto-or-pinned mode, stream-json in/out
     MODES = {'read-only': 'plan', 'workspace-write': 'accept-edits', 'full': 'auto'}
     FLAGS = ('--print', '--output-format', '--input-format', '--mode', '--sandbox', '--model', '--conversation',
@@ -55,14 +58,11 @@ class Antigravity(H.Adapter):
     def auth_mode(self):
         return self.options.get('auth_mode', 'subscription')
 
-    def binary(self):
-        return self.options.get('binary') or shutil.which('agy', path=self.base_env.get('PATH'))
-
     def env(self):
         extra = list(self.options.get('env_pass') or [])
         if self.auth_mode == 'api':
             extra += ['GEMINI_API_KEY', 'AGY_ADC_AUTH', 'GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_CLOUD_PROJECT']
-        env = H.child_env(extra, self.base_env)
+        env = self.with_bin_path(H.child_env(extra, self.base_env))
         if self.auth_mode == 'subscription':
             for k in self.STRIP:
                 env.pop(k, None)
@@ -86,7 +86,7 @@ class Antigravity(H.Adapter):
     def detect(self):
         b = self.binary()
         if not b:
-            return {'installed': False, 'binary': None, 'version': None}
+            return self.not_found()
         code, out, err = H._run([b, '--version'], self.env(), 15)   # not in the documented reference: best effort
         m = H.VERSION_RE.search(out + err) if code == 0 else None
         if m:

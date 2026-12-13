@@ -389,6 +389,11 @@ def restore_settings(dir_fd: int, which: str, expected: str | None) -> dict:
         return settings_doc(dir_fd)
 
 
+class CheckBinary(BaseModel):
+    harness: str
+    path: str
+
+
 class SettingsPut(BaseModel):
     model_config = ConfigDict(extra='forbid')
     settings: dict
@@ -1273,8 +1278,18 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
         except (OSError, ValueError):
             raw = {}
         with lock:
-            HX.availability(raw if isinstance(raw, dict) else {}, base.parent, force=True)
+            HX.availability(raw if isinstance(raw, dict) else {}, base.parent, force=True, every=True)
         return HX.public_status(base.parent)
+
+    @router.post('/harnesses/check-binary')
+    def harnesses_check_binary(body: CheckBinary):
+        # A path the person typed for one engine: absolute, exists, executable; ONLY `<path> --version`
+        # is run (nothing installed, nothing saved here: the page saves it through PUT /settings).
+        if HX is None:
+            raise HTTPException(503, 'harness module missing')
+        if body.harness not in HX.KNOWN or body.harness == HX.NATIVE:
+            raise HTTPException(422, 'harness.unknown')
+        return HX.check_binary(body.path)
 
     @router.post('/workdir/check')
     def check_folder(body: CheckFolder):
