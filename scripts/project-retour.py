@@ -1148,6 +1148,19 @@ def coordinator_reply_after(db, session_id, mid):
     return ''
 
 
+def result_admitted(bot, mid):
+    """True when B's store already holds this mandate's [MANDATE RESULT] as a user turn: the CLI admitted it
+    (whatever its exit code), so it must never be sent again. Unreadable store = False."""
+    try:
+        with ro(state_db(bot)) as db:
+            if 'content' not in cols(db, 'messages'):
+                return False
+            return db.execute("SELECT 1 FROM messages WHERE role='user' AND content LIKE ? LIMIT 1",
+                              ('%[MANDATE RESULT id=' + mid + ' %',)).fetchone() is not None
+    except (sqlite3.Error, OSError):
+        return False
+
+
 def _clean_answer(text, n=THREAD_RESULT_MAX):
     t = DELEG.sub('', str(text or '')).strip()
     return t if len(t) <= n else t[:n].rstrip() + ' …'
@@ -1232,6 +1245,12 @@ def mandate_returns(pid, pj, proj, conf, lang, now, dry):
                     M.end_return(pfd, rec['id'], 'skipped', now, status=status, error='no source bot', result=summary[:2000])
                 log('%s: mandat %s terminé (%s), pas de bot source' % (pid, rec['id'], status))
                 continue
+            if result_admitted(via, rec['id']):
+                # A previous pass admitted it but died before recording: never a second relay.
+                with M.Locked(pfd):
+                    M.end_return(pfd, rec['id'], 'sent', now, status=status, result=summary[:2000], returned_to=via)
+                log('%s: résultat du mandat %s déjà dans le Bot Chat de %s' % (pid, rec['id'], via))
+                continue
             env = M.wrap_result(rec['id'], pid, proj.get('name') or pid, status, str(src.get('agent') or ''), via, summary, lang)
             with tempfile.NamedTemporaryFile('w', encoding='utf-8', suffix='.txt', delete=False) as f:
                 f.write(env)
@@ -1251,7 +1270,9 @@ def mandate_returns(pid, pj, proj, conf, lang, now, dry):
                 except OSError:
                     pass
             # 0 = admitted; a timeout may have gone through: never resent (state uncertain, visible).
-            state = 'sent' if code in (0, 3) else 'uncertain' if code is None else 'failed'
+            # A non-zero exit AFTER admission (turn error, reply linger) is not a failure to retry: B may
+            # already have relayed it. Only a run that left nothing in B's Bot Chat is retried.
+            state = 'sent' if code in (0, 3) else 'uncertain' if code is None or result_admitted(via, rec['id']) else 'failed'
             with M.Locked(pfd):
                 M.end_return(pfd, rec['id'], state, now, status=status if state != 'failed' else '',
                              error='' if state == 'sent' else err.strip(), result=summary[:2000], returned_to=via)
