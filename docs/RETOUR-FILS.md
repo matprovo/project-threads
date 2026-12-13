@@ -3,11 +3,11 @@
 Comme dans Claude Projects : quand un fil que le coordinateur a délégué termine (ou échoue), le
 coordinateur en est prévenu et résume le résultat dans le chat principal, avec un lien vers le fil.
 
-## Constat avant 0.6.21 (sessions réelles du GX10, lues en lecture seule, 2026-12-12)
-- Projet « Hermes Dev » : Jarvis délègue à Julien à 02:32:17Z (bloc `hermes-delegate`), le fil reçoit
+## Constat avant 0.6.21 (sessions réelles de la machine des bots, lues en lecture seule, 2026-12-12)
+- Projet de recette : le coordinateur délègue à un bot à 02:32:17Z (bloc `hermes-delegate`), le fil reçoit
   la consigne à 02:32:19Z et donne sa réponse finale à 02:45:48Z. **Aucun message** n'arrive ensuite
-  dans la session de Jarvis, et `project.json` garde le fil en `active`, résumé vide.
-- Projet « claude-project-plugin » : le fil échoue (« usage limit reached ») ; Jarvis n'en sait rien.
+  dans la session du coordinateur, et `project.json` garde le fil en `active`, résumé vide.
+- Autre projet : le fil échoue (« usage limit reached ») ; le coordinateur n'en sait rien.
 
 ## Fonctionnement
 1. Un tour **demandé par le coordinateur** (délégation, nouveau fil ou suite sur le même chantier) est
@@ -26,7 +26,7 @@ coordinateur en est prévenu et résume le résultat dans le chat principal, ave
    fil délégué (marqué, ou rattaché à un chantier), le retour est envoyé.
 
 ## Desktop fermé (0.6.22) : `scripts/project-retour.py` en tâche planifiée native
-Vérifié en lecture seule dans le cœur installé sur le GX10 (hermes-agent 750c82d8c6) :
+Vérifié en lecture seule dans le cœur installé sur la machine des bots (hermes-agent 750c82d8c6) :
 - Le gateway est le seul propriétaire des sessions. `hermes chat --resume <session> --query-file f --oneshot`
   passe par le gateway canonique (`hermes_cli/gateway_chat.py`) : session.resume puis prompt.submit, le tour
   tourne DANS le gateway (pas de second écrivain). Auth = socket unix `~/.hermes/gateway.sock` (même utilisateur),
@@ -66,8 +66,8 @@ Aucun redémarrage (ni gateway, ni :9122/:9135), aucune permission ni config de 
 - Un tour arrêté par la personne (interruption) n'est pas rapporté.
 
 ## Coordinateur autonome (0.6.23)
-Constat (session réelle de Jarvis, projet hermes-dev, 2026-12-12) : la délégation marchait (2 blocs → 2 fils
-ouverts en 1–2 s), mais Jarvis attendait un « go » à chaque étape et faisait lui-même des vérifications
+Constat (session réelle du coordinateur, projet de recette, 2026-12-12) : la délégation marchait (2 blocs → 2 fils
+ouverts en 1–2 s), mais le coordinateur attendait un « go » à chaque étape et faisait lui-même des vérifications
 (terminal) au lieu de déléguer ; à « qu'est-ce que t'en penses ? » il proposait sans lancer. La consigne
 n'était envoyée qu'au premier message (150 messages plus tôt), et le retour de fil disait « ne redélègue pas ».
 - Consigne coordinateur : déléguer d'office toute demande de faire/corriger/vérifier/enquêter/installer/préparer,
@@ -79,7 +79,7 @@ n'était envoyée qu'au premier message (150 messages plus tôt), et le retour d
   renvoie donc une fois) et toutes les 12 réponses du coordinateur.
 
 ## Aller-retour automatique coordinateur ↔ fil (0.6.24)
-Le retour remontait, mais la relance de Jarvis vers le fil n'était exécutée que par Desktop ouvert : Desktop
+Le retour remontait, mais la relance du coordinateur vers le fil n'était exécutée que par Desktop ouvert : Desktop
 fermé, la boucle s'arrêtait après le premier retour.
 - **Desktop fermé** : à chaque passage, `project-retour.py` lit les 3 dernières réponses du coordinateur ; une
   consigne `hermes-delegate` vers un chantier qui a DÉJÀ son fil (même bot, fil non clos, fil au repos,

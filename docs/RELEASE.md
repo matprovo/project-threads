@@ -1,5 +1,21 @@
 # Versionnage, Release et mise à jour
 
+## Une seule branche (depuis 0.7.13)
+`main` porte à la fois le paquet, les tests (`tests/`), la doc (`docs/`) et les scripts de
+maintenance. La branche `source` et les piles `*-source` sont de l'historique figé : on n'y
+pousse plus rien. Chaque PR lance la suite complète (`.github/workflows/tests.yml`) :
+
+```bash
+# dépendances de test hors dépôt
+mkdir -p /tmp/deps && (cd /tmp/deps && npm init -y >/dev/null && npm i jsdom react react-dom @testing-library/react)
+python3 -m pip install fastapi httpx
+export HERMES_DESKTOP_PACKAGE_JSON=/tmp/deps/package.json
+node --test tests/ui.test.mjs                # kit natif
+SDK_MOCK=min node --test tests/ui.test.mjs   # build sans kit
+node --test tests/i18n.test.mjs
+python3 -m unittest discover -s tests
+```
+
 ## Source de vérité unique
 La version du plugin vit dans **`plugin.yaml`** (`version:`). Elle est :
 - lue par le backend (`dashboard/plugin_api.py`, `_plugin_version()`) et exposée par **`GET /status`** (`"version"`), et utilisée comme `version` de seed des nouveaux `project.json` ;
@@ -8,7 +24,7 @@ La version du plugin vit dans **`plugin.yaml`** (`version:`). Elle est :
 Il n'y a donc plus qu'un seul endroit à bumper.
 
 ## En un geste (recommandé)
-1. Dans la PR, bumper `version:` de `plugin.yaml` ; au merge sur `preview/claude-projects-0.1`, `release.yml` crée seul le tag `vX.Y.Z` et publie la Release (rien à tagger à la main).
+1. Dans la PR, bumper `version:` de `plugin.yaml` **et** la constante de repli `VERSION` de `desktop/plugin.js` (le workflow refuse si elles diffèrent) ; au merge sur `main`, `release.yml` crée seul le tag `vX.Y.Z` et publie la Release (rien à tagger à la main).
 2. Sur la machine Hermes, une seule commande : `scripts/install-and-restart.sh` (update.sh avec sauvegarde, `settings.json` gardé).
 3. Il demande `[o/N]` puis redémarre **uniquement** `hermes-desktop-backend.service` et `hermes-remote-access.service` (jamais `hermes-gateway.service`, jamais vLLM).
 4. Il vérifie que `GET /status` sert la nouvelle version (`HERMES_AUTH='Bearer …'` si `/status` répond 401).

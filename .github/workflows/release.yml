@@ -44,6 +44,10 @@ jobs:
           if ! printf '%s' "$MANIFEST" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
             echo "::error::version de plugin.yaml invalide : '$MANIFEST' (attendu X.Y.Z)"; exit 1
           fi
+          DESKTOP="$(sed -n "s/^export const VERSION = '\([0-9.]*\)'.*/\1/p" desktop/plugin.js | head -1)"
+          if [ "$DESKTOP" != "$MANIFEST" ]; then
+            echo "::error::VERSION de desktop/plugin.js ($DESKTOP) différente de plugin.yaml ($MANIFEST)"; exit 1
+          fi
           TAG="v$MANIFEST"
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then
             if [ "$GITHUB_REF_NAME" != "$TAG" ]; then
