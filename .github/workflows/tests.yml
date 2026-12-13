@@ -72,5 +72,12 @@ jobs:
           HERMES_DESKTOP_PACKAGE_JSON: ${{ runner.temp }}/deps/package.json
         run: node --test tests/harness.test.mjs
 
+      - name: Page de réglages (kit natif + build sans kit)
+        env:
+          HERMES_DESKTOP_PACKAGE_JSON: ${{ runner.temp }}/deps/package.json
+        run: |
+          node --test --test-timeout=60000 tests/settings.test.mjs
+          SDK_MOCK=min node --test --test-timeout=60000 tests/settings.test.mjs
+
       - name: Backend et scripts (Python)
         run: python -m unittest discover -s tests -v

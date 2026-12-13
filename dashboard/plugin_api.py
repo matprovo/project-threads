@@ -98,7 +98,8 @@ def load_settings(data_root: Path) -> dict:
     Read on every /status so an edit applies on the next reopen, without a restart.
     """
     out = {'labels': {}, 'coordinator_label': '', 'default_bots': [], 'default_coordinator_bot': '',
-           'hidden_bots': [], 'pilot_name': '', 'media_roots': [], 'harnesses': public_harness_settings({})}
+           'hidden_bots': [], 'pilot_name': '', 'media_roots': [], 'max_auto_rounds': 0,
+           'harnesses': public_harness_settings({})}
     try:
         st = os.lstat(data_root / SETTINGS_FILE)
         if not stat.S_ISREG(st.st_mode) or st.st_size > LIMIT:
@@ -117,12 +118,287 @@ def load_settings(data_root: Path) -> dict:
     for key in ('default_bots', 'hidden_bots'):
         if isinstance(raw.get(key), list):
             out[key] = list(dict.fromkeys(b for b in map(_clean_profile, raw[key][:64]) if b))
+    rounds = raw.get('delegation', {}).get('max_auto_rounds') if isinstance(raw.get('delegation'), dict) else None
+    if isinstance(rounds, int) and not isinstance(rounds, bool) and 1 <= rounds <= 20:
+        out['max_auto_rounds'] = rounds              # 0 = the plugin's built-in default
     if isinstance(raw.get('media_roots'), list):
         out['media_roots'] = list(dict.fromkeys(r.strip() for r in raw['media_roots'][:16]
                                                 if isinstance(r, str) and r.strip().startswith('/') and len(r) <= WORKDIR_LIMIT
                                                 and not any(ord(c) < 32 for c in r) and '..' not in Path(r.strip()).parts))
     out['harnesses'] = public_harness_settings(raw)
     return out
+
+
+# -- Plugin settings page (Settings ▸ Plugins ▸ Project Threads) ----------------------------------
+# settings.json is versioned from 0.8.3 (schema_version 2). The migration is ADDITIVE: every v1 key is
+# kept with its meaning, new sections are optional, unknown keys are preserved untouched, so an older
+# plugin keeps reading a v2 file (load_settings picks the keys it knows). The first v2 write saves the
+# original file as settings.json.bak-v1 (once, never overwritten); every write keeps the previous file
+# as settings.json.bak. Both can be restored from the page (reversible both ways).
+# No secret ever lives here: a key that looks like a credential is refused on write and redacted on
+# export. External engines authenticate with their own official login; this file only says WHICH
+# engines may run and how, never with which token.
+SETTINGS_SCHEMA = 2
+SETTINGS_LOCK = '.settings.lock'
+SETTINGS_BACKUPS = {'v1': 'settings.json.bak-v1', 'previous': 'settings.json.bak'}
+_SECRET_KEY_RE = re.compile(r'(token|secret|passw|api[_-]?key|apikey|credential|cookie|bearer|private[_-]?key|oauth)', re.I)
+_ENV_NAME_RE = re.compile(r'^[A-Z][A-Z0-9_]{0,63}$')
+_ENGINE_ID_RE = re.compile(r'^[a-z0-9][a-z0-9-]{0,39}$')
+HARNESS_PERMISSIONS = ('read-only', 'workspace-write', 'full')
+HARNESS_ON_UNAVAILABLE = ('ask', 'next', 'fail')
+
+
+def _bad(code: str):
+    raise HTTPException(422, 'settings.' + code)
+
+
+def _secret_keys(obj, path=''):
+    """Paths of keys that look like credentials, anywhere in the document."""
+    out = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            p = path + '.' + str(k) if path else str(k)
+            if isinstance(k, str) and _SECRET_KEY_RE.search(k) and k not in ('auth_mode',):
+                out.append(p)
+            out += _secret_keys(v, p)
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj[:256]):
+            out += _secret_keys(v, path + '[%d]' % i)
+    return out
+
+
+def redact_settings(obj):
+    """Copy of the document with every credential-looking value replaced (export, diagnostics)."""
+    if isinstance(obj, dict):
+        return {k: ('[redacted]' if isinstance(k, str) and _SECRET_KEY_RE.search(k) and k != 'auth_mode' else redact_settings(v))
+                for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [redact_settings(v) for v in obj]
+    return obj
+
+
+def _profiles(v, code):
+    if not isinstance(v, list) or len(v) > 64 or any(not _clean_profile(x) for x in v):
+        _bad(code)
+    return list(dict.fromkeys(x.strip() for x in v))
+
+
+def _engines(v, code):
+    if not isinstance(v, list) or len(v) > 32 or any(not isinstance(x, str) or not _ENGINE_ID_RE.fullmatch(x) for x in v):
+        _bad(code)
+    return list(dict.fromkeys(v))
+
+
+def _int(v, lo, hi, code):
+    if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
+        _bad(code)
+    return v
+
+
+def validate_settings(doc) -> dict:
+    """Check the keys this plugin owns; keep every other key as is. Raises HTTPException(422, 'settings.<code>')."""
+    if not isinstance(doc, dict):
+        _bad('notObject')
+    if _secret_keys(doc):
+        _bad('secret')
+    out = dict(doc)
+    out['schema_version'] = SETTINGS_SCHEMA
+    if 'labels' in out:
+        if not isinstance(out['labels'], dict) or len(out['labels']) > 64:
+            _bad('labels')
+        for k, v in out['labels'].items():
+            if not _clean_profile(k) or (v != '' and not _clean_label(v)):
+                _bad('labels')
+        out['labels'] = {k: v.strip() for k, v in out['labels'].items() if v.strip()}
+    for key, limit in (('coordinator_label', 40), ('pilot_name', 120)):
+        if key in out and (not isinstance(out[key], str) or (out[key].strip() and not _clean_label(out[key], limit))):
+            _bad(key)
+    if 'default_coordinator_bot' in out and out['default_coordinator_bot'] != '' and not _clean_profile(out['default_coordinator_bot']):
+        _bad('default_coordinator_bot')
+    for key in ('default_bots', 'hidden_bots'):
+        if key in out:
+            out[key] = _profiles(out[key], key)
+    if 'language' in out and out['language'] not in ('', 'en', 'fr'):
+        _bad('language')
+    if 'media_roots' in out:
+        roots = out['media_roots']
+        if not isinstance(roots, list) or len(roots) > 16 or any(
+                not isinstance(r, str) or not r.strip().startswith('/') or len(r) > WORKDIR_LIMIT
+                or any(ord(c) < 32 for c in r) or '..' in Path(r.strip()).parts for r in roots):
+            _bad('media_roots')
+    if 'mandates' in out:
+        m = out['mandates']
+        if not isinstance(m, dict) or ('return_to_bot_chat' in m and not isinstance(m['return_to_bot_chat'], bool)):
+            _bad('mandates')
+    if 'delegation' in out:
+        d = out['delegation']
+        if not isinstance(d, dict):
+            _bad('delegation')
+        if 'max_auto_rounds' in d:
+            _int(d['max_auto_rounds'], 1, 20, 'delegation')
+    if 'harnesses' in out:
+        h = out['harnesses']
+        if not isinstance(h, dict):
+            _bad('harnesses')
+        if 'enabled' in h:
+            h['enabled'] = _engines(h['enabled'], 'harnesses')
+        if 'default' in h and (not isinstance(h['default'], str) or not _ENGINE_ID_RE.fullmatch(h['default'])):
+            _bad('harnesses')
+        if 'on_unavailable' in h and h['on_unavailable'] not in HARNESS_ON_UNAVAILABLE:
+            _bad('harnesses')
+        if 'permission' in h and h['permission'] not in HARNESS_PERMISSIONS:
+            _bad('harnesses')
+        engines = h.get('engines', {})
+        if not isinstance(engines, dict) or len(engines) > 32 or any(not _ENGINE_ID_RE.fullmatch(str(k)) or not isinstance(v, dict) for k, v in engines.items()):
+            _bad('engines')
+        for e in engines.values():
+            if 'auth_mode' in e and e['auth_mode'] not in ('subscription', 'api'):
+                _bad('engines')
+            if 'env_pass' in e and (not isinstance(e['env_pass'], list) or len(e['env_pass']) > 32
+                                    or any(not isinstance(n, str) or not _ENV_NAME_RE.fullmatch(n) or n.startswith('HERMES_') for n in e['env_pass'])):
+                _bad('env_pass')
+            if 'max_turns' in e:
+                _int(e['max_turns'], 1, 500, 'engines')
+            for k in ('binary', 'model'):
+                if k in e and (not isinstance(e[k], str) or len(e[k]) > 300 or any(ord(c) < 32 for c in e[k])):
+                    _bad('engines')
+            if e.get('binary') and (not e['binary'].startswith('/') or '..' in Path(e['binary']).parts):
+                _bad('binary')
+    if 'agents' in out:
+        a = out['agents']
+        if not isinstance(a, dict) or len(a) > 64:
+            _bad('agents')
+        for k, v in a.items():
+            if not _clean_profile(k) or not isinstance(v, dict):
+                _bad('agents')
+            if v.get('harness') not in (None, '') and (not isinstance(v['harness'], str) or not _ENGINE_ID_RE.fullmatch(v['harness'])):
+                _bad('agents')
+            if 'harnesses' in v:
+                v['harnesses'] = _engines(v['harnesses'], 'agents')
+            if v.get('permission') not in (None, '') and v['permission'] not in HARNESS_PERMISSIONS:
+                _bad('agents')
+    text = json.dumps(out, ensure_ascii=False, indent=2)
+    if len(text.encode('utf-8')) > LIMIT:
+        _bad('tooLarge')
+    return out
+
+
+class _SettingsLock:
+    def __init__(self, dir_fd: int):
+        self.dir_fd = dir_fd
+
+    def __enter__(self):
+        self.fd = os.open(SETTINGS_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=self.dir_fd)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self.fd)
+
+
+def _read_bytes(dir_fd: int, name: str) -> bytes | None:
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise HTTPException(403, 'settings.unreadable') from None
+    with os.fdopen(fd, 'rb') as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_size > LIMIT:
+            raise HTTPException(403, 'settings.unreadable')
+        return f.read(LIMIT + 1)
+
+
+def _put_bytes(dir_fd: int, name: str, data: bytes) -> None:
+    temp = '.st-' + uuid.uuid4().hex + '.tmp'
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
+    finally:
+        try:
+            os.unlink(temp, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+
+
+def settings_doc(dir_fd: int) -> dict:
+    """The raw settings document as the page edits it (unknown keys included) + its revision."""
+    raw = _read_bytes(dir_fd, SETTINGS_FILE)
+    doc, valid = {}, True
+    if raw is not None:
+        try:
+            doc = json.loads(raw.decode('utf-8'))
+            if not isinstance(doc, dict):
+                doc, valid = {}, False
+        except (ValueError, UnicodeDecodeError):
+            doc, valid = {}, False
+    version = doc.get('schema_version') if isinstance(doc.get('schema_version'), int) else (1 if raw is not None else 0)
+    backups = {}
+    for k, name in SETTINGS_BACKUPS.items():
+        try:
+            backups[k] = stat.S_ISREG(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode)
+        except OSError:
+            backups[k] = False
+    return {'settings': doc, 'sha256': hashlib.sha256(raw).hexdigest() if raw is not None else None, 'exists': raw is not None,
+            'valid': valid, 'schema_version': version, 'latest_schema': SETTINGS_SCHEMA, 'backups': backups}
+
+
+def write_settings(dir_fd: int, doc, expected: str | None) -> dict:
+    clean = validate_settings(doc)
+    data = (json.dumps(clean, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+    with _SettingsLock(dir_fd):
+        raw = _read_bytes(dir_fd, SETTINGS_FILE)
+        if (hashlib.sha256(raw).hexdigest() if raw is not None else None) != expected:
+            raise HTTPException(409, 'Revision conflict; reread before explicit retry')
+        if raw is not None:
+            try:
+                old = json.loads(raw.decode('utf-8'))
+            except (ValueError, UnicodeDecodeError):
+                old = None
+            first_v2 = not (isinstance(old, dict) and isinstance(old.get('schema_version'), int) and old['schema_version'] >= 2)
+            if first_v2 and _read_bytes(dir_fd, SETTINGS_BACKUPS['v1']) is None:
+                _put_bytes(dir_fd, SETTINGS_BACKUPS['v1'], raw)    # the original v1 file, kept once and for good
+            _put_bytes(dir_fd, SETTINGS_BACKUPS['previous'], raw)
+        _put_bytes(dir_fd, SETTINGS_FILE, data)
+        return settings_doc(dir_fd)
+
+
+def restore_settings(dir_fd: int, which: str, expected: str | None) -> dict:
+    name = SETTINGS_BACKUPS.get(which)
+    if not name:
+        _bad('backup')
+    with _SettingsLock(dir_fd):
+        raw = _read_bytes(dir_fd, SETTINGS_FILE)
+        if (hashlib.sha256(raw).hexdigest() if raw is not None else None) != expected:
+            raise HTTPException(409, 'Revision conflict; reread before explicit retry')
+        backup = _read_bytes(dir_fd, name)
+        if backup is None:
+            raise HTTPException(404, 'settings.noBackup')
+        if raw is not None:
+            _put_bytes(dir_fd, SETTINGS_BACKUPS['previous'], raw)   # restoring is itself reversible
+        _put_bytes(dir_fd, SETTINGS_FILE, backup)
+        return settings_doc(dir_fd)
+
+
+class SettingsPut(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    settings: dict
+    expected_sha256: str | None = Field(default=None, max_length=64)
+
+
+class SettingsRestore(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    backup: str = Field(max_length=20)
+    expected_sha256: str | None = Field(default=None, max_length=64)
 
 
 
@@ -935,8 +1211,51 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
         return {'plugin': 'hermes-projects', 'version': PLUGIN_VERSION, 'multiproject': True, 'machine': socket.gethostname(),
                 'update_url': PLUGIN_UPDATE_URL,
                 'root': str(base), 'legacy_root': str(pilot) if has_pilot() else None, 'files': sorted(FILES), 'projects': ids,
-                'settings': settings(), 'workdir': True, 'lifecycle': True, 'media': True, 'inbox_enabled': inbox_token(base.parent) is not None, 'inbox_claim': True,
+                'settings': settings(), 'workdir': True, 'lifecycle': True, 'media': True, 'inbox_enabled': inbox_token(base.parent) is not None, 'inbox_claim': True, 'settings_page': SETTINGS_SCHEMA,
                 'supervisor': supervisor_status(base.parent)}
+
+    # -- Settings page (Settings ▸ Plugins ▸ Project Threads) --------------------------------------
+    def open_root():
+        try:
+            return _open_base(base.parent)
+        except (HTTPException, OSError):
+            raise HTTPException(403, 'settings.unreadable') from None
+
+    @router.get('/settings')
+    def get_settings():
+        fd = open_root()
+        try:
+            return settings_doc(fd)
+        finally:
+            os.close(fd)
+
+    @router.put('/settings')
+    def put_settings(body: SettingsPut):
+        fd = open_root()
+        try:
+            return write_settings(fd, body.settings, body.expected_sha256)
+        finally:
+            os.close(fd)
+
+    @router.post('/settings/restore')
+    def post_settings_restore(body: SettingsRestore):
+        fd = open_root()
+        try:
+            return restore_settings(fd, body.backup, body.expected_sha256)
+        finally:
+            os.close(fd)
+
+    @router.get('/settings/export')
+    def export_settings():
+        """Configuration to share or attach to a bug report: never a secret, never the inbox token."""
+        fd = open_root()
+        try:
+            doc = settings_doc(fd)
+        finally:
+            os.close(fd)
+        return {'exported_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'plugin': 'hermes-projects',
+                'version': PLUGIN_VERSION, 'schema_version': doc['schema_version'], 'settings': redact_settings(doc['settings']),
+                'inbox_enabled': inbox_token(base.parent) is not None, 'supervisor': supervisor_status(base.parent)}
 
     @router.get('/harnesses')
     def harnesses():

@@ -35,3 +35,10 @@ export const DialogContent = ({children, showCloseButton, fitContent, bodyClassN
     h('div', {role: 'dialog', 'aria-modal': 'true', 'data-slot': 'dialog-content', ...p}, children));
 };
 export const DialogTitle = ({children, ...p}) => h('h2', {'data-slot': 'dialog-title', ...p}, children);
+// Settings ▸ Plugins (SDK v0.23.6) : contribution area + rangées de réglages natives.
+export const SETTINGS_PLUGINS_AREA = 'settings.plugins';
+export const pluginSettingsHref = (plugin, page) => '/settings?tab=plugins' + (plugin ? '&plugin=' + plugin : '') + (page ? '&ppage=' + page : '');
+export const Switch = ({checked, onCheckedChange, ...p}) => h('button', {type: 'button', role: 'switch', 'aria-checked': !!checked, 'data-slot': 'switch', ...p, onClick: () => onCheckedChange?.(!checked)});
+export const ListRow = ({title, description, action, below}) => h('div', {'data-slot': 'list-row'}, h('div', null, h('span', null, title), description ? h('span', null, description) : null), action, below);
+export const ToggleRow = ({label, description, checked, onChange, disabled}) => h(ListRow, {title: label, description, action: h(Switch, {'aria-label': label, checked, disabled, onCheckedChange: onChange})});
+export const SegmentedControl = ({options, value, onChange, disabled}) => h('div', {'data-slot': 'segmented'}, options.map(o => h('button', {key: o.id, type: 'button', 'aria-pressed': value === o.id, disabled, onClick: () => onChange(o.id)}, o.label)));

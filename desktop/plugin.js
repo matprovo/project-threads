@@ -19,7 +19,7 @@ const SLUG = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
 // Réglages propres à l'installation (settings.json côté backend, relayé par /status). Valeurs neutres
 // par défaut : chaque stack Hermes nomme ses bots comme il veut, rien n'est supposé ici.
-export const DEFAULT_SETTINGS = Object.freeze({labels: {}, coordinator_label: '', default_bots: [], default_coordinator_bot: '', hidden_bots: [], pilot_name: '',
+export const DEFAULT_SETTINGS = Object.freeze({labels: {}, coordinator_label: '', default_bots: [], default_coordinator_bot: '', hidden_bots: [], pilot_name: '', max_auto_rounds: 0,
   harnesses: Object.freeze({enabled: ['hermes-native'], default: 'hermes-native', on_unavailable: 'ask', agents: {}})});
 let SETTINGS = {...DEFAULT_SETTINGS};
 export function applySettings(raw) {
@@ -35,7 +35,8 @@ export function applySettings(raw) {
     on_unavailable: ['ask', 'next', 'fail'].includes(hs.on_unavailable) ? hs.on_unavailable : 'ask',
     agents: hs.agents && typeof hs.agents === 'object' ? hs.agents : {}};
   SETTINGS = {labels, coordinator_label: str(r.coordinator_label), default_bots: list(r.default_bots),
-    default_coordinator_bot: str(r.default_coordinator_bot), hidden_bots: list(r.hidden_bots), pilot_name: str(r.pilot_name), harnesses};
+    default_coordinator_bot: str(r.default_coordinator_bot), hidden_bots: list(r.hidden_bots), pilot_name: str(r.pilot_name), harnesses,
+    max_auto_rounds: Number.isInteger(r.max_auto_rounds) && r.max_auto_rounds >= 1 && r.max_auto_rounds <= 20 ? r.max_auto_rounds : 0};
   return SETTINGS;
 }
 // Harness contract (scripts/pt_harness.py is the authority; same vectors: tests/harness_cases.json).
@@ -740,7 +741,176 @@ export const MESSAGES = {
     'pin.pinned': 'Pinned',
     'pin.pending': 'Pinned here. It will appear under Pinned in Chats once {coord} has a conversation in this project.',
     'pin.unsupported': 'This Hermes Desktop cannot pin sessions from a plugin (host.sessions.pin missing). The project stays pinned at the top of this gallery only.',
-    'pin.openProject': 'Open project {name}'
+    'pin.openProject': 'Open project {name}',
+    'ps.title': 'Project Threads settings',
+    'ps.open': 'Project Threads settings',
+    'ps.saved': 'Saved',
+    'ps.default': 'Default',
+    'ps.defaultOf': 'Default ({value})',
+    'ps.yes': 'yes',
+    'ps.no': 'no',
+    'ps.unreachable': 'not reachable on this connection',
+    'ps.page.general': 'General',
+    'ps.page.harnesses': 'Harnesses',
+    'ps.page.agents': 'Agents',
+    'ps.page.execution': 'Execution',
+    'ps.page.appearance': 'Appearance',
+    'ps.page.security': 'Security',
+    'ps.page.diagnostics': 'Diagnostics',
+    'ps.err.oldBackend': 'This plugin backend predates the settings page (0.8.3). Update the plugin on the machine that runs the sessions; the values below are read-only until then.',
+    'ps.err.save': 'Not saved: {error}',
+    'ps.err.secret': 'Not saved: settings never hold a token, key or password. Sign in with the engine’s own command instead.',
+    'ps.err.labels': 'Not saved: a display name is invalid (40 characters, no control characters).',
+    'ps.err.language': 'Not saved: unknown language.',
+    'ps.err.media_roots': 'Not saved: each folder must be an absolute path without "..".',
+    'ps.err.harnesses': 'Not saved: invalid engine setting.',
+    'ps.err.engines': 'Not saved: invalid engine option.',
+    'ps.err.env_pass': 'Not saved: variables to pass must be NAMES (A-Z, 0-9, _) and never HERMES_*.',
+    'ps.err.agents': 'Not saved: invalid agent preference.',
+    'ps.err.delegation': 'Not saved: the limit must be between 1 and 20.',
+    'ps.err.tooLarge': 'Not saved: settings.json would exceed 64 KB.',
+    'ps.err.noBackup': 'This backup does not exist.',
+    'ps.err.binary': 'Not saved: the command must be an absolute path (or empty to use the PATH).',
+    'ps.general.intro': 'Defaults for this Hermes install. A project can override them in its own settings (gear in the project). Changing a default never touches an existing project, thread or session.',
+    'ps.general.projects': 'New projects',
+    'ps.general.coordinator': 'Default coordinator',
+    'ps.general.coordinatorHint': 'Profile that leads a new project. Any profile from your Hermes roster; each project can pick another one.',
+    'ps.general.mainProfile': 'Hermes main profile ({name})',
+    'ps.general.coordinatorLabel': 'Coordinator display name',
+    'ps.general.coordinatorLabelHint': 'How the coordinator is called in the interface when a project has no name for it.',
+    'ps.general.language': 'Language',
+    'ps.general.uiLangHint': 'Language of this plugin on this Desktop.',
+    'ps.general.bgLang': 'Language of background reports',
+    'ps.general.bgLangHint': 'Used by the scheduled task when Desktop is closed (thread reports, mandate results).',
+    'ps.general.delegation': 'Delegation',
+    'ps.general.rounds': 'Automatic follow-ups per thread',
+    'ps.general.roundsHint': 'How many times the coordinator may relaunch the same thread on its own before asking you. Default {n}.',
+    'ps.general.return': 'Send mandate results back to the source Bot Chat',
+    'ps.general.returnHint': 'When a bot dropped a mandate, its result goes back to that bot’s Bot Chat through the native Hermes channel.',
+    'ps.general.notifyNote': 'Notifications are chosen per project (project gear ▸ General); the system permission stays Hermes’.',
+    'ps.harnesses.intro': 'Engines that can run delegated work. Hermes Native (your Hermes bots) needs no subscription and stays available. Configure only the engines you use.',
+    'ps.h.noContract': 'This plugin backend has no adapter contract yet (older than 0.8.1): only Hermes Native is available. Update the plugin on the machine that runs the sessions.',
+    'ps.h.notProbed': 'not tested yet',
+    'ps.h.notImplemented': 'No adapter for this engine in this plugin version yet: it cannot run work.',
+    'ps.h.default': 'Default engine',
+    'ps.h.defaultHint': 'Used for NEW work when neither the thread, the agent nor the project chooses. Existing projects, threads and sessions keep their engine.',
+    'ps.h.notEnabled': '{engine} is not enabled.',
+    'ps.h.engines': 'Engines',
+    'ps.h.test': 'Test again',
+    'ps.h.testing': 'Testing…',
+    'ps.h.probeFailed': 'Test failed: {error}',
+    'ps.h.isDefault': 'default',
+    'ps.h.alwaysOn': 'always on',
+    'ps.h.enable': 'Enable {engine}',
+    'ps.h.installed': 'installed · {version}',
+    'ps.h.versionUnknown': 'version unknown',
+    'ps.h.notInstalled': 'not installed',
+    'ps.h.notDetected': 'not detected',
+    'ps.h.auth.ok': 'signed in',
+    'ps.h.auth.missing': 'not signed in',
+    'ps.h.auth.expired': 'sign-in expired',
+    'ps.h.auth.unknown': 'sign-in not verifiable',
+    'ps.h.probedAt': 'checked {ago}',
+    'ps.h.login': 'Sign in with the engine’s own command on the machine that runs the sessions: {cmd}',
+    'ps.h.unknowns': 'Not verifiable on this version: {list}',
+    'ps.h.nativeNote': 'Your Hermes bots run the work in real Hermes threads, with their own models, skills and tools (set in Hermes).',
+    'ps.h.authMode': 'Billing',
+    'ps.h.authModeHint': 'Subscription = the engine’s official sign-in, no API charge when the provider allows it.',
+    'ps.h.subscription': 'Subscription',
+    'ps.h.api': 'API',
+    'ps.h.model': 'Model',
+    'ps.h.modelHint': 'Empty = the engine’s own default.',
+    'ps.h.binary': 'Command',
+    'ps.h.binaryHint': 'Empty = found on the PATH of the machine that runs the sessions.',
+    'ps.h.noSecrets': 'No token or key is ever stored here. Each engine keeps its own sign-in.',
+    'ps.agents.intro': 'Profiles discovered from your Hermes roster on this connection. Models, skills and tools of a profile are set in Hermes.',
+    'ps.agents.noRoster': 'No profile reachable on this connection. Open the Desktop on the machine that runs the bots, or check the connection.',
+    'ps.agents.main': 'main profile',
+    'ps.agents.label': 'Name',
+    'ps.agents.offered': 'Offered to new projects',
+    'ps.agents.hidden': 'Hidden',
+    'ps.agents.engine': 'Preferred engine',
+    'ps.agents.inherit': 'Inherit ({engine})',
+    'ps.agents.nativeNote': 'A project can restrict its agents and engines; the most restrictive setting always wins.',
+    'ps.agents.prefPreview': 'Engine preferences are saved now and applied once this backend has the adapter contract.',
+    'ps.execution.intro': 'How work continues when Desktop is closed.',
+    'ps.exec.closed': 'Desktop closed',
+    'ps.exec.supervisor': 'Supervisor',
+    'ps.exec.supervisorHint': 'A native Hermes scheduled task: delivers mandates, creates and follows threads, returns results.',
+    'ps.exec.sup.active': 'active · {ago}',
+    'ps.exec.sup.idle': 'idle since {ago}',
+    'ps.exec.sup.never': 'never ran on this machine',
+    'ps.exec.sup.unknown': 'unknown',
+    'ps.exec.lastPass': 'Last pass',
+    'ps.exec.lastPassValue': '{ago} · {n} thread(s) started',
+    'ps.exec.cronNote': 'The task is managed in Hermes (scheduled tasks), name hermes-projects-retour. This page shows its state; it does not create or remove it.',
+    'ps.exec.engines': 'External engines',
+    'ps.exec.enginesNote': 'Concurrency, worktrees, time limits and usage limits of external engines appear here with the engine runner.',
+    'ps.appearance.intro': 'Preferences of this Desktop. The theme (light or dark) follows Hermes.',
+    'ps.app.panel': 'Right panel',
+    'ps.app.panelOpen': 'Open the Threads panel by default',
+    'ps.app.width': 'Panel width',
+    'ps.app.widthHint': 'In pixels, 280 to 760. You can also drag its edge.',
+    'ps.app.tab': 'Tab shown first',
+    'ps.app.rows': 'Thread rows',
+    'ps.app.density': 'Density',
+    'ps.app.comfortable': 'Comfortable',
+    'ps.app.compact': 'Compact',
+    'ps.app.rowAgent': 'Show the agent',
+    'ps.app.rowAge': 'Show the last verified activity',
+    'ps.app.rowSummary': 'Show the summary',
+    'ps.app.theme': 'Colors, fonts and light or dark mode come from Hermes Desktop.',
+    'ps.security.intro': 'Ceilings and policies for this install.',
+    'ps.sec.banner': 'These settings add to the protections of Hermes and of each engine; they never replace them. A permission shown here counts only when the engine confirms it applies it.',
+    'ps.sec.engines': 'Engines',
+    'ps.sec.allowed': 'Engines allowed on this install',
+    'ps.sec.allowedHint': 'Enabled in Harnesses. A project can only narrow this list.',
+    'ps.sec.permission': 'Permission ceiling',
+    'ps.sec.permissionHint': 'Highest level an engine may get. A project, agent or thread can lower it, never raise it.',
+    'ps.perm.read-only': 'Read only',
+    'ps.perm.workspace-write': 'Project folder',
+    'ps.perm.full': 'Full',
+    'ps.sec.unavailable': 'When the chosen engine is unavailable',
+    'ps.sec.unavailableHint': 'Ask = the thread waits for your decision. Never a silent switch when a thread asked for an engine explicitly.',
+    'ps.unav.ask': 'Ask me',
+    'ps.unav.next': 'Next level',
+    'ps.unav.fail': 'Fail',
+    'ps.sec.data': 'Data',
+    'ps.sec.inbox': 'Bot inbox',
+    'ps.sec.inboxHint': 'Lets trusted bots drop mandates over HTTP. Enabled by a token on the machine (never shown here).',
+    'ps.sec.inboxOn': 'enabled',
+    'ps.sec.inboxOff': 'disabled',
+    'ps.sec.media': 'Extra folders for bot images',
+    'ps.sec.mediaHint': 'One absolute path per line. Images outside the project, Hermes and these folders are not read.',
+    'ps.sec.projectNote': 'Per project (project gear): allowed agents, allowed engines, working folder.',
+    'ps.diagnostics.intro': 'What this install runs, and a configuration export without secrets.',
+    'ps.diag.versions': 'Versions and capabilities',
+    'ps.diag.desktop': 'Plugin (Desktop)',
+    'ps.diag.backend': 'Plugin (backend)',
+    'ps.diag.schema': 'settings.json schema',
+    'ps.diag.settingsPage': 'Native settings page',
+    'ps.diag.settingsRows': 'Native settings rows',
+    'ps.diag.kit': 'Native UI kit',
+    'ps.diag.backendCaps': 'Backend capabilities',
+    'ps.diag.contract': 'Adapter contract',
+    'ps.diag.contractMissing': 'not on this backend',
+    'ps.diag.contractValue': 'v{n} · {list}',
+    'ps.diag.unreachable': 'unreachable',
+    'ps.diag.noSettingsApi': 'backend without settings API',
+    'ps.diag.backups': 'Backups',
+    'ps.diag.backupsTitle': 'Restore settings.json',
+    'ps.diag.backupsHint': 'v1 = the file before the first migration. Previous = before the last change. A restore is itself undoable.',
+    'ps.diag.backup.v1': 'v1',
+    'ps.diag.backup.previous': 'previous',
+    'ps.diag.restore': 'Restore {which}',
+    'ps.diag.confirmRestore': 'Confirm: restore {which}',
+    'ps.diag.restored': 'Restored',
+    'ps.diag.noBackup': 'No backup yet',
+    'ps.diag.export': 'Export',
+    'ps.diag.exportTitle': 'Configuration without secrets',
+    'ps.diag.exportHint': 'settings.json with credential-like values redacted, versions and supervisor state. Never the inbox token.',
+    'ps.diag.exportBtn': 'Export',
+    'ps.diag.download': 'Download'
   },
   fr: {
     'bot.main': 'Agent principal',
@@ -1381,7 +1551,176 @@ export const MESSAGES = {
     'pin.pinned': 'Épinglé',
     'pin.pending': 'Épinglé ici. Il apparaîtra sous Pinned dans Chats dès que {coord} aura une conversation dans ce projet.',
     'pin.unsupported': 'Ce Hermes Desktop ne permet pas à un plugin d’épingler une session (host.sessions.pin absent). Le projet reste épinglé en tête de cette galerie seulement.',
-    'pin.openProject': 'Ouvrir le projet {name}'
+    'pin.openProject': 'Ouvrir le projet {name}',
+    'ps.title': 'Réglages de Project Threads',
+    'ps.open': 'Réglages de Project Threads',
+    'ps.saved': 'Enregistré',
+    'ps.default': 'Défaut',
+    'ps.defaultOf': 'Défaut ({value})',
+    'ps.yes': 'oui',
+    'ps.no': 'non',
+    'ps.unreachable': 'injoignable sur cette connexion',
+    'ps.page.general': 'Général',
+    'ps.page.harnesses': 'Moteurs',
+    'ps.page.agents': 'Agents',
+    'ps.page.execution': 'Exécution',
+    'ps.page.appearance': 'Apparence',
+    'ps.page.security': 'Sécurité',
+    'ps.page.diagnostics': 'Diagnostics',
+    'ps.err.oldBackend': 'Le backend du plugin est antérieur à la page de réglages (0.8.3). Mets le plugin à jour sur la machine qui fait tourner les sessions ; d’ici là, les valeurs ci-dessous sont en lecture seule.',
+    'ps.err.save': 'Non enregistré : {error}',
+    'ps.err.secret': 'Non enregistré : les réglages ne contiennent jamais de jeton, clé ou mot de passe. Connecte-toi avec la commande propre au moteur.',
+    'ps.err.labels': 'Non enregistré : un nom affiché est invalide (40 caractères, sans caractère de contrôle).',
+    'ps.err.language': 'Non enregistré : langue inconnue.',
+    'ps.err.media_roots': 'Non enregistré : chaque dossier doit être un chemin absolu sans « .. ».',
+    'ps.err.harnesses': 'Non enregistré : réglage de moteur invalide.',
+    'ps.err.engines': 'Non enregistré : option de moteur invalide.',
+    'ps.err.env_pass': 'Non enregistré : les variables transmises sont des NOMS (A-Z, 0-9, _), jamais HERMES_*.',
+    'ps.err.agents': 'Non enregistré : préférence d’agent invalide.',
+    'ps.err.delegation': 'Non enregistré : la limite va de 1 à 20.',
+    'ps.err.tooLarge': 'Non enregistré : settings.json dépasserait 64 Ko.',
+    'ps.err.noBackup': 'Cette sauvegarde n’existe pas.',
+    'ps.err.binary': 'Non enregistré : la commande doit être un chemin absolu (ou vide pour utiliser le PATH).',
+    'ps.general.intro': 'Valeurs par défaut de cette installation Hermes. Un projet peut les remplacer dans ses propres réglages (engrenage du projet). Changer un défaut ne touche jamais un projet, un fil ou une session existants.',
+    'ps.general.projects': 'Nouveaux projets',
+    'ps.general.coordinator': 'Coordinateur par défaut',
+    'ps.general.coordinatorHint': 'Profil qui pilote un nouveau projet. N’importe quel profil de ton roster Hermes ; chaque projet peut en choisir un autre.',
+    'ps.general.mainProfile': 'Profil principal de Hermes ({name})',
+    'ps.general.coordinatorLabel': 'Nom affiché du coordinateur',
+    'ps.general.coordinatorLabelHint': 'Comment le coordinateur est appelé dans l’interface quand un projet ne lui donne pas de nom.',
+    'ps.general.language': 'Langue',
+    'ps.general.uiLangHint': 'Langue de ce plugin sur ce Desktop.',
+    'ps.general.bgLang': 'Langue des retours en arrière-plan',
+    'ps.general.bgLangHint': 'Utilisée par la tâche planifiée quand Desktop est fermé (retours de fils, résultats de mandats).',
+    'ps.general.delegation': 'Délégation',
+    'ps.general.rounds': 'Relances automatiques par fil',
+    'ps.general.roundsHint': 'Combien de fois le coordinateur peut relancer seul le même fil avant de te demander. Défaut {n}.',
+    'ps.general.return': 'Renvoyer les résultats de mandat au Bot Chat source',
+    'ps.general.returnHint': 'Quand un bot a déposé un mandat, son résultat revient dans le Bot Chat de ce bot par le canal natif de Hermes.',
+    'ps.general.notifyNote': 'Les notifications se règlent par projet (engrenage du projet ▸ Général) ; l’autorisation système reste celle de Hermes.',
+    'ps.harnesses.intro': 'Moteurs capables d’exécuter un travail délégué. Hermes Native (tes bots Hermes) ne demande aucun abonnement et reste disponible. Configure seulement les moteurs que tu utilises.',
+    'ps.h.noContract': 'Ce backend du plugin n’a pas encore le contrat d’adaptateurs (antérieur à 0.8.1) : seul Hermes Native est disponible. Mets le plugin à jour sur la machine qui fait tourner les sessions.',
+    'ps.h.notProbed': 'pas encore testé',
+    'ps.h.notImplemented': 'Pas encore d’adaptateur pour ce moteur dans cette version du plugin : il ne peut pas exécuter de travail.',
+    'ps.h.default': 'Moteur par défaut',
+    'ps.h.defaultHint': 'Utilisé pour les NOUVEAUX travaux quand ni le fil, ni l’agent, ni le projet ne choisit. Les projets, fils et sessions existants gardent leur moteur.',
+    'ps.h.notEnabled': '{engine} n’est pas activé.',
+    'ps.h.engines': 'Moteurs',
+    'ps.h.test': 'Tester à nouveau',
+    'ps.h.testing': 'Test en cours…',
+    'ps.h.probeFailed': 'Échec du test : {error}',
+    'ps.h.isDefault': 'défaut',
+    'ps.h.alwaysOn': 'toujours actif',
+    'ps.h.enable': 'Activer {engine}',
+    'ps.h.installed': 'installé · {version}',
+    'ps.h.versionUnknown': 'version inconnue',
+    'ps.h.notInstalled': 'non installé',
+    'ps.h.notDetected': 'non détecté',
+    'ps.h.auth.ok': 'connecté',
+    'ps.h.auth.missing': 'non connecté',
+    'ps.h.auth.expired': 'connexion expirée',
+    'ps.h.auth.unknown': 'connexion non vérifiable',
+    'ps.h.probedAt': 'vérifié {ago}',
+    'ps.h.login': 'Connecte-toi avec la commande propre au moteur, sur la machine qui fait tourner les sessions : {cmd}',
+    'ps.h.unknowns': 'Non vérifiable sur cette version : {list}',
+    'ps.h.nativeNote': 'Tes bots Hermes exécutent le travail dans de vrais fils Hermes, avec leurs propres modèles, skills et outils (réglés dans Hermes).',
+    'ps.h.authMode': 'Facturation',
+    'ps.h.authModeHint': 'Abonnement = la connexion officielle du moteur, sans frais d’API quand le fournisseur le permet.',
+    'ps.h.subscription': 'Abonnement',
+    'ps.h.api': 'API',
+    'ps.h.model': 'Modèle',
+    'ps.h.modelHint': 'Vide = le défaut du moteur.',
+    'ps.h.binary': 'Commande',
+    'ps.h.binaryHint': 'Vide = trouvée dans le PATH de la machine qui fait tourner les sessions.',
+    'ps.h.noSecrets': 'Aucun jeton ni clé n’est jamais stocké ici. Chaque moteur garde sa propre connexion.',
+    'ps.agents.intro': 'Profils découverts dans ton roster Hermes sur cette connexion. Modèles, skills et outils d’un profil se règlent dans Hermes.',
+    'ps.agents.noRoster': 'Aucun profil joignable sur cette connexion. Ouvre le Desktop sur la machine des bots, ou vérifie la connexion.',
+    'ps.agents.main': 'profil principal',
+    'ps.agents.label': 'Nom',
+    'ps.agents.offered': 'Proposé aux nouveaux projets',
+    'ps.agents.hidden': 'Masqué',
+    'ps.agents.engine': 'Moteur préféré',
+    'ps.agents.inherit': 'Hériter ({engine})',
+    'ps.agents.nativeNote': 'Un projet peut restreindre ses agents et ses moteurs ; le réglage le plus restrictif gagne toujours.',
+    'ps.agents.prefPreview': 'Les préférences de moteur sont enregistrées dès maintenant et appliquées dès que ce backend aura le contrat d’adaptateurs.',
+    'ps.execution.intro': 'Comment le travail continue quand Desktop est fermé.',
+    'ps.exec.closed': 'Desktop fermé',
+    'ps.exec.supervisor': 'Superviseur',
+    'ps.exec.supervisorHint': 'Une tâche planifiée native de Hermes : remet les mandats, crée et suit les fils, renvoie les résultats.',
+    'ps.exec.sup.active': 'actif · {ago}',
+    'ps.exec.sup.idle': 'inactif depuis {ago}',
+    'ps.exec.sup.never': 'jamais lancé sur cette machine',
+    'ps.exec.sup.unknown': 'inconnu',
+    'ps.exec.lastPass': 'Dernière passe',
+    'ps.exec.lastPassValue': '{ago} · {n} fil(s) lancé(s)',
+    'ps.exec.cronNote': 'La tâche se gère dans Hermes (tâches planifiées), nom hermes-projects-retour. Cette page montre son état ; elle ne la crée ni ne la supprime.',
+    'ps.exec.engines': 'Moteurs externes',
+    'ps.exec.enginesNote': 'Simultanéité, worktrees, délais et limites d’usage des moteurs externes apparaîtront ici avec l’exécuteur des moteurs.',
+    'ps.appearance.intro': 'Préférences de ce Desktop. Le thème (clair ou sombre) suit Hermes.',
+    'ps.app.panel': 'Panneau de droite',
+    'ps.app.panelOpen': 'Ouvrir le panneau Threads par défaut',
+    'ps.app.width': 'Largeur du panneau',
+    'ps.app.widthHint': 'En pixels, de 280 à 760. Tu peux aussi tirer son bord.',
+    'ps.app.tab': 'Onglet affiché d’abord',
+    'ps.app.rows': 'Lignes de fil',
+    'ps.app.density': 'Densité',
+    'ps.app.comfortable': 'Confortable',
+    'ps.app.compact': 'Compacte',
+    'ps.app.rowAgent': 'Afficher l’agent',
+    'ps.app.rowAge': 'Afficher la dernière activité vérifiée',
+    'ps.app.rowSummary': 'Afficher le résumé',
+    'ps.app.theme': 'Couleurs, polices et mode clair ou sombre viennent de Hermes Desktop.',
+    'ps.security.intro': 'Plafonds et politiques de cette installation.',
+    'ps.sec.banner': 'Ces réglages s’ajoutent aux protections de Hermes et de chaque moteur ; ils ne les remplacent jamais. Une permission affichée ici ne compte que si le moteur confirme l’appliquer.',
+    'ps.sec.engines': 'Moteurs',
+    'ps.sec.allowed': 'Moteurs autorisés sur cette installation',
+    'ps.sec.allowedHint': 'Activés dans Moteurs. Un projet peut seulement réduire cette liste.',
+    'ps.sec.permission': 'Plafond de permission',
+    'ps.sec.permissionHint': 'Niveau le plus haut qu’un moteur peut recevoir. Un projet, un agent ou un fil peut l’abaisser, jamais le relever.',
+    'ps.perm.read-only': 'Lecture seule',
+    'ps.perm.workspace-write': 'Dossier du projet',
+    'ps.perm.full': 'Complet',
+    'ps.sec.unavailable': 'Quand le moteur choisi est indisponible',
+    'ps.sec.unavailableHint': 'Me demander = le fil attend ta décision. Jamais de bascule silencieuse quand un fil a demandé un moteur explicitement.',
+    'ps.unav.ask': 'Me demander',
+    'ps.unav.next': 'Niveau suivant',
+    'ps.unav.fail': 'Échouer',
+    'ps.sec.data': 'Données',
+    'ps.sec.inbox': 'Boîte d’entrée des bots',
+    'ps.sec.inboxHint': 'Permet à des bots de confiance de déposer des mandats en HTTP. Activée par un jeton sur la machine (jamais affiché ici).',
+    'ps.sec.inboxOn': 'activée',
+    'ps.sec.inboxOff': 'désactivée',
+    'ps.sec.media': 'Dossiers supplémentaires pour les images des bots',
+    'ps.sec.mediaHint': 'Un chemin absolu par ligne. Les images hors du projet, de Hermes et de ces dossiers ne sont pas lues.',
+    'ps.sec.projectNote': 'Par projet (engrenage du projet) : agents autorisés, moteurs autorisés, dossier de travail.',
+    'ps.diagnostics.intro': 'Ce que fait tourner cette installation, et un export de configuration sans secrets.',
+    'ps.diag.versions': 'Versions et capacités',
+    'ps.diag.desktop': 'Plugin (Desktop)',
+    'ps.diag.backend': 'Plugin (backend)',
+    'ps.diag.schema': 'Schéma de settings.json',
+    'ps.diag.settingsPage': 'Page de réglages native',
+    'ps.diag.settingsRows': 'Rangées de réglages natives',
+    'ps.diag.kit': 'Kit UI natif',
+    'ps.diag.backendCaps': 'Capacités du backend',
+    'ps.diag.contract': 'Contrat d’adaptateurs',
+    'ps.diag.contractMissing': 'absent de ce backend',
+    'ps.diag.contractValue': 'v{n} · {list}',
+    'ps.diag.unreachable': 'injoignable',
+    'ps.diag.noSettingsApi': 'backend sans API de réglages',
+    'ps.diag.backups': 'Sauvegardes',
+    'ps.diag.backupsTitle': 'Restaurer settings.json',
+    'ps.diag.backupsHint': 'v1 = le fichier avant la première migration. Précédente = avant le dernier changement. Une restauration s’annule elle-même.',
+    'ps.diag.backup.v1': 'v1',
+    'ps.diag.backup.previous': 'précédente',
+    'ps.diag.restore': 'Restaurer {which}',
+    'ps.diag.confirmRestore': 'Confirmer : restaurer {which}',
+    'ps.diag.restored': 'Restauré',
+    'ps.diag.noBackup': 'Aucune sauvegarde pour l’instant',
+    'ps.diag.export': 'Export',
+    'ps.diag.exportTitle': 'Configuration sans secrets',
+    'ps.diag.exportHint': 'settings.json avec les valeurs ressemblant à des identifiants masquées, versions et état du superviseur. Jamais le jeton de la boîte d’entrée.',
+    'ps.diag.exportBtn': 'Exporter',
+    'ps.diag.download': 'Télécharger'
   }
 };
 // Language names are always shown in their own language.
@@ -1611,6 +1950,8 @@ export function unwrapImport(text) {
   return m ? {session: m[1], count: Number(m[2]), title: m[3]} : null;
 }
 export const MAX_AUTO_ROUNDS = 6;   // coordinator follow-ups to one thread before the person must step in
+// Install-wide limit from Settings ▸ Plugins ▸ Project Threads ▸ General (settings.json delegation.max_auto_rounds).
+export const maxAutoRounds = () => SETTINGS.max_auto_rounds || MAX_AUTO_ROUNDS;
 // A revision conflict on a file write. The Desktop bridge does not always keep the HTTP status on the
 // error (« Error invoking remote method 'hermes:api': Error: 409: {"detail":"Revision conflict…"} »).
 export const isConflict = e => e?.status === 409 || e?.statusCode === 409 || /(?:^|\D)409\b[\s\S]*(?:Revision conflict|File appeared)|Revision conflict; reread/.test(String(e?.message || e || ''));
@@ -2285,9 +2626,9 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       // Automatic back-and-forth: the coordinator relaunches the same thread, at most MAX_AUTO_ROUNDS
       // times in a row; the person writing to the coordinator or in the thread resets it.
       const rounds = Number(existing.auto_rounds) || 0;
-      if (rounds >= MAX_AUTO_ROUNDS) {
+      if (rounds >= maxAutoRounds()) {
         await markDone(ref);
-        noteDelegation({key: existingKey, bot: existing.bot, title: existing.title, chantier: slug, error: t('deleg.limit', {n: MAX_AUTO_ROUNDS})});
+        noteDelegation({key: existingKey, bot: existing.bot, title: existing.title, chantier: slug, error: t('deleg.limit', {n: maxAutoRounds()})});
         return;
       }
       // The thread is still working: the instruction waits (in project.json, so a reload keeps it)
@@ -4063,20 +4404,23 @@ export function threadBucket(r, nowMs = Date.now()) {
 function ThreadRow({rec, onOpen}) {
   const st = statusOf(rec.review || rec.status);
   const [hover, setHover] = useState(false);
+  const look = useContext(AppearanceCtx);
+  const compact = look.density === 'compact';
   return jsxs('button', {type: 'button', onClick: onOpen, ...ND, onMouseEnter: () => setHover(true), onMouseLeave: () => setHover(false),
-    style: {all: 'unset', ...NO_DRAG, boxSizing: 'border-box', cursor: 'pointer', width: '100%', display: 'flex', alignItems: 'flex-start', gap: 8, padding: '6px 8px', borderRadius: 6,
+    'data-density': look.density,
+    style: {all: 'unset', ...NO_DRAG, boxSizing: 'border-box', cursor: 'pointer', width: '100%', display: 'flex', alignItems: 'flex-start', gap: 8, padding: compact ? '3px 8px' : '6px 8px', borderRadius: 6,
       background: hover ? 'var(--ui-row-hover-background, var(--chrome-action-hover))' : 'transparent', color: 'var(--ui-text-secondary)'}, children: [
     jsx(Dot, {tone: st.tone, title: st.label}),
     jsxs('span', {style: {...S.col, flex: 1, gap: 2}, children: [
       jsxs('span', {style: {display: 'flex', gap: 6, alignItems: 'center', minWidth: 0}, children: [
         jsx('span', {style: {fontSize: 13, fontWeight: 500, color: 'var(--ui-text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: rec.title || t('row.thread')}),
         rec.unread ? jsx('span', {'aria-label': t('row.newResult'), title: t('row.newResult'), style: {display: 'inline-flex'}, children: jsx(Dot, {tone: 'good'})}) : null,
-        jsx(Tag, {size: 'xs', children: botLabel(rec.bot)}),
+        look.rowAgent ? jsx(Tag, {size: 'xs', children: botLabel(rec.bot)}) : null,
         isExternal(rec) ? jsx(Tag, {size: 'xs', 'data-testid': 'engine-tag', children: engineLabel(rec.harness)}) : null
       ]}),
-      jsx('span', {style: {...S.small, ...S.muted, overflow: 'hidden', textOverflow: 'ellipsis', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical'}, children: rec.summary || st.label})
+      look.rowSummary ? jsx('span', {style: {...S.small, ...S.muted, overflow: 'hidden', textOverflow: 'ellipsis', display: '-webkit-box', WebkitLineClamp: compact ? 1 : 2, WebkitBoxOrient: 'vertical'}, children: rec.summary || st.label}) : null
     ]}),
-    jsx('span', {style: {fontSize: 11, fontVariantNumeric: 'tabular-nums', color: 'var(--ui-text-quaternary)', flexShrink: 0, paddingTop: 2}, children: ago(rec.updated_at)})
+    look.rowAge ? jsx('span', {style: {fontSize: 11, fontVariantNumeric: 'tabular-nums', color: 'var(--ui-text-quaternary)', flexShrink: 0, paddingTop: 2}, children: ago(rec.updated_at)}) : null
   ]});
 }
 
@@ -5138,9 +5482,9 @@ function ContextPanel({ctx, p, attachments, onAttach, setNotice, onOpenThread}) 
 
 function ProjectView({ctx, p, onBack}) {
   const [, paint] = useState(0);
-  const [panel, setPanel] = useState(ctx.storage?.get?.('panel', true) ?? true);
-  const [tab, setTab] = useState('threads');
-  const [width, setWidth] = useState(() => Math.min(760, Math.max(280, Number(ctx.storage?.get?.('threadsWidth', 400)) || 400)));
+  const [panel, setPanel] = useState(() => appearance(ctx).panel);
+  const [tab, setTab] = useState(() => appearance(ctx).defaultTab);
+  const [width, setWidth] = useState(() => appearance(ctx).threadsWidth);
   const [open, setOpen] = useState(null);
   const [addView, setAddView] = useState(false);
   const [notice, setNotice] = useState('');
@@ -5187,7 +5531,9 @@ function ProjectView({ctx, p, onBack}) {
   const minW = 280, maxW = 690;
   const applyWidth = w => { const c = Math.min(maxW, Math.max(minW, Math.round(w))); setWidth(c); ctx.storage?.set?.('threadsWidth', c); };
   const mediaReader = useMemo(() => ({read: p.readMedia ? path => p.readMedia(path) : null, key: (host.state?.connectionId?.get?.() || '') + '/' + p.projectId}), [p]);
-  return jsx(MediaContext.Provider, {value: mediaReader, children: jsxs('div', {style: S.page, children: [
+  const [look, setLook] = useState(() => appearance(ctx));
+  useEffect(() => onAppearanceChange(() => setLook(appearance(ctx))), []);
+  return jsx(AppearanceCtx.Provider, {value: look, children: jsx(MediaContext.Provider, {value: mediaReader, children: jsxs('div', {style: S.page, children: [
     jsxs('div', {'data-testid': 'project-header', style: {...S.bar, paddingRight: WINDOW_CONTROLS_RESERVE}, children: [
       jsxs(Button, {variant: 'ghost', size: 'sm', ...ND, style: {...NO_DRAG, color: 'var(--ui-text-tertiary)'}, onClick: onBack, 'aria-label': t('page.allProjects'), children: [jsx(Icon, {name: 'folder-library'}), t('page.projects'), jsx(Icon, {name: 'chevron-right', size: 12})]}),
       jsx('strong', {style: {fontSize: 13, fontWeight: 600}, children: (st.project?.icon ? st.project.icon + ' ' : '') + (st.project?.name || '')}),
@@ -5257,7 +5603,7 @@ function ProjectView({ctx, p, onBack}) {
     importing ? jsx(ImportSessionDialog, {p, setNotice, onClose: () => setImporting(false)}) : null,
     settingsOpen ? jsx(Modal, {title: t('settings.title'), onClose: () => setSettingsOpen(false),
       children: jsx(Settings, {ctx, p, setNotice, attachments, onAttach: toggleAttach, onLeave: note => { setSettingsOpen(false); onBack(note); }})}) : null
-  ]})});
+  ]})})});
 }
 
 export function projectSlug(name) {
@@ -5334,6 +5680,7 @@ export function ProjectsPage({ctx, controller}) {
   const [wanted, setWanted] = useState(() => requestedProject());
   const [showArchived, setShowArchived] = useState(false), [reload, setReload] = useState(0);
   const [query, setQuery] = useState(''), [sortBy, setSortBy] = useState('recent');
+  const [psOpen, setPsOpen] = useState(false);
   const busy = useRef(false);
   useEffect(() => onPinsChange(() => repin(x => x + 1)), []);
   useEffect(() => {
@@ -5409,8 +5756,10 @@ export function ProjectsPage({ctx, controller}) {
         jsxs('div', {style: {flex: 1, minWidth: 220, display: 'flex', flexDirection: 'column', gap: 4}, children: [
           jsx('h1', {style: {margin: 0, fontSize: 24, fontWeight: 600, letterSpacing: '-.01em'}, children: t('gallery.title')}),
           jsx('p', {style: {margin: 0, fontSize: 13, color: 'var(--ui-text-secondary)'}, children: t('gallery.tagline')})]}),
+        jsx(Ghost, {icon: 'settings-gear', 'data-testid': 'gallery-plugin-settings', label: t('ps.open'), onClick: () => openPluginSettings(host, () => setPsOpen(true))}),
         rows?.canCreate ? jsxs(Button, {...ND, style: NO_DRAG, onClick: openForm, children: [jsx(Icon, {name: 'add'}), jsx('span', {children: t('gallery.newProject')})]}) : null
       ]}),
+      psOpen ? jsx(PluginSettingsDialog, {ctx, onClose: () => setPsOpen(false)}) : null,
       rows && !empty ? jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap'}, children: [
         jsx('div', {style: {flex: '1 1 260px', maxWidth: 420}, children: sdk.SearchField
           ? jsx(sdk.SearchField, {'aria-label': t('gallery.search'), placeholder: t('gallery.search'), value: query, onChange: setQuery})
@@ -5535,6 +5884,493 @@ function ProjectCardButton({entry, onOpen, pinned}) {
 }
 const META = {display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: 'var(--ui-text-tertiary)', minWidth: 0, maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'};
 
+// ---------------------------------------------------------------------------
+// Page de réglages du plugin : Réglages ▸ Plugins ▸ Project Threads (contribution native
+// SETTINGS_PLUGINS_AREA via ctx.registerSettingsPage, SDK ≥ v0.23.6). Une entrée dans le rail des
+// réglages de Hermes, sept sous-pages. Rien n'y duplique un réglage natif de Hermes (modèle d'un
+// profil, outils, connecteurs, thème) : on renvoie à leur emplacement natif.
+// Données : settings.json de l'installation (backend GET/PUT /settings, versionné, compare-and-swap)
+// pour ce que le superviseur et le backend lisent ; ctx.storage (par Desktop) pour l'apparence.
+// Moteurs : GET /harnesses (contrat d'adaptateurs, scripts/pt_harness.py). Backend plus ancien → seul
+// Hermes Native est montré, avec la raison ; aucun état de moteur n'est jamais inventé.
+export const SETTINGS_PAGES = ['general', 'harnesses', 'agents', 'execution', 'appearance', 'security', 'diagnostics'];
+const PAGE_ICONS = {general: 'settings-gear', harnesses: 'server-process', agents: 'organization', execution: 'run-all', appearance: 'symbol-color', security: 'shield', diagnostics: 'pulse'};
+export const NATIVE_ENGINE = 'hermes-native';
+// Libellé complet dans les réglages (« Hermes Native ») ; ailleurs, engineLabel (contrat).
+export const harnessLabel = id => id === NATIVE_ENGINE ? 'Hermes Native' : engineLabel(id);
+const AUTH_STATES = ['ok', 'missing', 'expired', 'unknown'];
+const AUTH_TONE = {ok: 'good', missing: 'bad', expired: 'warn', unknown: 'muted'};
+const PERMISSIONS = ['read-only', 'workspace-write', 'full'];
+const ON_UNAVAILABLE = ['ask', 'next', 'fail'];
+// Backend sans contrat d'adaptateurs : Hermes Native seul (il ne dépend d'aucune détection).
+const NO_CONTRACT = Object.freeze({contract: 0, implemented: [], load_errors: {}, engines: {}});
+// Registre de moteurs normalisé pour l'affichage. Hermes Native est toujours présent et en tête.
+// `known` = moteurs à lister même s'ils n'ont pas encore été sondés (activés dans les réglages).
+export function normalizeRegistry(raw, known = []) {
+  const missing = !(raw && typeof raw === 'object' && raw.engines && typeof raw.engines === 'object');
+  const src = missing ? NO_CONTRACT : raw;
+  const okId = id => /^[a-z0-9][a-z0-9-]{0,39}$/.test(id);
+  const ids = [...new Set([NATIVE_ENGINE, ...Object.keys(src.engines), ...(missing ? [] : [...(Array.isArray(src.implemented) ? src.implemented : []), ...known])])].filter(okId);
+  ids.sort((a, b) => (a === NATIVE_ENGINE ? -1 : b === NATIVE_ENGINE ? 1 : 0));
+  const engines = ids.map(id => {
+    const e = src.engines[id] && typeof src.engines[id] === 'object' ? src.engines[id] : {};
+    const auth = e.auth && typeof e.auth === 'object' ? e.auth : {};
+    const caps = e.capabilities && typeof e.capabilities === 'object' ? e.capabilities : {};
+    const probed = id in src.engines;
+    return {id, label: harnessLabel(id), native: id === NATIVE_ENGINE, probed,
+      implemented: id === NATIVE_ENGINE || (Array.isArray(src.implemented) && src.implemented.includes(id)),
+      installed: id === NATIVE_ENGINE ? true : probed && e.installed === true ? true : probed && e.installed === false ? false : null,
+      version: typeof e.version === 'string' ? e.version : null,
+      auth: {state: AUTH_STATES.includes(auth.state) ? auth.state : 'unknown', method: sv(auth.method), mode: sv(auth.mode), login: sv(auth.login), detail: sv(auth.detail || auth.reason), expires_at: sv(auth.expires_at)},
+      capabilities: Object.entries(caps).filter(([, v]) => v && v !== 'none' && v !== 'unknown' && !(Array.isArray(v) && !v.length))
+        .map(([k, v]) => v === true ? k : k + ': ' + (Array.isArray(v) ? v.join(' / ') : String(v))).sort(),
+      unknowns: Array.isArray(e.unknowns) ? e.unknowns.map(String).slice(0, 20) : [],
+      probedAt: sv(e.probed_at), error: sv(e.error)};
+  });
+  const errs = src.load_errors && typeof src.load_errors === 'object' ? src.load_errors : {};
+  return {missing, contract: Number(src.contract) || 0, updatedAt: sv(src.updated_at),
+    implemented: Array.isArray(src.implemented) ? src.implemented.map(String) : [],
+    loadErrors: (Array.isArray(errs) ? errs.map(String) : Object.entries(errs).map(([k, v]) => k + ': ' + String(v))).slice(0, 10), engines};
+}
+function sv(v) { return typeof v === 'string' ? v : ''; }
+
+// Lecture des clés v2 avec leurs valeurs par défaut (sans jamais les écrire tant que la personne
+// n'a rien changé : la migration reste additive).
+export function harnessConf(doc) {
+  const h = doc?.harnesses && typeof doc.harnesses === 'object' ? doc.harnesses : {};
+  const enabled = Array.isArray(h.enabled) ? h.enabled.filter(x => typeof x === 'string') : [];
+  return {enabled: [NATIVE_ENGINE, ...enabled.filter(x => x !== NATIVE_ENGINE)], default: typeof h.default === 'string' && h.default ? h.default : NATIVE_ENGINE,
+    on_unavailable: ON_UNAVAILABLE.includes(h.on_unavailable) ? h.on_unavailable : '', permission: PERMISSIONS.includes(h.permission) ? h.permission : '',
+    engines: h.engines && typeof h.engines === 'object' ? h.engines : {}};
+}
+// Activer / désactiver un moteur. Hermes Native ne se désactive pas. Désactiver le moteur par
+// défaut ramène le défaut à Hermes Native (rien d'existant n'est touché : seulement les prochains travaux).
+export function toggleEngine(doc, id, on) {
+  const next = {...doc, harnesses: {...(doc.harnesses || {})}};
+  const cur = harnessConf(doc);
+  if (id === NATIVE_ENGINE) return doc;
+  const set = new Set(cur.enabled);
+  if (on) set.add(id); else set.delete(id);
+  next.harnesses.enabled = [...set];
+  if (!on && cur.default === id) next.harnesses.default = NATIVE_ENGINE;
+  return next;
+}
+export function setDefaultEngine(doc, id) {
+  const cur = harnessConf(doc);
+  if (!cur.enabled.includes(id)) throw Error(t('ps.h.notEnabled', {engine: harnessLabel(id)}));
+  return {...doc, harnesses: {...(doc.harnesses || {}), default: id}};
+}
+const setPath = (doc, path, value) => {
+  const out = {...doc};
+  let cur = out;
+  for (let i = 0; i < path.length - 1; i++) { cur[path[i]] = {...(cur[path[i]] && typeof cur[path[i]] === 'object' ? cur[path[i]] : {})}; cur = cur[path[i]]; }
+  if (value === undefined || value === '') delete cur[path[path.length - 1]]; else cur[path[path.length - 1]] = value;
+  return out;
+};
+export {setPath as settingsSetPath};
+
+// Un magasin par contexte de plugin : les sous-pages (rendues séparément par Hermes) partagent
+// le même document et la même révision.
+const STORES = new WeakMap();
+export function settingsStore(ctx, h = host) {
+  if (STORES.has(ctx)) return STORES.get(ctx);
+  const subs = new Set();
+  let state = {loading: true, error: '', saved: '', doc: {}, meta: null, status: null, registry: normalizeRegistry(null), roster: [], exported: null};
+  const emit = patch => { state = {...state, ...patch}; for (const f of subs) f(); };
+  const errText = e => String(e?.message || e || '');
+  async function loadRoster() {
+    try {
+      const conn = h?.state?.connectionId?.get?.();
+      const routes = typeof h?.profileRoutes === 'function' ? await h.profileRoutes() : [];
+      return [...new Set(routes.filter(r => !conn || r.connectionId === conn).map(r => r.targetProfile || r.profile).filter(Boolean))].sort((a, b) => a === COORDINATOR ? -1 : b === COORDINATOR ? 1 : a.localeCompare(b));
+    } catch { return []; }
+  }
+  async function loadRegistry(doc = state.doc) {
+    try { return normalizeRegistry(await ctx.rest('/harnesses'), harnessConf(doc).enabled); } catch { return normalizeRegistry(null); }
+  }
+  async function load() {
+    emit({loading: true, error: ''});
+    try {
+      const [status, meta, roster] = await Promise.all([ctx.rest('/status'), ctx.rest('/settings').catch(e => ({unsupported: true, error: errText(e)})), loadRoster()]);
+      const registry = await loadRegistry(meta?.settings || {});
+      if (status?.settings) applySettings(status.settings);
+      emit({loading: false, status, meta: meta?.unsupported ? null : meta, doc: meta?.unsupported ? {} : (meta.settings || {}), registry, roster,
+        error: meta?.unsupported ? t('ps.err.oldBackend') : ''});
+    } catch (e) { emit({loading: false, error: errText(e)}); }
+  }
+  async function refreshStatus() {
+    try { const status = await ctx.rest('/status'); if (status?.settings) applySettings(status.settings); emit({status}); } catch { /* the page keeps its last view */ }
+  }
+  // Écrit le document modifié par `change(doc)` ; conflit (autre écrivain) → relit et réapplique.
+  async function save(change) {
+    if (!state.meta) throw Error(t('ps.err.oldBackend'));
+    for (let attempt = 0; ; attempt++) {
+      const next = change(JSON.parse(JSON.stringify(state.doc || {})));
+      try {
+        const out = await ctx.rest('/settings', {method: 'PUT', body: {settings: next, expected_sha256: state.meta.sha256}});
+        emit({meta: out, doc: out.settings || {}, saved: t('ps.saved'), error: ''});
+        await refreshStatus();
+        emit({registry: await loadRegistry(out.settings || {})});
+        return out;
+      } catch (e) {
+        if (isConflict(e) && attempt < CAS_RETRIES) {
+          const meta = await ctx.rest('/settings'); emit({meta, doc: meta.settings || {}}); continue;
+        }
+        emit({error: settingsError(e)});
+        throw e;
+      }
+    }
+  }
+  async function restore(backup) {
+    try {
+      const out = await ctx.rest('/settings/restore', {method: 'POST', body: {backup, expected_sha256: state.meta?.sha256 ?? null}});
+      emit({meta: out, doc: out.settings || {}, saved: t('ps.diag.restored'), error: ''});
+      await refreshStatus();
+    } catch (e) { emit({error: settingsError(e)}); }
+  }
+  async function probe() {
+    try { await ctx.rest('/harnesses/probe', {method: 'POST', body: {}}); emit({registry: await loadRegistry(), error: ''}); }
+    catch (e) { emit({error: t('ps.h.probeFailed', {error: errText(e)})}); }
+  }
+  async function exportConfig() {
+    try { const out = await ctx.rest('/settings/export'); emit({exported: JSON.stringify(out, null, 2)}); return out; }
+    catch (e) { emit({error: settingsError(e)}); return null; }
+  }
+  const store = {get: () => state, subscribe: f => { subs.add(f); return () => subs.delete(f); }, load, save, restore, probe, exportConfig, refreshStatus};
+  STORES.set(ctx, store);
+  return store;
+}
+const SETTINGS_ERRORS = ['secret', 'labels', 'language', 'media_roots', 'harnesses', 'engines', 'env_pass', 'agents', 'delegation', 'tooLarge', 'noBackup', 'binary'];
+export function settingsError(e) {
+  const m = String(e?.message || e || '').match(/settings\.(\w+)/);
+  return m && SETTINGS_ERRORS.includes(m[1]) ? t('ps.err.' + m[1]) : t('ps.err.save', {error: String(e?.message || e || '')});
+}
+function useSettingsStore(ctx) {
+  const store = settingsStore(ctx);
+  const [, paint] = useState(0);
+  useEffect(() => store.subscribe(() => paint(x => x + 1)), [store]);
+  useEffect(() => { if (store.get().loading && !store.loadStarted) { store.loadStarted = true; store.load(); } }, [store]);
+  const [, setLang] = useState(() => applyLocalePref(ctx));
+  useEffect(() => onLocaleChange(setLang), []);
+  return store;
+}
+
+// Rangées de réglages : ListRow / ToggleRow / SegmentedControl / Switch natifs (Réglages de Hermes),
+// replis locaux stylés aux variables de thème sur une build plus ancienne.
+function Row({title, description, action, below, testid}) {
+  if (sdk.ListRow) return jsx('div', {'data-testid': testid, children: jsx(sdk.ListRow, {title, description, action, below})});
+  return jsxs('div', {'data-testid': testid, style: {display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12, padding: '10px 0', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
+    jsxs('div', {style: {flex: '1 1 240px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2}, children: [
+      jsx('span', {style: {fontSize: 13, fontWeight: 500, color: 'var(--ui-text-primary)'}, children: title}),
+      description ? jsx('span', {style: {...S.small, ...S.muted}, children: description}) : null]}),
+    action ? jsx('div', {style: {flex: '0 1 22rem', minWidth: 0, display: 'flex', justifyContent: 'flex-end'}, children: action}) : null,
+    below ? jsx('div', {style: {flexBasis: '100%'}, children: below}) : null]});
+}
+function Toggle({label, description, checked, onChange, disabled, testid}) {
+  if (sdk.ToggleRow) return jsx('div', {'data-testid': testid, children: jsx(sdk.ToggleRow, {label, description, checked: !!checked, disabled, onChange})});
+  return jsx(Row, {testid, title: label, description, action: sdk.Switch
+    ? jsx(sdk.Switch, {'aria-label': label, checked: !!checked, disabled, onCheckedChange: onChange})
+    : jsx('input', {type: 'checkbox', role: 'switch', 'aria-label': label, checked: !!checked, disabled, onChange: e => onChange(e.target.checked)})});
+}
+function Segmented({label, value, options, onChange, disabled}) {
+  if (sdk.SegmentedControl) return jsx('div', {role: 'group', 'aria-label': label, children: jsx(sdk.SegmentedControl, {value, options, onChange, disabled, sizing: 'content'})});
+  return jsx('div', {role: 'group', 'aria-label': label, style: {display: 'inline-flex', gap: 2, padding: 2, borderRadius: 5, background: 'var(--ui-bg-tertiary, var(--ui-control-active-background))'}, children: options.map(o =>
+    jsx('button', {type: 'button', key: o.id, 'aria-pressed': value === o.id, disabled, onClick: () => onChange(o.id), ...ND,
+      style: {all: 'unset', ...NO_DRAG, cursor: 'pointer', padding: '2px 10px', borderRadius: 3, fontSize: 11, fontWeight: 500,
+        background: value === o.id ? 'var(--ui-base, var(--background))' : 'transparent', color: value === o.id ? 'var(--ui-text-primary)' : 'var(--ui-text-tertiary)'}, children: o.label}))});
+}
+function PageFrame({page, store, children, intro}) {
+  const st = store.get();
+  return jsx('div', {'data-testid': 'ps-page-' + page, style: {maxWidth: 820, padding: '8px 0 48px', color: 'var(--ui-text-primary)', display: 'flex', flexDirection: 'column', gap: 4}, children: [
+    jsxs('div', {style: {display: 'flex', alignItems: 'baseline', gap: 10}, children: [
+      jsx('h2', {style: {margin: 0, fontSize: 16, fontWeight: 600}, children: t('ps.page.' + page)}),
+      st.saved && !st.error ? jsx('span', {role: 'status', style: {...S.small, ...S.muted}, children: st.saved}) : null]}),
+    intro ? jsx('p', {style: {...S.small, ...S.muted, margin: '2px 0 8px'}, children: intro}) : null,
+    st.error ? jsx('p', {role: 'alert', style: {margin: '4px 0', color: 'var(--ui-red)', ...S.small}, children: st.error}) : null,
+    st.loading ? jsx('p', {role: 'status', style: {...S.small, ...S.muted}, children: t('loading')}) : children]});
+}
+const Heading = ({children}) => jsx(SectionLabel, {style: {padding: '18px 0 2px'}, children});
+const Note = ({children, testid, tone}) => jsx('p', {'data-testid': testid, style: {...S.small, margin: '6px 0', color: tone === 'warn' ? 'var(--ui-yellow)' : 'var(--ui-text-tertiary)', lineHeight: 1.45}, children});
+
+function NoContractBanner({registry}) {
+  if (!registry.missing) return null;
+  return jsxs('div', {'data-testid': 'ps-no-contract', role: 'note', style: {display: 'flex', gap: 8, alignItems: 'flex-start', padding: '8px 10px', margin: '6px 0', borderRadius: 6,
+    border: '1px dashed var(--ui-yellow)', ...S.small, color: 'var(--ui-text-secondary)'}, children: [jsx(Icon, {name: 'warning'}), jsx('span', {children: t('ps.h.noContract')})]});
+}
+
+// General — coordinateur par défaut, langue, délégation.
+function PSGeneral({ctx}) {
+  const store = useSettingsStore(ctx), st = store.get(), doc = st.doc || {};
+  const save = f => store.save(f).catch(() => {});
+  const [label, setLabel] = useState(null);
+  const rounds = doc.delegation?.max_auto_rounds || MAX_AUTO_ROUNDS;
+  const ret = doc.mandates?.return_to_bot_chat !== false;
+  const coord = typeof doc.default_coordinator_bot === 'string' ? doc.default_coordinator_bot : '';
+  const roster = st.roster.includes(coord) || !coord ? st.roster : [...st.roster, coord];
+  return jsx(PageFrame, {page: 'general', store, intro: t('ps.general.intro'), children: [
+    jsx(Heading, {children: t('ps.general.projects')}),
+    jsx(Row, {testid: 'ps-default-coordinator', title: t('ps.general.coordinator'), description: t('ps.general.coordinatorHint'), action:
+      jsx(Choice, {'aria-label': t('ps.general.coordinator'), value: coord, disabled: !st.meta, onChange: e => save(d => setPath(d, ['default_coordinator_bot'], e.target.value)), children: [
+        jsx('option', {value: '', children: t('ps.general.mainProfile', {name: botLabel(COORDINATOR)})}, ''),
+        ...roster.filter(b => b !== COORDINATOR).map(b => jsx('option', {value: b, children: botLabel(b) + (st.roster.includes(b) ? '' : ' — ' + t('ps.unreachable'))}, b))]})}),
+    jsx(Row, {title: t('ps.general.coordinatorLabel'), description: t('ps.general.coordinatorLabelHint'), action:
+      jsx(Field, {'aria-label': t('ps.general.coordinatorLabel'), maxLength: 40, disabled: !st.meta, placeholder: t('coordinator'), value: label ?? (doc.coordinator_label || ''),
+        onChange: e => setLabel(e.target.value), onBlur: () => { if (label !== null && label.trim() !== (doc.coordinator_label || '')) save(d => setPath(d, ['coordinator_label'], label.trim())); setLabel(null); }})}),
+    jsx(Heading, {children: t('ps.general.language')}),
+    jsx(Row, {title: t('lang.label'), description: t('ps.general.uiLangHint'), action: jsx(LanguagePicker, {ctx})}),
+    jsx(Row, {title: t('ps.general.bgLang'), description: t('ps.general.bgLangHint'), action:
+      jsx(Segmented, {label: t('ps.general.bgLang'), value: doc.language || '', disabled: !st.meta, onChange: v => save(d => setPath(d, ['language'], v)),
+        options: [{id: '', label: t('ps.default')}, {id: 'en', label: LOCALE_NAMES.en}, {id: 'fr', label: LOCALE_NAMES.fr}]})}),
+    jsx(Heading, {children: t('ps.general.delegation')}),
+    jsx(Row, {testid: 'ps-max-rounds', title: t('ps.general.rounds'), description: t('ps.general.roundsHint', {n: MAX_AUTO_ROUNDS}), action:
+      jsx(Field, {type: 'number', min: 1, max: 20, 'aria-label': t('ps.general.rounds'), disabled: !st.meta, value: rounds, style: {width: 80},
+        onChange: e => { const n = Math.round(Number(e.target.value)); if (n >= 1 && n <= 20) save(d => setPath(d, ['delegation', 'max_auto_rounds'], n === MAX_AUTO_ROUNDS ? undefined : n)); }})}),
+    jsx(Toggle, {testid: 'ps-return-bot-chat', label: t('ps.general.return'), description: t('ps.general.returnHint'), checked: ret, disabled: !st.meta,
+      onChange: on => save(d => setPath(d, ['mandates', 'return_to_bot_chat'], on ? undefined : false))}),
+    jsx(Note, {children: t('ps.general.notifyNote')})
+  ]});
+}
+
+// Harnesses — moteurs, défaut global, détection, connexion, capacités, options propres.
+function EngineCard({e, conf, st, store}) {
+  const enabled = conf.enabled.includes(e.id);
+  const engineConf = conf.engines[e.id] && typeof conf.engines[e.id] === 'object' ? conf.engines[e.id] : {};
+  const save = f => store.save(f).catch(() => {});
+  const [model, setModel] = useState(null), [binary, setBinary] = useState(null);
+  const installed = e.installed === true ? t('ps.h.installed', {version: e.version || t('ps.h.versionUnknown')}) : e.installed === false ? t('ps.h.notInstalled') : e.probed ? t('ps.h.notDetected') : t('ps.h.notProbed');
+  const set = (k, v) => save(d => setPath(d, ['harnesses', 'engines', e.id, k], v));
+  return jsxs('section', {'data-testid': 'ps-engine-' + e.id, 'aria-label': e.label, style: {border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', borderRadius: 8, padding: '10px 12px', margin: '8px 0', display: 'flex', flexDirection: 'column', gap: 6}, children: [
+    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [
+      jsx('strong', {style: {fontSize: 13, flex: 1}, children: e.label}),
+      conf.default === e.id ? jsx(Tag, {size: 'xs', 'data-testid': 'ps-engine-default', children: t('ps.h.isDefault')}) : null,
+      e.native ? jsx(Tag, {size: 'xs', children: t('ps.h.alwaysOn')}) : (sdk.Switch
+        ? jsx(sdk.Switch, {'aria-label': t('ps.h.enable', {engine: e.label}), checked: enabled, disabled: !st.meta, onCheckedChange: on => save(d => toggleEngine(d, e.id, on))})
+        : jsx('input', {type: 'checkbox', role: 'switch', 'aria-label': t('ps.h.enable', {engine: e.label}), checked: enabled, disabled: !st.meta, onChange: ev => save(d => toggleEngine(d, e.id, ev.target.checked))}))]}),
+    jsxs('div', {style: {display: 'flex', flexWrap: 'wrap', gap: 14, ...S.small, color: 'var(--ui-text-secondary)'}, children: [
+      jsxs('span', {'data-testid': 'ps-engine-install', style: {display: 'inline-flex', alignItems: 'center', gap: 4}, children: [jsx(Dot, {tone: e.installed ? 'good' : e.installed === false ? 'bad' : 'muted'}), installed]}),
+      e.native ? null : jsxs('span', {'data-testid': 'ps-engine-auth', style: {display: 'inline-flex', alignItems: 'center', gap: 4}, children: [jsx(Dot, {tone: AUTH_TONE[e.auth.state]}), t('ps.h.auth.' + e.auth.state) + (e.auth.method ? ' · ' + e.auth.method : '')]}),
+      e.probedAt ? jsx('span', {style: S.muted, children: t('ps.h.probedAt', {ago: ago(e.probedAt)})}) : null]}),
+    e.error ? jsx('p', {role: 'alert', style: {margin: 0, ...S.small, color: 'var(--ui-red)'}, children: e.error}) : null,
+    !e.native && e.auth.state !== 'ok' && e.auth.login ? jsx(Note, {children: t('ps.h.login', {cmd: e.auth.login})}) : null,
+    !e.native && !e.implemented ? jsx(Note, {tone: 'warn', children: t('ps.h.notImplemented')}) : null,
+    e.capabilities.length ? jsx('div', {'data-testid': 'ps-engine-caps', style: {display: 'flex', flexWrap: 'wrap', gap: 4}, children: e.capabilities.map(c => jsx(Tag, {size: 'xs', children: c}, c))}) : null,
+    e.unknowns.length ? jsx(Note, {children: t('ps.h.unknowns', {list: e.unknowns.join(', ')})}) : null,
+    e.native ? jsx(Note, {children: t('ps.h.nativeNote')}) : enabled ? jsxs('div', {style: {display: 'flex', flexDirection: 'column', gap: 0}, children: [
+      jsx(Row, {title: t('ps.h.authMode'), description: t('ps.h.authModeHint'), action: jsx(Segmented, {label: t('ps.h.authMode'), value: engineConf.auth_mode || 'subscription', disabled: !st.meta,
+        onChange: v => set('auth_mode', v === 'subscription' ? undefined : v), options: [{id: 'subscription', label: t('ps.h.subscription')}, {id: 'api', label: t('ps.h.api')}]})}),
+      jsx(Row, {title: t('ps.h.model'), description: t('ps.h.modelHint'), action: jsx(Field, {'aria-label': t('ps.h.model') + ' — ' + e.label, maxLength: 120, disabled: !st.meta, placeholder: t('ps.default'),
+        value: model ?? (engineConf.model || ''), onChange: ev => setModel(ev.target.value), onBlur: () => { if (model !== null && model.trim() !== (engineConf.model || '')) set('model', model.trim()); setModel(null); }})}),
+      jsx(Row, {title: t('ps.h.binary'), description: t('ps.h.binaryHint'), action: jsx(Field, {'aria-label': t('ps.h.binary') + ' — ' + e.label, maxLength: 300, disabled: !st.meta, placeholder: t('ps.default'),
+        value: binary ?? (engineConf.binary || ''), onChange: ev => setBinary(ev.target.value), onBlur: () => { if (binary !== null && binary.trim() !== (engineConf.binary || '')) set('binary', binary.trim()); setBinary(null); }})})
+    ]}) : null
+  ]});
+}
+function PSHarnesses({ctx}) {
+  const store = useSettingsStore(ctx), st = store.get(), conf = harnessConf(st.doc || {}), reg = st.registry;
+  const [probing, setProbing] = useState(false);
+  const choices = reg.engines.filter(e => conf.enabled.includes(e.id));
+  if (!choices.some(e => e.id === conf.default)) choices.push({id: conf.default, label: harnessLabel(conf.default)});
+  return jsx(PageFrame, {page: 'harnesses', store, intro: t('ps.harnesses.intro'), children: [
+    jsx(NoContractBanner, {registry: reg}),
+    jsx(Row, {testid: 'ps-default-engine', title: t('ps.h.default'), description: t('ps.h.defaultHint'), action:
+      jsx(Choice, {'aria-label': t('ps.h.default'), value: conf.default, disabled: !st.meta, onChange: e => store.save(d => setDefaultEngine(d, e.target.value)).catch(() => {}),
+        children: choices.map(e => jsx('option', {value: e.id, children: e.label}, e.id))})}),
+    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8, marginTop: 10}, children: [
+      jsx(Heading, {children: t('ps.h.engines')}), jsx('span', {style: {flex: 1}}),
+      reg.missing ? null : jsx(Ghost, {icon: 'refresh', disabled: probing, onClick: async () => { setProbing(true); await store.probe(); setProbing(false); }, children: probing ? t('ps.h.testing') : t('ps.h.test')})]}),
+    ...reg.engines.map(e => jsx(EngineCard, {e, conf, st, store}, e.id)),
+    jsx(Note, {children: t('ps.h.noSecrets')})
+  ]});
+}
+
+// Agents — roster natif découvert dynamiquement, libellés, masqués, proposés, moteur préféré.
+function PSAgents({ctx}) {
+  const store = useSettingsStore(ctx), st = store.get(), doc = st.doc || {}, conf = harnessConf(doc);
+  const save = f => store.save(f).catch(() => {});
+  const [edit, setEdit] = useState({});
+  const labels = doc.labels && typeof doc.labels === 'object' ? doc.labels : {};
+  const hiddenList = Array.isArray(doc.hidden_bots) ? doc.hidden_bots : [], offered = Array.isArray(doc.default_bots) ? doc.default_bots : [];
+  const known = [...new Set([...st.roster, ...Object.keys(labels), ...offered, ...hiddenList])];
+  const toggleIn = (key, bot, on) => save(d => { const cur = new Set(Array.isArray(d[key]) ? d[key] : []); if (on) cur.add(bot); else cur.delete(bot); return {...d, [key]: [...cur]}; });
+  const engines = st.registry.engines.filter(e => conf.enabled.includes(e.id));
+  return jsx(PageFrame, {page: 'agents', store, intro: t('ps.agents.intro'), children: [
+    !st.roster.length ? jsx(Note, {tone: 'warn', children: t('ps.agents.noRoster')}) : null,
+    ...known.map(bot => {
+      const pref = doc.agents?.[bot]?.harness || '';
+      return jsxs('section', {'data-testid': 'ps-agent-' + bot, 'aria-label': botLabel(bot), style: {borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', padding: '10px 0', display: 'flex', flexDirection: 'column', gap: 6}, children: [
+        jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap'}, children: [
+          jsx('strong', {style: {fontSize: 13}, children: botLabel(bot)}), jsx('code', {style: {...S.small, ...S.muted}, children: bot}),
+          bot === COORDINATOR ? jsx(Tag, {size: 'xs', children: t('ps.agents.main')}) : null,
+          st.roster.includes(bot) ? null : jsx(Tag, {size: 'xs', children: t('ps.unreachable')})]}),
+        jsxs('div', {style: {display: 'flex', flexWrap: 'wrap', gap: 14, alignItems: 'center', ...S.small}, children: [
+          jsxs('label', {style: {display: 'inline-flex', alignItems: 'center', gap: 6}, children: [t('ps.agents.label'),
+            jsx(Field, {'aria-label': t('ps.agents.label') + ' — ' + bot, maxLength: 40, disabled: !st.meta, placeholder: botLabel(bot), value: edit[bot] ?? (labels[bot] || ''), style: {width: 140},
+              onChange: e => setEdit(x => ({...x, [bot]: e.target.value})),
+              onBlur: () => { const v = edit[bot]; if (v !== undefined && v.trim() !== (labels[bot] || '')) save(d => setPath(d, ['labels', bot], v.trim())); setEdit(x => { const n = {...x}; delete n[bot]; return n; }); }})]}),
+          jsxs('label', {style: {display: 'inline-flex', alignItems: 'center', gap: 6}, children: [jsx(Check, {label: t('ps.agents.offered') + ' — ' + bot, checked: offered.includes(bot), disabled: !st.meta, onChange: () => toggleIn('default_bots', bot, !offered.includes(bot))}), t('ps.agents.offered')]}),
+          jsxs('label', {style: {display: 'inline-flex', alignItems: 'center', gap: 6}, children: [jsx(Check, {label: t('ps.agents.hidden') + ' — ' + bot, checked: hiddenList.includes(bot), disabled: !st.meta, onChange: () => toggleIn('hidden_bots', bot, !hiddenList.includes(bot))}), t('ps.agents.hidden')]}),
+          jsxs('label', {style: {display: 'inline-flex', alignItems: 'center', gap: 6}, children: [t('ps.agents.engine'),
+            jsx(Choice, {'aria-label': t('ps.agents.engine') + ' — ' + bot, value: pref, disabled: !st.meta, style: {width: 'auto'}, onChange: e => save(d => setPath(d, ['agents', bot, 'harness'], e.target.value)), children: [
+              jsx('option', {value: '', children: t('ps.agents.inherit', {engine: harnessLabel(conf.default)})}, ''),
+              ...engines.map(e => jsx('option', {value: e.id, children: e.label}, e.id))]})]})]})]});
+    }),
+    jsx(Note, {children: t('ps.agents.nativeNote')}),
+    st.registry.missing ? jsx(Note, {tone: 'warn', children: t('ps.agents.prefPreview')}) : null
+  ]});
+}
+
+// Execution — Desktop fermé (superviseur, tâche native hermes cron), reprise.
+function PSExecution({ctx}) {
+  const store = useSettingsStore(ctx), st = store.get();
+  const sup = st.status?.supervisor || null;
+  const state = !sup ? 'unknown' : sup.active ? 'active' : sup.heartbeat_at ? 'idle' : 'never';
+  return jsx(PageFrame, {page: 'execution', store, intro: t('ps.execution.intro'), children: [
+    jsx(Heading, {children: t('ps.exec.closed')}),
+    jsx(Row, {testid: 'ps-supervisor', title: t('ps.exec.supervisor'), description: t('ps.exec.supervisorHint'), action:
+      jsxs('span', {style: {display: 'inline-flex', alignItems: 'center', gap: 6, ...S.small}, children: [jsx(Dot, {tone: state === 'active' ? 'good' : state === 'idle' ? 'warn' : 'muted'}),
+        t('ps.exec.sup.' + state, {ago: sup?.heartbeat_at ? ago(sup.heartbeat_at) : ''})]})}),
+    sup?.last_pass ? jsx(Row, {title: t('ps.exec.lastPass'), action: jsx('span', {style: {...S.small, ...S.muted}, children: t('ps.exec.lastPassValue', {ago: ago(sup.last_pass.finished_at || sup.last_pass.started_at || ''), n: sup.last_pass.threads_started ?? 0})})}) : null,
+    jsx(Note, {children: t('ps.exec.cronNote')}),
+    jsx(Heading, {children: t('ps.exec.engines')}),
+    jsx(Note, {testid: 'ps-exec-pending', children: t('ps.exec.enginesNote')})
+  ]});
+}
+
+// Appearance — préférences de CE Desktop (ctx.storage), lues par la vue projet.
+export const APPEARANCE_DEFAULTS = Object.freeze({panel: true, threadsWidth: 400, defaultTab: 'threads', density: 'comfortable', rowAgent: true, rowAge: true, rowSummary: true});
+export const appearance = ctx => {
+  const get = (k) => { const v = ctx?.storage?.get?.(k, APPEARANCE_DEFAULTS[k]); return v === undefined || v === null ? APPEARANCE_DEFAULTS[k] : v; };
+  return {panel: get('panel') !== false, threadsWidth: Math.min(760, Math.max(280, Number(get('threadsWidth')) || 400)), defaultTab: get('defaultTab') === 'context' ? 'context' : 'threads',
+    density: get('density') === 'compact' ? 'compact' : 'comfortable', rowAgent: get('rowAgent') !== false, rowAge: get('rowAge') !== false, rowSummary: get('rowSummary') !== false};
+};
+const appearanceListeners = new Set();
+const AppearanceCtx = createContext(APPEARANCE_DEFAULTS);
+export const onAppearanceChange = f => { appearanceListeners.add(f); return () => appearanceListeners.delete(f); };
+function setAppearance(ctx, k, v) { ctx?.storage?.set?.(k, v); for (const f of appearanceListeners) f(); }
+function PSAppearance({ctx}) {
+  const store = useSettingsStore(ctx);
+  const [, paint] = useState(0);
+  useEffect(() => onAppearanceChange(() => paint(x => x + 1)), []);
+  const a = appearance(ctx);
+  const set = (k, v) => setAppearance(ctx, k, v);
+  return jsx(PageFrame, {page: 'appearance', store, intro: t('ps.appearance.intro'), children: [
+    jsx(Heading, {children: t('ps.app.panel')}),
+    jsx(Toggle, {testid: 'ps-panel-open', label: t('ps.app.panelOpen'), checked: a.panel, onChange: on => set('panel', on)}),
+    jsx(Row, {title: t('ps.app.width'), description: t('ps.app.widthHint'), action: jsx(Field, {type: 'number', min: 280, max: 760, step: 20, 'aria-label': t('ps.app.width'), value: a.threadsWidth, style: {width: 90},
+      onChange: e => { const n = Math.round(Number(e.target.value)); if (n >= 280 && n <= 760) set('threadsWidth', n); }})}),
+    jsx(Row, {title: t('ps.app.tab'), action: jsx(Segmented, {label: t('ps.app.tab'), value: a.defaultTab, onChange: v => set('defaultTab', v), options: [{id: 'threads', label: t('page.threads')}, {id: 'context', label: t('page.context')}]})}),
+    jsx(Heading, {children: t('ps.app.rows')}),
+    jsx(Row, {testid: 'ps-density', title: t('ps.app.density'), action: jsx(Segmented, {label: t('ps.app.density'), value: a.density, onChange: v => set('density', v), options: [{id: 'comfortable', label: t('ps.app.comfortable')}, {id: 'compact', label: t('ps.app.compact')}]})}),
+    jsx(Toggle, {testid: 'ps-row-agent', label: t('ps.app.rowAgent'), checked: a.rowAgent, onChange: on => set('rowAgent', on)}),
+    jsx(Toggle, {label: t('ps.app.rowAge'), checked: a.rowAge, onChange: on => set('rowAge', on)}),
+    jsx(Toggle, {label: t('ps.app.rowSummary'), checked: a.rowSummary, onChange: on => set('rowSummary', on)}),
+    jsx(Note, {children: t('ps.app.theme')})
+  ]});
+}
+
+// Security — plafonds et politiques. Ne remplace jamais les protections de Hermes ni du moteur.
+function PSSecurity({ctx}) {
+  const store = useSettingsStore(ctx), st = store.get(), doc = st.doc || {}, conf = harnessConf(doc);
+  const save = f => store.save(f).catch(() => {});
+  const [roots, setRoots] = useState(null);
+  const current = (Array.isArray(doc.media_roots) ? doc.media_roots : []).join('\n');
+  return jsx(PageFrame, {page: 'security', store, intro: t('ps.security.intro'), children: [
+    jsx('div', {'data-testid': 'ps-security-banner', role: 'note', style: {padding: '8px 10px', borderRadius: 6, background: 'var(--ui-bg-tertiary, var(--ui-control-active-background))', ...S.small, color: 'var(--ui-text-secondary)'}, children: t('ps.sec.banner')}),
+    jsx(Heading, {children: t('ps.sec.engines')}),
+    jsx(Row, {title: t('ps.sec.allowed'), description: t('ps.sec.allowedHint'), action: jsx('span', {'data-testid': 'ps-allowed', style: {...S.small, ...S.muted, textAlign: 'right'}, children: conf.enabled.map(harnessLabel).join(', ')})}),
+    jsx(Row, {testid: 'ps-permission', title: t('ps.sec.permission'), description: t('ps.sec.permissionHint'), action: jsx(Segmented, {label: t('ps.sec.permission'), value: conf.permission, disabled: !st.meta,
+      onChange: v => save(d => setPath(d, ['harnesses', 'permission'], v)), options: [{id: '', label: t('ps.defaultOf', {value: t('ps.perm.workspace-write')})}, ...PERMISSIONS.map(id => ({id, label: t('ps.perm.' + id)}))]})}),
+    jsx(Row, {testid: 'ps-on-unavailable', title: t('ps.sec.unavailable'), description: t('ps.sec.unavailableHint'), action: jsx(Segmented, {label: t('ps.sec.unavailable'), value: conf.on_unavailable || 'ask', disabled: !st.meta,
+      onChange: v => save(d => setPath(d, ['harnesses', 'on_unavailable'], v === 'ask' ? undefined : v)), options: ON_UNAVAILABLE.map(id => ({id, label: t('ps.unav.' + id)}))})}),
+    jsx(Heading, {children: t('ps.sec.data')}),
+    jsx(Row, {testid: 'ps-inbox', title: t('ps.sec.inbox'), description: t('ps.sec.inboxHint'), action: jsxs('span', {style: {display: 'inline-flex', gap: 6, alignItems: 'center', ...S.small}, children: [
+      jsx(Dot, {tone: st.status?.inbox_enabled ? 'good' : 'muted'}), st.status?.inbox_enabled ? t('ps.sec.inboxOn') : t('ps.sec.inboxOff')]})}),
+    jsx(Row, {title: t('ps.sec.media'), description: t('ps.sec.mediaHint'), below: jsxs('div', {style: {display: 'flex', flexDirection: 'column', gap: 6}, children: [
+      jsx(Textarea, {'aria-label': t('ps.sec.media'), rows: 3, disabled: !st.meta, value: roots ?? current, onChange: e => setRoots(e.target.value), style: {...S.input, fontFamily: 'var(--font-mono, monospace)', width: '100%'}}),
+      roots !== null && roots !== current ? jsx('div', {children: jsx(Button, {size: 'sm', ...ND, style: NO_DRAG, onClick: () => save(d => setPath(d, ['media_roots'], roots.split('\n').map(x => x.trim()).filter(Boolean))).then(() => setRoots(null)), children: t('save')})}) : null]})}),
+    jsx(Note, {children: t('ps.sec.projectNote')})
+  ]});
+}
+
+// Diagnostics — versions, capacités, superviseur, sauvegardes, export sans secrets.
+export function diagnostics({status, meta, registry}, mod = sdk) {
+  const kit = nativeKit(mod);
+  return {desktop: VERSION, backend: status?.version || null, schema: meta ? meta.schema_version : null, latestSchema: meta?.latest_schema || null,
+    settingsPage: typeof mod.SETTINGS_PLUGINS_AREA === 'string', settingsRows: !!(mod.ListRow && mod.ToggleRow), kit: kit.native.length + '/' + NATIVE_PARTS.length,
+    backendCaps: ['multiproject', 'workdir', 'lifecycle', 'media', 'inbox_claim', 'settings_page'].filter(k => status?.[k]),
+    contract: !registry || registry.missing ? null : registry.contract, implemented: registry?.implemented || [], loadErrors: registry?.loadErrors || []};
+}
+function PSDiagnostics({ctx}) {
+  const store = useSettingsStore(ctx), st = store.get();
+  const [confirm, setConfirm] = useState('');
+  const d = diagnostics(st);
+  const line = (k, v, testid) => jsx(Row, {testid, title: t('ps.diag.' + k), action: jsx('code', {style: {...S.small, color: 'var(--ui-text-secondary)', textAlign: 'right', wordBreak: 'break-word'}, children: v})});
+  const yes = v => v ? t('ps.yes') : t('ps.no');
+  const download = () => {
+    try {
+      const blob = new Blob([st.exported], {type: 'application/json'}), url = URL.createObjectURL(blob);
+      const a = document.createElement('a'); a.href = url; a.download = 'project-threads-config.json'; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch { /* the JSON stays shown below, ready to copy */ }
+  };
+  return jsx(PageFrame, {page: 'diagnostics', store, intro: t('ps.diagnostics.intro'), children: [
+    jsx(Heading, {children: t('ps.diag.versions')}),
+    line('desktop', d.desktop, 'ps-diag-desktop'), line('backend', d.backend || t('ps.diag.unreachable'), 'ps-diag-backend'),
+    line('schema', d.schema === null ? t('ps.diag.noSettingsApi') : d.schema + ' / ' + d.latestSchema, 'ps-diag-schema'),
+    line('settingsPage', yes(d.settingsPage)), line('settingsRows', yes(d.settingsRows)), line('kit', d.kit),
+    line('backendCaps', d.backendCaps.join(', ') || '—'),
+    line('contract', d.contract === null ? t('ps.diag.contractMissing') : t('ps.diag.contractValue', {n: d.contract, list: d.implemented.join(', ') || '—'}), 'ps-diag-contract'),
+    ...d.loadErrors.map((x, i) => jsx(Note, {tone: 'warn', children: x}, 'le' + i)),
+    jsx(Heading, {children: t('ps.diag.backups')}),
+    st.meta ? jsx(Row, {testid: 'ps-backups', title: t('ps.diag.backupsTitle'), description: t('ps.diag.backupsHint'), action: jsxs('div', {style: {display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end'}, children:
+      Object.entries(st.meta.backups || {}).filter(([, ok]) => ok).map(([k]) => confirm === k
+        ? jsx(Button, {key: k, size: 'sm', variant: 'destructive', ...ND, style: NO_DRAG, onClick: () => { setConfirm(''); store.restore(k); }, children: t('ps.diag.confirmRestore', {which: t('ps.diag.backup.' + k)})})
+        : jsx(Ghost, {key: k, icon: 'history', onClick: () => setConfirm(k), children: t('ps.diag.restore', {which: t('ps.diag.backup.' + k)})}))
+        .concat(Object.values(st.meta.backups || {}).some(Boolean) ? [] : [jsx('span', {key: 'none', style: {...S.small, ...S.muted}, children: t('ps.diag.noBackup')})])})}) : null,
+    jsx(Heading, {children: t('ps.diag.export')}),
+    jsx(Row, {title: t('ps.diag.exportTitle'), description: t('ps.diag.exportHint'), action: jsxs('div', {style: {display: 'flex', gap: 6}, children: [
+      jsx(Ghost, {icon: 'export', 'data-testid': 'ps-export', onClick: () => store.exportConfig(), children: t('ps.diag.exportBtn')}),
+      st.exported ? jsx(Ghost, {icon: 'cloud-download', onClick: download, children: t('ps.diag.download')}) : null]}),
+      below: st.exported ? jsx('pre', {'data-testid': 'ps-export-json', style: {margin: 0, maxHeight: 240, overflow: 'auto', ...S.small, padding: 8, borderRadius: 6, background: 'var(--ui-bg-tertiary, var(--ui-control-active-background))'}, children: st.exported}) : null})
+  ]});
+}
+
+const PS_RENDER = {general: PSGeneral, harnesses: PSHarnesses, agents: PSAgents, execution: PSExecution, appearance: PSAppearance, security: PSSecurity, diagnostics: PSDiagnostics};
+export function SettingsPage({ctx, page = 'general'}) {
+  const C = PS_RENDER[page] || PSGeneral;
+  return jsx(C, {ctx});
+}
+// Repli (build sans page de réglages de plugin) : les mêmes sous-pages dans une boîte de dialogue,
+// ouverte depuis la galerie.
+export function PluginSettingsDialog({ctx, onClose}) {
+  const [page, setPage] = useState('general');
+  return jsx(Modal, {title: t('ps.title'), onClose, width: 'min(920px, 94vw)', height: 'min(760px, 90vh)', children: jsxs('div', {style: {display: 'flex', flex: 1, minHeight: 0}, children: [
+    jsx('nav', {'aria-label': t('ps.title'), style: {width: 180, flexShrink: 0, padding: 8, borderRight: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', display: 'flex', flexDirection: 'column', gap: 2}, children:
+      SETTINGS_PAGES.map(id => jsx(Ghost, {key: id, icon: PAGE_ICONS[id], 'aria-current': page === id ? 'page' : undefined, onClick: () => setPage(id),
+        style: {justifyContent: 'flex-start', background: page === id ? 'var(--ui-control-active-background)' : undefined}, children: t('ps.page.' + id)}))}),
+    jsx('div', {style: {flex: 1, minWidth: 0, overflowY: 'auto', padding: '8px 20px'}, children: jsx(SettingsPage, {ctx, page})})]})});
+}
+// Inscription native : une entrée « Project Threads » dans Réglages ▸ Plugins, sept sous-pages.
+// Renvoie le mode retenu ('page' | 'area' | 'none') pour que la galerie propose le repli au besoin.
+export function registerPluginSettings(ctx, mod = sdk) {
+  applyLocalePref(ctx);
+  const render = page => () => jsx(SettingsPage, {ctx, page});
+  const children = SETTINGS_PAGES.filter(p => p !== 'general').map(id => ({id, title: t('ps.page.' + id), render: render(id)}));
+  const page = {id: 'settings', title: DISPLAY_NAME, icon: 'folder-library', order: 50, render: render('general'), children};
+  if (typeof ctx.registerSettingsPage === 'function') { ctx.registerSettingsPage(page); return 'page'; }
+  if (typeof mod.SETTINGS_PLUGINS_AREA === 'string') {
+    ctx.register({id: page.id, area: mod.SETTINGS_PLUGINS_AREA, title: page.title, order: page.order, render: page.render, data: {icon: page.icon, children}});
+    return 'area';
+  }
+  return 'none';
+}
+let SETTINGS_MODE = 'none';
+export const settingsMode = () => SETTINGS_MODE;
+// Ouvre la page native si la build sait y aller, sinon la boîte de dialogue de repli.
+export function openPluginSettings(h, openDialog, mod = sdk) {
+  if (SETTINGS_MODE !== 'none' && typeof mod.pluginSettingsHref === 'function' && typeof h?.navigate === 'function') { h.navigate(mod.pluginSettingsHref('hermes-projects')); return 'native'; }
+  openDialog(); return 'dialog';
+}
+
 export function ProjectRowBadge({ctx, sessionId}) {
   const [, tick] = useState(0);
   useEffect(() => onPinsChange(() => tick(x => x + 1)), []);
@@ -5552,6 +6388,8 @@ export default {
     ctx.register({id: 'projects-page', area: ROUTES_AREA, data: {path: PATH}, render: () => jsx(ProjectsPage, {ctx})});
     ctx.register({id: 'projects-nav', area: SIDEBAR_NAV_AREA, data: {path: PATH, label: DISPLAY_NAME, codicon: 'folder-library'}});
     // Badge on a project's coordinator row in Chats (Pinned and Recents): one click opens the project.
+    // Settings ▸ Plugins ▸ Project Threads (native page); older builds: a dialog opened from the gallery.
+    try { SETTINGS_MODE = registerPluginSettings(ctx); } catch { SETTINGS_MODE = 'none'; }
     if (sdk.SESSION_ROW_AREAS?.leading) ctx.register({id: 'projects-row-badge', area: sdk.SESSION_ROW_AREAS.leading, data: {render: ({sessionId}) => jsx(ProjectRowBadge, {ctx, sessionId})}});
   }
 };

@@ -1360,7 +1360,7 @@ test('boîte d’entrée : une tâche de bot arrive chez le coordinateur « en t
   assert.equal(await p.drainInbox(),0,'file vide');
   // Rendu : bulle « Déposé par Alice en ton nom » dans la colonne du coordinateur, et la section Réglages honnête.
   const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx,controller:p}));
-  fireEvent.click(await waitFor(()=>v.getAllByRole('button').find(b=>/Ouvrir/.test(b.getAttribute('aria-label')||''))));
+  fireEvent.click(await waitFor(()=>v.getAllByRole('button').find(b=>/Ouvrir/.test(b.getAttribute('aria-label')||''))||assert.fail('cartes pas encore chargées')));
   await waitFor(()=>v.getByText('Déposé par Alice en ton nom',{exact:false}));
   fireEvent.click(v.getByRole('button',{name:'Réglages du projet'}));
   const dlg=await waitFor(()=>v.getByRole('dialog'));
