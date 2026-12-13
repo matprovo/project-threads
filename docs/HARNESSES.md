@@ -69,3 +69,36 @@ Le cœur fournit `start()`, `poll()`, `cancel()`, `result_text()` :
 - `python3 scripts/pt_harness.py probe` : détecte, vérifie la connexion et écrit `harnesses.status.json`.
 - Backend : `GET /api/plugins/hermes-projects/harnesses` (lecture du cache), `POST …/harnesses/probe`
   (sondage forcé, aucune tâche lancée).
+
+## Claude Code CLI (`claude-code`)
+
+Module `scripts/pt_harness_claude.py`. Niveau « run » : un processus `claude -p --output-format stream-json --verbose`
+par tour, lancé par la tâche de fond (superviseur), jamais par le Desktop.
+
+- **Abonnement, sans frais API** (`auth_mode: "subscription"`, défaut) : la connexion est celle de Claude Code
+  sur la machine (`claude auth login`). Le plugin lit seulement `claude auth status`. Si la méthode
+  annoncée est une clé API (`api_key`, `api_key_helper`, …), le moteur est **bloqué** (`not_subscription`) au
+  lieu de facturer l'API. `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` et `CLAUDE_CODE_OAUTH_TOKEN` ne sont pas
+  transmis au processus.
+- **Garde-fou du dossier** : sans `--bare`, `claude -p` exécuterait les hooks de `.claude/settings.json` et les
+  serveurs de `.mcp.json` du dossier sans dialogue de confiance. Or `--bare` ignore la connexion claude.ai.
+  En mode abonnement, l'adaptateur charge donc seulement les réglages **utilisateur**
+  (`--setting-sources user`) et seulement les serveurs MCP listés dans `engines.claude-code.mcp_servers`
+  (`--strict-mcp-config --mcp-config …`). En mode `api`, il utilise `--bare`. Une version qui n'offre pas ces
+  options n'est pas éligible (`run.headless: false`).
+- **Permissions** : `read-only` → `plan`, `workspace-write` → `acceptEdits`, `full` → `auto` ; toujours
+  `--permission-prompts none` (personne ne répond à un tour de fond : refus, visibles dans le résultat).
+  Jamais `bypassPermissions`.
+- **Session** : identifiant imposé à l'avance (`--session-id`), suite du même chantier = `--resume` de la
+  même session. Changer de moteur ouvre un nouveau fil lié (`continues_from`).
+- **Annulation** : bouton « Arrêter ce fil » → marqueur `runs/<rid>.cancel` → SIGINT par le superviseur
+  (fin propre du tour).
+- **Erreurs** : `authentication_failed` → `blocked_auth` ; limite d'usage / `rate_limit` → `blocked_quota`
+  (pas de relance automatique) ; `error_max_turns` → `failed (max_turns)`.
+
+### À vérifier sur une vraie machine avec abonnement
+
+1. `claude auth status` après `claude auth login` (Claude Max) renvoie `authMethod: "claude.ai"`.
+2. Un hook placé dans `.claude/settings.json` du dossier de travail ne s'exécute pas avec `--setting-sources user`.
+3. Le message exact d'une limite d'usage Max dans le `result` (détection `blocked_quota`).
+4. Un SIGINT pendant un outil long termine le tour proprement.
