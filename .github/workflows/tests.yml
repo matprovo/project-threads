@@ -1,0 +1,66 @@
+name: Tests
+
+# Suite complète sur chaque PR et chaque push sur main : UI (kit natif + build sans kit),
+# i18n, backend et scripts Python, cohérence des versions. Aucun secret, lecture seule.
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Dépendances de test (hors dépôt)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/deps"
+          cd "$RUNNER_TEMP/deps"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund jsdom react react-dom @testing-library/react
+          python -m pip install --quiet fastapi httpx
+
+      - name: Versions cohérentes (plugin.yaml == VERSION Desktop)
+        run: |
+          set -euo pipefail
+          MANIFEST="$(sed -n 's/^version:[[:space:]]*//p' plugin.yaml | tr -d "\"' " | head -1)"
+          DESKTOP="$(sed -n "s/^export const VERSION = '\([0-9.]*\)'.*/\1/p" desktop/plugin.js | head -1)"
+          echo "plugin.yaml=$MANIFEST desktop=$DESKTOP"
+          test -n "$MANIFEST" && test "$MANIFEST" = "$DESKTOP"
+
+      - name: UI (kit natif)
+        env:
+          HERMES_DESKTOP_PACKAGE_JSON: ${{ runner.temp }}/deps/package.json
+        run: node --test --test-timeout=60000 tests/ui.test.mjs
+
+      - name: UI (build sans kit)
+        env:
+          HERMES_DESKTOP_PACKAGE_JSON: ${{ runner.temp }}/deps/package.json
+          SDK_MOCK: min
+        run: node --test --test-timeout=60000 tests/ui.test.mjs
+
+      - name: i18n
+        env:
+          HERMES_DESKTOP_PACKAGE_JSON: ${{ runner.temp }}/deps/package.json
+        run: node --test tests/i18n.test.mjs
+
+      - name: Backend et scripts (Python)
+        run: python -m unittest discover -s tests -v

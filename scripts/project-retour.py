@@ -111,9 +111,114 @@ def report_ref(text: str) -> str:
     return '%08x' % h
 
 
-DELEG = re.compile(r'```hermes-delegate[ \t]*\r?\n[\s\S]*?```')
+DELEG = re.compile(r'```hermes-(?:delegate|suggest|memory)[ \t]*\r?\n[\s\S]*?```')   # every plugin block, hidden like PLUGIN_BLOCKS_RE
 DELEG_BODY = re.compile(r'```hermes-delegate[ \t]*\r?\n([\s\S]*?)```')
 MAX_AUTO_ROUNDS = 6   # same as plugin.js
+
+
+# Same rules as extractDeliverables/summarize in desktop/plugin.js: what a finished thread produced
+# (pull requests, links, file paths named in its final answer) and its one-line summary, so the
+# Context tab and the gallery are right even when the thread finished with Desktop closed.
+DELIV_MAX = 12
+DELIV_URL = re.compile(r"""\bhttps?://[^\s<>()`"'\]]+""")
+DELIV_PATH = re.compile(r"""(?:^|[\s`'"(\[])((?:~|/|[A-Za-z]:\\)(?:[^\s`'"()<>\[\]|]*[\\/])?[^\s`'"()<>\[\]|\\/]+\.[A-Za-z0-9]{1,8})(?=$|[\s`'")\],;:!?]|\.(?:\s|$))""", re.M)
+DELIV_PR = re.compile(r'^https://github\.com/[^/]+/[^/]+/pull/\d+')
+DELIV_ORDER = {'pr': 0, 'file': 1, 'link': 2}
+
+
+def extract_deliverables(text):
+    src = DELEG.sub('', str(text or '')).strip()
+    out, seen = [], set()
+
+    def add(kind, ref):
+        if ref and ref not in seen:
+            seen.add(ref)
+            out.append({'kind': kind, 'ref': ref})
+    for m in DELIV_URL.finditer(src):
+        u = re.sub(r'[.,;:!?)\]]+$', '', m.group(0))
+        add('pr' if DELIV_PR.match(u) else 'link', u)
+    for m in DELIV_PATH.finditer(DELIV_URL.sub(' ', src)):
+        add('file', m.group(1))
+    out.sort(key=lambda d: DELIV_ORDER[d['kind']])        # stable, like Array.prototype.sort
+    return out[:DELIV_MAX]
+
+
+def summarize(text, max_len=140):
+    src = re.sub(r'\n{3,}', '\n\n', DELEG.sub('', str(text or ''))).strip()
+    src = re.sub(r'[#*_`>|]', '', re.sub(r'```[\s\S]*?```', ' ', src))
+    line = next((x.strip() for x in re.split(r'\n+', src) if x.strip()), '')
+    return line[:max_len - 1].rstrip() + '…' if len(line) > max_len else line
+
+
+# Project memory: same rules as parseMemoryOps/applyMemoryOps in desktop/plugin.js (shared cases in
+# the tests). A thread that finished with Desktop closed and wrote a hermes-memory block updates the
+# project's MEMORY.md here.
+MEMORY_RE = re.compile(r'```hermes-memory[ \t]*\r?\n([\s\S]*?)```')
+MEMORY_MAX_ITEMS, MEMORY_ITEM_MAX = 100, 500
+
+
+def _mem_clean(x):
+    return re.sub(r'\s+', ' ', str(x or '')).strip()[:MEMORY_ITEM_MAX]
+
+
+def parse_memory_ops(text):
+    out = []
+    for m in MEMORY_RE.finditer(str(text or '')):
+        try:
+            d = json.loads(m.group(1))
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        if isinstance(d.get('remember'), str) and _mem_clean(d['remember']):
+            out.append({'op': 'remember', 'text': _mem_clean(d['remember'])})
+        elif isinstance(d.get('forget'), str) and _mem_clean(d['forget']):
+            out.append({'op': 'forget', 'text': _mem_clean(d['forget'])})
+    return out
+
+
+def memory_items(md):
+    return [y for y in (_mem_clean(l[2:]) for l in re.split(r'\r?\n', str(md or '')) if l.startswith('- ')) if y]
+
+
+def render_memory(items):
+    return '# MEMORY.md\n\n' + '\n'.join('- ' + i for i in items) + ('\n' if items else '')
+
+
+def apply_memory_ops(md, ops):
+    items = memory_items(md)
+    for o in ops or []:
+        k = _mem_clean(o.get('text')).lower()
+        if not k:
+            continue
+        if o.get('op') == 'remember':
+            if not any(i.lower() == k for i in items):
+                items.append(_mem_clean(o['text']))
+        elif o.get('op') == 'forget':
+            items = [i for i in items if i.lower() != k and k not in i.lower()]
+    return render_memory(items[-MEMORY_MAX_ITEMS:])
+
+
+def write_memory(pdir: Path, answer):
+    ops = parse_memory_ops(answer)
+    if not ops:
+        return False
+    path = pdir / 'MEMORY.md'
+    if path.is_symlink():
+        return False
+    try:
+        cur = path.read_text(encoding='utf-8') if path.exists() else ''
+    except (OSError, ValueError):
+        return False
+    nxt = apply_memory_ops(cur, ops)
+    if nxt == cur:
+        return False
+    with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=str(pdir), prefix='.MEMORY.', delete=False) as f:
+        f.write(nxt)
+        tmp = f.name
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    return True
 
 
 def parse_delegations(text):
@@ -250,15 +355,22 @@ def recent_answers(db, session_id, n=3):
     return list(reversed(out))
 
 
-def write_project(path: Path, change):
-    """Read-modify-write of project.json (atomic replace). The Desktop plugin writes through the
-    backend with a compare-and-swap: a concurrent change there re-reads and re-applies."""
-    proj = json.loads(path.read_text(encoding='utf-8'))
-    change(proj)
-    tmp = path.with_name('.project.json.retour')
-    tmp.write_text(json.dumps(proj, ensure_ascii=False, indent=2), encoding='utf-8')
-    os.replace(tmp, path)
-    return proj
+def write_project(path: Path, change, tries=5):
+    """Read-modify-write of project.json (atomic replace). If the file changed while the change was
+    prepared (the Desktop plugin writes it too, through the backend's compare-and-swap), re-read and
+    re-apply instead of overwriting the other write. The Desktop side re-reads on its own conflicts."""
+    for attempt in range(tries):
+        before = path.read_bytes()
+        proj = json.loads(before.decode('utf-8'))
+        change(proj)
+        tmp = path.with_name('.project.json.retour')
+        tmp.write_text(json.dumps(proj, ensure_ascii=False, indent=2), encoding='utf-8')
+        if path.read_bytes() == before:
+            os.replace(tmp, path)
+            return proj
+        tmp.unlink(missing_ok=True)
+        time.sleep(0.05 * (attempt + 1))
+    raise OSError('project.json changed during %d attempts' % tries)
 
 
 def coord_bot(proj, conf=None):
@@ -349,6 +461,47 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
         except OSError as e:
             log('%s/%s: relance impossible (%s)' % (pid, key, e))
         done.add(ref)
+    # Instructions the Desktop queued while a thread was busy (pending_followups): once the thread is
+    # idle, send the oldest one — same relaunch as above, at most one per thread and pass.
+    if not sent:
+        for key, rec in list((proj.get('threads') or {}).items()):
+            q = rec.get('pending_followups') if isinstance(rec, dict) else None
+            if not isinstance(q, list) or not q or not isinstance(q[0], dict) or not isinstance(q[0].get('task'), str) \
+                    or not rec.get('session_id') or not BOT.match(rec.get('bot') or '') or 'resolved' in (rec.get('review'), rec.get('status')):
+                continue
+            try:
+                with ro(state_db(rec['bot'])) as tdb:
+                    tstate, _ = latest_turn(tdb, rec['session_id'])
+            except sqlite3.Error:
+                continue
+            if tstate == 'running':
+                continue
+            rounds, task, ref = int(rec.get('auto_rounds') or 0), q[0]['task'], str(q[0].get('ref') or 'queued')[:16]
+            if dry:
+                log('%s/%s: [dry-run] consigne en attente prête' % (pid, key))
+                continue
+
+            def pop(p, k=key, r0=rounds):
+                r = p['threads'][k]
+                rest = (r.get('pending_followups') or [])[1:]
+                if rest:
+                    r['pending_followups'] = rest
+                else:
+                    r.pop('pending_followups', None)
+                r['report_pending'], r['status'], r['auto_rounds'], r['relaunched_at'] = True, 'active', r0 + 1, now
+                r['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+            qdir = data_root() / '.retour-queue'
+            qdir.mkdir(exist_ok=True)
+            qfile = qdir / ('%s-%s.txt' % (key, re.sub(r'[^0-9a-zA-Z]', '', ref) or 'q'))
+            qfile.write_text(task, encoding='utf-8')
+            write_project(pj, pop)
+            cmd = hermes_cmd() + ['-p', rec['bot'], 'chat', '--resume', rec['session_id'], '--query-file', str(qfile), '--oneshot', '-Q']
+            try:
+                subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                log('%s/%s: consigne en attente envoyée au fil (tour %d)' % (pid, key, rounds + 1))
+                sent += 1
+            except OSError as e:
+                log('%s/%s: consigne en attente non envoyée (%s)' % (pid, key, e))
     for f in (data_root() / '.retour-queue').glob('*.txt') if (data_root() / '.retour-queue').is_dir() else []:
         try:
             if now - f.stat().st_mtime > 86400:
@@ -358,11 +511,14 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
     return sent
 
 
-def settle_thread(proj, key, state):
+def settle_thread(proj, key, state, answer=''):
     """After its report is sent: the thread is no longer « active » nor waiting to report."""
     r = (proj.get('threads') or {}).get(key)
     if not isinstance(r, dict):
         return
+    if state == 'done' and str(answer or '').strip():
+        r['summary'] = summarize(answer)
+        r['deliverables'] = extract_deliverables(answer)
     r.pop('report_pending', None)
     r.pop('relaunched_at', None)
     if r.get('status') in ('creating', 'active'):
@@ -451,7 +607,7 @@ def candidates(pid, proj, conf, lang, settle, now):
             continue
         pending = rec.get('report_pending') is True or (key in chantiers and rec.get('status') in ('creating', 'active'))
         bot = rec.get('bot') or ''
-        if not pending or not BOT.match(bot) or rec.get('review') == 'resolved':
+        if not pending or not BOT.match(bot) or rec.get('review') == 'resolved' or rec.get('limit'):   # limit: Desktop continues it
             continue
         path = state_db(bot)
         if not path.is_file():
@@ -638,6 +794,8 @@ def main(argv=None):
             proj = json.loads(pj.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             continue
+        if isinstance(proj, dict) and proj.get('paused') is True:
+            continue                                     # paused project: reports, relaunches and bot tasks wait for resume
         try:
             if follow_ups(pid, pj, proj, 60.0, now, a.dry_run, conf):
                 continue                                 # reports of this project: next pass, once the relaunch is admitted
@@ -676,8 +834,21 @@ def main(argv=None):
             # 3 = the coordinator's turn waits for an approval in Desktop: the report itself was submitted.
             if code in (0, 3):
                 log('%s/%s: retour envoyé au coordinateur (ref=%s, code %s)' % (pid, key, ref, code))
+                answer = ''
+                if tstate == 'done':
+                    try:
+                        rec = proj['threads'][key]
+                        with ro(state_db(rec['bot'])) as tdb:
+                            answer = last_answer(tdb, rec['session_id'])
+                    except (KeyError, TypeError, OSError, sqlite3.Error):
+                        answer = ''
                 try:
-                    write_project(pj, lambda p, k=key, st=tstate: settle_thread(p, k, st))
+                    if answer and write_memory(pj.parent, answer):
+                        log('%s/%s: mémoire du projet mise à jour' % (pid, key))
+                except OSError as e:
+                    log('%s/%s: mémoire non mise à jour (%s)' % (pid, key, e))
+                try:
+                    write_project(pj, lambda p, k=key, st=tstate, ans=answer: settle_thread(p, k, st, ans))
                 except (OSError, ValueError) as e:
                     log('%s/%s: état du fil non mis à jour (%s)' % (pid, key, e))
                 return 0
@@ -693,6 +864,8 @@ def main(argv=None):
             proj = json.loads(pj.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             continue
+        if isinstance(proj, dict) and proj.get('paused') is True:
+            continue                                     # paused project: reports, relaunches and bot tasks wait for resume
         r = inbox_task(pid, pj, proj, conf, lang, a.inbox_settle, now, a.dry_run)
         if r:
             return 0 if r == 1 else r
