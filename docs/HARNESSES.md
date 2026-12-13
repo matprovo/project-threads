@@ -102,3 +102,66 @@ par tour, lancé par la tâche de fond (superviseur), jamais par le Desktop.
 2. Un hook placé dans `.claude/settings.json` du dossier de travail ne s'exécute pas avec `--setting-sources user`.
 3. Le message exact d'une limite d'usage Max dans le `result` (détection `blocked_quota`).
 4. Un SIGINT pendant un outil long termine le tour proprement.
+
+## Codex CLI (`codex`)
+
+Module `scripts/pt_harness_codex.py`. Niveau « run » : un processus `codex exec --json --sandbox … -` par tour
+(prompt sur l'entrée standard), lancé par la tâche de fond, jamais par le Desktop.
+
+- **Abonnement ChatGPT, sans frais API** (`auth_mode: "subscription"`, défaut) : la connexion est celle de
+  Codex sur la machine (`codex login`). Le plugin lit seulement `codex login status`. Une connexion par clé
+  API est **bloquée** (`not_subscription`). `OPENAI_API_KEY` et `CODEX_API_KEY` ne sont pas transmis ;
+  `CODEX_HOME` l'est (pour retrouver la connexion).
+- **Garde-fou du dossier** : Codex ne charge la configuration d'un projet que pour un dossier déclaré de
+  confiance par la personne ; l'adaptateur ne passe jamais d'option de confiance et ajoute
+  `--skip-git-repo-check` seulement pour lancer hors dépôt Git.
+- **Permissions** : `read-only` → `--sandbox read-only`, `workspace-write` → `--sandbox workspace-write`
+  (réseau coupé par le bac à sable). Le niveau `full` n'est pas proposé : un plafond `full` fait tourner
+  Codex en `workspace-write`. Jamais `danger-full-access` ni contournement des approbations.
+- **Session** : l'identifiant de fil Codex vient de l'événement `thread.started` ; la suite du même chantier
+  = `codex exec resume <id>`. Changer de moteur ouvre un nouveau fil lié (`continues_from`).
+- **Annulation** : comme Claude Code (marqueur puis SIGINT).
+- **Erreurs** : non connecté / 401 → `blocked_auth` ; limite d'usage → `blocked_quota` ; `turn.failed` → `failed`.
+
+### À vérifier sur une vraie machine avec abonnement
+
+1. Le format exact de `codex login status` (texte « Logged in using ChatGPT », code de sortie 1 si déconnecté).
+2. `codex exec resume <id> -` lit bien le prompt sur l'entrée standard.
+3. Le message exact d'une limite d'usage ChatGPT (détection `blocked_quota`).
+4. Un SIGINT pendant `codex exec` termine le tour proprement et garde la session reprenable.
+
+## Antigravity CLI (`antigravity`)
+
+Module `scripts/pt_harness_antigravity.py`. Niveau « run » : un processus
+`agy -p "" --input-format stream-json --output-format stream-json --mode … [--sandbox]` par tour. Le prompt
+est envoyé sur l'entrée standard en **une** ligne stream-json, puis l'entrée est fermée (fin après ce tour) :
+il n'apparaît jamais sur la ligne de commande.
+
+- **Compte Google, sans frais API** (`auth_mode: "subscription"`, défaut) : la connexion est celle d'`agy`
+  sur la machine (gardée par agy dans le trousseau du système). agy ne documente pas de commande de statut ;
+  le plugin lit `agy usage --json` (demande une connexion, ne lance aucune tâche). Si les réglages d'agy
+  choisissent un fournisseur facturé à l'API (`modelProvider: "gemini"`, plateforme Google Cloud), le moteur
+  est **bloqué** (`not_subscription`). `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `AGY_ADC_AUTH`,
+  `GOOGLE_APPLICATION_CREDENTIALS` ne sont pas transmis.
+- **Permissions** : `read-only` → `--mode plan --sandbox`, `workspace-write` → `--mode accept-edits --sandbox`,
+  `full` → `--mode auto`. Jamais `--dangerously-skip-permissions`. Sans `--sandbox`, seul `full` est proposé.
+  Le réseau n'est pas restreint de façon prouvée : un projet « sans réseau » ne choisit jamais Antigravity.
+- **Refus silencieux** : en mode sans interface, agy refuse ce qu'il ne peut pas demander mais finit en
+  succès (code 0) avec une notice sur stderr. L'adaptateur compte ces notices (`denials` du run) pour qu'un
+  tour « réussi » ne cache pas un travail non fait.
+- **Session** : `conversation_id` lu dans le premier événement ; suite du même chantier = `--conversation <id>`.
+  Les conversations de l'app/IDE Antigravity ne sont pas reprenables depuis le CLI.
+- **Annulation** : marqueur puis SIGINT (`INTERRUPTED`, affiché comme annulé quand c'est la personne qui arrête).
+- **Erreurs** : `authentication required` → `blocked_auth` ; quota → `blocked_quota` ; modèle inconnu →
+  `failed (model_not_found)`.
+- **Passer à Antigravity par défaut** : `harnesses.default: "antigravity"` dans les réglages (et l'ajouter à
+  `enabled`). Projets, fils et historiques restent ; un chantier commencé avec un autre moteur continue dans un
+  nouveau fil lié (`continues_from`).
+
+### À vérifier sur une vraie machine avec abonnement
+
+1. `agy -p ""` avec `--input-format stream-json` : la valeur de `-p` est bien ignorée et le prompt lu sur stdin.
+2. `agy usage --json` sans connexion : message exact (`authentication required` attendu) ; version minimale 1.5.22.
+3. `agy --version` (non documenté) ; sinon la détection passe par `agy --help`.
+4. Le texte exact des notices de refus sur stderr et du message de quota épuisé.
+5. SIGINT pendant un outil : statut `INTERRUPTED` et conversation reprenable.
