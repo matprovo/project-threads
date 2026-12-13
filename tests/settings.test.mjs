@@ -182,3 +182,56 @@ test('Diagnostics: versions, contract, export without secrets, restore asks for 
   fireEvent.click(v.getByText('Confirm: restore v1'));
   await waitFor(()=>assert.ok(b.calls.some(c=>c[1]==='/settings/restore'&&c[2].backup==='v1')));
 });
+
+function projectFixture(project){
+  const files={'project.json':{name:'project.json',text:JSON.stringify({id:'test',name:'Fixture',bots:['ops','scout'],default_bot:'ops',threads:{'thread-aaaaaaaa':{bot:'ops',harness:'hermes-native',session_id:'s1',status:'active'}},...project}),sha256:'a'},'CONTEXT.md':{name:'CONTEXT.md',text:'#\n',sha256:'b'}};
+  let n=0;const calls=[];
+  const routes=['default','ops','scout'].map(p=>({connectionId:'local',profile:p,targetProfile:p,mode:'local',primary:true}));
+  const h={profileRoutes:async()=>routes,retainProfile:async()=>()=>{},openSession:async()=>{},requestProfile:async(r,m)=>{calls.push(m);throw Error('unexpected '+m);}};
+  const ctx={storage:{get:(k,d)=>d,set(){}},onEvent:()=>()=>{},
+    rest:async(path,o)=>{calls.push([o?.method||'GET',path]);
+      if(path==='/status')return {plugin:'hermes-projects',root:'/srv/p/test',settings:{harnesses:{enabled:['hermes-native','claude-code','codex'],default:'codex'}}};
+      if(path==='/projects/test')return {project:'test',files:JSON.parse(JSON.stringify(files))};
+      const m=path.match(/^\/projects\/test\/files\/(.+)$/);
+      if(m&&o?.method==='PUT'){files[m[1]]={name:m[1],text:o.body.text,sha256:'s'+(++n)};return files[m[1]];}
+      if(m)return files[m[1]];throw Error('unexpected '+path);}};
+  Object.assign(sdk.host,h);
+  return {ctx,files,calls,project:()=>JSON.parse(files['project.json'].text)};
+}
+
+test('project engines: policy validated, narrows the install, previews the next thread, never touches existing threads',async()=>{
+  assert.throws(()=>mod.cleanHarnessPolicy({allowed:['claude-code'],default:'codex'}),/allowed engines/);
+  assert.throws(()=>mod.cleanHarnessPolicy({security:{network:'some'}}),/security/);
+  assert.deepEqual(mod.cleanHarnessPolicy({allowed:['claude-code']}).allowed,['hermes-native','claude-code'],'native always allowed');
+  const f=projectFixture();
+  const p=mod.createProjects(sdk.host,f.ctx);await p.load();
+  mod.applySettings({harnesses:{enabled:['hermes-native','claude-code','codex'],default:'codex'}});
+  // install default (codex) is previewed for an agent without preference
+  assert.deepEqual(mod.previewHarness(p.state.project,'ops'),{harness:'codex',level:'global',allowed:true});
+  const before=JSON.stringify(f.project().threads);
+  await p.saveHarnessPolicy({allowed:['claude-code'],default:'claude-code',agent_prefs:{scout:'hermes-native'},security:{network:'none',permission:'read-only'}});
+  const saved=f.project();
+  assert.deepEqual(saved.access.harnesses,['hermes-native','claude-code']);
+  assert.equal(saved.defaults.harness,'claude-code');
+  assert.equal(saved.agent_prefs.scout.harness,'hermes-native');
+  assert.deepEqual(saved.security,{permission:'read-only',network:'none'});
+  assert.equal(JSON.stringify(saved.threads),before,'existing threads keep their engine and session');
+  assert.deepEqual(mod.previewHarness(saved,'ops'),{harness:'claude-code',level:'project',allowed:true});
+  // a global default the project excludes is NOT reintroduced
+  const narrowed={...saved,defaults:{}};
+  assert.deepEqual(mod.previewHarness(narrowed,'ops'),{harness:'codex',level:'global',allowed:false});
+  // clearing returns to the install settings, keys removed (additive, reversible)
+  await p.saveHarnessPolicy({allowed:null,default:'',agent_prefs:{scout:''},security:{}});
+  const cleared=f.project();
+  for(const k of ['access','defaults','agent_prefs','security'])assert.ok(!(k in cleared),k+' removed');
+  // UI: the tab lists only engines the install enabled, with the preview line
+  const v=render(React.createElement(mod.SettingsEngines,{ctx:f.ctx,p,setNotice(){}}));
+  const def=v.getByLabelText(/Project default engine/);
+  assert.deepEqual([...def.querySelectorAll('option')].map(o=>o.value),['','hermes-native','claude-code','codex']);
+  assert.match(v.getByTestId('pe-preview-ops').textContent,/next thread: Codex \(install\)/);
+  fireEvent.change(v.getByLabelText('Engine for Scout in this project'),{target:{value:'claude-code'}});
+  fireEvent.click(v.getByTestId('pe-save'));
+  await waitFor(()=>assert.equal(f.project().agent_prefs?.scout?.harness,'claude-code'));
+  mod.applySettings({});
+  p.dispose();
+});

@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.8.3';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.8.4';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -63,6 +63,46 @@ export const isExternal = rec => !!rec && typeof rec.harness === 'string' && rec
 const ENGINE_LABELS = {'hermes-native': 'Hermes', 'claude-code': 'Claude Code', codex: 'Codex', antigravity: 'Antigravity'};
 export const engineLabel = id => ENGINE_LABELS[id] || String(id || '');
 const externalEngines = () => (SETTINGS.harnesses?.enabled || []).filter(h => h !== NATIVE_HARNESS);
+// Politique de moteurs d'un projet, validée avant écriture (mêmes valeurs que scripts/pt_harness.py
+// project_harness). allowed = null : tous les moteurs activés globalement ; Hermes Native y est toujours.
+export const PROJECT_SECURITY = Object.freeze({permission: ['read-only', 'workspace-write', 'full'], network: ['none', 'any'], data: ['local-only', 'any'],
+  approvals: ['human', 'policy'], on_unavailable: ['ask', 'next', 'fail']});
+export function cleanHarnessPolicy(policy) {
+  const p = policy && typeof policy === 'object' ? policy : {};
+  const ok = v => typeof v === 'string' && HARNESS_ID.test(v);
+  let allowed = null;
+  if (Array.isArray(p.allowed)) {
+    if (p.allowed.some(x => !ok(x))) throw Error(t('pe.err.badEngine'));
+    allowed = [...new Set([NATIVE_HARNESS, ...p.allowed])];
+  }
+  const def = p.default ? String(p.default) : '';
+  if (def && !ok(def)) throw Error(t('pe.err.badEngine'));
+  if (def && allowed && !allowed.includes(def)) throw Error(t('pe.err.defaultNotAllowed'));
+  const agent_prefs = {};
+  for (const [bot, h] of Object.entries(p.agent_prefs && typeof p.agent_prefs === 'object' ? p.agent_prefs : {})) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(bot) || (h && !ok(h))) throw Error(t('pe.err.badEngine'));
+    if (h && allowed && !allowed.includes(h)) throw Error(t('pe.err.prefNotAllowed', {bot: botLabel(bot)}));
+    agent_prefs[bot] = h || '';
+  }
+  const security = {};
+  for (const [k, values] of Object.entries(PROJECT_SECURITY)) {
+    const v = p.security?.[k] || '';
+    if (v && !values.includes(v)) throw Error(t('pe.err.badSecurity'));
+    security[k] = v;
+  }
+  return {allowed, default: def, agent_prefs, security};
+}
+// Ce que le prochain fil d'un agent utiliserait : préférence (contrat), puis filtre de sécurité connu
+// côté Desktop (moteurs activés ∩ autorisés du projet). Le superviseur reste l'autorité (détection,
+// connexion, capacités) : ceci n'est qu'un aperçu.
+export function previewHarness(project, bot) {
+  const conf = {harnesses: SETTINGS.harnesses};
+  const [pref, level] = preferredHarness(conf, project, bot);
+  const allowedP = Array.isArray(project?.access?.harnesses) ? project.access.harnesses : null;
+  const enabled = SETTINGS.harnesses?.enabled || [NATIVE_HARNESS];
+  const ok = pref === NATIVE_HARNESS || (enabled.includes(pref) && (!allowedP || allowedP.includes(pref)));
+  return {harness: pref, level, allowed: ok};
+}
 export const settings = () => SETTINGS;
 // Coordinator profile when a project names none: this install's settings.json default_coordinator_bot,
 // else Hermes' own root profile (`default`). No bot or model name is fixed in the plugin.
@@ -910,7 +950,50 @@ export const MESSAGES = {
     'ps.diag.exportTitle': 'Configuration without secrets',
     'ps.diag.exportHint': 'settings.json with credential-like values redacted, versions and supervisor state. Never the inbox token.',
     'ps.diag.exportBtn': 'Export',
-    'ps.diag.download': 'Download'
+    'ps.diag.download': 'Download',
+    'settings.engines': 'Engines',
+    'pe.intro': 'Engines this project may use, its default and its security requirements. They narrow the install settings (Settings ▸ Plugins ▸ Project Threads), never widen them. An existing thread keeps the engine it started with.',
+    'pe.allowed': 'Allowed engines',
+    'pe.restrict': 'Restrict this project to some engines',
+    'pe.onlyNative': 'Only Hermes Native is enabled on this install. Enable other engines in Settings ▸ Plugins ▸ Project Threads ▸ Harnesses.',
+    'pe.default': 'Project default engine',
+    'pe.inheritGlobal': 'Install default ({engine})',
+    'pe.defaultHint': 'For new threads when neither the thread nor the agent chooses.',
+    'pe.agents': 'Per agent in this project',
+    'pe.agentPref': 'Engine for {bot} in this project',
+    'pe.inherit': 'Inherit',
+    'pe.next': 'next thread: {engine} ({level})',
+    'pe.nextRefused': '{engine} ({level}) is not allowed here: the thread will ask you',
+    'pe.level.thread': 'thread',
+    'pe.level.agent': 'agent',
+    'pe.level.project': 'project',
+    'pe.level.global': 'install',
+    'pe.level.default': 'default',
+    'pe.security': 'Security requirements',
+    'pe.permission': 'Permission ceiling',
+    'pe.network': 'Network',
+    'pe.data': 'Data',
+    'pe.approvals': 'Approvals',
+    'pe.unavailable': 'When the engine is unavailable',
+    'pe.permission.read-only': 'Read only',
+    'pe.permission.workspace-write': 'Project folder',
+    'pe.permission.full': 'Full',
+    'pe.network.none': 'No network',
+    'pe.network.any': 'Allowed',
+    'pe.data.local-only': 'Local models only',
+    'pe.data.any': 'Local or cloud',
+    'pe.approvals.human': 'Always a person',
+    'pe.approvals.policy': 'Engine policy',
+    'pe.on_unavailable.ask': 'Ask me',
+    'pe.on_unavailable.next': 'Next level',
+    'pe.on_unavailable.fail': 'Fail',
+    'pe.securityHint': 'An engine that cannot enforce a requirement is not eligible for this project. These requirements add to Hermes’ and the engine’s own protections.',
+    'pe.save': 'Save engines',
+    'pe.noRetro': 'Saving changes only the next threads. Running and finished threads, and their sessions, are not touched.',
+    'pe.err.badEngine': 'Unknown engine id.',
+    'pe.err.defaultNotAllowed': 'The project default must be one of its allowed engines.',
+    'pe.err.prefNotAllowed': 'The engine chosen for {bot} is not allowed in this project.',
+    'pe.err.badSecurity': 'Unknown security value.'
   },
   fr: {
     'bot.main': 'Agent principal',
@@ -1720,7 +1803,50 @@ export const MESSAGES = {
     'ps.diag.exportTitle': 'Configuration sans secrets',
     'ps.diag.exportHint': 'settings.json avec les valeurs ressemblant à des identifiants masquées, versions et état du superviseur. Jamais le jeton de la boîte d’entrée.',
     'ps.diag.exportBtn': 'Exporter',
-    'ps.diag.download': 'Télécharger'
+    'ps.diag.download': 'Télécharger',
+    'settings.engines': 'Moteurs',
+    'pe.intro': 'Moteurs que ce projet peut utiliser, son défaut et ses exigences de sécurité. Ils restreignent les réglages de l’installation (Réglages ▸ Plugins ▸ Project Threads), sans jamais les élargir. Un fil existant garde le moteur avec lequel il a commencé.',
+    'pe.allowed': 'Moteurs autorisés',
+    'pe.restrict': 'Limiter ce projet à certains moteurs',
+    'pe.onlyNative': 'Seul Hermes Native est activé sur cette installation. Active d’autres moteurs dans Réglages ▸ Plugins ▸ Project Threads ▸ Moteurs.',
+    'pe.default': 'Moteur par défaut du projet',
+    'pe.inheritGlobal': 'Défaut de l’installation ({engine})',
+    'pe.defaultHint': 'Pour les nouveaux fils quand ni le fil ni l’agent ne choisit.',
+    'pe.agents': 'Par agent dans ce projet',
+    'pe.agentPref': 'Moteur de {bot} dans ce projet',
+    'pe.inherit': 'Hériter',
+    'pe.next': 'prochain fil : {engine} ({level})',
+    'pe.nextRefused': '{engine} ({level}) n’est pas autorisé ici : le fil te demandera',
+    'pe.level.thread': 'fil',
+    'pe.level.agent': 'agent',
+    'pe.level.project': 'projet',
+    'pe.level.global': 'installation',
+    'pe.level.default': 'défaut',
+    'pe.security': 'Exigences de sécurité',
+    'pe.permission': 'Plafond de permission',
+    'pe.network': 'Réseau',
+    'pe.data': 'Données',
+    'pe.approvals': 'Approbations',
+    'pe.unavailable': 'Quand le moteur est indisponible',
+    'pe.permission.read-only': 'Lecture seule',
+    'pe.permission.workspace-write': 'Dossier du projet',
+    'pe.permission.full': 'Complet',
+    'pe.network.none': 'Sans réseau',
+    'pe.network.any': 'Autorisé',
+    'pe.data.local-only': 'Modèles locaux seulement',
+    'pe.data.any': 'Local ou cloud',
+    'pe.approvals.human': 'Toujours une personne',
+    'pe.approvals.policy': 'Politique du moteur',
+    'pe.on_unavailable.ask': 'Me demander',
+    'pe.on_unavailable.next': 'Niveau suivant',
+    'pe.on_unavailable.fail': 'Échouer',
+    'pe.securityHint': 'Un moteur incapable d’appliquer une exigence n’est pas éligible pour ce projet. Ces exigences s’ajoutent aux protections propres de Hermes et du moteur.',
+    'pe.save': 'Enregistrer les moteurs',
+    'pe.noRetro': 'Enregistrer ne change que les prochains fils. Les fils en cours ou terminés, et leurs sessions, ne sont pas touchés.',
+    'pe.err.badEngine': 'Identifiant de moteur inconnu.',
+    'pe.err.defaultNotAllowed': 'Le défaut du projet doit faire partie de ses moteurs autorisés.',
+    'pe.err.prefNotAllowed': 'Le moteur choisi pour {bot} n’est pas autorisé dans ce projet.',
+    'pe.err.badSecurity': 'Valeur de sécurité inconnue.'
   }
 };
 // Language names are always shown in their own language.
@@ -3406,6 +3532,30 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     },
     // Dépôt GitHub attaché au projet : URL + branche, enregistrées dans project.json. Métadonnée
     // de projet (Environnement) ; aucun clone n'est fait ici. Vide = détacher le dépôt.
+    // Moteurs du projet (contrat d'adaptateurs) : moteurs autorisés, défaut du projet, préférence par
+    // agent, exigences de sécurité. Ne touche aucun fil existant : son moteur est figé à sa création.
+    async saveHarnessPolicy(policy) {
+      const clean = cleanHarnessPolicy(policy);
+      await update(p => {
+        const access = {...(p.access && typeof p.access === 'object' ? p.access : {})};
+        if (clean.allowed === null) delete access.harnesses; else access.harnesses = clean.allowed;
+        if (Object.keys(access).length) p.access = access; else delete p.access;
+        const defaults = {...(p.defaults && typeof p.defaults === 'object' ? p.defaults : {})};
+        if (clean.default) defaults.harness = clean.default; else delete defaults.harness;
+        if (Object.keys(defaults).length) p.defaults = defaults; else delete p.defaults;
+        const prefs = {...(p.agent_prefs && typeof p.agent_prefs === 'object' ? p.agent_prefs : {})};
+        for (const [bot, h] of Object.entries(clean.agent_prefs)) {
+          const cur = {...(prefs[bot] && typeof prefs[bot] === 'object' ? prefs[bot] : {})};
+          if (h) cur.harness = h; else delete cur.harness;
+          if (Object.keys(cur).length) prefs[bot] = cur; else delete prefs[bot];
+        }
+        if (Object.keys(prefs).length) p.agent_prefs = prefs; else delete p.agent_prefs;
+        const sec = {...(p.security && typeof p.security === 'object' ? p.security : {})};
+        for (const [k, v] of Object.entries(clean.security)) { if (v) sec[k] = v; else delete sec[k]; }
+        if (Object.keys(sec).length) p.security = sec; else delete p.security;
+      });
+      emit();
+    },
     async saveRepo({repo_url, repo_branch} = {}) {
       const url = cleanRepoUrl(repo_url);
       const branch = url ? cleanRepoBranch(repo_branch) : '';
@@ -4717,10 +4867,11 @@ function Settings({ctx, p, setNotice, attachments, onAttach, onLeave}) {
   const subBtn = (id, label) => jsx(Tab, {value: id, current: sub, onChange: setSub, children: label}, id);
   return jsxs('div', {style: {...S.col, flex: 1, minHeight: 0}, children: [
     jsx('div', {style: {padding: '0 12px 8px', flexShrink: 0, borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: jsx(TabBar, {value: sub, onChange: setSub, label: t('settings.sections'), children: [
-      subBtn('general', t('settings.general')), subBtn('agents', t('settings.agents')), subBtn('context', t('settings.context')), subBtn('env', t('settings.env'))
+      subBtn('general', t('settings.general')), subBtn('agents', t('settings.agents')), subBtn('engines', t('settings.engines')), subBtn('context', t('settings.context')), subBtn('env', t('settings.env'))
     ]})}),
     sub === 'general' ? jsx(SettingsGeneral, {ctx, p, setNotice, isPilot, onLeave}) :
       sub === 'agents' ? jsx(SettingsAgents, {p, setNotice}) :
+      sub === 'engines' ? jsx(SettingsEngines, {ctx, p, setNotice}) :
       sub === 'context' ? jsx(ContextPanel, {ctx, p, attachments, onAttach, setNotice}) :
       jsx(SettingsEnv, {ctx, p, setNotice})
   ]});
@@ -4740,7 +4891,7 @@ function KitNote() {
 // « Save agents » par-dessus « Default agent », « Models » par-dessus « Coordinator bot ».
 function ScrollPane({gap = 12, padding = 16, label, children}) {
   return jsx('div', {'data-testid': 'scroll-pane', 'aria-label': label, style: {flex: 1, minHeight: 0, overflowY: 'auto'},
-    children: jsx('div', {'data-testid': 'pane-stack', style: {display: 'flex', flexDirection: 'column', gap, padding, minWidth: 0}, children})});
+    children: jsxs('div', {'data-testid': 'pane-stack', style: {display: 'flex', flexDirection: 'column', gap, padding, minWidth: 0}, children: [].concat(children)})});
 }
 
 // Language of the plugin UI (per install, ctx.storage). Automatic = Hermes Desktop's language if this
@@ -4960,6 +5111,61 @@ function DeleteProjectDialog({ctx, p, name, onClose, onDeleted}) {
   ]})});
 }
 
+// Moteurs du projet : restreint les moteurs de l'installation, fixe un défaut de projet et des
+// préférences par agent, et des exigences de sécurité. Un réglage global ne peut jamais réintroduire
+// un moteur que le projet exclut. Changer ces réglages ne modifie aucun fil existant.
+export function SettingsEngines({ctx, p, setNotice}) {
+  const project = p.state.project || {};
+  const enabled = SETTINGS.harnesses?.enabled || [NATIVE_HARNESS];
+  const [restrict, setRestrict] = useState(Array.isArray(project.access?.harnesses));
+  const [allowed, setAllowed] = useState(() => Array.isArray(project.access?.harnesses) ? project.access.harnesses.slice() : enabled.slice());
+  const [def, setDef] = useState(project.defaults?.harness || '');
+  const [prefs, setPrefs] = useState(() => Object.fromEntries((project.bots || []).map(b => [b, project.agent_prefs?.[b]?.harness || ''])));
+  const [sec, setSec] = useState(() => Object.fromEntries(Object.keys(PROJECT_SECURITY).map(k => [k, project.security?.[k] || ''])));
+  const [saved, setSaved] = useState(''), [error, setError] = useState('');
+  const pool = restrict ? enabled.filter(h => allowed.includes(h) || h === NATIVE_HARNESS) : enabled;
+  const draft = {...project, access: {...(project.access || {}), ...(restrict ? {harnesses: [...new Set([NATIVE_HARNESS, ...allowed])]} : {harnesses: undefined})},
+    defaults: {...(project.defaults || {}), harness: def || undefined}, agent_prefs: Object.fromEntries(Object.entries(prefs).filter(([, h]) => h).map(([b, h]) => [b, {harness: h}]))};
+  if (!restrict) delete draft.access.harnesses;
+  const save = async () => {
+    setError('');
+    try { await p.saveHarnessPolicy({allowed: restrict ? allowed : null, default: def, agent_prefs: prefs, security: sec}); setSaved(t('saved')); }
+    catch (e) { setError(e.message || String(e)); }
+  };
+  const seg = (k, label) => jsxs('label', {style: {...S.field, flexDirection: 'row', alignItems: 'center', gap: 8}, children: [jsx('span', {style: {flex: 1}, children: label}),
+    jsx(Choice, {'aria-label': label, value: sec[k], style: {width: 'auto'}, onChange: e => { setSaved(''); setSec(x => ({...x, [k]: e.target.value})); }, children: [
+      jsx('option', {value: '', children: t('pe.inherit')}, ''), ...PROJECT_SECURITY[k].map(v => jsx('option', {value: v, children: t('pe.' + k + '.' + v)}, v))]})]});
+  return jsx(ScrollPane, {gap: 16, label: t('settings.engines'), children: [
+    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [jsx('h2', {style: S.h2, children: t('settings.engines')}), saved ? jsx('span', {role: 'status', style: {...S.small, ...S.muted}, children: saved}) : null]}),
+    jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.intro')}),
+    jsxs('section', {'aria-label': t('pe.allowed'), 'data-testid': 'pe-allowed', style: {...S.col, gap: 6}, children: [
+      jsx(SectionLabel, {style: {padding: '4px 0'}, children: t('pe.allowed')}),
+      jsxs('label', {style: {display: 'flex', alignItems: 'center', gap: 8, ...S.small}, children: [jsx(Check, {label: t('pe.restrict'), checked: restrict, onChange: () => { setSaved(''); setRestrict(v => !v); }}), t('pe.restrict')]}),
+      restrict ? jsx('div', {style: {display: 'flex', flexWrap: 'wrap', gap: 12, paddingLeft: 24}, children: enabled.map(h => jsxs('label', {style: {display: 'inline-flex', alignItems: 'center', gap: 6, ...S.small}, children: [
+        jsx(Check, {label: harnessLabel(h), checked: h === NATIVE_HARNESS || allowed.includes(h), disabled: h === NATIVE_HARNESS,
+          onChange: () => { setSaved(''); setAllowed(a => a.includes(h) ? a.filter(x => x !== h) : [...a, h]); }}), harnessLabel(h)]}, h))}) : null,
+      enabled.length <= 1 ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.onlyNative')}) : null]}),
+    jsxs('label', {style: S.field, children: [t('pe.default'),
+      jsx(Choice, {'aria-label': t('pe.default'), value: def, style: {maxWidth: 280}, onChange: e => { setSaved(''); setDef(e.target.value); }, children: [
+        jsx('option', {value: '', children: t('pe.inheritGlobal', {engine: harnessLabel(SETTINGS.harnesses?.default || NATIVE_HARNESS)})}, ''),
+        ...pool.map(h => jsx('option', {value: h, children: harnessLabel(h)}, h))]}),
+      jsx('span', {style: {...S.small, ...S.muted}, children: t('pe.defaultHint')})]}),
+    (project.bots || []).length ? jsxs('section', {'aria-label': t('pe.agents'), style: {...S.col, gap: 6}, children: [
+      jsx(SectionLabel, {style: {padding: '4px 0'}, children: t('pe.agents')}),
+      ...(project.bots || []).map(b => { const pv = previewHarness(draft, b); return jsxs('div', {'data-testid': 'pe-agent-' + b, style: {display: 'flex', alignItems: 'center', gap: 8, ...S.small, flexWrap: 'wrap'}, children: [
+        jsx('span', {style: {minWidth: 110}, children: botLabel(b)}),
+        jsx(Choice, {'aria-label': t('pe.agentPref', {bot: botLabel(b)}), value: prefs[b] || '', style: {width: 'auto'}, onChange: e => { setSaved(''); setPrefs(x => ({...x, [b]: e.target.value})); }, children: [
+          jsx('option', {value: '', children: t('pe.inherit')}, ''), ...pool.map(h => jsx('option', {value: h, children: harnessLabel(h)}, h))]}),
+        jsx('span', {'data-testid': 'pe-preview-' + b, style: {color: pv.allowed ? 'var(--ui-text-tertiary)' : 'var(--ui-yellow)'}, children: t(pv.allowed ? 'pe.next' : 'pe.nextRefused', {engine: harnessLabel(pv.harness), level: t('pe.level.' + pv.level)})})]}, b); })]}) : null,
+    jsxs('section', {'aria-label': t('pe.security'), style: {...S.col, gap: 8}, children: [
+      jsx(SectionLabel, {style: {padding: '4px 0'}, children: t('pe.security')}),
+      seg('permission', t('pe.permission')), seg('network', t('pe.network')), seg('data', t('pe.data')), seg('approvals', t('pe.approvals')), seg('on_unavailable', t('pe.unavailable')),
+      jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.securityHint')})]}),
+    error ? jsx('p', {role: 'alert', style: {margin: 0, color: 'var(--ui-red)', ...S.small}, children: error}) : null,
+    jsx('div', {children: jsx(Button, {size: 'sm', ...ND, style: NO_DRAG, 'data-testid': 'pe-save', onClick: save, children: t('pe.save')})}),
+    jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.noRetro')})
+  ]});
+}
 function SettingsAgents({p, setNotice}) {
   const project = p.state.project || {};
   const candidates = [...new Set([...(p.state.routableBots || []), ...(project.bots || [])])].sort();
@@ -6075,19 +6281,19 @@ function Toggle({label, description, checked, onChange, disabled, testid}) {
 function Segmented({label, value, options, onChange, disabled}) {
   if (sdk.SegmentedControl) return jsx('div', {role: 'group', 'aria-label': label, children: jsx(sdk.SegmentedControl, {value, options, onChange, disabled, sizing: 'content'})});
   return jsx('div', {role: 'group', 'aria-label': label, style: {display: 'inline-flex', gap: 2, padding: 2, borderRadius: 5, background: 'var(--ui-bg-tertiary, var(--ui-control-active-background))'}, children: options.map(o =>
-    jsx('button', {type: 'button', key: o.id, 'aria-pressed': value === o.id, disabled, onClick: () => onChange(o.id), ...ND,
+    jsx('button', {type: 'button', 'aria-pressed': value === o.id, disabled, onClick: () => onChange(o.id), ...ND,
       style: {all: 'unset', ...NO_DRAG, cursor: 'pointer', padding: '2px 10px', borderRadius: 3, fontSize: 11, fontWeight: 500,
-        background: value === o.id ? 'var(--ui-base, var(--background))' : 'transparent', color: value === o.id ? 'var(--ui-text-primary)' : 'var(--ui-text-tertiary)'}, children: o.label}))});
+        background: value === o.id ? 'var(--ui-base, var(--background))' : 'transparent', color: value === o.id ? 'var(--ui-text-primary)' : 'var(--ui-text-tertiary)'}, children: o.label}, o.id))});
 }
 function PageFrame({page, store, children, intro}) {
   const st = store.get();
-  return jsx('div', {'data-testid': 'ps-page-' + page, style: {maxWidth: 820, padding: '8px 0 48px', color: 'var(--ui-text-primary)', display: 'flex', flexDirection: 'column', gap: 4}, children: [
+  return jsxs('div', {'data-testid': 'ps-page-' + page, style: {maxWidth: 820, padding: '8px 0 48px', color: 'var(--ui-text-primary)', display: 'flex', flexDirection: 'column', gap: 4}, children: [
     jsxs('div', {style: {display: 'flex', alignItems: 'baseline', gap: 10}, children: [
       jsx('h2', {style: {margin: 0, fontSize: 16, fontWeight: 600}, children: t('ps.page.' + page)}),
       st.saved && !st.error ? jsx('span', {role: 'status', style: {...S.small, ...S.muted}, children: st.saved}) : null]}),
     intro ? jsx('p', {style: {...S.small, ...S.muted, margin: '2px 0 8px'}, children: intro}) : null,
     st.error ? jsx('p', {role: 'alert', style: {margin: '4px 0', color: 'var(--ui-red)', ...S.small}, children: st.error}) : null,
-    st.loading ? jsx('p', {role: 'status', style: {...S.small, ...S.muted}, children: t('loading')}) : children]});
+    st.loading ? jsx('p', {role: 'status', style: {...S.small, ...S.muted}, children: t('loading')}) : jsxs('div', {style: {display: 'contents'}, children: [].concat(children)})]});
 }
 const Heading = ({children}) => jsx(SectionLabel, {style: {padding: '18px 0 2px'}, children});
 const Note = ({children, testid, tone}) => jsx('p', {'data-testid': testid, style: {...S.small, margin: '6px 0', color: tone === 'warn' ? 'var(--ui-yellow)' : 'var(--ui-text-tertiary)', lineHeight: 1.45}, children});
@@ -6212,7 +6418,7 @@ function PSAgents({ctx}) {
           jsxs('label', {style: {display: 'inline-flex', alignItems: 'center', gap: 6}, children: [t('ps.agents.engine'),
             jsx(Choice, {'aria-label': t('ps.agents.engine') + ' — ' + bot, value: pref, disabled: !st.meta, style: {width: 'auto'}, onChange: e => save(d => setPath(d, ['agents', bot, 'harness'], e.target.value)), children: [
               jsx('option', {value: '', children: t('ps.agents.inherit', {engine: harnessLabel(conf.default)})}, ''),
-              ...engines.map(e => jsx('option', {value: e.id, children: e.label}, e.id))]})]})]})]});
+              ...engines.map(e => jsx('option', {value: e.id, children: e.label}, e.id))]})]})]})]}, bot);
     }),
     jsx(Note, {children: t('ps.agents.nativeNote')}),
     st.registry.missing ? jsx(Note, {tone: 'warn', children: t('ps.agents.prefPreview')}) : null
@@ -6323,9 +6529,9 @@ function PSDiagnostics({ctx}) {
     jsx(Heading, {children: t('ps.diag.backups')}),
     st.meta ? jsx(Row, {testid: 'ps-backups', title: t('ps.diag.backupsTitle'), description: t('ps.diag.backupsHint'), action: jsxs('div', {style: {display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end'}, children:
       Object.entries(st.meta.backups || {}).filter(([, ok]) => ok).map(([k]) => confirm === k
-        ? jsx(Button, {key: k, size: 'sm', variant: 'destructive', ...ND, style: NO_DRAG, onClick: () => { setConfirm(''); store.restore(k); }, children: t('ps.diag.confirmRestore', {which: t('ps.diag.backup.' + k)})})
-        : jsx(Ghost, {key: k, icon: 'history', onClick: () => setConfirm(k), children: t('ps.diag.restore', {which: t('ps.diag.backup.' + k)})}))
-        .concat(Object.values(st.meta.backups || {}).some(Boolean) ? [] : [jsx('span', {key: 'none', style: {...S.small, ...S.muted}, children: t('ps.diag.noBackup')})])})}) : null,
+        ? jsx(Button, {size: 'sm', variant: 'destructive', ...ND, style: NO_DRAG, onClick: () => { setConfirm(''); store.restore(k); }, children: t('ps.diag.confirmRestore', {which: t('ps.diag.backup.' + k)})}, k)
+        : jsx(Ghost, {icon: 'history', onClick: () => setConfirm(k), children: t('ps.diag.restore', {which: t('ps.diag.backup.' + k)})}, k))
+        .concat(Object.values(st.meta.backups || {}).some(Boolean) ? [] : [jsx('span', {style: {...S.small, ...S.muted}, children: t('ps.diag.noBackup')}, 'none')])})}) : null,
     jsx(Heading, {children: t('ps.diag.export')}),
     jsx(Row, {title: t('ps.diag.exportTitle'), description: t('ps.diag.exportHint'), action: jsxs('div', {style: {display: 'flex', gap: 6}, children: [
       jsx(Ghost, {icon: 'export', 'data-testid': 'ps-export', onClick: () => store.exportConfig(), children: t('ps.diag.exportBtn')}),
@@ -6345,8 +6551,8 @@ export function PluginSettingsDialog({ctx, onClose}) {
   const [page, setPage] = useState('general');
   return jsx(Modal, {title: t('ps.title'), onClose, width: 'min(920px, 94vw)', height: 'min(760px, 90vh)', children: jsxs('div', {style: {display: 'flex', flex: 1, minHeight: 0}, children: [
     jsx('nav', {'aria-label': t('ps.title'), style: {width: 180, flexShrink: 0, padding: 8, borderRight: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', display: 'flex', flexDirection: 'column', gap: 2}, children:
-      SETTINGS_PAGES.map(id => jsx(Ghost, {key: id, icon: PAGE_ICONS[id], 'aria-current': page === id ? 'page' : undefined, onClick: () => setPage(id),
-        style: {justifyContent: 'flex-start', background: page === id ? 'var(--ui-control-active-background)' : undefined}, children: t('ps.page.' + id)}))}),
+      SETTINGS_PAGES.map(id => jsx(Ghost, {icon: PAGE_ICONS[id], 'aria-current': page === id ? 'page' : undefined, onClick: () => setPage(id),
+        style: {justifyContent: 'flex-start', background: page === id ? 'var(--ui-control-active-background)' : undefined}, children: t('ps.page.' + id)}, id))}),
     jsx('div', {style: {flex: 1, minWidth: 0, overflowY: 'auto', padding: '8px 20px'}, children: jsx(SettingsPage, {ctx, page})})]})});
 }
 // Inscription native : une entrée « Project Threads » dans Réglages ▸ Plugins, sept sous-pages.
