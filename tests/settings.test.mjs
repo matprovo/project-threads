@@ -235,3 +235,37 @@ test('project engines: policy validated, narrows the install, previews the next 
   mod.applySettings({});
   p.dispose();
 });
+
+test('thread details: agent, engine, model, state, activity, session, repo, PR and error, each only when the data exists',()=>{
+  const rec={bot:'ops',status:'idle',updated_at:'2026-12-13T20:00:00Z',session_id:'sess-0123456789abcdef',
+    deliverables:[{kind:'pr',ref:'https://github.com/owner/repo/pull/42'},{kind:'file',ref:'/tmp/x'}]};
+  const ids=l=>l.map(c=>c.id);
+  const full=mod.threadMeta(rec,{model:'model-x'},{repo_url:'https://github.com/owner/repo.git',repo_branch:'dev'});
+  assert.deepEqual(ids(full),['agent','engine','model','state','activity','session','repo','pr']);
+  assert.equal(full.find(c=>c.id==='engine').label,'Hermes Native');
+  assert.equal(full.find(c=>c.id==='session').copy,'sess-0123456789abcdef');
+  assert.equal(full.find(c=>c.id==='repo').label,'owner/repo · dev');
+  assert.equal(full.find(c=>c.id==='pr').label,'PR #42');
+  assert.equal(full.find(c=>c.id==='state').label,'Idle');
+  // nothing invented: no model, no session, no repo, no activity → no chip
+  assert.deepEqual(ids(mod.threadMeta({bot:'scout',status:'creating'},null,{})),['agent','engine','state']);
+  // external engine label, error and usage limit
+  const bad=mod.threadMeta({bot:'scout',harness:'claude-code',status:'error',error:'boom',limit:{at:'2026-12-13T20:00:00Z',tries:1}},null,{});
+  assert.equal(bad.find(c=>c.id==='engine').label,mod.engineLabel('claude-code'));
+  assert.equal(bad.find(c=>c.id==='error').label,'boom');
+  assert.ok(bad.some(c=>c.id==='limit'));
+  assert.deepEqual(mod.threadMeta(null),[]);
+  // rendered row of chips with a copy button for the session
+  const v=render(React.createElement(mod.ProjectCard,{entry:{id:'demo',name:'Demo',harness:'claude-code',threads:[{status:'active'},{review:'ready_review'}]},onOpen(){}}));
+  assert.equal(v.getByTestId('card-engine').textContent,mod.engineLabel('claude-code'));
+  assert.match(v.getByTestId('card-threads').textContent,/1 in progress/);
+  assert.match(v.getByTestId('card-threads').textContent,/1 ready for review/);
+  cleanup();
+  const n=render(React.createElement(mod.ProjectCard,{entry:{id:'demo',name:'Demo',harness:'hermes-native',threads:[]},onOpen(){}}));
+  assert.equal(n.queryByTestId('card-engine'),null);
+});
+
+test('thread states use the Claude Projects vocabulary, waiting on you first',()=>{
+  assert.deepEqual(mod.GROUPS.slice(0,3),['waiting','blocked','review']);
+  assert.deepEqual(mod.GROUPS.map(mod.bucketLabel),['Waiting on you','Blocked','Ready for review','In progress','Idle','Resolved']);
+});

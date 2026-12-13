@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.8.4';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.8.5';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -254,12 +254,12 @@ export const MESSAGES = {
     'status.uncertain_submission': 'Send to check',
     'status.error': 'Error',
     'status.interrupted': 'Interrupted',
-    'bucket.waiting': 'Waiting for you',
+    'bucket.waiting': 'Waiting on you',
     'bucket.blocked': 'Blocked',
-    'bucket.review': 'To review',
-    'bucket.running': 'Running',
-    'bucket.done': 'Done',
-    'bucket.closed': 'Closed',
+    'bucket.review': 'Ready for review',
+    'bucket.running': 'In progress',
+    'bucket.done': 'Idle',
+    'bucket.closed': 'Resolved',
     // transcript and composer
     'tr.steer': 'Instruction during the turn',
     'tr.context': 'Project context attached',
@@ -670,6 +670,18 @@ export const MESSAGES = {
     'effort.off': 'Off (no thinking)',
     'resize.aria': 'Resize panel',
     'resize.title': 'Drag to resize',
+    'tm.title': 'Thread details',
+    'tm.agent': 'Agent',
+    'tm.engine': 'Engine',
+    'tm.model': 'Model',
+    'tm.state': 'State',
+    'tm.activity': 'Last recorded activity: {at}',
+    'tm.session': 'Hermes session',
+    'tm.copySession': 'Copy session id',
+    'tm.repo': 'Project repository: {repo}',
+    'tm.branch': 'Project branch',
+    'tm.limit': 'Paused by a usage limit',
+    'gallery.engine': 'Default engine of the project',
     'thread.back': 'Back to threads',
     'thread.openInHermes': 'Open in Hermes',
     'thread.openInHermesTitle': 'Open the same session in Hermes (model, approvals, tools)',
@@ -768,14 +780,14 @@ export const MESSAGES = {
     'gallery.repo': 'Repository {repo}',
     'gallery.folderOf': 'Folder {path}',
     'gallery.createHint': 'The project gets its own coordinator chat, context and threads.',
-    'gallery.st.running': '{n} running',
-    'gallery.st.waiting': '{n} waiting for you',
+    'gallery.st.running': '{n} in progress',
+    'gallery.st.waiting': '{n} waiting on you',
     'gallery.st.blocked': '{n} blocked',
-    'gallery.st.review': '{n} to review',
-    'gallery.st.running.n': '{n} running',
-    'gallery.st.waiting.n': '{n} waiting for you',
+    'gallery.st.review': '{n} ready for review',
+    'gallery.st.running.n': '{n} in progress',
+    'gallery.st.waiting.n': '{n} waiting on you',
     'gallery.st.blocked.n': '{n} blocked',
-    'gallery.st.review.n': '{n} to review',
+    'gallery.st.review.n': '{n} ready for review',
     'pin.pin': 'Pin {name} to Chats',
     'pin.unpin': 'Unpin {name} from Chats',
     'pin.pinned': 'Pinned',
@@ -1117,10 +1129,10 @@ export const MESSAGES = {
     'status.interrupted': 'Interrompu',
     'bucket.waiting': 'Attend ta réponse',
     'bucket.blocked': 'Bloqués',
-    'bucket.review': 'À réviser',
+    'bucket.review': 'Prêts pour revue',
     'bucket.running': 'En cours',
-    'bucket.done': 'Terminés',
-    'bucket.closed': 'Clos',
+    'bucket.done': 'Inactifs',
+    'bucket.closed': 'Résolus',
     'tr.steer': 'Consigne en cours de tour',
     'tr.context': 'Contexte du projet joint',
     'tr.file': 'Fichier : {name}',
@@ -1525,6 +1537,18 @@ export const MESSAGES = {
     'effort.off': 'Désactivée (sans réflexion)',
     'resize.aria': 'Redimensionner le panneau',
     'resize.title': 'Glisser pour redimensionner',
+    'tm.title': 'Détails du fil',
+    'tm.agent': 'Agent',
+    'tm.engine': 'Moteur',
+    'tm.model': 'Modèle',
+    'tm.state': 'État',
+    'tm.activity': 'Dernière activité enregistrée : {at}',
+    'tm.session': 'Session Hermes',
+    'tm.copySession': 'Copier l’id de session',
+    'tm.repo': 'Dépôt du projet : {repo}',
+    'tm.branch': 'Branche du projet',
+    'tm.limit': 'En pause : limite d’usage',
+    'gallery.engine': 'Moteur par défaut du projet',
     'thread.back': 'Retour aux fils',
     'thread.openInHermes': 'Ouvrir dans Hermes',
     'thread.openInHermesTitle': 'Ouvrir la même session dans Hermes (modèle, approbations, outils)',
@@ -1626,9 +1650,9 @@ export const MESSAGES = {
     'gallery.st.waiting.n': '{n} attendent ta réponse',
     'gallery.st.blocked': '{n} bloqué',
     'gallery.st.blocked.n': '{n} bloqués',
-    'gallery.st.review': '{n} à réviser',
+    'gallery.st.review': '{n} prêt pour revue',
     'gallery.st.running.n': '{n} en cours',
-    'gallery.st.review.n': '{n} à réviser',
+    'gallery.st.review.n': '{n} prêts pour revue',
     'pin.pin': 'Épingler {name} dans Chats',
     'pin.unpin': 'Désépingler {name} de Chats',
     'pin.pinned': 'Épinglé',
@@ -5532,6 +5556,7 @@ function ThreadView({p, k, onBack, attachments, onDrop, setNotice}) {
       ]}),
       jsx(Ghost, {icon: 'link-external', title: t('thread.openInHermesTitle'), label: t('thread.openInHermes'), onClick: () => p.openInHermes(k).catch(e => setNotice(e.message))})
     ]}),
+    rec ? jsx(ThreadMeta, {rec, view, project: p.state.project}) : null,
     jsxs('div', {style:{...S.bar, padding:'4px 8px', minHeight: 36}, children:[
       jsxs('label', {style:{...S.small, ...S.muted, display: 'inline-flex', alignItems: 'center', gap: 6}, children:[t('thread.followUp') + ' ', jsx(Choice, {'aria-label':t('thread.followUpAria'), value:rec?.review || '', disabled:!rec?.session_id || !!p.state.busy[k], onChange:e=>p.setReview(k,e.target.value).catch(err=>setNotice(err.message)), children:[
         jsx('option',{value:'',children:t('thread.auto')}), jsx('option',{value:'awaiting_input',children:bucketLabel('waiting')}),
@@ -5561,6 +5586,47 @@ function ThreadView({p, k, onBack, attachments, onDrop, setNotice}) {
         } catch (e) { setNotice(e.message || String(e)); return false; }
       }})
   ]});
+}
+
+// Fiche d'un fil natif (façon Claude Projects) : agent, moteur, modèle, état, dernière activité
+// vérifiée, session (copiable), dépôt/branche du projet, PR et erreur. Chaque puce n'existe que si la
+// donnée existe : rien n'est deviné. La dernière activité = updated_at écrit par le plugin (pas une
+// estimation). Branche : un fil natif travaille dans le dossier du projet ; c'est donc celle du projet.
+export function threadMeta(rec, view, project) {
+  if (!rec) return [];
+  const out = [];
+  if (rec.bot) out.push({id: 'agent', icon: 'hubot', label: botLabel(rec.bot), title: t('tm.agent')});
+  out.push({id: 'engine', icon: 'server-process', label: harnessLabel(rec.harness || NATIVE_ENGINE), title: t('tm.engine')});
+  if (view?.model) out.push({id: 'model', icon: 'sparkle', label: view.model, title: t('tm.model')});
+  const st = statusOf(rec.review || rec.status);
+  out.push({id: 'state', tone: st.tone, label: bucketLabel(threadBucket(rec)), title: st.label || t('tm.state')});
+  if (rec.updated_at && Number.isFinite(Date.parse(rec.updated_at))) out.push({id: 'activity', icon: 'history', label: ago(rec.updated_at), title: t('tm.activity', {at: new Date(rec.updated_at).toLocaleString()})});
+  if (rec.session_id) out.push({id: 'session', icon: 'comment-discussion', label: String(rec.session_id).slice(0, 12), title: t('tm.session'), copy: String(rec.session_id)});
+  if (project?.repo_url) out.push({id: 'repo', icon: 'github', label: shortRepo(project.repo_url) + (project.repo_branch ? ' · ' + project.repo_branch : ''), title: t('tm.repo', {repo: project.repo_url})});
+  else if (project?.repo_branch) out.push({id: 'repo', icon: 'git-branch', label: project.repo_branch, title: t('tm.branch')});
+  const prs = (Array.isArray(rec.deliverables) ? rec.deliverables : []).filter(d => d?.kind === 'pr' && typeof d.ref === 'string');
+  for (const d of prs.slice(0, 3)) { const m = d.ref.match(/\/pull\/(\d+)/); out.push({id: 'pr', icon: 'git-pull-request', label: m ? 'PR #' + m[1] : t('deliv.pr'), title: d.ref, href: d.ref}); }
+  const err = rec.status === 'error' || String(rec.status || '').startsWith('uncertain') ? (rec.error || statusLabel(rec.status)) : (view?.error || '');
+  if (err) out.push({id: 'error', icon: 'warning', tone: 'bad', label: String(err).slice(0, 140), title: String(err)});
+  if (rec.limit) out.push({id: 'limit', icon: 'watch', tone: 'warn', label: t('tm.limit'), title: t('tm.limit')});
+  return out;
+}
+function ThreadMeta({rec, view, project}) {
+  const [copied, setCopied] = useState('');
+  const chips = threadMeta(rec, view, project);
+  const copy = v => Promise.resolve(navigator.clipboard?.writeText?.(v)).then(() => { setCopied(v); setTimeout(() => setCopied(''), 1200); }).catch(() => {});
+  return jsx('div', {'data-testid': 'thread-meta', role: 'list', 'aria-label': t('tm.title'), style: {display: 'flex', flexWrap: 'wrap', gap: 6, padding: '4px 12px 6px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'},
+    children: chips.map((c, i) => {
+      const color = c.tone === 'bad' ? 'var(--ui-red, var(--ui-text-secondary))' : c.tone === 'warn' ? 'var(--ui-yellow, var(--ui-text-secondary))' : 'var(--ui-text-secondary)';
+      const body = [c.tone && !c.icon ? jsx(Dot, {tone: c.tone}, 'd') : jsx(Icon, {name: c.icon, size: 12}, 'i'),
+        jsx('span', {style: {overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 260}, children: c.label}, 'l')];
+      if (c.copy) body.push(jsx(Ghost, {icon: copied === c.copy ? 'check' : 'copy', label: copied === c.copy ? t('deliv.copied') : t('tm.copySession'), onClick: () => copy(c.copy)}, 'c'));
+      const style = {display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, fontSize: 11, padding: '1px 6px', borderRadius: 999, color,
+        border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', fontFamily: c.id === 'session' ? 'var(--portal-font-mono, var(--font-mono, ui-monospace, monospace))' : undefined};
+      return c.href
+        ? jsx('a', {role: 'listitem', 'data-chip': c.id, href: c.href, target: '_blank', rel: 'noreferrer', title: c.title, ...ND, style: {...style, ...NO_DRAG, textDecoration: 'none'}, children: body}, c.id + i)
+        : jsx('span', {role: 'listitem', 'data-chip': c.id, title: c.title, style, children: body}, c.id + i);
+    })});
 }
 
 // « Produit par les fils » : les livrables cités dans la réponse finale de chaque fil.
@@ -6044,7 +6110,7 @@ function ArchivedCard({entry, onRestore}) {
 }
 const CLAMP2 = {overflow: 'hidden', textOverflow: 'ellipsis', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical'};
 
-function ProjectCard({entry, onOpen, pinned, onPin}) {
+export function ProjectCard({entry, onOpen, pinned, onPin}) {
   const card = jsx(ProjectCardButton, {entry, onOpen, pinned});
   if (!onPin) return card;
   // The pin is a sibling of the card button (never a button inside a button).
@@ -6074,6 +6140,7 @@ function ProjectCardButton({entry, onOpen, pinned}) {
           children: entry.icon ? entry.icon : jsx(Icon, {name: 'folder', size: 16})}),
         jsx('strong', {style: {fontSize: 15, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: entry.name}),
         entry.paused ? jsx(Tag, {size: 'xs', 'data-testid': 'card-paused', children: t('pause.tag')}) : null,
+        entry.harness && entry.harness !== NATIVE_ENGINE ? jsx(Tag, {size: 'xs', 'data-testid': 'card-engine', title: t('gallery.engine'), children: engineLabel(entry.harness)}) : null,
       ]}),
       jsx('span', {'data-testid': 'card-goal', style: {fontSize: 13, lineHeight: 1.45, minHeight: 38, color: entry.goal ? 'var(--ui-text-secondary)' : 'var(--ui-text-quaternary)', ...CLAMP2}, children: entry.goal || t('gallery.noGoal')}),
       jsxs('span', {style: {display: 'flex', gap: 12, flexWrap: 'wrap', minWidth: 0}, children: meta}),

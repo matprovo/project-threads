@@ -1321,6 +1321,12 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
     def _text(v, cap):
         return v.strip()[:cap] if isinstance(v, str) else ''
 
+    def _card_harness(doc):
+        # Project default engine (project.json defaults.harness), shown as a badge when not native.
+        d = doc.get('defaults') if isinstance(doc.get('defaults'), dict) else {}
+        h = d.get('harness')
+        return h if isinstance(h, str) and _ENGINE_ID_RE.fullmatch(h) else ''
+
     def _card(doc):
         # Read-only gallery summary of a project: what the card shows (goal, folder, repo, coordinator,
         # thread states, last activity). Raw thread states: the Desktop buckets them (one rule, in JS).
@@ -1340,7 +1346,8 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
         return {'goal': _text(doc.get('goal'), 400), 'icon': _text(doc.get('icon'), 16),
                 'workdir': _text(doc.get('workdir'), 400), 'repo_url': _text(doc.get('repo_url'), 300),
                 'repo_branch': _text(doc.get('repo_branch'), 120), 'coordinator_bot': _text(doc.get('coordinator_bot'), 64),
-                'updated_at': max(stamps) if stamps else '', 'threads': rows, 'paused': doc.get('paused') is True}
+                'updated_at': max(stamps) if stamps else '', 'threads': rows, 'paused': doc.get('paused') is True,
+                'harness': _card_harness(doc)}
 
     @router.get('/projects')
     def list_projects():
