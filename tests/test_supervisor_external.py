@@ -9,6 +9,7 @@ import unittest
 import test_supervisor as TS
 
 FAKE_CLAUDE = str(Path(__file__).resolve().parent / 'fake_claude.py')
+FAKE_CODEX = str(Path(__file__).resolve().parent / 'fake_codex.py')
 DIRECTIVE = 'Je confie ça.\n```hermes-delegate\n{"bot":"alice","chantier":"Export CSV","title":"Export","task":"Corrige l’export."}\n```'
 FOLLOW = 'Suite.\n```hermes-delegate\n{"bot":"alice","chantier":"Export CSV","title":"Export","task":"Ajoute un test."}\n```'
 
@@ -108,6 +109,43 @@ class External(TS.Supervisor):
         (key, rec), = self.proj()['threads'].items()
         self.assertEqual((rec['status'], rec['harness_block']['category']), ('error', 'auth_blocked'))
         self.assertEqual(self.runs(), [])
+
+
+class Interchangeable(External):
+    """Same contract, three engines: switching the default engine touches no existing thread; an explicit
+    switch on a workstream opens a NEW thread linked to the old one, each provider keeps its session."""
+
+    def test_switch_default_engine_and_explicit_switch_on_a_chantier(self):
+        self.settings({'harnesses': {'enabled': ['claude-code', 'codex'], 'default': 'claude-code',
+                                     'engines': {'claude-code': {'binary': FAKE_CLAUDE}, 'codex': {'binary': FAKE_CODEX}}}})
+        self.directive()
+        self.run_script()
+        self.wait_run()
+        self.run_script()
+        (k1, r1), = self.proj()['threads'].items()
+        claude_sid = r1['harness_session']['session_id']
+        self.assertEqual((r1['harness'], r1['status']), ('claude-code', 'idle'))
+        # the person changes the default engine in settings: nothing existing moves
+        self.settings({'harnesses': {'enabled': ['claude-code', 'codex'], 'default': 'codex',
+                                     'engines': {'claude-code': {'binary': FAKE_CLAUDE}, 'codex': {'binary': FAKE_CODEX}}}})
+        self.directive(text='```hermes-delegate\n{"bot":"alice","chantier":"Doc","title":"Doc","task":"Écris la doc."}\n```')
+        self.run_script()
+        self.wait_run(2)
+        k2 = next(k for k, r in self.proj()['threads'].items() if k != k1)
+        self.assertEqual(self.proj()['threads'][k2]['harness'], 'codex')
+        self.assertEqual(self.proj()['threads'][k1]['harness_session']['session_id'], claude_sid, 'old thread untouched')
+        # explicit switch on the first workstream: a new codex thread continues it, the Claude one is kept
+        self.run_script()
+        self.directive(text='```hermes-delegate\n{"bot":"alice","chantier":"Export CSV","harness":"codex","task":"Termine avec Codex."}\n```')
+        self.run_script()
+        threads = self.proj()['threads']
+        k3 = next(k for k in threads if k not in (k1, k2))
+        self.assertEqual((threads[k3]['harness'], threads[k3]['continues_from']), ('codex', k1))
+        self.assertEqual(self.proj()['chantiers']['export-csv'], k3)
+        self.assertEqual(threads[k1]['harness_session']['session_id'], claude_sid)
+        self.wait_run(3)
+        codex_calls = [json.loads(l) for l in (self.tmp / 'codex-argv.log').read_text().splitlines() if '"exec"' in l and '--json' in l]
+        self.assertNotIn('resume', codex_calls[-1]['argv'], 'a new provider session, explicitly a continuation')
 
 
 class NativeUntouched(TS.Supervisor):

@@ -102,3 +102,30 @@ par tour, lancé par la tâche de fond (superviseur), jamais par le Desktop.
 2. Un hook placé dans `.claude/settings.json` du dossier de travail ne s'exécute pas avec `--setting-sources user`.
 3. Le message exact d'une limite d'usage Max dans le `result` (détection `blocked_quota`).
 4. Un SIGINT pendant un outil long termine le tour proprement.
+
+## Codex CLI (`codex`)
+
+Module `scripts/pt_harness_codex.py`. Niveau « run » : un processus `codex exec --json --sandbox … -` par tour
+(prompt sur l'entrée standard), lancé par la tâche de fond, jamais par le Desktop.
+
+- **Abonnement ChatGPT, sans frais API** (`auth_mode: "subscription"`, défaut) : la connexion est celle de
+  Codex sur la machine (`codex login`). Le plugin lit seulement `codex login status`. Une connexion par clé
+  API est **bloquée** (`not_subscription`). `OPENAI_API_KEY` et `CODEX_API_KEY` ne sont pas transmis ;
+  `CODEX_HOME` l'est (pour retrouver la connexion).
+- **Garde-fou du dossier** : Codex ne charge la configuration d'un projet que pour un dossier déclaré de
+  confiance par la personne ; l'adaptateur ne passe jamais d'option de confiance et ajoute
+  `--skip-git-repo-check` seulement pour lancer hors dépôt Git.
+- **Permissions** : `read-only` → `--sandbox read-only`, `workspace-write` → `--sandbox workspace-write`
+  (réseau coupé par le bac à sable). Le niveau `full` n'est pas proposé : un plafond `full` fait tourner
+  Codex en `workspace-write`. Jamais `danger-full-access` ni contournement des approbations.
+- **Session** : l'identifiant de fil Codex vient de l'événement `thread.started` ; la suite du même chantier
+  = `codex exec resume <id>`. Changer de moteur ouvre un nouveau fil lié (`continues_from`).
+- **Annulation** : comme Claude Code (marqueur puis SIGINT).
+- **Erreurs** : non connecté / 401 → `blocked_auth` ; limite d'usage → `blocked_quota` ; `turn.failed` → `failed`.
+
+### À vérifier sur une vraie machine avec abonnement
+
+1. Le format exact de `codex login status` (texte « Logged in using ChatGPT », code de sortie 1 si déconnecté).
+2. `codex exec resume <id> -` lit bien le prompt sur l'entrée standard.
+3. Le message exact d'une limite d'usage ChatGPT (détection `blocked_quota`).
+4. Un SIGINT pendant `codex exec` termine le tour proprement et garde la session reprenable.
