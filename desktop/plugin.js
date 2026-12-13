@@ -2152,12 +2152,44 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   const doneRefs = () => Array.isArray(state.project?.main?.delegated_refs) ? state.project.main.delegated_refs : [];
   // Ledger seed = every directive already in the loaded coordinator conversation (never replayed).
   const seedRefs = () => (state.views.main?.messages || []).filter(m => m.role === 'assistant').flatMap(m => parseDelegations(textOf(m))).map(delegationRef);
-  const markDone = ref => update(p => { if (!p.main) return; const l = Array.isArray(p.main.delegated_refs) ? p.main.delegated_refs : seedRefs(); p.main.delegated_refs = [...new Set([...l, ref])].slice(-60); });
+  const markDone = ref => update(p => {
+    if (!p.main) return;
+    const l = Array.isArray(p.main.delegated_refs) ? p.main.delegated_refs : seedRefs();
+    p.main.delegated_refs = [...new Set([...l, ref])].slice(-60);
+    const inf = p.main.delegations_inflight;
+    if (inf && typeof inf === 'object') { delete inf[ref]; if (!Object.keys(inf).length) delete p.main.delegations_inflight; }
+  });
+  // A directive is RESERVED in project.json before it runs (same field as scripts/project-retour.py):
+  // the Desktop-closed task, or another open Desktop, never runs it a second time. A reservation by
+  // someone else expires after INFLIGHT_MS (crash) and can then be taken over.
+  const INFLIGHT_MS = 10 * 60 * 1000;
+  async function claimDelegation(ref) {
+    const held = Object.assign(Error('held'), {held: true});
+    try {
+      await update(p => {
+        if (!p.main) throw held;
+        if (Array.isArray(p.main.delegated_refs) && p.main.delegated_refs.includes(ref)) throw held;
+        const inf = p.main.delegations_inflight && typeof p.main.delegations_inflight === 'object' ? p.main.delegations_inflight : {};
+        const c = inf[ref];
+        if (c && c.by !== inboxHolder && Date.parse(c.until || '') > Date.now()) throw held;
+        inf[ref] = {by: inboxHolder, until: new Date(Date.now() + INFLIGHT_MS).toISOString().replace(/\.\d{3}Z$/, 'Z')};
+        p.main.delegations_inflight = inf;
+      });
+      return true;
+    } catch (e) { if (e?.held) return false; throw e; }
+  }
+  async function releaseDelegation(ref) {
+    await update(p => {
+      const inf = p.main?.delegations_inflight;
+      if (inf && inf[ref] && inf[ref].by === inboxHolder) delete inf[ref];
+    });
+  }
   async function delegateOne(d) {
     if (disposed || !state.project) return;
     if (state.project.paused) throw Error(t('err.paused'));     // directive not marked done: it can run after resume
     const ref = delegationRef(d);
     if (doneRefs().includes(ref)) return;                     // already run (here, before a reload, or by the Desktop-closed job)
+    if (!(await claimDelegation(ref))) return;                // reserved (or just run) by the Desktop-closed job or another Desktop
     const slug = projectSlug(d.chantier);
     const existingKey = slug ? state.project.chantiers?.[slug] : '';
     const existing = existingKey && record(existingKey);
@@ -2255,7 +2287,11 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     delegating = delegating.then(async () => {
       for (const d of items) {
         try { await delegateOne(d); }
-        catch (e) { if (!disposed) noteDelegation({bot: d.bot, title: d.title, error: e.message || String(e)}); }
+        catch (e) {
+          if (disposed) continue;
+          noteDelegation({bot: d.bot, title: d.title, error: e.message || String(e)});
+          releaseDelegation(delegationRef(d)).catch(() => {});  // failed here: let a retry (or the Desktop-closed job) take it
+        }
       }
     }).catch(() => {});
   }

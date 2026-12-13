@@ -363,8 +363,24 @@ def _validate(name: str, text: str, pid: str) -> None:
         raise HTTPException(422, 'project.json id must match the project')
 
 
+PROJECT_LOCK = '.project.lock'
+
+
 def _write(dir_fd: int, name: str, text: str, expected: str | None) -> dict:
-    """Atomic compare-and-swap write, identical in spirit to plugin_api.py's put_file."""
+    """Atomic compare-and-swap write. project.json is also written by scripts/project-retour.py (the
+    Desktop-closed supervisor): both hold an flock on .project.lock around check-and-replace, so the
+    compare-and-swap holds across processes."""
+    if name != 'project.json':
+        return _write_unlocked(dir_fd, name, text, expected)
+    lk = os.open(PROJECT_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        return _write_unlocked(dir_fd, name, text, expected)
+    finally:
+        os.close(lk)
+
+
+def _write_unlocked(dir_fd: int, name: str, text: str, expected: str | None) -> dict:
     temp = '.mp-' + uuid.uuid4().hex + '.tmp'
     try:
         try:
@@ -804,6 +820,34 @@ class InboxAck(BaseModel):
     ref: str | None = Field(default=None, max_length=80)
 
 
+def supervisor_status(data_root: Path) -> dict:
+    """What the Desktop-closed supervisor (scripts/project-retour.py, a native `hermes cron` job) last
+    did: heartbeat of its lease and its last pass summary. `active` = a pass ran in the last 5 minutes."""
+    out = {'active': False, 'heartbeat_at': None, 'version': None, 'last_pass': None}
+    for name, key in (('supervisor.lease', 'lease'), ('supervisor.status.json', 'status')):
+        try:
+            fd = os.open(str(data_root / name), os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, 'rb') as f:
+                data = json.loads(f.read(8192).decode('utf-8'))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if key == 'lease':
+            out['heartbeat_at'] = str(data.get('heartbeat_at') or '')[:40] or None
+            out['version'] = str(data.get('version') or '')[:40] or None
+        else:
+            out['last_pass'] = {k: data.get(k) for k in ('started_at', 'finished_at', 'threads_started') if k in data}
+    hb = out['heartbeat_at']
+    if hb:
+        try:
+            import calendar
+            out['active'] = time.time() - calendar.timegm(time.strptime(hb, '%Y-%m-%dT%H:%M:%SZ')) < 300
+        except ValueError:
+            pass
+    return out
+
+
 def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | None = None,
                 cron: CronBridge | None = None, home: Path | None = None) -> APIRouter:
     base = Path(base)
@@ -854,7 +898,8 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
         return {'plugin': 'hermes-projects', 'version': PLUGIN_VERSION, 'multiproject': True, 'machine': socket.gethostname(),
                 'update_url': PLUGIN_UPDATE_URL,
                 'root': str(base), 'legacy_root': str(pilot) if has_pilot() else None, 'files': sorted(FILES), 'projects': ids,
-                'settings': settings(), 'workdir': True, 'lifecycle': True, 'media': True, 'inbox_enabled': inbox_token(base.parent) is not None, 'inbox_claim': True}
+                'settings': settings(), 'workdir': True, 'lifecycle': True, 'media': True, 'inbox_enabled': inbox_token(base.parent) is not None, 'inbox_claim': True,
+                'supervisor': supervisor_status(base.parent)}
 
     @router.post('/workdir/check')
     def check_folder(body: CheckFolder):

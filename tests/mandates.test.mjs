@@ -107,3 +107,29 @@ test('mandats : échec d’envoi → la réservation est relâchée (un autre po
   sdk.host.requestProfile=orig;
   p.dispose();
 });
+
+test('délégations : une consigne réservée par la tâche Desktop fermé n’est pas relancée ; sinon réservée puis libérée',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  let n=0;const p=mod.createProjects(sdk.host,f.ctx,()=>'delegkey-'+(++n));
+  await p.load();await p.openMain();
+  await p.send('main','Salut');
+  const mainRt=p.state.views.main.runtime;
+  const d1={bot:'alice',chantier:'export',title:'Export',task:'Corrige l’export.'};
+  const ref1=mod.delegationRef(d1);
+  // The supervisor reserved this directive in project.json (written behind the Desktop's back).
+  const doc=JSON.parse(f.files['project.json'].text);
+  doc.main.delegated_refs=doc.main.delegated_refs||[];
+  doc.main.delegations_inflight={[ref1]:{by:'supervisor:42',until:new Date(Date.now()+300000).toISOString()}};
+  f.files['project.json']={name:'project.json',text:JSON.stringify(doc),sha256:'ext-1'};
+  f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:20,payload:{text:'```hermes-delegate\n'+JSON.stringify(d1)+'\n```'}});
+  await new Promise(r=>setTimeout(r,300));
+  assert.equal(Object.keys(p.state.project.threads).length,0,'reserved elsewhere: no second thread');
+  // A free directive is reserved, run, then released (and marked done).
+  const d2={bot:'alice',chantier:'tests',title:'Tests',task:'Ajoute un test.'};
+  f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:21,payload:{text:'```hermes-delegate\n'+JSON.stringify(d2)+'\n```'}});
+  await until(()=>Object.keys(p.state.project.threads).length===1&&p.state.project.main.delegated_refs.includes(mod.delegationRef(d2)));
+  const saved=JSON.parse(f.files['project.json'].text).main;
+  assert.ok(!saved.delegations_inflight?.[mod.delegationRef(d2)],'reservation released once done');
+  assert.ok(saved.delegations_inflight?.[ref1],'the other holder’s reservation is left alone');
+  p.dispose();
+});

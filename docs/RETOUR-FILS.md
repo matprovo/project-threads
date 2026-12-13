@@ -100,3 +100,12 @@ Le plugin ne fixe aucun nom de bot, de profil ni de modèle. Le coordinateur d'u
 seulement en dernier du profil racine de Hermes (`default`, celui de `~/.hermes`). Même ordre dans le
 Desktop, le backend et `scripts/project-retour.py`. Les modèles sont toujours lus dans le catalogue
 Hermes de l'installation.
+
+## Superviseur unique, Desktop fermé (Project Threads NG, lot 2b)
+
+`scripts/project-retour.py` devient le superviseur des projets quand aucun Desktop ne les affiche.
+
+- **Bail** : une seule passe à la fois (`<racine>/supervisor.lease`, PID + échéance 300 s). Une passe qui trouve le bail tenu par un processus vivant s'arrête (« passe précédente encore en cours »). Le résumé de la dernière passe est écrit dans `supervisor.status.json` et exposé par `/status` → `supervisor`.
+- **Nouveaux fils Desktop fermé** : une consigne `hermes-delegate` du coordinateur qui vise un chantier sans fil, vieille d'au moins 180 s (`--new-thread-settle`), crée le fil avec `hermes -p <bot> chat -c "<Projet> · <titre>" --create-if-missing --source desktop --in <dossier>`. Le fil est inscrit dans `project.json` (`created_by: supervisor`, `report_pending`) et son retour suit le chemin habituel. Un fil par projet et par passe, 32 fils au plus par projet ; un bot non autorisé n'est jamais lancé.
+- **Réservations, jamais deux exécutions** : chaque consigne est réservée dans `main.delegations_inflight[ref] = {by, until}` (10 min) avant d'être exécutée, par le Desktop comme par le superviseur ; elle est marquée faite dans `delegated_refs` puis libérée. Un Desktop qui échoue libère sa réservation. Les écritures de `project.json` (backend et script) passent par le même verrou `.project.lock`.
+- Un fil que le Desktop est en train de créer (même titre, même bot, état `creating`) n'est pas recréé ; le superviseur rattache la session une fois le `Session:` lu.
