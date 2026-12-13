@@ -1,0 +1,2323 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {createRequire} from 'node:module';
+const require=createRequire(process.env.HERMES_DESKTOP_PACKAGE_JSON || import.meta.url);
+const {JSDOM}=require('jsdom');
+const dom=new JSDOM('<!doctype html><html><body></body></html>',{url:'https://fixture.invalid/'});
+for(const k of ['window','document','HTMLElement','Node','MutationObserver','Element','Blob','FileReader'])Object.defineProperty(globalThis,k,{value:dom.window[k],configurable:true,writable:true});
+Object.defineProperty(globalThis,'navigator',{value:dom.window.navigator,configurable:true});
+globalThis.IS_REACT_ACT_ENVIRONMENT=true;
+const React=require('react');
+const {render,fireEvent,waitFor,within}=require('@testing-library/react');
+const reactPath=require.resolve('react'), jsxPath=require.resolve('react/jsx-runtime');
+// Par défaut : kit natif complet (Desktop récent). SDK_MOCK=min : build sans kit → replis du plugin.
+const SDK_MOCK=process.env.SDK_MOCK==='min'?'./sdk-mock.mjs':'./sdk-mock-native.mjs';
+const src=fs.readFileSync(new URL('../desktop/plugin.js',import.meta.url),'utf8')
+  .replace("'@hermes/plugin-sdk'","'"+new URL(SDK_MOCK,import.meta.url).href+"'")
+  .replace("from 'react';","from 'file://"+reactPath+"';").replace("from 'react/jsx-runtime';","from 'file://"+jsxPath+"';")
+  // This suite runs the UI in FRENCH (the optional language): every page it renders resolves the
+  // default preference to 'fr'. The English default is covered by tests/i18n.test.mjs.
+  .replace("const DEFAULT_LOCALE_PREF = 'auto';","const DEFAULT_LOCALE_PREF = 'fr';");
+const tmp=new URL('./_plugin.gen.mjs',import.meta.url);fs.writeFileSync(tmp,src);
+const mod=await import(tmp.href);
+mod.setLocale('fr');
+const sdk=await import(new URL('./sdk-mock.mjs',import.meta.url).href);
+
+function fixture(settings){
+  const files={'project.json':{name:'project.json',text:JSON.stringify({id:'test',fixture_id:'c58082f6-b4b6',name:'Test Lot 0'}),sha256:'a'},'CONTEXT.md':{name:'CONTEXT.md',text:'# Fixture\n',sha256:'b'},'.threads.json':{name:'.threads.json',text:'{}',sha256:'c'}};
+  let n=0;const listeners=[];const calls=[];const sessions={};
+  const routes=['default','alice','bob'].map(p=>({connectionId:'local',profile:p,targetProfile:p,mode:'local',primary:true}));
+  const h={profileRoutes:async()=>routes,retainProfile:async()=>()=>{},openSession:async()=>{},
+    requestProfile:async(r,m,p)=>{calls.push([r.targetProfile,m,p]);
+      if(m==='session.create'){const s='stored-'+(++n);sessions[s]={rt:'rt-'+n,profile:r.targetProfile,messages:[],title:p.title};return snap(s);}
+      if(m==='session.resume'){return snap(p.session_id,p.omit_messages);}
+      if(m==='prompt.submit'){if('submission_id' in p)throw Error('invalid params for prompt.submit: submission_id: Extra inputs are not permitted');const s=Object.keys(sessions).find(k=>sessions[k].rt===p.session_id);sessions[s].messages.push({role:'user',content:p.text});return {status:'accepted'};}
+      if(m==='session.steer')return {status:'queued'};
+      throw Error('unexpected '+m);}};
+  function snap(s,omit){const x=sessions[s];return {session_id:x.rt,stored_session_id:s,running:!!x.running,execution_generation:1,messages:omit?undefined:x.messages,messages_omitted:!!omit,info:{profile_name:x.profile,cwd:'/srv/hermes-projects/test',title:x.title}};}
+  const ctx={rest:async(path,o)=>{calls.push(['rest',o?.method||'GET',path]);
+      if(path==='/status')return {plugin:'hermes-projects',lot:0,project:'test',machine:'host',root:'/srv/hermes-projects/test',...(settings?{settings}:{})};
+      if(path==='/projects/test')return {project:'test',files:JSON.parse(JSON.stringify(files))};
+      const m=path.match(/^\/projects\/test\/files\/(.+)$/);
+      if(!m){const e=Error('Only test');e.status=403;throw e;}
+      if(o?.method==='PUT'){if((files[m[1]]?.sha256??null)!==o.body.expected_sha256){const e=Error('conflict');e.status=409;throw e;}files[m[1]]={name:m[1],text:o.body.text,sha256:'s'+(++n)};return files[m[1]];}
+      return files[m[1]];},
+    onEvent:(t,f)=>{listeners.push(f);return()=>{}},storage:{get:(k,d)=>d,set(){}},
+    files:{folders:async()=>[{id:'f1',name:'partage',path:'/x'}],list:async()=>({ok:true,entries:[{name:'brief.md',path:'brief.md',isDirectory:false}]}),readText:async()=>({ok:true,text:'CONTENU-PARTAGE'})}};
+  const emit=e=>listeners.forEach(f=>f(e));
+  return {h,ctx,files,calls,sessions,emit};
+}
+
+const until=async(fn,ms=3000)=>{const t=Date.now();for(;;){let r;try{r=await fn();}catch{r=false;}if(r)return r;if(Date.now()-t>ms)throw Error('timeout');await new Promise(z=>setTimeout(z,5));}};
+
+test('parseDelegations / stripDelegations',()=>{
+  const txt='Je confie ça à Alice.\n```hermes-delegate\n{"bot":"alice","chantier":"Export CSV","title":"Corriger l\\u2019export","task":"Analyse le bug."}\n```\nVoilà.';
+  const d=mod.parseDelegations(txt);
+  assert.equal(d.length,1);assert.deepEqual(d[0],{bot:'alice',task:'Analyse le bug.',title:'Corriger l’export',chantier:'Export CSV'});
+  assert.equal(mod.stripDelegations(txt),'Je confie ça à Alice.\n\nVoilà.');
+  assert.deepEqual(mod.parseDelegations('```hermes-delegate\n{bad json}\n```'),[]);
+  assert.deepEqual(mod.parseDelegations('```hermes-delegate\n{"bot":"alice","task":"  "}\n```'),[]);
+  assert.equal(mod.parseDelegations('rien à déléguer').length,0);
+});
+
+test('coordinator delegates a real thread, reuses it by chantier, refuses an unauthorized bot',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  let n=0;const p=mod.createProjects(sdk.host,f.ctx,()=>'delegkey-'+(++n));
+  await p.load();await p.openMain();
+  // coordinator context carries the delegation protocol and the roster
+  await p.send('main','Salut');
+  const mainRt=p.state.views.main.runtime;
+  const firstMsg=f.sessions[p.record('main').session_id].messages[0].content;
+  assert.match(firstMsg,/hermes-delegate/);assert.match(firstMsg,/Bots autorisés : Alice, Bob/);
+  // Coordinateur emits a directive → a real Alice thread is created and the task is delivered
+  f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:10,payload:{text:'Je m’en occupe.\n```hermes-delegate\n{"bot":"alice","chantier":"export","title":"Export CSV","task":"Corrige l’export."}\n```'}});
+  const key=await until(()=>{const t=Object.keys(p.state.project.threads);return t.length===1&&p.record(t[0]).session_id&&t[0];});
+  const rec=p.record(key);
+  assert.equal(rec.bot,'alice');assert.equal(rec.title,'Export CSV');
+  assert.equal(p.state.project.chantiers.export,key);
+  assert.equal(p.state.lastDelegationOpen,key);
+  assert.ok(p.state.delegations.some(d=>d.key===key&&!d.error&&!d.reused));
+  const threadSess=f.sessions[rec.session_id];
+  assert.ok(threadSess.messages.some(m=>/Corrige l’export\./.test(m.content)),'task delivered to the real thread');
+  assert.equal(f.sessions[p.record('main').session_id].messages.filter(m=>/Corrige l/.test(m.content)).length,0,'task not sent to the coordinator session');
+  // Follow-up on the same chantier reuses the same thread instead of creating a new one
+  const before=threadSess.messages.length;
+  f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:11,payload:{text:'Suite.\n```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Ajoute un test."}\n```'}});
+  await until(()=>threadSess.messages.length>before&&threadSess.messages.some(m=>/Ajoute un test\./.test(m.content)));
+  assert.equal(Object.keys(p.state.project.threads).length,1,'no second thread for the same chantier');
+  assert.ok(p.state.delegations.some(d=>d.key===key&&d.reused));
+  // Unauthorized bot → recorded as a refused delegation, no thread
+  f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:12,payload:{text:'```hermes-delegate\n{"bot":"ghost","chantier":"autre","task":"Fais X."}\n```'}});
+  await until(()=>p.state.delegations.some(d=>d.error&&d.bot==='ghost'));
+  assert.equal(Object.keys(p.state.project.threads).length,1,'refused delegation creates no thread');
+  p.dispose();
+});
+
+test('Claude-like journey: cards → project, Agent principal centre, thread right, isolation, context, steer',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  let dk=0;const pc=mod.createProjects(sdk.host,f.ctx,()=>"journeykey-"+(++dk));
+  const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx,controller:pc}));
+  await waitFor(()=>v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
+  assert.equal(f.calls.filter(c=>c[0]!=='rest').length,0,'no session call before opening');
+  const p=JSON.parse(f.files['project.json'].text);assert.equal(p.fixture_id,'c58082f6-b4b6');
+  assert.ok(!/Lot 0|Test|0\.1/.test(v.container.textContent),'no Lot 0/Test/version in normal navigation');
+  fireEvent.click(v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
+  await waitFor(()=>assert.ok(JSON.parse(f.files['project.json'].text).main?.session_id));
+  const mainId=JSON.parse(f.files['project.json'].text).main.session_id;
+  const main=v.getByRole('region',{name:'Agent principal'});
+  // Les fils ne se créent PAS à la main : le coordinateur délègue (bloc hermes-delegate) → vrai fil, ouvert à droite.
+  assert.equal(v.queryByRole('button',{name:'Nouveau fil'}),null,'pas de création de fil manuelle');
+  const mainRt=pc.state.views.main.runtime;
+  f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:10,payload:{text:'Je confie.\n```hermes-delegate\n{"bot":"alice","chantier":"mots","title":"Liste trois mots.","task":"Liste trois mots."}\n```'}});
+  const key=await until(()=>{const t=Object.keys(pc.state.project.threads);return t.length===1&&pc.record(t[0]).session_id&&t[0];});
+  const rec=pc.record(key);
+  assert.equal(rec.bot,'alice');assert.equal(rec.title,'Liste trois mots.');
+  const tsess=f.sessions[rec.session_id];
+  assert.match(tsess.messages[0].content,/Contexte du projet/);
+  assert.match(tsess.messages[0].content,/Liste trois mots\./);
+  assert.equal(f.sessions[mainId].messages.length,0,'thread prompt not in Agent principal');
+  // Le fil s'ouvre à droite tout seul (délégation) ; on attend la reprise avant de streamer.
+  await waitFor(()=>v.getByRole('button',{name:'Retour aux fils'}));
+  await until(()=>pc.state.views[key]&&pc.state.views[key].running===false);
+  // streaming
+  f.emit({type:'message.start',session_id:tsess.rt,profile:'alice',seq:1});
+  f.emit({type:'message.delta',session_id:tsess.rt,profile:'alice',seq:2,payload:{text:'un '}});
+  f.emit({type:'message.delta',session_id:tsess.rt,profile:'alice',seq:3,payload:{text:'deux'}});
+  await waitFor(()=>v.getByText('un deux'));
+  assert.ok(!within(main).queryByText('un deux'),'stream not in Agent principal');
+  tsess.running=true;
+  // steer while running
+  fireEvent.change(v.getByRole('textbox',{name:'Consigne pour le tour en cours…'}),{target:{value:'Ajoute trois.'}});
+  fireEvent.click(v.getByRole('button',{name:'Envoyer la consigne'}));
+  await waitFor(()=>assert.ok(f.calls.some(c=>c[1]==='session.steer'&&c[2].text==='Ajoute trois.')));
+  tsess.running=false;tsess.messages.push({role:'assistant',content:'un deux trois'});
+  f.emit({type:'message.complete',session_id:tsess.rt,profile:'alice',seq:4,payload:{text:'un deux trois'}});
+  await waitFor(()=>assert.equal(JSON.parse(f.files['project.json'].text).threads[key].summary,'un deux trois'));
+  // the delegated thread ended → its report reaches the coordinator (real session), shown as « Retour du fil »
+  await waitFor(()=>assert.equal(f.sessions[mainId].messages.length,1));
+  assert.match(f.sessions[mainId].messages[0].content,/\[THREAD REPORT thread=[^ ]+ bot=alice status=done ref=[0-9a-f]{8} title=Liste trois mots\.\][\s\S]*un deux trois/);
+  await waitFor(()=>within(main).getByTestId('thread-report'));
+  // the coordinator answers that report (its summary) → its turn ends
+  f.sessions[mainId].messages.push({role:'assistant',content:'Alice a listé trois mots : voir le fil.'});
+  f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:20,payload:{text:'Alice a listé trois mots : voir le fil.'}});
+  await until(()=>pc.state.views.main.running===false);
+  // back to list
+  fireEvent.click(v.getByRole('button',{name:'Retour aux fils'}));
+  await waitFor(()=>v.getByRole('region',{name:'Terminés'}));assert.ok(v.getByText('un deux trois'));
+  // context
+  fireEvent.click(v.getByRole('tab',{name:'Context'}));
+  fireEvent.change(v.getByRole('textbox',{name:'CONTEXT.md'}),{target:{value:'# demo\nCTX-NEW'}});
+  fireEvent.click(v.getByRole('button',{name:'Enregistrer'}));
+  await waitFor(()=>assert.equal(f.files['CONTEXT.md'].text,'# demo\nCTX-NEW'));
+  await waitFor(()=>v.getByText('brief.md'));
+  // Agent principal send carries new context; stays out of thread
+  fireEvent.change(v.getByRole('textbox',{name:'Écrire à Agent principal…'}),{target:{value:'Bonjour Agent principal'}});
+  fireEvent.click(within(main).getByRole('button',{name:'Envoyer'}));
+  await waitFor(()=>assert.equal(f.sessions[mainId].messages.length,3));
+  assert.match(f.sessions[mainId].messages[2].content,/CTX-NEW[\s\S]*Bonjour Agent principal$/);
+  assert.equal(tsess.messages.filter(m=>/Bonjour Agent principal/.test(m.content)).length,0);
+  await waitFor(()=>within(main).getByText('Bonjour Agent principal'));
+  assert.ok(within(main).getByText('Contexte du projet joint'));
+  v.unmount();pc.dispose();
+});
+
+test('sanitizeViews keeps valid named views, drops unknown states, trims and caps',()=>{
+  const out=mod.sanitizeViews([
+    {name:'  À voir ',buckets:['review','inexistant','Bloqués']},   // 'Bloqués' = libellé ≤ 0.6.2, migré
+    {name:''},{bad:1},{name:'x'.repeat(80),buckets:'nope'}
+  ]);
+  assert.equal(out.length,2);
+  assert.equal(out[0].name,'À voir');assert.deepEqual(out[0].buckets,['review','blocked']);
+  assert.ok(/^view-[a-z0-9]+$/.test(out[0].id));
+  assert.equal(out[1].name.length,40);assert.deepEqual(out[1].buckets,[]);
+  assert.deepEqual(mod.sanitizeViews('nope'),[]);
+  assert.equal(mod.sanitizeViews(Array.from({length:20},(_,i)=>({name:'v'+i}))).length,12);
+});
+
+test('custom views persist in project.json and survive a reopen (no gateway call)',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const p=mod.createProjects(sdk.host,f.ctx,()=>'k');await p.load();
+  const before=f.calls.filter(c=>c[0]!=='rest').length;
+  const saved=await p.saveViews([{name:'Urgents',buckets:['waiting','blocked']},{name:'Tout'}]);
+  assert.equal(saved.length,2);assert.equal(p.state.project.views[0].name,'Urgents');
+  assert.equal(f.calls.filter(c=>c[0]!=='rest').length,before,'saveViews ne touche pas le gateway');
+  p.dispose();
+  const reopened=mod.createProjects(sdk.host,f.ctx);await reopened.load();
+  assert.equal(reopened.state.project.views.length,2);
+  assert.equal(reopened.state.project.views[0].name,'Urgents');
+  assert.deepEqual(reopened.state.project.views[0].buckets,['waiting','blocked']);
+  assert.deepEqual(reopened.state.project.views[1].buckets,[]);
+  reopened.dispose();
+});
+
+test('the panel « + » adds a view (not a thread) and there is no manual thread creation',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx}));
+  await waitFor(()=>v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
+  await waitFor(()=>v.getByRole('button',{name:'Ajouter une vue'}));
+  assert.equal(v.queryByRole('button',{name:'Nouveau fil'}),null,'aucune création de fil manuelle');
+  fireEvent.click(v.getByRole('button',{name:'Ajouter une vue'}));
+  const dlg=await waitFor(()=>v.getByRole('dialog',{name:'Ajouter une vue'}));
+  assert.match(dlg.textContent,/Tâches planifiées/);assert.doesNotMatch(dlg.textContent,/Bientôt/);
+  fireEvent.change(within(dlg).getByRole('textbox',{name:'Nom de la vue'}),{target:{value:'À réviser'}});
+  fireEvent.click(within(dlg).getByRole('checkbox',{name:'À réviser'}));
+  fireEvent.click(within(dlg).getByRole('button',{name:'Créer la vue'}));
+  await waitFor(()=>assert.equal(JSON.parse(f.files['project.json'].text).views.length,1));
+  const saved=JSON.parse(f.files['project.json'].text).views[0];
+  assert.equal(saved.name,'À réviser');assert.deepEqual(saved.buckets,['review']);
+  await waitFor(()=>v.getByRole('tab',{name:'À réviser'}));   // la vue apparaît comme onglet
+  v.unmount();
+});
+
+test('outside folder refused',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const p=mod.createProjects(sdk.host,f.ctx);await p.load();
+  const r=await p.probeOutside();assert.equal(r.refused,true);assert.equal(r.status,403);p.dispose();
+});
+test('Réglages tab renders and saves the roster',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx}));
+  await waitFor(()=>v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
+  // honest, inactive new-project affordance on the gallery
+  assert.equal(v.queryByRole('button',{name:'Nouveau projet',exact:false}),null);
+  fireEvent.click(v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
+  await waitFor(()=>v.getByRole('button',{name:'Réglages du projet'}));
+  fireEvent.click(v.getByRole('button',{name:'Réglages du projet'}));
+  // Les réglages s'ouvrent dans une modale (pop-up à la Claude Code), pas dans le panneau latéral.
+  const dialog=await waitFor(()=>v.getByRole('dialog',{name:'Réglages du projet'}));
+  fireEvent.click(within(dialog).getByRole('tab',{name:'Agents & modèles'}));
+  const def=await waitFor(()=>within(dialog).getByRole('combobox',{name:'Bot par défaut'}));
+  assert.equal(def.value,'alice');
+  assert.ok(within(dialog).getByRole('checkbox',{name:'Alice'}).checked);
+  fireEvent.click(within(dialog).getByRole('checkbox',{name:'Bob'}));// drop Bob
+  fireEvent.click(within(dialog).getByRole('button',{name:'Enregistrer les agents'}));
+  await waitFor(()=>assert.deepEqual(JSON.parse(f.files['project.json'].text).bots,['alice']));
+  // Fermeture par le bouton : la modale disparaît.
+  fireEvent.click(v.getByRole('button',{name:'Fermer les réglages'}));
+  await waitFor(()=>assert.equal(v.queryByRole('dialog',{name:'Réglages du projet'}),null));
+  v.unmount();
+});
+
+test('Context: drag-and-drop de fichiers ajoute leur texte aux instructions',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx}));
+  await waitFor(()=>v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
+  fireEvent.click(await waitFor(()=>v.getByRole('tab',{name:'Context'})));
+  const section=await waitFor(()=>v.getByRole('region',{name:'Instructions du projet'}));
+  const file=new dom.window.File(['LIGNE-DEPOSEE'],'notes.md',{type:'text/plain'});
+  fireEvent.drop(section,{dataTransfer:{files:[file],types:['Files']}});
+  const box=v.getByRole('textbox',{name:'CONTEXT.md'});
+  await waitFor(()=>assert.match(box.value,/\[Fichier déposé : notes\.md\][\s\S]*LIGNE-DEPOSEE/));
+  // Rien n'est enregistré tant que la personne ne clique pas Enregistrer.
+  assert.doesNotMatch(f.files['CONTEXT.md'].text,/LIGNE-DEPOSEE/);
+  fireEvent.click(within(section).getByRole('button',{name:'Enregistrer'}));
+  await waitFor(()=>assert.match(f.files['CONTEXT.md'].text,/LIGNE-DEPOSEE/));
+  v.unmount();
+});
+
+test('Panneau redimensionnable par une poignée (plus de curseur « bouton bleu »)',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx}));
+  await waitFor(()=>v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
+  const sep=await waitFor(()=>v.getByRole('separator',{name:'Redimensionner le panneau'}));
+  assert.equal(v.queryByRole('slider',{name:'Largeur du panneau'}),null,'ancien curseur retiré');
+  // Repli clavier accessible : la flèche gauche élargit le panneau.
+  const aside=v.getByRole('complementary',{name:'Threads · Context'});
+  const before=parseInt(aside.style.width,10);
+  fireEvent.keyDown(sep,{key:'ArrowLeft'});
+  await waitFor(()=>assert.ok(parseInt(v.getByRole('complementary',{name:'Threads · Context'}).style.width,10)>before));
+  v.unmount();
+});
+test('settings: bot roster + default persist, coordinator/empty rejected',async()=>{
+  const f=fixture({hidden_bots:['dana']});Object.assign(sdk.host,f.h);
+  const p=mod.createProjects(sdk.host,f.ctx);await p.load();
+  assert.deepEqual(p.state.routableBots,['alice','bob']);
+  await p.saveSettings(['alice'],'alice');
+  const proj=JSON.parse(f.files['project.json'].text);
+  assert.deepEqual(proj.bots,['alice']);assert.equal(proj.default_bot,'alice');
+  assert.deepEqual(p.state.availableBots,['alice']);
+  // coordinator and hidden profiles (settings.json) are dropped; invalid default falls back to first allowed
+  await p.saveSettings(['default','bob','dana'],'default');
+  const p2=JSON.parse(f.files['project.json'].text);
+  assert.deepEqual(p2.bots,['bob']);assert.equal(p2.default_bot,'bob');
+  await assert.rejects(()=>p.saveSettings([],'alice'),/Au moins un bot/);
+  p.dispose();
+});
+
+test('create a second project, isolate context, and reopen the same Coordinateur and Alice sessions', async () => {
+  const f = fixture();
+  const root = '/acceptance/projects', legacyRoot = '/srv/hermes-projects/test';
+  const projects = {test: f.files};
+  const snapshots = new Map();
+  let next = 0, stamp = 0;
+  const state = sdk.host.state;
+  const h = {...f.h, state,
+    profileRoutes: async () => (await f.h.profileRoutes()).concat({connectionId:'local',profile:'carol',targetProfile:'carol',mode:'local'}),
+    requestProfile: async (route, method, params) => {
+      if (method === 'session.create') {
+        const id = 'durable-' + (++next);
+        snapshots.set(id, {session_id:'runtime-' + next, stored_session_id:id, messages:[], info:{profile_name:route.targetProfile, cwd:params.cwd}});
+        return snapshots.get(id);
+      }
+      if (method === 'session.resume') return snapshots.get(params.session_id);
+      throw Error('Unexpected ' + method);
+    }
+  };
+  const ctx = {...f.ctx, rest: async (path, o) => {
+    if (path === '/status') return {plugin:'hermes-projects',multiproject:true,root,legacy_root:legacyRoot};
+    if (path === '/projects' && o?.method === 'POST') {
+      const {id,name} = o.body;
+      if (projects[id]) throw Object.assign(Error('duplicate'),{status:409});
+      projects[id] = {'project.json':{text:JSON.stringify({id,name,main:null,threads:{},bots:['alice'],default_bot:'alice'}),sha256:'seed'},
+        'CONTEXT.md':{text:'# '+name,sha256:'seed'}};
+      return {project:id};
+    }
+    if (path === '/projects') return {projects:Object.entries(projects).map(([id,files])=>({id,name:id==='test'?'Projet d’origine':JSON.parse(files['project.json'].text).name}))};
+    const [,,id,,file] = path.split('/');
+    if (!projects[id]) throw Error('missing project');
+    if (!file) return {project:id,files:structuredClone(projects[id])};
+    assert.equal(o.body.expected_sha256,projects[id][file].sha256);
+    return projects[id][file] = {text:o.body.text,sha256:String(++stamp)};
+  }};
+  Object.assign(sdk.host,h);
+  const view = render(React.createElement(mod.ProjectsPage,{ctx}));
+  await waitFor(()=>view.getByRole('button',{name:'Nouveau projet'}));
+  fireEvent.click(view.getByRole('button',{name:'Nouveau projet'}));
+  fireEvent.change(view.getByRole('textbox',{name:'Nom du projet'}),{target:{value:'Application Lapin'}});
+  fireEvent.click(view.getByRole('button',{name:'Créer'}));
+  await waitFor(()=>assert.equal(JSON.parse(projects['application-lapin']['project.json'].text).main?.session_id,'durable-1'));
+  assert.ok(view.getByRole('region',{name:'Coordinateur'}));
+  view.unmount();
+  const entry = {id:'application-lapin',name:'Application Lapin'};
+  const p = mod.createProjects(h,ctx,()=> 'threadkey-123',entry);
+  await p.load(); await p.openMain(); await p.saveContext('Contexte Lapin seulement');
+  const key = await p.newThread('alice','Prototype','',[]);
+  const threadId = p.record(key).session_id;
+  p.dispose();
+  const resumed = mod.createProjects(h,ctx,undefined,entry);
+  await resumed.load(); await resumed.openMain(); await resumed.openThread(key);
+  assert.equal(resumed.record('main').session_id,'durable-1');
+  assert.equal(resumed.record(key).session_id,threadId);
+  assert.equal(snapshots.get(threadId).info.profile_name,'alice');
+  assert.equal(snapshots.get(threadId).info.cwd,root+'/application-lapin');
+  assert.equal(resumed.state.files['CONTEXT.md'].text,'Contexte Lapin seulement');
+  assert.equal(f.files['CONTEXT.md'].text,'# Fixture\n');
+  assert.equal(next,2);
+  await assert.rejects(()=>mod.createProject(ctx,'Application Lapin'),{status:409});
+  resumed.dispose();
+});
+
+test('result badges do not claim a decision is required and status survives reopening', async () => {
+  const f = fixture(); Object.assign(sdk.host, f.h);
+  const p = mod.createProjects(sdk.host, f.ctx, ()=>'threadkey-456');
+  await p.load();
+  const key = await p.newThread('alice','Vérifier le modèle','',[]);
+  await p.setReview(key,'awaiting_input');
+  assert.equal(mod.threadBucket(p.record(key)), 'waiting');
+  p.dispose();
+  const fresh = mod.createProjects(sdk.host,f.ctx);
+  await fresh.load(); await fresh.openThread(key);
+  assert.equal(mod.threadBucket(fresh.record(key)), 'waiting');
+  await fresh.setReview(key,'ready_review');
+  assert.equal(mod.threadBucket(fresh.record(key)), 'review');
+  await fresh.setReview(key,'resolved');
+  assert.equal(mod.threadBucket(fresh.record(key)), 'closed');
+  assert.equal(mod.threadBucket({status:'idle',unread:true}),'done');
+  assert.equal(mod.threadBucket({status:'error',review:'resolved'}),'blocked');
+  assert.deepEqual(mod.splitPrompt('[OUT-OF-BAND USER MESSAGE — annotation]\nPour Dana\n[/OUT-OF-BAND USER MESSAGE]'),{body:'Pour Dana',context:false,files:[],via:''});
+  fresh.dispose();
+});
+
+test('per-project settings persist, survive reopen, and new threads use the project model without touching existing threads', async () => {
+  const root = '/acceptance/projects', legacyRoot = '/srv/hermes-projects/test';
+  const projects = {test:{'project.json':{text:JSON.stringify({id:'test'}),sha256:'t0'},'CONTEXT.md':{text:'# m',sha256:'t1'}}};
+  const snaps = new Map(); const created = []; let n = 0, stamp = 0;
+  const routes = ['default','alice','bob','carol'].map(p=>({connectionId:'local',profile:p,targetProfile:p,mode:'local',primary:true}));
+  const h = {state: sdk.host.state, profileRoutes: async()=>routes, retainProfile: async()=>()=>{}, openSession: async()=>{},
+    requestProfile: async(route,method,params)=>{
+      if(method==='session.create'){const id='dur-'+(++n); created.push({id,model:params.model,provider:params.provider,cwd:params.cwd,profile:route.targetProfile});
+        snaps.set(id,{session_id:'rt-'+n,stored_session_id:id,messages:[],info:{profile_name:route.targetProfile,cwd:params.cwd,model:params.model}}); return snaps.get(id);}
+      if(method==='session.resume') return snaps.get(params.session_id);
+      throw Error('unexpected '+method);}};
+  const ctx = {onEvent:()=>()=>{}, storage:{get:(k,d)=>d,set(){}},
+    files:{folders:async()=>[],list:async()=>({ok:true,entries:[]}),readText:async()=>({ok:true,text:''})},
+    rest: async(path,o)=>{
+      if(path==='/status') return {plugin:'hermes-projects',multiproject:true,root,legacy_root:legacyRoot};
+      if(path==='/projects'&&o?.method==='POST'){const {id,name}=o.body; if(projects[id]) throw Object.assign(Error('dup'),{status:409});
+        projects[id]={'project.json':{text:JSON.stringify({id,name,main:null,threads:{},bots:['alice','bob'],default_bot:'alice',coordinator:'carol'}),sha256:'seed'},'CONTEXT.md':{text:'# '+name,sha256:'seed'}}; return {project:id};}
+      if(path==='/projects') return {projects:Object.entries(projects).map(([id,fl])=>({id,name:id==='test'?'Projet d’origine':JSON.parse(fl['project.json'].text).name,coordinator:id==='test'?'default':'carol'}))};
+      const [,,id,,file]=path.split('/');
+      if(!projects[id]) throw Error('missing');
+      if(!file) return {project:id,files:structuredClone(projects[id])};
+      assert.equal(o.body.expected_sha256, projects[id][file].sha256);
+      return projects[id][file]={text:o.body.text,sha256:String(++stamp)};}};
+  const seq = pfx => { let i=0; return ()=> pfx+String(++i).padStart(8,'0'); };
+  // Project A: general + models, then a thread that must carry thread_model
+  await mod.createProject(ctx,'Application Lapin');
+  const A = mod.createProjects(h,ctx,seq('ka-'),{id:'application-lapin',name:'Application Lapin'});
+  await A.load();
+  await A.saveGeneral({name:'Lapin Pro',icon:'🐰',goal:'Livrer le proto'});
+  await A.saveModels({coordinator_model:'coord-opus',thread_model:'thread-sonnet'});
+  await A.openMain();
+  assert.equal(created.find(c=>c.profile==='default').model,'coord-opus','coordinateur (agent default) prend coordinator_model');
+  const ka = await A.newThread('alice','Proto','',[]);
+  assert.equal(created.find(c=>c.profile==='alice').model,'thread-sonnet','nouveau fil prend thread_model du projet');
+  const aThreadId = A.record(ka).session_id, createsBefore = created.length;
+  await A.saveModels({coordinator_model:'coord-opus',thread_model:'thread-haiku'}); // change the default afterwards
+  assert.equal(A.record(ka).session_id, aThreadId, 'le fil existant garde sa session');
+  assert.equal(created.length, createsBefore, 'changer le défaut ne recrée aucun fil');
+  A.dispose();
+  // Project B: its own, different model
+  await mod.createProject(ctx,'Atelier Nord');
+  const B = mod.createProjects(h,ctx,seq('kb-'),{id:'atelier-nord',name:'Atelier Nord'});
+  await B.load();
+  await B.saveModels({coordinator_model:'',thread_model:'thread-llama',thread_provider:'local-llm'});
+  await B.openMain();
+  await B.newThread('alice','Tache','',[]);
+  const bThread = created.filter(c=>c.profile==='alice').pop();
+  assert.equal(bThread.model,'thread-llama','projet B prend son propre modèle');
+  assert.equal(bThread.provider,'local-llm','le fournisseur du projet accompagne le modèle (modèle local résolu)');
+  B.dispose();
+  // Reopen both: settings persisted and distinct between projects
+  const A2 = mod.createProjects(h,ctx,undefined,{id:'application-lapin',name:'Lapin Pro'}); await A2.load();
+  assert.equal(A2.state.project.icon,'🐰'); assert.equal(A2.state.project.goal,'Livrer le proto');
+  assert.equal(A2.state.project.name,'Lapin Pro'); assert.equal(A2.state.project.thread_model,'thread-haiku');
+  const B2 = mod.createProjects(h,ctx,undefined,{id:'atelier-nord',name:'Atelier Nord'}); await B2.load();
+  assert.equal(B2.state.project.thread_model,'thread-llama'); assert.equal(B2.state.project.thread_provider,'local-llm'); assert.equal(B2.state.project.icon,'');
+  assert.notEqual(A2.state.project.thread_model,B2.state.project.thread_model,'deux projets gardent des réglages distincts');
+  A2.dispose(); B2.dispose();
+});
+
+test('a GitHub repo attaches to the project: persists, validates, detaches, and reaches the coordinator context', async () => {
+  const f=fixture();Object.assign(sdk.host,f.h);
+  let n=0;const p=mod.createProjects(sdk.host,f.ctx,()=>'repokey-'+(++n));
+  await p.load();
+  assert.equal(p.state.project.repo_url,'');assert.equal(p.state.project.repo_branch,'');
+  // invalid URL rejected, nothing persisted
+  await assert.rejects(()=>p.saveRepo({repo_url:'pas une url',repo_branch:'main'}),/URL de dépôt invalide/);
+  assert.equal(JSON.parse(f.files['project.json'].text).repo_url ?? '','');
+  // valid attach persists url + branch
+  await p.saveRepo({repo_url:'https://github.com/matprovo/project-threads',repo_branch:'main'});
+  let pj=JSON.parse(f.files['project.json'].text);
+  assert.equal(pj.repo_url,'https://github.com/matprovo/project-threads');assert.equal(pj.repo_branch,'main');
+  // invalid branch rejected while a repo URL is set
+  await assert.rejects(()=>p.saveRepo({repo_url:'https://github.com/matprovo/project-threads',repo_branch:'mauvaise branche'}),/branche invalide/);
+  // the attached repo reaches the coordinator context (prefixed to the first message)
+  await p.openMain();await p.send('main','Salut');
+  const firstMsg=f.sessions[p.record('main').session_id].messages[0].content;
+  assert.match(firstMsg,/github\.com\/matprovo\/project-threads/);assert.match(firstMsg,/branche main/);
+  p.dispose();
+  // reopen: persisted
+  const p2=mod.createProjects(sdk.host,f.ctx,()=>'repo2-'+(++n));await p2.load();
+  assert.equal(p2.state.project.repo_url,'https://github.com/matprovo/project-threads');
+  assert.equal(p2.state.project.repo_branch,'main');
+  // detach: empty URL clears both (branch forced empty too)
+  await p2.saveRepo({repo_url:'',repo_branch:'main'});
+  pj=JSON.parse(f.files['project.json'].text);assert.equal(pj.repo_url,'');assert.equal(pj.repo_branch,'');
+  // SCP form accepted
+  await p2.saveRepo({repo_url:'git@github.com:matprovo/project-threads.git',repo_branch:''});
+  assert.equal(JSON.parse(f.files['project.json'].text).repo_url,'git@github.com:matprovo/project-threads.git');
+  p2.dispose();
+});
+
+test('switching a thread model natively keeps the same session_id and history, incl. the expensive-model confirm', async () => {
+  const f = fixture();
+  const sessions = {}; let n = 0; const calls = [];
+  const snap = (s, omit) => { const x = sessions[s]; return {session_id:x.rt, stored_session_id:s, running:false, execution_generation:1,
+    messages: omit ? undefined : x.messages, messages_omitted: !!omit, info:{profile_name:x.profile, cwd:'/srv/hermes-projects/test', title:x.title, model:x.model}}; };
+  const h = {...f.h,
+    requestProfile: async (r, m, p) => { calls.push([m, p]);
+      if (m === 'session.create') { const s='stored-'+(++n); sessions[s]={rt:'rt-'+n, profile:r.targetProfile, messages:[{role:'user',content:'bonjour'}], title:p.title, model:'base-model'}; return snap(s); }
+      if (m === 'session.resume') return snap(p.session_id, p.omit_messages);
+      if (m === 'config.set' && p.key === 'model') {
+        // Le cœur réel attend la chaîne du composer `<model> --provider <id>` (pickerModelMutation) ;
+        // un pick sans --provider est refusé. On reproduit ce parsing pour garder le test honnête.
+        const [model, ...flags] = String(p.value ?? '').trim().split(/\s+/);
+        assert.ok(model && !model.startsWith('-') && flags[0] === '--provider' && flags[1], 'value doit être « <model> --provider <id> »');
+        const s = Object.keys(sessions).find(k => sessions[k].rt === p.session_id);
+        if (model === 'cher-modele' && !p.confirm_expensive_model) return {confirm_required:true, confirm_message:'Modèle coûteux.'};
+        sessions[s].model = model; return {ok:true, session_id:p.session_id, execution_generation:1};
+      }
+      if (m === 'config.set' && p.key === 'reasoning') { const s = Object.keys(sessions).find(k => sessions[k].rt === p.session_id); sessions[s].effort = p.value; return {ok:true, value:p.value}; }
+      throw Error('unexpected '+m);
+    }
+  };
+  Object.assign(sdk.host, h);
+  const p = mod.createProjects(sdk.host, f.ctx, ()=>'threadkey-switch');
+  await p.load();
+  const key = await p.newThread('alice','Cuisine','',[]);
+  const before = p.record(key).session_id, rtBefore = p.state.views[key].runtime, msgsBefore = p.state.views[key].messages.length;
+
+  const r1 = await p.switchModel(key, {model:'autre-modele', provider:'local-llm'});
+  assert.equal(r1.ok, true); assert.equal(r1.model, 'autre-modele');
+  assert.equal(p.record(key).session_id, before);                 // même identifiant durable
+  assert.equal(p.state.views[key].runtime, rtBefore);             // même session runtime
+  assert.equal(p.state.views[key].model, 'autre-modele');
+  assert.equal(p.state.views[key].messages.length, msgsBefore);   // historique conservé
+  const cs = calls.find(c => c[0]==='config.set' && c[1].key==='model');
+  assert.equal(cs[1].session_id, rtBefore);
+  assert.equal(cs[1].value, 'autre-modele --provider local-llm');   // forme chaîne attendue par le cœur
+
+  // garde « modèle coûteux » : refus d'abord, resend confirmé ensuite, toujours le même fil
+  const g1 = await p.switchModel(key, {model:'cher-modele', provider:'local-llm'});
+  assert.equal(g1.confirm_required, true);
+  assert.equal(p.state.views[key].model, 'autre-modele');         // rien appliqué sans accord
+  const g2 = await p.switchModel(key, {model:'cher-modele', provider:'local-llm', confirm_expensive_model:true});
+  assert.equal(g2.ok, true); assert.equal(p.record(key).session_id, before);
+  assert.equal(p.state.views[key].model, 'cher-modele');
+
+  await p.setThreadEffort(key, 'high');                           // sous-menu du sélecteur, même voie
+  assert.equal(sessions[before].effort, 'high');
+  assert.equal(p.record(key).session_id, before);
+  p.dispose();
+});
+
+test('the coordinator (Coordinateur) switches its own model live without recreating the session', async () => {
+  const f = fixture();
+  const sessions = {}; let n = 0;
+  const snap = (s, omit) => { const x = sessions[s]; return {session_id:x.rt, stored_session_id:s, running:false, execution_generation:1,
+    messages: omit ? undefined : x.messages, messages_omitted: !!omit, info:{profile_name:x.profile, cwd:'/srv/hermes-projects/test', title:x.title, model:x.model}}; };
+  const h = {...f.h,
+    requestProfile: async (r, m, p) => {
+      if (m === 'session.create') { const s='stored-'+(++n); sessions[s]={rt:'rt-'+n, profile:r.targetProfile, messages:[{role:'user',content:'bonjour'}], title:p.title, model:'base-model'}; return snap(s); }
+      if (m === 'session.resume') return snap(p.session_id, p.omit_messages);
+      if (m === 'config.set' && p.key === 'model') {
+        const [model, ...flags] = String(p.value ?? '').trim().split(/\s+/);
+        assert.ok(model && flags[0] === '--provider' && flags[1], 'value doit être « <model> --provider <id> »');
+        const s = Object.keys(sessions).find(k => sessions[k].rt === p.session_id);
+        sessions[s].model = model; return {ok:true, session_id:p.session_id, execution_generation:1};
+      }
+      throw Error('unexpected '+m);
+    }
+  };
+  Object.assign(sdk.host, h);
+  const p = mod.createProjects(sdk.host, f.ctx, ()=>'threadkey-main');
+  await p.load();
+  await p.openMain();
+  const before = p.record('main').session_id, rtBefore = p.state.views.main.runtime, msgsBefore = p.state.views.main.messages.length;
+
+  const r = await p.switchModel('main', {model:'modele-coordinateur', provider:'local-llm'});
+  assert.equal(r.ok, true);
+  assert.equal(p.record('main').session_id, before);          // Coordinateur garde son identifiant durable
+  assert.equal(p.state.views.main.runtime, rtBefore);          // même session runtime
+  assert.equal(p.state.views.main.model, 'modele-coordinateur');
+  assert.equal(p.state.views.main.messages.length, msgsBefore);// historique conservé
+  p.dispose();
+});
+
+test('the coordinator bot is configurable on a non-pilot project and routes to a real gateway bot; the pilot stays locked', async () => {
+  // Pilote : le coordinateur reste `default` (Projet d’origine intact), impossible à changer.
+  const fp = fixture(); Object.assign(sdk.host, fp.h);
+  const pilot = mod.createProjects(sdk.host, fp.ctx, ()=>'k');
+  await pilot.load();
+  assert.equal(pilot.coordinatorBot(), 'default');
+  await assert.rejects(() => pilot.setCoordinatorBot('alice'), /pilote/);
+  assert.equal(pilot.coordinatorBot(), 'default');
+  pilot.dispose();
+
+  // Non-pilote sur une connexion où `default` n'est PAS routé (seuls alice/bob existent, comme le
+  // pont distant) : openMain doit guider vers Réglages, puis choisir un bot routable débloque.
+  const f = fixture();
+  const projects = {projx: {'project.json':{text:JSON.stringify({id:'projx',name:'Projet X',main:null,threads:{},bots:['alice','bob'],default_bot:'alice'}),sha256:'seed'},'CONTEXT.md':{text:'# X',sha256:'seed'}}};
+  let stamp = 0, next = 0; const snaps = new Map();
+  const routes = ['alice','bob'].map(pr=>({connectionId:'local',profile:pr,targetProfile:pr,mode:'local'}));  // PAS de `default`
+  const h = {...f.h, state: sdk.host.state,
+    profileRoutes: async () => routes,
+    requestProfile: async (route, method, params) => {
+      if (method === 'session.create') { const id='dur-'+(++next); snaps.set(id,{session_id:'rt-'+next, stored_session_id:id, messages:[], info:{profile_name:route.targetProfile, cwd:params.cwd}}); return snaps.get(id); }
+      if (method === 'session.resume') return snaps.get(params.session_id);
+      throw Error('unexpected '+method);
+    }};
+  const ctx = {...f.ctx, rest: async (path, o) => {
+    if (path === '/status') return {plugin:'hermes-projects',version:'9.9.9',multiproject:true,root:'/acc',legacy_root:'/srv/hermes-projects/test'};
+    const [,,id,,file] = path.split('/');
+    if (!projects[id]) throw Error('missing');
+    if (!file) return {project:id, files:structuredClone(projects[id])};
+    assert.equal(o.body.expected_sha256, projects[id][file].sha256);
+    return projects[id][file] = {text:o.body.text, sha256:String(++stamp)};
+  }};
+  Object.assign(sdk.host, h);
+  const p = mod.createProjects(h, ctx, ()=>'k2', {id:'projx', name:'Projet X'});
+  await p.load();
+  assert.equal(p.state.project.version, '9.9.9');                    // version = celle rapportée par /status (source unique plugin.yaml)
+  assert.equal(JSON.parse(projects['projx']['project.json'].text).version, '9.9.9');
+  assert.deepEqual(p.state.coordinatorChoices, ['alice','bob']);   // `default` absent de cette connexion
+  assert.equal(p.coordinatorBot(), 'default');
+  // Plus de cul-de-sac : le coordinateur bascule tout seul sur un bot joignable (le premier, sans
+  // défaut dans settings.json), le choix est enregistré et une vraie session s'ouvre dessus.
+  let v = await p.openMain();
+  assert.equal(p.coordinatorBot(), 'alice');
+  assert.match(p.state.coordNotice, /joignable.*Alice/);
+  assert.equal(p.state.mainError, '');
+  assert.equal(JSON.parse(projects['projx']['project.json'].text).coordinator_bot, 'alice');
+  assert.ok(!p.state.project.bots.includes('alice'), 'le coordinateur n’est plus un bot délégué');
+  assert.equal(p.record('main').bot, 'alice');
+  assert.equal(snaps.get(p.record('main').session_id).info.profile_name, 'alice');
+
+  await p.setCoordinatorBot('bob');                                 // choix manuel toujours possible
+  assert.equal(p.coordinatorBot(), 'bob');
+  v = await p.openMain();                                            // s’ouvre sur une vraie session bob
+  assert.equal(p.record('main').bot, 'bob');
+  assert.equal(snaps.get(p.record('main').session_id).info.profile_name, 'bob');
+  assert.ok(v.runtime);
+  p.dispose();
+});
+
+test('a project opens from a non-main active profile; sessions stay addressed to the project bots', async () => {
+  // Bug : « il faut être sur le profil principal pour ouvrir un projet ». Le profil actif ne doit
+  // choisir ni le coordinateur ni les fils (routes explicites) ; il ne sert qu'à ctx.rest.
+  const f = fixture(); Object.assign(sdk.host, f.h);
+  const before = sdk.host.state.profile.get();
+  sdk.host.state.profile.set('bob');                                  // profil actif ≠ principal
+  try {
+    const p = mod.createProjects(sdk.host, f.ctx, ()=>'kprofile-'+Math.random().toString(36).slice(2,10));
+    await p.load();
+    assert.equal(p.state.phase, 'ready');
+    const v = await p.openMain();
+    assert.ok(v.runtime);
+    assert.equal(p.record('main').bot, 'default');                    // pilote : toujours le principal
+    assert.equal(f.sessions[p.record('main').session_id].profile, 'default', 'session coordinateur créée sur coordinator_bot, pas sur le profil actif');
+    const key = await p.newThread('alice', 'Fil', 'Fais X', []);
+    assert.equal(f.sessions[p.record(key).session_id].profile, 'alice');
+    // Changer de profil pendant la vue : erreur claire (la page rouvre le projet), jamais une écriture
+    // project.json sur un autre backend.
+    sdk.host.state.profile.set('alice');
+    await assert.rejects(() => p.saveViews([]), /profil Hermes actif a changé/);
+    p.dispose();
+
+    // Backend du plugin absent pour ce profil : message actionnable qui nomme le profil.
+    const ctx = {...f.ctx, rest: async () => { const e = Error('404 Not Found'); e.status = 404; throw e; }};
+    const q = mod.createProjects(sdk.host, ctx, ()=>'kprof2');
+    await assert.rejects(() => q.load(), /profil actif \(Alice\).*Réglages → Plugins/);
+    await assert.rejects(() => mod.projectsCatalog(ctx), /profil actif \(Alice\)/);
+  } finally { sdk.host.state.profile.set(before); }
+});
+
+test('top controls are no-drag and the header reserves the native window-control area', async () => {
+  // Point 1 + 5 (clic) : les contrôles du haut tombaient sous les boutons natifs de la fenêtre et
+  // dans sa zone de glissement, qui avale les clics. On vérifie le marqueur « no-drag » et la réserve.
+  const f = fixture(); Object.assign(sdk.host, f.h);
+  const v = render(React.createElement(mod.ProjectsPage, {ctx: f.ctx}));
+  await waitFor(() => v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  await waitFor(() => v.getByRole('button', {name: 'Réglages du projet'}));
+  // La barre d'en-tête réserve à droite la place des boutons natifs (fermer, etc.).
+  assert.equal(v.getByTestId('project-header').style.paddingRight, '148px');
+  // Les fils ne se créent plus à la main (Custom View) : le « + » du panneau ajoute une VUE.
+  // Ce bouton, pris dans la barre de titre, est désormais marqué no-drag pour rester cliquable.
+  assert.ok(v.getAllByRole('button', {name: 'Ajouter une vue'}).some(b => b.getAttribute('data-app-region') === 'no-drag'));
+  v.unmount();
+  // Le sélecteur de coordinateur (coin supérieur droit) porte le même marqueur.
+  const p = {isPilot: false, state: {project: {coordinator_bot: 'alice'}, coordinatorChoices: ['alice', 'bob'], busy: {}},
+    setCoordinatorBot: async () => {}, openMain: async () => {}};
+  const cv = render(React.createElement(mod.CoordinatorBotPicker, {p, setNotice: () => {}}));
+  const sel = cv.getByRole('combobox', {name: 'Bot du coordinateur'});
+  assert.equal(sel.getAttribute('data-app-region'), 'no-drag');
+  assert.equal(cv.getByRole('combobox', {name: 'Bot du coordinateur'}).value, 'alice');
+  cv.unmount();
+  // Le pilote reste verrouillé : pas de sélecteur de coordinateur.
+  const pilot = {isPilot: true, state: {project: {}, coordinatorChoices: [], busy: {}}};
+  const pv = render(React.createElement(mod.CoordinatorBotPicker, {p: pilot, setNotice: () => {}}));
+  assert.equal(pv.queryByRole('combobox', {name: 'Bot du coordinateur'}), null);
+  pv.unmount();
+});
+
+test('the right panel resizes by dragging the separator (no blue slider), and persists', async () => {
+  // Point 6 : on glisse la ligne de séparation elle-même ; plus de petit curseur bleu.
+  const store = {threadsWidth: 400, panel: true};
+  const f = fixture(); Object.assign(sdk.host, f.h);
+  f.ctx.storage = {get: (k, d) => (k in store ? store[k] : d), set: (k, val) => { store[k] = val; }};
+  const v = render(React.createElement(mod.ProjectsPage, {ctx: f.ctx}));
+  await waitFor(() => v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  const handle = await waitFor(() => v.getByRole('separator', {name: 'Redimensionner le panneau'}));
+  // L'ancien curseur (input range) a disparu.
+  assert.equal(v.queryByRole('slider'), null);
+  const aside = handle.closest('aside');
+  assert.equal(aside.style.width, '400px');
+  // Glisser la poignée de 120 px vers la gauche élargit le panneau d'autant (panneau à droite).
+  fireEvent.mouseDown(handle, {clientX: 1000});
+  fireEvent.mouseMove(document, {clientX: 880});
+  await waitFor(() => assert.equal(aside.style.width, '520px'));
+  fireEvent.mouseUp(document);
+  assert.equal(store.threadsWidth, 520, 'largeur persistée');
+  // Bornée au maximum (690) même si on tire loin.
+  fireEvent.mouseDown(handle, {clientX: 1000});
+  fireEvent.mouseMove(document, {clientX: 200});
+  await waitFor(() => assert.equal(aside.style.width, '690px'));
+  fireEvent.mouseUp(document);
+  // Clavier : flèches ajustent la largeur.
+  fireEvent.keyDown(handle, {key: 'ArrowRight'});
+  await waitFor(() => assert.equal(aside.style.width, '666px'));
+  assert.equal(store.threadsWidth, 666);
+  v.unmount();
+});
+
+test('generic install: no bot names or paths baked in; settings.json drives labels, roster and hidden profiles',async()=>{
+  // 1) No settings: neutral labels, roster filled from the bots actually routable here.
+  {
+    const f=fixture();Object.assign(sdk.host,f.h);
+    const p=mod.createProjects(sdk.host,f.ctx);await p.load();
+    assert.equal(mod.botLabel('default'),'Agent principal');
+    assert.equal(mod.botLabel('alice'),'Alice');
+    assert.equal(p.state.project.name,'Projet d’origine');
+    assert.equal(p.getRoot(),'/srv/hermes-projects/test','root comes from the backend, never a hard-coded home');
+    p.dispose();
+  }
+  // 2) A non-pilot project with an empty roster gets the routable bots, minus hidden ones.
+  {
+    const f=fixture({labels:{alice:'Ada',default:'Main'},coordinator_label:'Mia',hidden_bots:['bob'],pilot_name:'Legacy'});
+    const files={'project.json':{text:JSON.stringify({id:'demo',name:'Demo',bots:[],default_bot:'',coordinator_bot:'',threads:{},main:null}),sha256:'s0'},'CONTEXT.md':{text:'# Demo',sha256:'s1'}};
+    const ctx={...f.ctx,rest:async(path,o)=>{
+      if(path==='/status')return {plugin:'hermes-projects',multiproject:true,root:'/data/projects',legacy_root:null,
+        settings:{labels:{alice:'Ada',default:'Main'},coordinator_label:'Mia',hidden_bots:['bob'],pilot_name:'Legacy'}};
+      if(path==='/projects/demo')return {project:'demo',files:JSON.parse(JSON.stringify(files))};
+      const m=path.match(/^\/projects\/demo\/files\/(.+)$/);
+      if(o?.method==='PUT'){files[m[1]]={text:o.body.text,sha256:'n'+Math.random()};return files[m[1]];}
+      return files[m[1]];}};
+    Object.assign(sdk.host,f.h);
+    const p=mod.createProjects(sdk.host,ctx,undefined,{id:'demo',name:'Demo'});await p.load();
+    assert.equal(p.getRoot(),'/data/projects/demo');
+    assert.equal(mod.botLabel('alice'),'Ada');assert.equal(mod.botLabel('default'),'Main');
+    assert.equal(p.coordinatorLabel,'Mia');
+    assert.deepEqual(p.state.project.bots,['alice'],'hidden profile never offered');
+    assert.equal(p.state.project.default_bot,'alice');
+    assert.ok(!p.state.coordinatorChoices.includes('bob'));
+    assert.deepEqual(JSON.parse(files['project.json'].text).bots,['alice'],'roster persisted');
+    p.dispose();
+  }
+  mod.applySettings(null);
+});
+
+test('aucun bot codé en dur : coordinateur par défaut = settings.json, sinon le profil racine de Hermes', () => {
+  mod.applySettings(null);
+  assert.equal(mod.fallbackCoordinator(), 'default', 'sans réglage : profil racine de Hermes');
+  mod.applySettings({default_coordinator_bot: 'zoe'});
+  assert.equal(mod.fallbackCoordinator(), 'zoe', 'réglage de cette installation');
+  mod.applySettings(null);
+  const src = fs.readFileSync(new URL('../desktop/plugin.js', import.meta.url), 'utf8').toLowerCase();
+  for (const name of ['jarvis', 'julien', 'eames', 'sophie', 'gpt-', 'qwen', 'profile 2'])
+    assert.ok(!src.includes(name), 'nom figé dans le plugin : ' + name);
+});
+
+test('design natif Hermes : kit du SDK détecté, utilisé, et replis honnêtes sur une build sans kit', async () => {
+  // nativeKit() lit le module SDK : vide = tout en repli, liste exacte des absents.
+  const none = mod.nativeKit({});
+  assert.equal(none.native.length, 0);
+  assert.ok(none.missing.includes('Dialog') && none.missing.includes('composerSurfaceRing'));
+  assert.deepEqual(mod.nativeKit({Tabs: 1, TabsList: 1}).native, [], 'Tabs exige Tabs + TabsList + TabsTrigger');
+  const kit = mod.nativeKit();
+  const f = fixture(); Object.assign(sdk.host, f.h);
+  const v = render(React.createElement(mod.ProjectsPage, {ctx: f.ctx}));
+  await waitFor(() => v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  const box = await waitFor(() => v.getByRole('textbox', {name: 'Écrire à Agent principal…'}));
+  const surface = box.closest('[data-slot="composer-surface"]');
+  assert.ok(surface, 'le composer porte la surface du composer Hermes');
+  fireEvent.click(v.getByRole('button', {name: 'Réglages du projet'}));
+  const dialog = await waitFor(() => v.getByRole('dialog', {name: 'Réglages du projet'}));
+  const note = within(dialog).getByTestId('native-kit').textContent;
+  if (process.env.SDK_MOCK === 'min') {
+    assert.deepEqual(kit.native, ['Button', 'Textarea'], 'build ancienne : Button et Textarea seulement');
+    assert.ok(!surface.className.includes('composer-ring'));
+    assert.match(note, /absents de cette version du Desktop/);
+    assert.equal(dialog.getAttribute('data-slot'), null, 'repli : dialogue en ligne');
+  } else {
+    assert.deepEqual(kit.missing, [], 'Desktop récent : tout le kit est natif');
+    assert.ok(surface.className.includes('composer-ring'), 'anneau composerSurfaceRing natif');
+    assert.ok(v.getByRole('button', {name: 'Envoyer'}).className.includes('primary-icon-btn'), 'bouton d’envoi rond natif');
+    assert.equal(dialog.getAttribute('data-slot'), 'dialog-content', 'Dialog natif');
+    assert.ok(within(dialog).getByRole('tablist', {name: 'Sections des réglages'}).closest('[data-slot="tabs"]'), 'Tabs natifs');
+    assert.match(note, /13\/13 composants natifs/);
+  }
+  // Échap ferme la modale dans les deux chemins.
+  fireEvent.keyDown(document, {key: 'Escape'});
+  await waitFor(() => assert.equal(v.queryByRole('dialog', {name: 'Réglages du projet'}), null));
+  // Aucune couleur codée en dur dans le plugin : tout passe par les variables de thème.
+  const src = fs.readFileSync(new URL('../desktop/plugin.js', import.meta.url), 'utf8');
+  assert.equal(/#[0-9a-fA-F]{3,6}\b|rgba?\(/.test(src), false, 'pas de #hex ni rgb() : var(--ui-*) uniquement');
+  v.unmount();
+});
+
+
+test('describeSchedule renders common cron/interval expressions and leaves unknown ones raw',()=>{
+  assert.equal(mod.describeSchedule('0 9 * * 1-5'),'Chaque jour ouvré à 09:00');
+  assert.equal(mod.describeSchedule('30 8 * * *'),'Chaque jour à 08:30');
+  assert.equal(mod.describeSchedule('0 9 * * 1'),'Chaque lundi à 09:00');
+  assert.equal(mod.describeSchedule('every 2h'),'Toutes les 2 h');
+  assert.equal(mod.describeSchedule('30m'),'Toutes les 30 min');
+  assert.equal(mod.describeSchedule('*/15 * * * *'),'Toutes les 15 min');
+  assert.equal(mod.describeSchedule('0 0 1 * *'),'Le 1 de chaque mois à 00:00');
+  assert.equal(mod.describeSchedule('0 9 1-7 * 1'),'0 9 1-7 * 1');
+  const v=mod.sanitizeViews([{kind:'schedules',name:'Tâches planifiées'},{kind:'schedules',name:'bis'},{name:'Urgents'}]);
+  assert.deepEqual(v.map(x=>x.kind||'filter'),['schedules','filter'],'une seule vue Tâches planifiées');
+});
+
+// Backend simulé : hermes cron n'est JAMAIS appelé pour de vrai ; on vérifie que l'UI passe par
+// les routes /schedules du plugin et affiche la limite (Bot Chat, pas la session de projet).
+function cronFixture({available=true,reason=''}={}){
+  const f=fixture({labels:{alice:'Alice'}});const jobs=[];let n=0;
+  const base=f.ctx.rest;
+  f.ctx.rest=async(path,o)=>{
+    if(path==='/projects/test/schedules'&&(!o||!o.method||o.method==='GET')){f.calls.push(['rest','GET',path]);return {available,reason,deliver:'bot-chat:default',coordinator_bot:'default',tag:'[project:test]',jobs:jobs.map(j=>({...j}))};}
+    if(path==='/projects/test/schedules'&&o.method==='POST'){f.calls.push(['rest','POST',path,o.body]);if(!available){const e=Error(reason);e.status=501;throw e;}
+      const j={id:'job'+(++n),name:o.body.name,schedule:o.body.schedule,prompt:o.body.prompt,deliver:'bot-chat:default',paused:false,last_run:null,next_run:'2026-12-12T14:00:00Z'};jobs.push(j);return {job:j};}
+    const m=path.match(/^\/projects\/test\/schedules\/([^/]+)\/(pause|resume|remove)$/);
+    if(m){f.calls.push(['rest','POST',path]);const i=jobs.findIndex(j=>j.id===m[1]);if(m[2]==='remove')jobs.splice(i,1);else jobs[i].paused=m[2]==='pause';return {jobs:jobs.map(j=>({...j}))};}
+    return base(path,o);
+  };
+  return {...f,jobs};
+}
+async function openSchedules(f){
+  const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx}));
+  await waitFor(()=>v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
+  await waitFor(()=>v.getByRole('button',{name:'Ajouter une vue'}));
+  fireEvent.click(v.getByRole('button',{name:'Ajouter une vue'}));
+  const dlg=await waitFor(()=>v.getByRole('dialog',{name:'Ajouter une vue'}));
+  fireEvent.click(within(dlg).getByRole('button',{name:/Ajouter « Tâches planifiées »/}));
+  const panel=await waitFor(()=>v.getByRole('region',{name:'Tâches planifiées'}));
+  return {v,panel};
+}
+
+test('scheduled tasks view: added from « + », lists/creates/pauses/removes via hermes cron routes, honest on delivery', async () => {
+  const f=cronFixture();Object.assign(sdk.host,f.h);
+  const {v,panel}=await openSchedules(f);
+  assert.equal(JSON.parse(f.files['project.json'].text).views[0].kind,'schedules','la vue est persistée dans project.json');
+  await waitFor(()=>v.getByRole('tab',{name:'Tâches planifiées'}));
+  assert.match(panel.textContent,/Bot Chat de Agent principal, pas dans cette conversation de projet/);
+  await waitFor(()=>within(panel).getByText('Aucune tâche planifiée pour ce projet.'));
+  fireEvent.change(within(panel).getByRole('textbox',{name:'Nom de la tâche'}),{target:{value:'Revue du matin'}});
+  fireEvent.change(within(panel).getByRole('textbox',{name:'Consigne de la tâche'}),{target:{value:'Résume les fils bloqués.'}});
+  fireEvent.change(within(panel).getByRole('combobox',{name:'Fréquence prédéfinie'}),{target:{value:'0 8 * * *'}});
+  assert.equal(within(panel).getByRole('textbox',{name:'Planification'}).value,'0 8 * * *');
+  fireEvent.click(within(panel).getByRole('button',{name:'Créer la tâche'}));
+  const card=await waitFor(()=>within(panel).getByRole('article',{name:'Tâche Revue du matin'}));
+  assert.deepEqual(f.calls.find(c=>c[1]==='POST'&&c[2]==='/projects/test/schedules')[3],{name:'Revue du matin',schedule:'0 8 * * *',prompt:'Résume les fils bloqués.'});
+  assert.match(card.textContent,/Chaque jour à 08:00/);assert.match(card.textContent,/bot-chat:default/);assert.match(card.textContent,/Active/);
+  fireEvent.click(within(card).getByRole('button',{name:'Mettre en pause'}));
+  await waitFor(()=>assert.match(within(panel).getByRole('article',{name:'Tâche Revue du matin'}).textContent,/En pause/));
+  fireEvent.click(within(panel).getByRole('button',{name:'Réactiver'}));
+  await waitFor(()=>within(panel).getByRole('button',{name:'Mettre en pause'}));
+  fireEvent.click(within(panel).getByRole('button',{name:'Supprimer'}));
+  assert.equal(f.jobs.length,1,'pas de suppression sans confirmation');
+  fireEvent.click(within(panel).getByRole('button',{name:'Confirmer la suppression'}));
+  await waitFor(()=>within(panel).getByText('Aucune tâche planifiée pour ce projet.'));
+  assert.equal(f.calls.filter(c=>c[0]!=='rest'&&/cron/.test(c[1])).length,0,'aucun appel gateway pour cron');
+  v.unmount();
+});
+
+test('scheduled tasks view shows the exact limit and no create form when hermes cron is unreachable', async () => {
+  const f=cronFixture({available:false,reason:'Commande `hermes` introuvable sur la machine du backend'});Object.assign(sdk.host,f.h);
+  const {v,panel}=await openSchedules(f);
+  await waitFor(()=>within(panel).getByRole('alert'));
+  assert.match(within(panel).getByRole('alert').textContent,/hermes` introuvable/);
+  assert.equal(within(panel).queryByRole('button',{name:'Créer la tâche'}),null,'pas de bouton mort');
+  v.unmount();
+});
+
+// Non-régression du chevauchement signalé dans « Réglages du projet » (0.6.5) : le corps de chaque
+// onglet défile dans un conteneur borné, et ses sections s'empilent dans une colonne SANS hauteur
+// imposée. jsdom ne calcule pas la mise en page : on vérifie donc la structure qui la garantit.
+test('settings tabs stack their sections in an unconstrained column (no overlap), in every tab', async () => {
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx}));
+  await waitFor(()=>v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
+  await waitFor(()=>v.getByRole('button',{name:'Réglages du projet'}));
+  fireEvent.click(v.getByRole('button',{name:'Réglages du projet'}));
+  const dialog=await waitFor(()=>v.getByRole('dialog',{name:'Réglages du projet'}));
+  for(const tab of ['Général','Agents & modèles','Contexte & mémoire','Environnement']){
+    const trigger=within(dialog).queryByRole('tab',{name:tab}) || within(dialog).getByRole('tab',{name:new RegExp(tab.split(' ')[0])});
+    fireEvent.click(trigger);
+    const panes=await waitFor(()=>{const x=dialog.querySelectorAll('[data-testid="scroll-pane"]');assert.equal(x.length,1,tab+': one scroll pane');return x;});
+    const pane=panes[0], stack=pane.firstElementChild;
+    assert.equal(pane.children.length,1,tab+': the scroll pane wraps a single stack');
+    assert.equal(stack.dataset.testid,'pane-stack',tab);
+    // Le conteneur défilant n'est PAS une colonne flex (c'est ce qui écrasait les sections).
+    assert.notEqual(pane.style.display,'flex',tab+': scroll pane is not a flex column');
+    assert.equal(pane.style.overflowY,'auto',tab);
+    // La colonne interne grandit avec son contenu : aucune hauteur, aucun overflow, aucun flex-shrink imposé.
+    assert.equal(stack.style.display,'flex',tab);assert.equal(stack.style.flexDirection,'column',tab);
+    for(const k of ['height','maxHeight','overflow','overflowY','flex','flexShrink'])assert.equal(stack.style[k],'',tab+': stack has no '+k);
+    assert.ok(stack.style.gap,tab+': sections are spaced by gap');
+    // Aucune section positionnée en absolu dans le corps.
+    for(const el of stack.querySelectorAll('*'))assert.notEqual(el.style.position,'absolute',tab+': no absolute block');
+  }
+  // Les sections Agents / Modèles sont deux enfants frères de la colonne (empilés, pas imbriqués).
+  fireEvent.click(within(dialog).getByRole('tab',{name:'Agents & modèles'}));
+  const stack=await waitFor(()=>dialog.querySelector('[data-testid="pane-stack"]'));
+  const sections=[...stack.children].filter(e=>e.tagName==='SECTION');
+  assert.equal(sections.length,2);
+  v.unmount();
+});
+
+test('coordinator composer shows model + reasoning like the real chat and switches live (same session)', async () => {
+  const f = fixture();
+  // La session expose model/provider/reasoning_effort comme session.info du cœur.
+  const base = f.h.requestProfile;
+  const info = {};
+  const h = {...f.h,
+    requestProfile: async (r, m, p) => {
+      if (m === 'config.set') {
+        const s = Object.keys(f.sessions).find(k => f.sessions[k].rt === p.session_id);
+        info[s] = info[s] || {};
+        if (p.key === 'model') info[s].model = String(p.value).split(/\s+/)[0];
+        if (p.key === 'reasoning') info[s].reasoning_effort = p.value || '';
+        return {ok: true};
+      }
+      const out = await base(r, m, p);
+      if (out?.stored_session_id) out.info = {...out.info, model: 'gpt-x', provider: 'prov', reasoning_effort: 'medium', ...(info[out.stored_session_id] || {})};
+      return out;
+    }};
+  Object.assign(sdk.host, h);
+  const v = render(React.createElement(mod.ProjectsPage, {ctx: f.ctx}));
+  await waitFor(() => v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  // La barre du composer coordinateur porte le modèle ET la réflexion, à droite, avant l'envoi.
+  const bar = await waitFor(() => v.getByTestId('composer-model-bar'));
+  assert.ok(bar.closest('[data-plugin-composer]'), 'la barre vit DANS le composer');
+  await waitFor(() => assert.equal(within(bar).getByTestId('model-pill').textContent, 'gpt-x'));
+  assert.equal(within(bar).getByTestId('reasoning-pill').textContent, 'Med');
+  const sid = Object.keys(f.sessions)[0], rt = f.sessions[sid].rt;
+  // Modèle : le ModelCatalogMenu natif s'ouvre ; un choix change le modèle SANS recréer la session.
+  fireEvent.click(within(bar).getByTestId('model-pill'));
+  const menu = await waitFor(() => bar.querySelector('[data-model-menu]'));
+  assert.equal(menu.__controller.current.model, 'gpt-x');
+  assert.equal(menu.__controller.current.provider, 'prov');
+  await React.act(async () => { assert.equal(await menu.__controller.select('autre', 'prov'), true); });
+  await waitFor(() => assert.equal(within(bar).getByTestId('model-pill').textContent, 'autre'));
+  assert.equal(Object.keys(f.sessions).length, 1);
+  assert.equal(f.sessions[sid].rt, rt);
+  // Réflexion : la liste des niveaux Hermes, écrit via config.set reasoning sur la même session.
+  fireEvent.click(within(bar).getByTestId('reasoning-pill'));
+  const high = await waitFor(() => within(bar).getByRole('menuitemradio', {name: 'High'}));
+  await React.act(async () => { fireEvent.click(high); });
+  await waitFor(() => assert.equal(within(bar).getByTestId('reasoning-pill').textContent, 'High'));
+  assert.equal(Object.keys(f.sessions).length, 1);
+  v.unmount();
+});
+
+test('effortLabel uses the core short labels', () => {
+  assert.equal(mod.effortLabel('medium'), 'Med');
+  assert.equal(mod.effortLabel('none'), 'Off');
+  assert.equal(mod.effortLabel(''), 'Med');
+  assert.equal(mod.effortLabel('xhigh'), 'XHigh');
+});
+
+function memStorage(){const m=new Map();return {get:(k,d)=>m.has(k)?m.get(k):d,set:(k,v)=>m.set(k,v),m};}
+function pinSpy(){const calls=[];return {calls,sessions:{pin:(id,on=true,i)=>calls.push([id,on])}};}
+
+test('pin helpers: native pin of the coordinator session, pending without one, unpin only our own pins',()=>{
+  const ctx={storage:memStorage()}, h=pinSpy();
+  assert.equal(mod.setProjectPinned(ctx,h,{id:'alpha',name:'Alpha',session:''},true),'pending');
+  assert.deepEqual(h.calls,[],'no session yet: nothing pinned natively, nothing faked');
+  assert.equal(mod.isProjectPinned(ctx,'alpha'),true);
+  mod.syncProjectPin(ctx,h,{id:'alpha',name:'Alpha',session:'sess-a'});
+  assert.deepEqual(h.calls,[['sess-a',true]],'pinned as soon as the coordinator conversation exists');
+  assert.deepEqual(mod.projectForSession(ctx,'sess-a'),{id:'alpha',name:'Alpha'});
+  mod.syncProjectPin(ctx,h,{id:'alpha',name:'Alpha',session:'sess-a'});
+  assert.equal(h.calls.length,1,'idempotent');
+  mod.syncProjectPin(ctx,h,{id:'alpha',name:'Alpha',session:'sess-b'});
+  assert.deepEqual(h.calls.slice(1),[['sess-a',false],['sess-b',true]],'the pin follows a recreated coordinator session');
+  assert.equal(mod.setProjectPinned(ctx,h,{id:'alpha',name:'Alpha',session:'sess-b'},false),'unpinned');
+  assert.deepEqual(h.calls.at(-1),['sess-b',false]);
+  // A project the plugin never pinned: unpinning must not touch the user's own pins.
+  const before=h.calls.length;
+  mod.setProjectPinned(ctx,h,{id:'beta',name:'Beta',session:'user-pinned'},false);
+  assert.equal(h.calls.length,before,'never unpins a session the plugin did not pin');
+  mod.syncProjectPin(ctx,h,{id:'gamma',name:'Gamma',session:'sess-g'});
+  assert.equal(h.calls.length,before,'sync never pins an unpinned project');
+});
+
+test('pin helpers: an old Desktop without host.sessions.pin is reported, not simulated',()=>{
+  const ctx={storage:memStorage()};
+  assert.equal(mod.canPinNatively({}),false);
+  assert.equal(mod.setProjectPinned(ctx,{},{id:'alpha',name:'Alpha',session:'s'},true),'unsupported');
+  assert.equal(mod.pinnedProjects(ctx)[0].native,false);
+});
+
+test('gallery: pin a project to Chats, pinned first, coordinator row badge reopens it',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const spy=pinSpy();sdk.host.sessions=spy.sessions;
+  const navs=[];sdk.host.navigate=to=>navs.push(to);
+  f.ctx.storage=memStorage();
+  const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx}));
+  const pinBtn=await waitFor(()=>v.getByRole('button',{name:'Épingler Projet d’origine dans Chats'}));
+  fireEvent.click(pinBtn);
+  await waitFor(()=>v.getByRole('button',{name:'Désépingler Projet d’origine de Chats'}));
+  assert.match(v.container.textContent,/Épinglé/);
+  fireEvent.click(v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
+  // Opening the project creates the coordinator session: the pin moves onto it, natively.
+  await waitFor(()=>assert.ok(spy.calls.some(([id,on])=>on&&/^stored-/.test(id)),JSON.stringify(spy.calls)));
+  const sid=spy.calls.find(([,on])=>on)[0];
+  await waitFor(()=>v.getByRole('button',{name:'Désépingler Projet d’origine de Chats'}));
+  v.unmount();
+  // The sidebar row slot decorates that coordinator row and navigates to the project.
+  const b=render(React.createElement(mod.ProjectRowBadge,{ctx:f.ctx,sessionId:sid}));
+  fireEvent.click(b.getByRole('button',{name:'Ouvrir le projet Projet d’origine'}));
+  assert.deepEqual(navs,['/projects?project=test']);
+  b.unmount();
+  const none=render(React.createElement(mod.ProjectRowBadge,{ctx:f.ctx,sessionId:'someone-else'}));
+  assert.equal(none.container.innerHTML,'','other rows are left untouched');none.unmount();
+  delete sdk.host.sessions;delete sdk.host.navigate;
+});
+
+// ---------------------------------------------------------------------------
+// Voix dans le composer (0.6.9) : dictée par la route native /api/audio/transcribe, conversation vocale
+// sur la même session, aucun bouton quand le Desktop n'expose pas la capacité.
+function voiceEnv(transcript='bonjour assistant'){
+  const api=[];let access=true;
+  const bridge={requestMicrophoneAccess:async()=>access,api:async req=>{api.push(req);return {ok:true,transcript:'  '+transcript+'  ',provider:'local'};}};
+  class FakeRecorder{constructor(stream){this.stream=stream;this.state='inactive';this.mimeType='audio/webm';}
+    start(){this.state='recording';}
+    stop(){this.state='inactive';this.ondataavailable?.({data:new Blob([new Uint8Array([1,2,3])],{type:'audio/webm'})});this.onstop?.();}}
+  const tracks=[];const media={getUserMedia:async()=>({getTracks:()=>[{stop(){tracks.push('stopped');}}]})};
+  const install=()=>{window.hermesDesktop=bridge;globalThis.MediaRecorder=FakeRecorder;Object.defineProperty(navigator,'mediaDevices',{value:media,configurable:true});};
+  const remove=()=>{delete window.hermesDesktop;delete globalThis.MediaRecorder;delete navigator.mediaDevices;};
+  return {bridge,api,tracks,install,remove,deny:()=>{access=false;}};
+}
+
+test('voice capability detection: dictation needs the native bridge + mic APIs, live voice only when exposed',()=>{
+  const env=voiceEnv();
+  assert.equal(mod.dictationSupport(null,globalThis),false);
+  assert.equal(mod.dictationSupport({api(){}},globalThis),false,'no requestMicrophoneAccess → no mic button');
+  env.install();
+  try{assert.equal(mod.dictationSupport(env.bridge,globalThis),true);}finally{env.remove();}
+  assert.equal(mod.liveVoiceEntry({}),null,'SDK v0.23.6: no voice entry for plugins');
+  assert.equal(mod.liveVoiceEntry({composer:{getDraft(){},setDraft(){},insertText(){},submit(){},focus(){}}}),null);
+  const seen=[];const entry=mod.liveVoiceEntry({voice:{startConversation:a=>{seen.push(a);return 'started';}}});
+  assert.equal(typeof entry,'function');assert.equal(entry({storedSessionId:'s'}),'started');assert.deepEqual(seen,[{storedSessionId:'s'}]);
+});
+
+test('p.transcribe goes through the native /api/audio/transcribe route on the session connection + profile, sends nothing',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);const env=voiceEnv();
+  const p=mod.createProjects(sdk.host,f.ctx,()=>'vk-1',{desktop:env.bridge});
+  await p.load();await p.openMain();
+  const before=f.calls.filter(c=>c[1]==='prompt.submit').length;
+  const text=await p.transcribe('main',new Blob([new Uint8Array([104,105])],{type:'audio/webm;codecs=opus'}));
+  assert.equal(text,'bonjour assistant');
+  assert.equal(env.api.length,1);
+  const req=env.api[0];
+  assert.equal(req.path,'/api/audio/transcribe');assert.equal(req.method,'POST');
+  assert.equal(req.connectionId,'local');assert.equal(req.profile,'default');assert.equal(req.priority,'foreground');
+  assert.equal(req.body.data_url,'data:audio/webm;codecs=opus;base64,aGk=');assert.equal(req.body.mime_type,'audio/webm;codecs=opus');
+  assert.ok(req.timeoutMs>=180000);
+  assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,before,'dictation never submits to the agent');
+  await assert.rejects(mod.createProjects(sdk.host,f.ctx,()=>'x',{desktop:{}}).transcribe('main',new Blob([])),/pas disponible/);
+  p.dispose();
+});
+
+test('coordinator composer: mic dictates into the field (no auto-send), voice chat opens the same session natively',async()=>{
+  const f=fixture();const opened=[];
+  Object.assign(sdk.host,f.h,{openSession:async(id,o)=>{opened.push([id,o.route.targetProfile]);}});
+  const env=voiceEnv('ajoute un test');env.install();
+  try{
+    const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx}));
+    await waitFor(()=>v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
+    fireEvent.click(v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
+    const mic=await waitFor(()=>v.getByTestId('dictation-button'));
+    const composer=mic.closest('[data-plugin-composer]');
+    assert.ok(composer,'le micro vit DANS le composer du coordinateur');
+    assert.equal(mic.getAttribute('aria-label'),'Dicter (voix → texte)');
+    const field=within(composer).getByRole('textbox');
+    fireEvent.change(field,{target:{value:'Salut'}});
+    await React.act(async()=>{fireEvent.click(mic);});
+    await waitFor(()=>assert.equal(v.getByTestId('dictation-button').getAttribute('data-phase'),'recording'));
+    assert.equal(v.getByTestId('dictation-button').getAttribute('aria-label'),'Arrêter et transcrire');
+    const submits=f.calls.filter(c=>c[1]==='prompt.submit').length;
+    await React.act(async()=>{fireEvent.click(v.getByTestId('dictation-button'));});
+    await waitFor(()=>assert.equal(field.value,'Salut ajoute un test'));
+    assert.equal(v.getByTestId('dictation-button').getAttribute('data-phase'),'idle');
+    assert.equal(env.api[0].path,'/api/audio/transcribe');
+    assert.deepEqual(env.tracks,['stopped'],'le micro est relâché');
+    assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,submits,'rien envoyé sans clic sur Envoyer');
+    // Conversation vocale : pas d'entrée vocale plugin en v0.23.6 → ouvre la MÊME session dans le chat natif.
+    const vc=within(composer).getByTestId('voice-chat-button');
+    assert.match(vc.getAttribute('aria-label'),/chat Hermes/);
+    await React.act(async()=>{fireEvent.click(vc);});
+    const sid=Object.keys(f.sessions)[0];
+    await waitFor(()=>assert.deepEqual(opened,[[sid,'default']]));
+    assert.equal(Object.keys(f.sessions).length,1,'aucune session recréée');
+    v.unmount();
+  }finally{env.remove();}
+});
+
+test('mic refused or no native bridge: honest message, no dead mic button',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const env=voiceEnv();env.install();env.deny();
+  try{
+    const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx}));
+    await waitFor(()=>v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
+    fireEvent.click(v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
+    const mic=await waitFor(()=>v.getByTestId('dictation-button'));
+    await React.act(async()=>{fireEvent.click(mic);});
+    await waitFor(()=>v.getByText(/accès au micro a été refusé/));
+    assert.equal(env.api.length,0);
+    v.unmount();
+  }finally{env.remove();}
+  const v2=render(React.createElement(mod.ProjectsPage,{ctx:fixture().ctx}));
+  await waitFor(()=>v2.getByRole('button',{name:'Ouvrir Projet d’origine'}));
+  fireEvent.click(v2.getByRole('button',{name:'Ouvrir Projet d’origine'}));
+  await waitFor(()=>v2.getByTestId('composer-model-bar'));
+  assert.equal(v2.queryByTestId('dictation-button'),null,'sans pont natif : pas de micro');
+  v2.unmount();
+});
+
+// ---------------------------------------------------------------------------
+// Working folder chosen by the person (0.6.10): create in an existing folder, change it in
+// Settings → Environment with confirmation, bad paths refused, the original project untouched.
+function workdirFixture() {
+  const f = fixture();
+  const root = '/data/projects', legacyRoot = '/data/test';
+  const projects = {test: f.files};
+  const snapshots = new Map(), calls = [];
+  let next = 0, stamp = 0;
+  const FOLDERS = {
+    '/home/u/Dev/repo': {path: '/home/u/Dev/repo', writable: true, git: {origin: 'https://github.com/owner/repo.git', branch: 'main'}},
+    '/home/u/Dev/repo/': {path: '/home/u/Dev/repo', writable: true, git: {origin: 'https://github.com/owner/repo.git', branch: 'main'}},
+    '/home/u/Dev/other': {path: '/home/u/Dev/other', writable: false, git: null}
+  };
+  const refuse = code => Object.assign(Error('HTTP 422: {"detail":"' + code + '"}'), {status: 422});
+  const check = p => { if (FOLDERS[p]) return {...FOLDERS[p], machine: 'hermes-box'}; if (p === '/' || p === '~') throw refuse('workdir.dangerous'); if (!p.startsWith('/')) throw refuse('workdir.relative'); throw refuse('workdir.notFound'); };
+  const h = {...f.h, state: sdk.host.state,
+    requestProfile: async (route, method, params) => {
+      calls.push([method, params]);
+      if (method === 'session.create') {
+        const id = 'durable-' + (++next);
+        snapshots.set(id, {session_id: 'runtime-' + next, stored_session_id: id, messages: [], info: {profile_name: route.targetProfile, cwd: params.cwd}});
+        return snapshots.get(id);
+      }
+      if (method === 'session.resume') return snapshots.get(params.session_id);
+      if (method === 'prompt.submit') return {status: 'accepted'};
+      throw Error('Unexpected ' + method);
+    }};
+  const ctx = {...f.ctx,
+    files: {...f.ctx.files, requestFolder: async () => ({ok: true, folder: {id: 'g1', name: 'repo', path: '/home/u/Dev/repo'}})},
+    rest: async (path, o) => {
+      calls.push(['rest', o?.method || 'GET', path, o?.body]);
+      if (path === '/status') return {plugin: 'hermes-projects', multiproject: true, workdir: true, machine: 'hermes-box', root, legacy_root: legacyRoot};
+      if (path === '/workdir/check') return check(o.body.path);
+      if (path === '/projects' && o?.method === 'POST') {
+        const {id, name, workdir} = o.body;
+        const seed = {id, name, main: null, threads: {}, bots: ['alice'], default_bot: 'alice'};
+        if (workdir) seed.workdir = check(workdir).path;
+        projects[id] = {'project.json': {text: JSON.stringify(seed), sha256: 'seed'}, 'CONTEXT.md': {text: '# ' + name, sha256: 'seed'}};
+        return {project: id};
+      }
+      if (path === '/projects') return {projects: Object.entries(projects).map(([id, files]) => ({id, name: id === 'test' ? 'Projet d’origine' : JSON.parse(files['project.json'].text).name}))};
+      const [, , id, , file] = path.split('/');
+      if (!projects[id]) throw Error('missing project');
+      if (!file) return {project: id, files: structuredClone(projects[id])};
+      if (o?.method === 'PUT') {
+        const doc = JSON.parse(o.body.text);
+        if (file === 'project.json' && doc.workdir) { if (id === 'test') throw refuse('workdir.pilot'); const prev = JSON.parse(projects[id][file].text).workdir; if (doc.workdir !== prev && check(doc.workdir).path !== doc.workdir) throw refuse('workdir.notCanonical'); }
+        assert.equal(o.body.expected_sha256, projects[id][file].sha256);
+        return projects[id][file] = {text: o.body.text, sha256: String(++stamp)};
+      }
+      return projects[id][file];
+    }};
+  return {f, h, ctx, projects, snapshots, calls, root, legacyRoot};
+}
+
+test('workdirError translates backend codes; repoKey compares https and scp forms', () => {
+  assert.equal(mod.workdirError(Object.assign(Error('HTTP 422: {"detail":"workdir.dangerous"}'), {status: 422})), 'Refusé : les dossiers protégés ne peuvent pas servir de dossier de travail. Choisis un sous-dossier de projet.');
+  assert.equal(mod.workdirError(Error('autre')), 'autre');
+  assert.equal(mod.repoKey('https://github.com/Owner/Repo.git'), mod.repoKey('git@github.com:owner/repo'));
+  assert.notEqual(mod.repoKey('https://github.com/owner/repo'), mod.repoKey('https://github.com/owner/other'));
+});
+
+test('a project is created in a chosen existing folder (native picker), a dangerous path is refused, sessions start there', async () => {
+  const w = workdirFixture(); Object.assign(sdk.host, w.h);
+  const view = render(React.createElement(mod.ProjectsPage, {ctx: w.ctx}));
+  await waitFor(() => view.getByRole('button', {name: 'Nouveau projet'}));
+  fireEvent.click(view.getByRole('button', {name: 'Nouveau projet'}));
+  fireEvent.change(view.getByRole('textbox', {name: 'Nom du projet'}), {target: {value: 'Mon Depot'}});
+  const folder = view.getByRole('textbox', {name: 'Dossier de travail du nouveau projet'});
+  assert.match(view.container.textContent, /vérifié sur hermes-box/);
+  // refusal: "/" is never accepted, nothing is created
+  fireEvent.change(folder, {target: {value: '/'}});
+  fireEvent.click(view.getByRole('button', {name: 'Créer'}));
+  await waitFor(() => assert.match(view.getByRole('alert').textContent, /Refusé : les dossiers protégés/));
+  assert.equal(w.projects['mon-depot'], undefined);
+  // native folder picker fills the field, then creation stores the canonical folder
+  fireEvent.click(view.getByRole('button', {name: /Parcourir/}));
+  await waitFor(() => assert.equal(folder.value, '/home/u/Dev/repo'));
+  fireEvent.click(view.getByRole('button', {name: 'Créer'}));
+  await waitFor(() => assert.equal(JSON.parse(w.projects['mon-depot']['project.json'].text).main?.session_id, 'durable-1'));
+  assert.equal(JSON.parse(w.projects['mon-depot']['project.json'].text).workdir, '/home/u/Dev/repo');
+  assert.equal(w.snapshots.get('durable-1').info.cwd, '/home/u/Dev/repo');   // coordinator starts in the chosen folder
+  view.unmount();
+  // a project created without a folder keeps the managed one
+  await mod.createProject(w.ctx, 'Sans Dossier');
+  assert.equal(JSON.parse(w.projects['sans-dossier']['project.json'].text).workdir, undefined);
+  const p = mod.createProjects(w.h, w.ctx, () => 'k-1', {id: 'sans-dossier', name: 'Sans Dossier'});
+  await p.load(); await p.openMain();
+  assert.equal(p.getRoot(), w.root + '/sans-dossier');
+  assert.equal(w.snapshots.get(p.record('main').session_id).info.cwd, w.root + '/sans-dossier');
+  p.dispose();
+});
+
+test('changing the folder keeps every session and its history; new threads start in the new folder; back to managed', async () => {
+  const w = workdirFixture(); Object.assign(sdk.host, w.h);
+  await mod.createProject(w.ctx, 'Chantier');
+  let n = 0;
+  const p = mod.createProjects(w.h, w.ctx, () => 'workdirkey-' + (++n), {id: 'chantier', name: 'Chantier'});
+  await p.load(); await p.openMain();
+  const mainId = p.record('main').session_id;
+  const t1 = await p.newThread('alice', 'Avant', '', []);
+  assert.equal(p.record(t1).cwd, w.root + '/chantier');
+  // bad paths refused, nothing written
+  await assert.rejects(() => p.setWorkdir('/'), {status: 422});
+  await assert.rejects(() => p.setWorkdir('relatif/x'), /workdir\.relative/);
+  assert.equal(JSON.parse(w.projects.chantier['project.json'].text).workdir, undefined);
+  // change: canonical path stored, new thread starts there, the old one keeps its folder and id
+  await p.setWorkdir('/home/u/Dev/repo/');
+  assert.equal(JSON.parse(w.projects.chantier['project.json'].text).workdir, '/home/u/Dev/repo');
+  assert.equal(p.getRoot(), '/home/u/Dev/repo'); assert.equal(p.getManagedRoot(), w.root + '/chantier');
+  const t2 = await p.newThread('alice', 'Après', '', []);
+  assert.equal(w.snapshots.get(p.record(t2).session_id).info.cwd, '/home/u/Dev/repo');
+  const creates = w.calls.filter(c => c[0] === 'session.create').length;
+  p.dispose();
+  // reopen: same sessions, nothing recreated, the old thread (old folder) still opens
+  const r = mod.createProjects(w.h, w.ctx, undefined, {id: 'chantier', name: 'Chantier'});
+  await r.load(); await r.openMain(); await r.openThread(t1); await r.openThread(t2);
+  assert.equal(r.record('main').session_id, mainId);
+  assert.equal(w.calls.filter(c => c[0] === 'session.create').length, creates);
+  // the coordinator context names the folder new threads work in
+  await r.send('main', 'Salut');
+  const sent = w.calls.filter(c => c[0] === 'prompt.submit').pop()[1].text;
+  assert.match(sent, /\/home\/u\/Dev\/repo/);
+  // back to the managed folder: key removed, sessions still open
+  await r.setWorkdir('');
+  assert.equal('workdir' in JSON.parse(w.projects.chantier['project.json'].text), false);
+  assert.equal(r.getRoot(), w.root + '/chantier');
+  await r.openThread(t2);
+  r.dispose();
+});
+
+test('Settings → Environment: check, explain, confirm, then change the folder; repository coherence; the original project stays locked', async () => {
+  const w = workdirFixture(); Object.assign(sdk.host, w.h);
+  await mod.createProject(w.ctx, 'Atelier');
+  const pj = JSON.parse(w.projects.atelier['project.json'].text); pj.repo_url = 'https://github.com/owner/autre'; w.projects.atelier['project.json'].text = JSON.stringify(pj);
+  const v = render(React.createElement(mod.ProjectsPage, {ctx: w.ctx}));
+  await waitFor(() => v.getByRole('button', {name: 'Ouvrir Atelier'}));
+  fireEvent.click(v.getByRole('button', {name: 'Ouvrir Atelier'}));
+  await waitFor(() => v.getByRole('button', {name: 'Réglages du projet'}));
+  fireEvent.click(v.getByRole('button', {name: 'Réglages du projet'}));
+  const dialog = await waitFor(() => v.getByRole('dialog', {name: 'Réglages du projet'}));
+  fireEvent.click(within(dialog).getByRole('tab', {name: /Environnement/}));
+  await waitFor(() => within(dialog).getByRole('region', {name: 'Dossier du projet'}));
+  assert.equal(within(dialog).getByRole('textbox', {name: 'Dossier de travail'}).value, w.root + '/atelier');
+  assert.match(dialog.textContent, /Dossier géré par le plugin/);
+  // a refused path shows the translated reason
+  fireEvent.change(within(dialog).getByRole('textbox', {name: 'Chemin du dossier du projet'}), {target: {value: '~'}});
+  fireEvent.click(within(dialog).getByRole('button', {name: 'Vérifier le dossier'}));
+  await waitFor(() => assert.match(within(dialog).getByRole('alert').textContent, /Refusé/));
+  // check a real folder: canonical path, git origin, mismatch with the attached repository
+  fireEvent.change(within(dialog).getByRole('textbox', {name: 'Chemin du dossier du projet'}), {target: {value: '/home/u/Dev/repo/'}});
+  fireEvent.click(within(dialog).getByRole('button', {name: 'Vérifier le dossier'}));
+  const box = await waitFor(() => { const b = dialog.querySelector('[data-testid="workdir-check"]'); assert.ok(b); return b; });
+  assert.match(box.textContent, /Dossier valide : \/home\/u\/Dev\/repo/);
+  assert.match(box.textContent, /origin https:\/\/github\.com\/owner\/repo\.git, branche main/);
+  assert.match(box.textContent, /n’est pas l’origin de ce dossier/);
+  // nothing changes before confirmation
+  fireEvent.click(within(dialog).getByRole('button', {name: 'Utiliser ce dossier'}));
+  const confirm = within(dialog).getByRole('alertdialog', {name: 'Changer le dossier du projet ?'});
+  assert.match(confirm.textContent, /Rien n’est déplacé, copié ni supprimé/);
+  assert.match(confirm.textContent, /gardent leur session, leur historique/);
+  assert.equal(JSON.parse(w.projects.atelier['project.json'].text).workdir, undefined);
+  fireEvent.click(within(confirm).getByRole('button', {name: 'Annuler'}));
+  assert.equal(within(dialog).queryByRole('alertdialog'), null);
+  fireEvent.click(within(dialog).getByRole('button', {name: 'Utiliser ce dossier'}));
+  fireEvent.click(within(dialog).getByRole('button', {name: 'Changer de dossier'}));
+  await waitFor(() => assert.equal(JSON.parse(w.projects.atelier['project.json'].text).workdir, '/home/u/Dev/repo'));
+  await waitFor(() => assert.equal(within(dialog).getByRole('textbox', {name: 'Dossier de travail'}).value, '/home/u/Dev/repo'));
+  assert.match(dialog.textContent, /Dossier choisi par toi/);
+  v.unmount();
+
+  // The original project: shown read-only, no change controls, refused by the controller, file never gets a folder.
+  const pilot = mod.createProjects(w.h, w.ctx, undefined, {id: 'test'});
+  await pilot.load();
+  assert.equal(pilot.getRoot(), w.legacyRoot);
+  assert.equal(pilot.workdirSupported, false);
+  await assert.rejects(() => pilot.setWorkdir('/home/u/Dev/repo'), /Le projet d’origine garde son dossier/);
+  assert.equal('workdir' in JSON.parse(w.projects.test['project.json'].text), false);
+  const pv = render(React.createElement(mod.ProjectsPage, {ctx: w.ctx}));
+  await waitFor(() => pv.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  fireEvent.click(pv.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  await waitFor(() => pv.getByRole('button', {name: 'Réglages du projet'}));
+  fireEvent.click(pv.getByRole('button', {name: 'Réglages du projet'}));
+  const pd = await waitFor(() => pv.getByRole('dialog', {name: 'Réglages du projet'}));
+  fireEvent.click(within(pd).getByRole('tab', {name: /Environnement/}));
+  await waitFor(() => assert.match(pd.textContent, /Le projet d’origine garde son dossier : il ne peut pas être déplacé/));
+  assert.equal(within(pd).queryByRole('button', {name: 'Vérifier le dossier'}), null);
+  assert.equal(within(pd).getByRole('textbox', {name: 'Dossier de travail'}).value, w.legacyRoot);
+  pv.unmount(); pilot.dispose();
+});
+
+test('boîte d’entrée : enveloppe + splitPrompt (provenance, contexte avant, rétro-compat)',()=>{
+  assert.match(mod.wrapOutOfBand('alice','Salut'),/^\[OUT-OF-BAND USER MESSAGE from=alice\]\nSalut\n\[\/OUT-OF-BAND USER MESSAGE\]$/);
+  assert.ok(!/from=/.test(mod.wrapOutOfBand('Nom Invalide','x')));
+  assert.equal(mod.splitPrompt('bonjour').via,'');
+  const a=mod.splitPrompt(mod.wrapOutOfBand('bob','Fais X'));assert.equal(a.body,'Fais X');assert.equal(a.via,'bob');
+  const withCtx=mod.t('prompt.ctxOpen')+'P — CONTEXT.md]\nrôle\n'+mod.t('prompt.ctxClose')+'\n\n'+mod.wrapOutOfBand('alice','Corrige Y');
+  const b=mod.splitPrompt(withCtx);assert.equal(b.body,'Corrige Y');assert.equal(b.via,'alice');assert.equal(b.context,true);
+  assert.equal(mod.splitPrompt('[OUT-OF-BAND USER MESSAGE — annotation]\nPour X\n[/OUT-OF-BAND USER MESSAGE]').body,'Pour X');
+});
+
+test('boîte d’entrée : une tâche de bot arrive chez le coordinateur « en ton nom », s’affiche avec la provenance, puis est acquittée',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const inbox=[{id:'in-1',from:'alice',text:'Corrige l’export CSV.',chantier:'csv-export',at:'now'}],acked=[];
+  const base=f.ctx.rest;
+  f.ctx.rest=async(path,o)=>{
+    if(path==='/status')return {...await base(path,o),inbox_enabled:true};
+    if(path==='/projects/test/inbox')return {enabled:true,items:inbox.slice(),pending:inbox.length};
+    if(path==='/projects/test/inbox/ack'){for(const id of o.body.ids){const i=inbox.findIndex(x=>x.id===id);if(i>=0){acked.push(id);inbox.splice(i,1);}}return {acked:o.body.ids.length,pending:inbox.length};}
+    return base(path,o);};
+  let n=0;const p=mod.createProjects(sdk.host,f.ctx,()=>'k-'+(++n));
+  await p.load();await p.openMain();
+  p.state.views.main.running=true;assert.equal(await p.drainInbox(),0,'un tour en cours diffère la livraison');
+  p.state.views.main.running=false;
+  assert.equal(await p.drainInbox(),1);
+  assert.deepEqual(acked,['in-1']);
+  const sess=Object.values(f.sessions).find(s=>s.rt===p.state.views.main.runtime);
+  const last=sess.messages.at(-1).content;
+  assert.match(last,/\[OUT-OF-BAND USER MESSAGE from=alice\]/);
+  const parsed=mod.splitPrompt(last);
+  assert.equal(parsed.via,'alice');assert.match(parsed.body,/Corrige l’export CSV\./);assert.match(parsed.body,/chantier : csv-export/);
+  assert.equal(p.state.inbox.pending,0);
+  assert.equal(await p.drainInbox(),0,'file vide');
+  // Rendu : bulle « Déposé par Alice en ton nom » dans la colonne du coordinateur, et la section Réglages honnête.
+  const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx,controller:p}));
+  fireEvent.click(await waitFor(()=>v.getAllByRole('button').find(b=>/Ouvrir/.test(b.getAttribute('aria-label')||''))));
+  await waitFor(()=>v.getByText('Déposé par Alice en ton nom',{exact:false}));
+  fireEvent.click(v.getByRole('button',{name:'Réglages du projet'}));
+  const dlg=await waitFor(()=>v.getByRole('dialog'));
+  fireEvent.click(within(dlg).getByRole('tab',{name:'Environnement'}));
+  const sec=await waitFor(()=>within(dlg).getByRole('region',{name:'Boîte d’entrée des bots'}));
+  assert.match(sec.textContent,/Activée/);
+  assert.match(sec.textContent,/Desktop fermé, les tâches attendent/);
+  assert.equal(within(sec).getByRole('textbox').value,mod.inboxCommand('test'));
+  v.unmount();p.dispose();
+});
+
+test('boîte d’entrée désactivée : aucune requête de file, la section explique comment l’activer',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const p=mod.createProjects(sdk.host,f.ctx,()=>'z');
+  await p.load();await p.openMain();
+  assert.equal(await p.drainInbox(),0);
+  assert.ok(!f.calls.some(c=>c[0]==='rest'&&/inbox/.test(c[2])),'pas d’appel inbox quand le pont est désactivé');
+  p.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// Archive / delete a project (0.6.12): Danger zone in Settings → General, Archived view in the gallery.
+function lifecycleFixture() {
+  const w = workdirFixture();
+  const store = {};
+  const deletes = [], archives = [];
+  const seed = (id, name, extra = {}) => { w.projects[id] = {'project.json': {text: JSON.stringify({id, name, main: null, threads: {}, bots: ['alice'], default_bot: 'alice', ...extra}), sha256: 'seed-' + id}, 'CONTEXT.md': {text: '# ' + name, sha256: 'c-' + id}}; };
+  seed('demo', 'Demo CRM', {workdir: '/home/u/Dev/repo', threads: {'thread-aaaaaaaa': {session_id: 'stored-t1', bot: 'alice', title: 'Export CSV', status: 'active'}}});
+  seed('atelier', 'Atelier');
+  const doc = id => JSON.parse(w.projects[id]['project.json'].text);
+  const base = w.ctx.rest;
+  const ctx = {...w.ctx, storage: {get: (k, d) => (k in store ? store[k] : d), set: (k, v) => { store[k] = v; }},
+    rest: async (path, o) => {
+      if (path === '/status') return {...await base(path, o), lifecycle: true};
+      if (path === '/projects' && !o?.method) return {projects: Object.keys(w.projects).map(id => ({id, name: id === 'test' ? 'Projet d’origine' : doc(id).name, archived: id !== 'test' && doc(id).archived === true}))};
+      let m = path.match(/^\/projects\/([a-z0-9-]+)\/archive$/);
+      if (m) {
+        archives.push([m[1], o.body.archived]);
+        if (m[1] === 'test') throw Object.assign(Error('HTTP 403: {"detail":"project.pilot"}'), {status: 403});
+        const d = doc(m[1]); if (o.body.archived) d.archived = true; else delete d.archived;
+        w.projects[m[1]]['project.json'] = {text: JSON.stringify(d), sha256: 'a' + archives.length};
+        return {project: m[1], archived: o.body.archived};
+      }
+      m = path.match(/^\/projects\/([a-z0-9-]+)\/delete$/);
+      if (m) {
+        const id = m[1], d = doc(id);
+        const sessions = [...(d.main?.session_id ? [{key: 'main', session_id: d.main.session_id, status: d.main.status || ''}] : []),
+          ...Object.entries(d.threads || {}).map(([key, r]) => ({key, session_id: r.session_id, title: r.title, status: r.status}))];
+        if (!o?.method) return {project: id, name: d.name, managed_dir: '/data/projects/' + id, files: ['CONTEXT.md', 'project.json'], trash_dir: '/data/.trash',
+          jobs: [{id: 'j1', name: 'Daily'}], cron_error: '', sessions, running: sessions.filter(s => ['creating', 'active'].includes(s.status)), workdir: d.workdir || ''};
+        deletes.push(o.body);
+        if (o.body.confirm_name !== d.name) throw Object.assign(Error('HTTP 422: {"detail":"project.confirmName"}'), {status: 422});
+        delete w.projects[id];
+        return {project: id, deleted: true, trashed_to: '/data/.trash/' + id + '-20261211-204500', removed_jobs: ['Daily'], sessions_detached: sessions.map(s => s.session_id), workdir_kept: d.workdir || ''};
+      }
+      return base(path, o);
+    }};
+  return {...w, ctx, store, deletes, archives};
+}
+
+test('delete: Danger zone → exact plan, typed name, running threads acknowledged, moved to trash, sessions only detached, unpinned', async () => {
+  const w = lifecycleFixture(); Object.assign(sdk.host, w.h);
+  w.store.pinnedProjects = [{id: 'demo', name: 'Demo CRM', session: 'stored-main-demo', native: false}];
+  w.store.projectSessions = {'stored-main-demo': {id: 'demo', name: 'Demo CRM'}};
+  const view = render(React.createElement(mod.ProjectsPage, {ctx: w.ctx}));
+  fireEvent.click(await waitFor(() => view.getByRole('button', {name: 'Ouvrir Demo CRM'})));
+  fireEvent.click(await waitFor(() => view.getByRole('button', {name: 'Réglages du projet'})));
+  const zone = await waitFor(() => view.getByRole('region', {name: 'Zone de danger'}));
+  fireEvent.click(within(zone).getByRole('button', {name: 'Supprimer le projet…'}));
+  const plan = await waitFor(() => view.getByTestId('delete-plan'));
+  // What goes, what stays — from the backend's plan, not guessed.
+  assert.match(plan.textContent, /dossier du projet géré par le plugin, déplacé vers la corbeille : \/data\/projects\/demo/);
+  assert.match(plan.textContent, /CONTEXT\.md, project\.json/);
+  assert.match(plan.textContent, /tâches planifiées \(hermes cron\) : Daily/);
+  assert.match(plan.textContent, /Son épingle dans Chats/);
+  assert.match(plan.textContent, /récupérer à la main depuis \/data\/\.trash sur hermes-box/);
+  assert.match(plan.textContent, /Les 2 conversations Hermes .* seulement détachées, elles restent dans Chats/);
+  assert.match(plan.textContent, /Ton dossier de travail et son dépôt git : \/home\/u\/Dev\/repo/);
+  const dialog = view.getAllByRole('dialog').at(-1);
+  assert.match(within(dialog).getAllByRole('alert')[0].textContent, /Ces fils tournent encore : Export CSV/);
+  const submit = within(dialog).getByRole('button', {name: 'Supprimer le projet'});
+  const field = within(dialog).getByRole('textbox', {name: 'Nom du projet pour confirmer la suppression'});
+  fireEvent.change(field, {target: {value: 'demo'}});
+  assert.equal(submit.disabled, true);                       // wrong name
+  fireEvent.change(field, {target: {value: 'Demo CRM'}});
+  assert.equal(submit.disabled, true);                       // running thread not acknowledged
+  fireEvent.click(within(dialog).getByRole('checkbox', {name: 'Je comprends, supprimer quand même'}));
+  assert.equal(submit.disabled, false);
+  fireEvent.click(submit);
+  await waitFor(() => assert.match(view.getByRole('status').textContent, /Projet Demo CRM supprimé\. Son dossier est dans la corbeille : \/data\/\.trash\/demo-/));
+  assert.deepEqual(w.deletes, [{confirm_name: 'Demo CRM', allow_running: true}]);
+  await waitFor(() => view.getByRole('button', {name: 'Ouvrir Atelier'}));
+  await waitFor(() => assert.ok(!view.queryByRole('button', {name: 'Ouvrir Demo CRM'})));
+  // Unpinned and badge forgotten; no Hermes session was deleted, archived or interrupted.
+  assert.deepEqual(w.store.pinnedProjects, []);
+  assert.deepEqual(w.store.projectSessions, {});
+  assert.ok(!w.calls.some(c => /delete|archive|interrupt|close/i.test(String(c[0]))));
+  view.unmount();
+});
+
+test('archive hides from the gallery, Archived view restores; the original project offers neither', async () => {
+  const w = lifecycleFixture(); Object.assign(sdk.host, w.h);
+  const view = render(React.createElement(mod.ProjectsPage, {ctx: w.ctx}));
+  fireEvent.click(await waitFor(() => view.getByRole('button', {name: 'Ouvrir Atelier'})));
+  fireEvent.click(await waitFor(() => view.getByRole('button', {name: 'Réglages du projet'})));
+  const zone = await waitFor(() => view.getByRole('region', {name: 'Zone de danger'}));
+  fireEvent.click(within(zone).getByRole('button', {name: 'Archiver le projet'}));
+  await waitFor(() => assert.match(view.getByRole('status').textContent, /Projet Atelier archivé/));
+  assert.deepEqual(w.archives, [['atelier', true]]);
+  await waitFor(() => assert.ok(!view.queryByRole('button', {name: 'Ouvrir Atelier'})));
+  assert.ok(w.projects.atelier);                              // nothing removed
+  fireEvent.click(view.getByRole('tab', {name: /Archivés \(1\)/}));
+  const card = await waitFor(() => view.getByTestId('archived-card'));
+  fireEvent.click(within(card).getByRole('button', {name: 'Restaurer Atelier'}));
+  await waitFor(() => assert.match(view.getByRole('status').textContent, /Projet Atelier restauré/));
+  assert.deepEqual(w.archives.at(-1), ['atelier', false]);
+  fireEvent.click(view.getByRole('tab', {name: 'Projets'}));
+  await waitFor(() => view.getByRole('button', {name: 'Ouvrir Atelier'}));
+  // Original project: Danger zone explains, no archive/delete button.
+  fireEvent.click(view.getByRole('button', {name: /Ouvrir Projet d’origine|Ouvrir Test Lot 0/}));
+  fireEvent.click(await waitFor(() => view.getByRole('button', {name: 'Réglages du projet'})));
+  const pz = await waitFor(() => view.getByRole('region', {name: 'Zone de danger'}));
+  assert.match(pz.textContent, /Le projet d’origine ne peut être ni archivé ni supprimé/);
+  assert.equal(within(pz).queryAllByRole('button').length, 0);
+  assert.equal(w.deletes.length, 0);
+  view.unmount();
+});
+
+test('lifecycleError translates backend codes, leaves other errors as they are', () => {
+  assert.equal(mod.lifecycleError(Error('HTTP 403: {"detail":"project.pilot"}')), 'Le projet d’origine ne peut être ni archivé ni supprimé.');
+  assert.equal(mod.lifecycleError(Error('HTTP 409: {"detail":"project.running"}')), 'Des fils tournent encore : confirme que tu veux supprimer quand même.');
+  assert.equal(mod.lifecycleError(Error('project.json id must match')), 'project.json id must match');
+});
+
+test('a coordinator conversation created from another Desktop connection resumes here, or is replaced; never stuck', async () => {
+  // Bug Asus : le CRM a été ouvert la 1re fois sur le Desktop du GX10 (route « gx10-local »). Depuis
+  // le portable (connexion « local » ici, pont HTTPS en vrai) la route diffère : avant, « aucune
+  // reprise de remplacement » et chargement infini.
+  const mk = ({sessionExists, pilot}) => {
+    const f = fixture();
+    const id = pilot ? 'test' : 'crm';
+    const oldRoute = {connectionId:'gx10-local', profile:'default', targetProfile:'default', mode:'local'};
+    const main = {session_id:'dur-old', bot:'default', route:oldRoute, status:'idle', cwd:'/acc/'+id};
+    const projects = {[id]: {'project.json':{text:JSON.stringify({id, name: pilot ? 'Pilote' : 'CRM', main, threads:{}, bots:['alice'], default_bot:'alice'}),sha256:'seed'},'CONTEXT.md':{text:'# C',sha256:'seed'}}};
+    let stamp = 0, next = 0; const snaps = new Map(), calls = [];
+    if (sessionExists) snaps.set('dur-old', {session_id:'rt-old', stored_session_id:'dur-old', messages:[{role:'assistant',content:'historique'}], info:{profile_name:'default', cwd:'/acc/'+id}});
+    const routes = ['default','alice'].map(pr=>({connectionId:'local',profile:pr,targetProfile:pr,mode:'local'}));
+    const h = {...f.h, state: sdk.host.state, profileRoutes: async () => routes,
+      requestProfile: async (route, method, params) => {
+        calls.push([route.connectionId, method, params.session_id]);
+        if (method === 'session.create') { const sid='dur-'+(++next); snaps.set(sid,{session_id:'rt-'+next, stored_session_id:sid, messages:[], info:{profile_name:route.targetProfile, cwd:params.cwd}}); return snaps.get(sid); }
+        if (method === 'session.resume') { const s = snaps.get(params.session_id); if (!s) throw Error('session not found'); return s; }
+        if (method === 'prompt.submit') return {status:'accepted'};
+        throw Error('unexpected '+method);
+      }};
+    const ctx = {...f.ctx, rest: async (path, o) => {
+      if (path === '/status') return {plugin:'hermes-projects',version:'9.9.9',multiproject:true,root:'/acc',legacy_root:'/acc/test'};
+      const [,,pid,,file] = path.split('/');
+      if (!projects[pid]) throw Error('missing');
+      if (!file) return {project:pid, files:structuredClone(projects[pid])};
+      return projects[pid][file] = {text:o.body.text, sha256:String(++stamp)};
+    }};
+    Object.assign(sdk.host, h);
+    const p = mod.createProjects(h, ctx, ()=>'k'+id, pilot ? undefined : {id, name:'CRM'});
+    return {p, projects, id, calls, snaps};
+  };
+
+  // 1) La session existe sur ce Hermes : même session reprise par la nouvelle route, project.json intact.
+  let {p, projects, id, calls} = mk({sessionExists: true});
+  await p.load();
+  const before = projects[id]['project.json'].text;
+  const v = await p.openMain();
+  assert.equal(v.stored, 'dur-old');
+  assert.equal(p.record('main').session_id, 'dur-old');
+  assert.equal(p.state.mainError, '');
+  assert.equal(projects[id]['project.json'].text, before, 'la route mémorisée n’est pas réécrite');
+  await p.send('main', 'Bonjour');                                   // l’envoi passe par la route vérifiée
+  assert.ok(calls.some(c => c[0] === 'local' && c[1] === 'prompt.submit'));
+  p.dispose();
+
+  // 2) La session n’est pas joignable d’ici : nouvelle conversation coordinateur, l’ancienne gardée (jamais supprimée).
+  ({p, projects, id} = mk({sessionExists: false}));
+  await p.load();
+  await p.openMain();
+  assert.notEqual(p.record('main').session_id, 'dur-old');
+  assert.equal(p.record('main').route.connectionId, 'local');
+  assert.match(p.state.coordNotice, /ancienne/i);
+  const saved = JSON.parse(projects[id]['project.json'].text);
+  assert.deepEqual(saved.previous_mains.map(m => m.session_id), ['dur-old']);
+  p.dispose();
+
+  // 3) Projet d’origine : jamais recréé automatiquement ; erreur lisible au lieu d’un chargement infini.
+  ({p, projects, id} = mk({sessionExists: false, pilot: true}));
+  await p.load();
+  const pilotBefore = projects[id]['project.json'].text;
+  await assert.rejects(() => p.openMain(), /joignable/);
+  assert.match(p.state.mainError, /joignable/);
+  assert.equal(projects[id]['project.json'].text, pilotBefore);
+  p.dispose();
+});
+
+// ── Pièces jointes du composer coordinateur : coller / déposer / trombone → voie native ──
+test('upload helpers: data URL → base64, files from a clipboard (files or items), kind/name/size limit', async () => {
+  const W = globalThis.window;
+  assert.equal(mod.base64FromDataUrl('data:image/png;base64,QUJD'), 'QUJD');
+  assert.equal(mod.base64FromDataUrl('nope'), '');
+  const png = new W.File([new Uint8Array([137, 80, 78, 71])], 'image.png', {type: 'image/png'});
+  assert.deepEqual(mod.filesFromTransfer({files: [png], items: []}), [png]);
+  // Capture collée : seulement dans items (kind 'file').
+  assert.deepEqual(mod.filesFromTransfer({files: [], items: [{kind: 'string', getAsFile: () => null}, {kind: 'file', getAsFile: () => png}]}), [png]);
+  assert.deepEqual(mod.filesFromTransfer(null), []);
+  const up = await mod.readUpload(png);
+  assert.equal(up.kind, 'image');
+  assert.match(up.name, /^pasted-.*\.png$/, 'une capture « image.png » reçoit un nom lisible');
+  assert.match(up.dataUrl, /^data:image\/png;base64,/);
+  const txt = await mod.readUpload(new W.File(['bonjour'], 'notes.txt', {type: 'text/plain'}));
+  assert.equal(txt.kind, 'file'); assert.equal(txt.name, 'notes.txt');
+  const big = {name: 'gros.png', type: 'image/png', size: mod.UPLOAD_MAX_BYTES + 1};
+  await assert.rejects(mod.readUpload(big), /trop volumineux/);
+});
+
+function uploadHost(f, {failImage} = {}) {
+  const base = f.h.requestProfile;
+  return {...f.h, requestProfile: async (r, m, p) => {
+    if (m === 'image.attach_bytes') { f.calls.push([r.targetProfile, m, p]); if (failImage) throw Error('unknown method image.attach_bytes'); return {attached: true, path: '/home/h/.hermes/images/upload_1.png', name: 'upload_1.png'}; }
+    if (m === 'file.attach') { f.calls.push([r.targetProfile, m, p]); return {attached: true, name: p.name, path: '/w/' + p.name, ref_text: '@file:.hermes/attachments/' + p.name}; }
+    if (m === 'image.detach') { f.calls.push([r.targetProfile, m, p]); return {detached: true}; }
+    return base(r, m, p);
+  }};
+}
+
+test('coordinator composer: paste an image + drop a file → preview, then native image.attach_bytes / file.attach before prompt.submit on the SAME session', async () => {
+  const f = fixture(); const W = globalThis.window;
+  Object.assign(sdk.host, uploadHost(f));
+  const v = render(React.createElement(mod.ProjectsPage, {ctx: f.ctx}));
+  await waitFor(() => v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  const field = await waitFor(() => { const b = v.getByRole('textbox', {name: 'Écrire à Agent principal…'}); assert.ok(!b.disabled); return b; });
+  const composer = field.closest('[data-plugin-composer]');
+  assert.ok(within(composer).getByTestId('composer-attach'), 'bouton trombone dans le composer');
+  // Coller du TEXTE : comportement normal, aucune pièce jointe.
+  fireEvent.paste(field, {clipboardData: {files: [], items: [{kind: 'string', getAsFile: () => null}], types: ['text/plain']}});
+  assert.equal(within(composer).queryByTestId('composer-uploads'), null);
+  // Coller une IMAGE (Ctrl+V d'une capture).
+  const png = new W.File([new Uint8Array([137, 80, 78, 71, 13, 10])], 'image.png', {type: 'image/png'});
+  await React.act(async () => { fireEvent.paste(field, {clipboardData: {files: [], items: [{kind: 'file', getAsFile: () => png}], types: ['Files']}}); });
+  const thumb = await waitFor(() => within(composer).getByTestId('upload-image'));
+  assert.match(thumb.querySelector('img').getAttribute('src'), /^data:image\/png;base64,/, 'aperçu de l’image');
+  // Glisser-déposer un fichier texte.
+  const md = new W.File(['# plan'], 'plan.md', {type: 'text/markdown'});
+  fireEvent.dragOver(composer, {dataTransfer: {types: ['Files'], files: [md]}});
+  assert.ok(composer.hasAttribute('data-drop-over'), 'zone de dépôt visible');
+  await React.act(async () => { fireEvent.drop(composer, {dataTransfer: {types: ['Files'], files: [md]}}); });
+  await waitFor(() => within(composer).getByTestId('upload-file'));
+  // Retirer puis remettre n'est pas nécessaire : on envoie SANS texte (image + fichier suffisent).
+  const send = within(composer).getByRole('button', {name: 'Envoyer'});
+  assert.ok(!send.disabled, 'envoi possible avec seulement des pièces jointes');
+  const sid = Object.keys(f.sessions)[0], rt = f.sessions[sid].rt;
+  await React.act(async () => { fireEvent.click(send); });
+  await waitFor(() => assert.ok(f.calls.some(c => c[1] === 'prompt.submit')));
+  const order = f.calls.filter(c => ['image.attach_bytes', 'file.attach', 'prompt.submit'].includes(c[1]));
+  assert.deepEqual(order.map(c => c[1]), ['image.attach_bytes', 'file.attach', 'prompt.submit'], 'pièces jointes AVANT le tour');
+  const [img, file, sub] = order.map(c => c[2]);
+  assert.equal(img.session_id, rt); assert.equal(file.session_id, rt); assert.equal(sub.session_id, rt);
+  assert.equal(img.content_base64, Buffer.from([137, 80, 78, 71, 13, 10]).toString('base64'));
+  assert.match(img.filename, /^pasted-.*\.png$/);
+  assert.equal(file.name, 'plan.md'); assert.match(file.data_url, /^data:text\/markdown;base64,/);
+  assert.match(sub.text, /@file:\.hermes\/attachments\/plan\.md$/, 'la référence @file: est dans le message');
+  assert.deepEqual(sub.attachments, [{path: '/home/h/.hermes/images/upload_1.png', mime: 'image/png'}], 'gateway ≥1.0 : l’image est NOMMÉE dans prompt.submit (sinon un client desktop ne la joint pas)');
+  assert.equal(Object.keys(f.sessions).length, 1, 'aucune session recréée');
+  // Composer vidé, l'image s'affiche dans la conversation.
+  await waitFor(() => assert.equal(within(composer).queryByTestId('composer-uploads'), null));
+  await waitFor(() => v.getByTestId('message-images'));
+  v.unmount();
+});
+
+test('an image alone gets the native default question; a refused attach sends nothing and keeps the preview', async () => {
+  const W = globalThis.window;
+  // 1) Image seule → question par défaut (comme le composer natif).
+  let f = fixture(); Object.assign(sdk.host, uploadHost(f));
+  let v = render(React.createElement(mod.ProjectsPage, {ctx: f.ctx}));
+  await waitFor(() => v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  let field = await waitFor(() => { const b = v.getByRole('textbox', {name: 'Écrire à Agent principal…'}); assert.ok(!b.disabled); return b; });
+  let composer = field.closest('[data-plugin-composer]');
+  const png = () => new W.File([new Uint8Array([1, 2, 3])], 'ecran.png', {type: 'image/png'});
+  await React.act(async () => { fireEvent.change(within(composer).getByTestId('composer-file-input'), {target: {files: [png()]}}); });
+  await waitFor(() => within(composer).getByTestId('upload-image'));
+  await React.act(async () => { fireEvent.click(within(composer).getByRole('button', {name: 'Envoyer'})); });
+  await waitFor(() => assert.ok(f.calls.some(c => c[1] === 'prompt.submit')));
+  assert.match(f.calls.find(c => c[1] === 'prompt.submit')[2].text, /Que vois-tu sur cette image \?$/);
+  v.unmount();
+  // 2) Gateway sans image.attach_bytes → message clair, RIEN envoyé, l'aperçu reste.
+  f = fixture(); Object.assign(sdk.host, uploadHost(f, {failImage: true}));
+  v = render(React.createElement(mod.ProjectsPage, {ctx: f.ctx}));
+  await waitFor(() => v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  field = await waitFor(() => { const b = v.getByRole('textbox', {name: 'Écrire à Agent principal…'}); assert.ok(!b.disabled); return b; });
+  composer = field.closest('[data-plugin-composer]');
+  fireEvent.change(field, {target: {value: 'regarde ça'}});
+  await React.act(async () => { fireEvent.drop(composer, {dataTransfer: {types: ['Files'], files: [png()]}}); });
+  await waitFor(() => within(composer).getByTestId('upload-image'));
+  await React.act(async () => { fireEvent.click(within(composer).getByRole('button', {name: 'Envoyer'})); });
+  await waitFor(() => assert.match(v.getAllByRole('alert').map(a => a.textContent).join(' '), /n’a pas accepté la pièce jointe ecran\.png.*unknown method/));
+  assert.equal(f.calls.filter(c => c[1] === 'prompt.submit').length, 0, 'aucun tour envoyé');
+  assert.ok(within(composer).getByTestId('upload-image'), 'l’aperçu reste pour réessayer');
+  assert.equal(field.value, 'regarde ça', 'le texte reste aussi');
+  v.unmount();
+});
+
+// ── Détails du chat : « Nouveau », réactions, répondre (citation / question à côté), Ctrl+V hors champ ──
+test('quote helpers and reactions read from display_metadata', () => {
+  assert.equal(mod.quoteBlock('a\nb'), '> a\n> b');
+  assert.deepEqual(mod.splitQuote('> a\n> b\n\nsuite'), {quote: 'a\nb', rest: 'suite'});
+  assert.deepEqual(mod.splitQuote('rien'), {quote: '', rest: 'rien'});
+  assert.deepEqual(mod.messageReactions({display_metadata: JSON.stringify({reactions: [{emoji: '👍', author: 'user'}]})}), [{emoji: '👍', author: 'user'}]);
+  assert.deepEqual(mod.messageReactions({reactions: [{emoji: '❤️', author: 'agent'}]}), [{emoji: '❤️', author: 'agent'}]);
+  assert.deepEqual(mod.messageReactions({}), []);
+  const prior = [{role: 'user', content: 'x', images: [{name: 'a.png', src: 'data:'}]}];
+  assert.deepEqual(mod.keepLocalImages(prior, [{role: 'user', text: 'x'}])[0].images, [{name: 'a.png', src: 'data:'}]);
+});
+
+function chatHost(f, extra = {}) {
+  const base = f.h.requestProfile;
+  return {...f.h, requestProfile: async (r, m, p) => {
+    if (m === 'message.react') { f.calls.push([r.targetProfile, m, p]); return {row_id: p.row_id ?? 7, reactions: p.emoji ? [{emoji: p.emoji, author: 'user', at: 1}] : []}; }
+    if (m === 'prompt.btw') { f.calls.push([r.targetProfile, m, p]); return {task_id: 'btw_1'}; }
+    if (extra[m]) return extra[m](r, m, p);
+    const out = await base(r, m, p);
+    if (out?.messages) out.messages = out.messages.map((x, i) => ({...x, row_id: i + 1}));
+    return out;
+  }};
+}
+async function openPilot(f) {
+  const v = render(React.createElement(mod.ProjectsPage, {ctx: f.ctx}));
+  await waitFor(() => v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  const field = await waitFor(() => { const b = v.getByRole('textbox', {name: 'Écrire à Agent principal…'}); assert.ok(!b.disabled); return b; });
+  return {v, field, composer: field.closest('[data-plugin-composer]')};
+}
+
+test('coordinator chat: react with an emoji (native message.react), reply with a quote, side question (prompt.btw) outside history', async () => {
+  const f = fixture(); Object.assign(sdk.host, chatHost(f));
+  const store = new Map(); f.ctx.storage = {get: (k, d) => store.has(k) ? store.get(k) : d, set: (k, v) => store.set(k, v)};
+  const {v, field, composer} = await openPilot(f);
+  fireEvent.change(field, {target: {value: 'Premier message'}});
+  await React.act(async () => { fireEvent.click(within(composer).getByRole('button', {name: 'Envoyer'})); });
+  const sid = Object.keys(f.sessions)[0], rt = f.sessions[sid].rt;
+  const done = async txt => { await React.act(async () => { f.sessions[sid].messages.push({role: 'assistant', content: txt}); f.emit({type: 'message.complete', session_id: rt, payload: {text: txt}}); }); await waitFor(() => assert.ok(!field.disabled)); };
+  await done('Bien reçu.');
+  const row = await waitFor(() => v.getAllByTestId('message-actions')[0]);
+  // Réaction rapide → RPC natif sur la même session, chip affichée.
+  fireEvent.click(within(row).getByRole('button', {name: 'Ajouter une réaction'}));
+  await React.act(async () => { fireEvent.click(within(row).getByRole('menuitem', {name: 'Réagir 👍'})); });
+  const react = await waitFor(() => f.calls.find(c => c[1] === 'message.react'));
+  assert.equal(react[2].session_id, rt); assert.equal(react[2].emoji, '👍'); assert.equal(react[2].author, 'user'); assert.ok(react[2].row_id === 1 || react[2].newest_role === 'user', 'ligne visée (row_id ou plus récente)');
+  await waitFor(() => assert.match(v.getByTestId('message-reactions').textContent, /👍/));
+  // Re-taper la même retire (emoji null).
+  await React.act(async () => { fireEvent.click(within(v.getByTestId('message-reactions')).getByRole('button')); });
+  await waitFor(() => assert.equal(f.calls.filter(c => c[1] === 'message.react').at(-1)[2].emoji, null));
+  // Répondre dans la conversation : bandeau, puis message envoyé avec la citation « > ».
+  fireEvent.click(within(v.getAllByTestId('message-actions')[0]).getByRole('button', {name: 'Répondre à ce message'}));
+  const banner = await waitFor(() => within(composer).getByTestId('composer-reply'));
+  assert.match(banner.textContent, /Premier message/);
+  fireEvent.change(field, {target: {value: 'précision'}});
+  await React.act(async () => { fireEvent.click(within(composer).getByRole('button', {name: 'Envoyer'})); });
+  await waitFor(() => assert.equal(f.calls.filter(c => c[1] === 'prompt.submit').length, 2));
+  assert.match(f.calls.filter(c => c[1] === 'prompt.submit').at(-1)[2].text, /> Premier message\n\nprécision$/);
+  await waitFor(() => assert.equal(within(composer).queryByTestId('composer-reply'), null));
+  await waitFor(() => assert.ok(v.getAllByTestId('message-quote').length));
+  await done('Noté.');
+  // Question à côté : prompt.btw, PAS de prompt.submit, réponse via btw.complete.
+  fireEvent.click(within(v.getAllByTestId('message-actions')[0]).getByRole('button', {name: 'Répondre à ce message'}));
+  fireEvent.click(within(composer).getByRole('radio', {name: 'Question à côté'}));
+  fireEvent.change(field, {target: {value: 'c’est quoi déjà ?'}});
+  await React.act(async () => { fireEvent.click(within(composer).getByRole('button', {name: 'Envoyer'})); });
+  const btw = await waitFor(() => f.calls.find(c => c[1] === 'prompt.btw'));
+  assert.equal(btw[2].session_id, rt); assert.match(btw[2].text, /^> Premier message\n\nc’est quoi déjà \?$/);
+  assert.equal(f.calls.filter(c => c[1] === 'prompt.submit').length, 2, 'rien dans l’historique');
+  await waitFor(() => assert.match(v.getByTestId('aside').textContent, /répond à côté/));
+  await React.act(async () => { f.emit({type: 'btw.complete', session_id: rt, payload: {task_id: 'btw_1', question: 'x', text: 'Réponse à côté.'}}); });
+  await waitFor(() => assert.match(v.getByTestId('aside').textContent, /Réponse à côté\./));
+  assert.equal(store.get('asides:' + sid).length, 1, 'gardée pour la réouverture');
+  v.unmount();
+});
+
+test('« Nouveau » marks the first unseen message on reopen; Ctrl+V outside the field lands in the coordinator composer', async () => {
+  const f = fixture(); Object.assign(sdk.host, chatHost(f));
+  const store = new Map(); f.ctx.storage = {get: (k, d) => store.has(k) ? store.get(k) : d, set: (k, v) => store.set(k, v)};
+  let {v, field, composer} = await openPilot(f);
+  fireEvent.change(field, {target: {value: 'un'}});
+  await React.act(async () => { fireEvent.click(within(composer).getByRole('button', {name: 'Envoyer'})); });
+  const sid = Object.keys(f.sessions)[0];
+  await waitFor(() => assert.equal(store.get('seen:' + sid), 1));
+  assert.equal(v.queryByTestId('new-divider'), null, 'rien de nouveau pendant qu’on regarde');
+  v.unmount();
+  // Pendant l'absence : une réponse arrive.
+  f.sessions[sid].messages.push({role: 'assistant', content: 'réponse arrivée'});
+  ({v, field, composer} = await openPilot(f));
+  const div = await waitFor(() => v.getByTestId('new-divider'));
+  assert.equal(div.textContent, 'Nouveau');
+  // Coller une capture alors que le curseur est sur la conversation (pas dans le champ).
+  const W = globalThis.window;
+  const png = new W.File([new Uint8Array([1, 2])], 'image.png', {type: 'image/png'});
+  const ev = new W.Event('paste', {bubbles: true, cancelable: true});
+  ev.clipboardData = {files: [png], items: [], types: ['Files']};
+  let nativeGotIt = false; const native = () => { nativeGotIt = true; };
+  W.addEventListener('paste', native);
+  await React.act(async () => { document.body.dispatchEvent(ev); });
+  W.removeEventListener('paste', native);
+  await waitFor(() => within(composer).getByTestId('upload-image'));
+  assert.ok(ev.defaultPrevented); assert.equal(nativeGotIt, false, 'le composer natif de Hermes ne la reçoit pas');
+  v.unmount();
+});
+
+test('an older gateway that refuses `attachments` gets the same turn without it (staged images are consumed there)', async () => {
+  const f = fixture(); const W = globalThis.window;
+  const up = uploadHost(f);
+  const base = up.requestProfile; let refused = 0;
+  Object.assign(sdk.host, {...up, requestProfile: async (r, m, p) => {
+    if (m === 'prompt.submit' && 'attachments' in p) { refused++; throw Error('invalid params for prompt.submit: attachments: Extra inputs are not permitted'); }
+    return base(r, m, p);
+  }});
+  const {v, composer} = await openPilot(f);
+  await React.act(async () => { fireEvent.change(within(composer).getByTestId('composer-file-input'), {target: {files: [new W.File([new Uint8Array([1])], 'a.png', {type: 'image/png'})]}}); });
+  await waitFor(() => within(composer).getByTestId('upload-image'));
+  await React.act(async () => { fireEvent.click(within(composer).getByRole('button', {name: 'Envoyer'})); });
+  await waitFor(() => assert.equal(f.calls.filter(c => c[1] === 'prompt.submit').length, 1));
+  assert.equal(refused, 1);
+  assert.equal(f.calls.filter(c => c[1] === 'image.detach').length, 0, 'image gardée en file pour le tour');
+  v.unmount();
+});
+
+test('thread report: a delegated thread that ends reports back to the coordinator, which summarizes it in the main chat; typed turns do not',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  let n=0;const p=mod.createProjects(sdk.host,f.ctx,()=>'reportkey-'+(++n));
+  await p.load();await p.openMain();
+  await p.send('main','Corrige l’export');
+  const mainRt=p.state.views.main.runtime;const mainSess=f.sessions[p.record('main').session_id];
+  f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:10,payload:{text:'Je confie.\n```hermes-delegate\n{"bot":"alice","chantier":"export","title":"Export CSV","task":"Corrige l’export."}\n```'}});
+  const key=await until(()=>{const t=Object.keys(p.state.project.threads);return t.length===1&&p.record(t[0]).session_id&&t[0];});
+  assert.equal(p.record(key).report_pending,true,'delegated turn flagged in project.json');
+  const thRt=p.state.views[key].runtime;const before=mainSess.messages.length;
+  // the thread finishes → ONE report reaches the real coordinator session
+  f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:1,payload:{text:'Export corrigé, 3 tests verts.\n\nDétails…'}});
+  await until(()=>mainSess.messages.length===before+1);
+  const sent=mainSess.messages.at(-1).content;
+  assert.match(sent,/\[THREAD REPORT thread=thread-reportkey-\S+ bot=alice status=done ref=[0-9a-f]{8} title=Export CSV\]/);
+  assert.match(sent,/Export corrigé, 3 tests verts\./);assert.match(sent,/« Export CSV »/);
+  const parts=mod.splitPrompt(sent);
+  assert.deepEqual(parts.report,{key,bot:'alice',status:'done',title:'Export CSV',answer:'Export corrigé, 3 tests verts.\n\nDétails…'});
+  await until(()=>!p.record(key).report_pending&&p.record(key).status==='idle');
+  assert.match(p.record(key).summary,/Export corrigé/);
+  // a turn the person types in the thread is NOT reported
+  await p.send(key,'Merci, ajoute un test');
+  f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:2,payload:{text:'Test ajouté.'}});
+  await until(()=>p.record(key).summary==='Test ajouté.');
+  await new Promise(z=>setTimeout(z,50));
+  assert.equal(mainSess.messages.length,before+1,'no report for a typed turn');
+  // a failed delegated turn reports with status=error
+  f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:11,payload:{text:'```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Relance."}\n```'}});
+  await until(()=>p.record(key).report_pending===true);
+  await until(()=>!p.state.busy[key]);
+  f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:3,payload:{status:'error',error:'usage limit reached'}});
+  await until(()=>mainSess.messages.length===before+2);
+  assert.match(mainSess.messages.at(-1).content,/status=error/);assert.match(mainSess.messages.at(-1).content,/usage limit reached/);
+  p.dispose();
+});
+
+test('thread report catch-up: a delegated thread that ended while the project was closed is reconciled and reported on open',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  f.sessions['stored-main']={rt:'rt-main',profile:'default',messages:[{role:'user',content:'go'},{role:'assistant',content:'Je confie.'}],title:'Coordinateur'};
+  f.sessions['stored-th']={rt:'rt-th',profile:'alice',messages:[{role:'user',content:'Corrige.'},{role:'assistant',content:'Les deux correctifs sont faits.'}],title:'Correctifs'};
+  f.files['project.json'].text=JSON.stringify({id:'test',fixture_id:'c58082f6-b4b6',name:'Test Lot 0',bots:['alice','bob'],default_bot:'alice',
+    main:{session_id:'stored-main',bot:'default',route:{connectionId:'local',profile:'default',targetProfile:'default'},status:'idle',title:'Coordinateur',cwd:'/srv/hermes-projects/test'},
+    threads:{'thread-aaaa1111':{session_id:'stored-th',bot:'alice',route:{connectionId:'local',profile:'alice',targetProfile:'alice'},status:'active',title:'Correctifs',summary:'',cwd:'/srv/hermes-projects/test'}},
+    chantiers:{correctifs:'thread-aaaa1111'}});
+  const p=mod.createProjects(sdk.host,f.ctx,()=>'x'+Math.random().toString(16).slice(2,10));
+  await p.load();await p.openMain();await p.drainReports();
+  await until(()=>p.record('thread-aaaa1111').status==='idle');
+  assert.match(p.record('thread-aaaa1111').summary,/Les deux correctifs/);
+  await until(()=>f.sessions['stored-main'].messages.some(m=>/THREAD REPORT thread=thread-aaaa1111 bot=alice status=done/.test(m.content)));
+  assert.equal(f.sessions['stored-main'].messages.filter(m=>/THREAD REPORT/.test(m.content)).length,1,'reported once');
+  p.dispose();
+});
+
+test('thread report row: the coordinator chat shows « Retour du fil » with a button that opens the thread on the right',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const report=mod.wrapThreadReport({key:'thread-bbbb2222',bot:'alice',title:'Export CSV',status:'done',text:'Export corrigé.'});
+  f.sessions['stored-main']={rt:'rt-main',profile:'default',messages:[{role:'user',content:report},{role:'assistant',content:'Alice a corrigé l’export : voir le fil Export CSV.'}],title:'Coordinateur'};
+  f.sessions['stored-th']={rt:'rt-th',profile:'alice',messages:[{role:'user',content:'Corrige.'},{role:'assistant',content:'Export corrigé.'}],title:'Export CSV'};
+  f.files['project.json'].text=JSON.stringify({id:'test',fixture_id:'c58082f6-b4b6',name:'Test Lot 0',bots:['alice','bob'],default_bot:'alice',
+    main:{session_id:'stored-main',bot:'default',route:{connectionId:'local',profile:'default',targetProfile:'default'},status:'idle',title:'Coordinateur',cwd:'/srv/hermes-projects/test'},
+    threads:{'thread-bbbb2222':{session_id:'stored-th',bot:'alice',route:{connectionId:'local',profile:'alice',targetProfile:'alice'},status:'idle',title:'Export CSV',summary:'Export corrigé.',cwd:'/srv/hermes-projects/test'}},
+    chantiers:{export:'thread-bbbb2222'}});
+  const pc=mod.createProjects(sdk.host,f.ctx,()=>'y'+Math.random().toString(16).slice(2,10));
+  const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx,controller:pc}));
+  await waitFor(()=>v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
+  const row=await waitFor(()=>v.getByTestId('thread-report'));
+  assert.equal(row.getAttribute('aria-label'),'Retour du fil « Export CSV » (Alice) · terminé');
+  assert.equal(within(row).getByTestId('report-title').textContent,'Export CSV');
+  assert.match(within(row).getByTestId('report-gist').textContent,/^Alice · terminé — Export corrigé\.$/);
+  assert.equal(within(row).queryByTestId('report-answer'),null,'answer folded by default');
+  assert.ok(!/THREAD REPORT|Réponse finale du fil/.test(row.textContent),'no raw envelope');
+  fireEvent.click(within(row).getByRole('button',{name:'Voir la réponse'}));
+  assert.match(within(row).getByTestId('report-answer').textContent,/Export corrigé\./);
+  fireEvent.click(within(row).getByRole('button',{name:'Masquer la réponse'}));
+  assert.equal(within(row).queryByTestId('report-answer'),null);
+  assert.ok(!/Dis à la personne/.test(v.getByRole('region',{name:'Agent principal'}).textContent),'the instruction to the coordinator is not shown as a user bubble');
+  fireEvent.click(within(row).getByRole('button',{name:'Ouvrir le fil'}));
+  await waitFor(()=>v.getByRole('button',{name:'Retour aux fils'}));
+  v.unmount();pc.dispose();
+});
+
+test('thread report: envelope from the Desktop-closed script (other language, leading blank, long answer) is recognized', () => {
+  const env='\n[THREAD REPORT thread=thread-dddd4444 bot=luc status=error ref=0a1b2c3d title=Recette B]\nThe thread “Recette B” (Luc) you delegated has failed.\n\nFinal answer of the thread:\nLigne 1\n- point **gras**\n[/THREAD REPORT]\n';
+  const r=mod.splitPrompt(env).report;
+  assert.ok(r,'recognized');
+  assert.deepEqual([r.key,r.bot,r.status,r.title,r.answer],['thread-dddd4444','luc','error','Recette B','Ligne 1\n- point **gras**']);
+  const own=mod.unwrapThreadReport(mod.wrapThreadReport({key:'thread-eeee5555',bot:'alice',title:'T',status:'done',text:'Fait.\n```hermes-delegate\n{}\n```'}));
+  assert.equal(own.answer,'Fait.');
+  assert.equal(mod.unwrapThreadReport('Bonjour [THREAD REPORT thread=x bot=y status=done title=z]\nfoo\n[/THREAD REPORT]'),null,'only at the start of the message');
+});
+
+test('thread report ref: same hash as scripts/project-retour.py; a report already posted (Desktop closed) is not posted again',async()=>{
+  assert.equal(mod.reportRef('Les deux correctifs sont faits.'),'bfaf7692');
+  assert.equal(mod.reportRef('  Éé — ok\r\n'),'81b9b0b3');
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const done=mod.wrapThreadReport({key:'thread-cccc3333',bot:'alice',title:'Correctifs',status:'done',text:'Les deux correctifs sont faits.'});
+  assert.match(done,/ ref=bfaf7692 /);
+  f.sessions['stored-main']={rt:'rt-main',profile:'default',messages:[{role:'user',content:done},{role:'assistant',content:'Résumé.'}],title:'Coordinateur'};
+  f.sessions['stored-th']={rt:'rt-th',profile:'alice',messages:[{role:'user',content:'Corrige.'},{role:'assistant',content:'Les deux correctifs sont faits.'}],title:'Correctifs'};
+  f.files['project.json'].text=JSON.stringify({id:'test',fixture_id:'c58082f6-b4b6',name:'Test Lot 0',bots:['alice','bob'],default_bot:'alice',
+    main:{session_id:'stored-main',bot:'default',route:{connectionId:'local',profile:'default',targetProfile:'default'},status:'idle',title:'Coordinateur',cwd:'/srv/hermes-projects/test'},
+    threads:{'thread-cccc3333':{session_id:'stored-th',bot:'alice',route:{connectionId:'local',profile:'alice',targetProfile:'alice'},status:'active',report_pending:true,title:'Correctifs',summary:'',cwd:'/srv/hermes-projects/test'}},
+    chantiers:{correctifs:'thread-cccc3333'}});
+  const p=mod.createProjects(sdk.host,f.ctx,()=>'z'+Math.random().toString(16).slice(2,10));
+  await p.load();await p.openMain();
+  await until(()=>p.record('thread-cccc3333').status==='idle'&&!p.record('thread-cccc3333').report_pending);
+  await p.drainReports();await new Promise(z=>setTimeout(z,30));await p.drainReports();
+  assert.equal(f.sessions['stored-main'].messages.filter(m=>/THREAD REPORT/.test(m.content)).length,1,'not posted twice');
+  p.dispose();
+});
+
+test('coordinator autonomy: rules say delegate without waiting for a go; context re-sent every 12 turns and when the rules change',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const p=mod.createProjects(sdk.host,f.ctx,()=>'auto'+Math.random().toString(16).slice(2,10));
+  await p.load();await p.openMain();
+  const sess=()=>f.sessions[p.record('main').session_id].messages;
+  let seq=100;
+  const turn=async txt=>{await p.send('main',txt);f.emit({type:'message.complete',session_id:p.state.views.main.runtime,profile:'default',seq:++seq,payload:{text:'ok'}});await until(()=>p.state.views.main.running===false&&!p.state.busy.main);};
+  await turn('t0');
+  assert.match(sess()[0].content,/n’attends pas de « go »/);assert.match(sess()[0].content,/UNE question claire oui\/non/);
+  for(let i=1;i<=13;i++) await turn('t'+i);
+  const withCtx=sess().map((m,i)=>/\[Contexte du projet/.test(m.content)?i:-1).filter(i=>i>=0);
+  assert.deepEqual(withCtx,[0,13],'context at the first turn, then again after 12 turns without it');
+  p.dispose();
+});
+
+test('back-and-forth: coordinator relaunches the same thread automatically, at most MAX_AUTO_ROUNDS times; the person stepping in resets it; a directive never runs twice',async()=>{
+  assert.equal(mod.delegationRef({bot:'alice',chantier:'export',task:' Ajoute un test. '}),'1d541752','same ref as scripts/project-retour.py');
+  const f=fixture();Object.assign(sdk.host,f.h);
+  let n=0;const p=mod.createProjects(sdk.host,f.ctx,()=>'loopkey-'+(++n));
+  await p.load();await p.openMain();
+  await p.send('main','Corrige l’export');
+  const mainRt=p.state.views.main.runtime;let seq=10;
+  const coord=async txt=>{f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:++seq,payload:{text:txt}});};
+  await coord('```hermes-delegate\n{"bot":"alice","chantier":"export","title":"Export","task":"Corrige."}\n```');
+  const key=await until(()=>{const t=Object.keys(p.state.project.threads);return t.length===1&&p.record(t[0]).session_id&&t[0];});
+  const th=f.sessions[p.record(key).session_id];const thRt=p.state.views[key].runtime;let tseq=0;
+  await until(()=>!p.state.busy[key]&&!p.state.busy.new);
+  // the thread ends → report → the coordinator relaunches the same thread, again and again
+  for(let i=1;i<=mod.MAX_AUTO_ROUNDS;i++){
+    f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:++tseq,payload:{text:'Étape '+i+' faite.'}});
+    await until(()=>p.state.views.main.running===true);
+    await coord('Suite.\n```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Étape '+(i+1)+'."}\n```');
+    await until(()=>th.messages.some(m=>m.content.includes('Étape '+(i+1)+'.')));
+    await until(()=>p.record(key).auto_rounds===i&&!p.state.busy[key]);
+  }
+  // limit reached: the next relaunch is not sent, a notice says why
+  f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:++tseq,payload:{text:'Encore.'}});
+  await until(()=>p.state.views.main.running===true);
+  const before=th.messages.length;
+  await coord('```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Étape de trop."}\n```');
+  await until(()=>p.state.delegations.some(d=>d.error&&/arrêté après 6 relances/.test(d.error)));
+  assert.equal(th.messages.length,before,'no 7th relaunch');
+  // the same directive replayed (reload, catch-up) never runs twice
+  await coord('Suite.\n```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Étape 2."}\n```');
+  await new Promise(z=>setTimeout(z,50));
+  assert.equal(th.messages.filter(m=>m.content.includes('Étape 2.')).length,1);
+  // the person writes to the coordinator → counters back to zero
+  await until(()=>p.state.views.main.running===false&&!p.state.busy.main);
+  await p.send('main','Continue encore un peu');
+  await until(()=>p.record(key).auto_rounds===0);
+  p.dispose();
+});
+
+test('catch-up on open: a relaunch the coordinator wrote while Desktop was closed runs once; old history is only recorded',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const old='```hermes-delegate\n{"bot":"alice","chantier":"correctifs","task":"Ancienne consigne."}\n```';
+  f.sessions['stored-main']={rt:'rt-main',profile:'default',messages:[{role:'user',content:'go'},{role:'assistant',content:old}],title:'Coordinateur'};
+  f.sessions['stored-th']={rt:'rt-th',profile:'alice',messages:[{role:'user',content:'Ancienne consigne.'},{role:'assistant',content:'Fait.'}],title:'Correctifs'};
+  const pj={id:'test',fixture_id:'c58082f6-b4b6',name:'Test Lot 0',bots:['alice','bob'],default_bot:'alice',
+    main:{session_id:'stored-main',bot:'default',route:{connectionId:'local',profile:'default',targetProfile:'default'},status:'idle',title:'Coordinateur',cwd:'/srv/hermes-projects/test'},
+    threads:{'thread-eeee5555':{session_id:'stored-th',bot:'alice',route:{connectionId:'local',profile:'alice',targetProfile:'alice'},status:'idle',title:'Correctifs',summary:'Fait.',cwd:'/srv/hermes-projects/test'}},
+    chantiers:{correctifs:'thread-eeee5555'}};
+  f.files['project.json'].text=JSON.stringify(pj);
+  let p=mod.createProjects(sdk.host,f.ctx,()=>'c'+Math.random().toString(16).slice(2,10));
+  await p.load();await p.openMain();await p.catchUpDelegations();
+  await until(()=>Array.isArray(p.state.project.main.delegated_refs));
+  assert.equal(f.sessions['stored-th'].messages.length,2,'history never replayed (first run only records)');
+  p.dispose();
+  // Desktop closed: the coordinator answered a report with a relaunch
+  f.sessions['stored-main'].messages.push({role:'user',content:'[THREAD REPORT …]'},{role:'assistant',content:'Je relance.\n```hermes-delegate\n{"bot":"alice","chantier":"correctifs","task":"Ajoute les tests."}\n```'});
+  p=mod.createProjects(sdk.host,f.ctx,()=>'d'+Math.random().toString(16).slice(2,10));
+  await p.load();await p.openMain();await p.catchUpDelegations();
+  await until(()=>f.sessions['stored-th'].messages.some(m=>m.content.includes('Ajoute les tests.')));
+  await until(()=>p.record('thread-eeee5555').report_pending===true&&p.record('thread-eeee5555').auto_rounds===1);
+  await new Promise(z=>setTimeout(z,30));await p.catchUpDelegations();await new Promise(z=>setTimeout(z,30));
+  assert.equal(f.sessions['stored-th'].messages.filter(m=>m.content.includes('Ajoute les tests.')).length,1,'once');
+  p.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// Gallery redesign (0.7.0): header + « Nouveau projet », search, sort, pinned first, rich cards.
+function galleryFixture(rows) {
+  const w = workdirFixture();
+  const store = {};
+  const ctx = {...w.ctx, storage: {get: (k, d) => (k in store ? store[k] : d), set: (k, v) => { store[k] = v; }},
+    rest: async (path, o) => (path === '/projects' && !o?.method) ? {projects: rows} : w.ctx.rest(path, o)};
+  return {...w, ctx, store};
+}
+const iso = minutesAgo => new Date(Date.now() - minutesAgo * 60000).toISOString();
+
+test('gallery: projectThreadStats buckets threads like the thread list; sortProjects by activity or name', () => {
+  const s = mod.projectThreadStats({threads: [{status: 'active'}, {status: 'creating', unread: true}, {status: 'idle', review: 'awaiting_input'}, {status: 'error'}, {status: 'idle', review: 'ready_review', unread: true}, {status: 'idle'}, null]});
+  assert.equal(s.total, 6); assert.equal(s.unread, 2);
+  assert.deepEqual(s.counts, {waiting: 1, blocked: 1, review: 1, running: 2, done: 1, closed: 0});
+  assert.deepEqual(mod.projectThreadStats({}).total, 0);
+  const list = [{name: 'beta', updated_at: iso(60)}, {name: 'Alpha', updated_at: iso(5)}, {name: 'gamma'}];
+  assert.deepEqual(mod.sortProjects(list).map(e => e.name), ['Alpha', 'beta', 'gamma']);
+  assert.deepEqual(mod.sortProjects(list, 'name').map(e => e.name), ['Alpha', 'beta', 'gamma']);
+  assert.deepEqual(mod.sortProjects([{name: 'b', updated_at: iso(1)}, {name: 'a', updated_at: iso(90)}]).map(e => e.name), ['b', 'a']);
+});
+
+test('gallery: header with Nouveau projet, rich cards (goal, repo, coordinator, thread states, unread, activity), search, sort, pinned section', async () => {
+  const rows = [
+    {id: 'test', name: 'Projet d’origine', coordinator: 'default', session: null, threads: [], updated_at: iso(3000)},
+    {id: 'crm', name: 'CRM', coordinator_bot: 'alice', goal: 'Refaire le CRM des électros', repo_url: 'https://github.com/acme/crm.git', repo_branch: 'main', updated_at: iso(120),
+      threads: [{status: 'active'}, {status: 'active'}, {status: 'idle', review: 'awaiting_input'}, {status: 'idle', unread: true}]},
+    {id: 'hermes-dev', name: 'Hermes Dev', coordinator_bot: 'bob', workdir: '/home/u/Dev/hermes/agent', updated_at: iso(2), threads: [{status: 'error'}]},
+    {id: 'vieux', name: 'Vieux', archived: true, threads: []}
+  ];
+  const g = galleryFixture(rows); Object.assign(sdk.host, g.h);
+  const v = render(React.createElement(mod.ProjectsPage, {ctx: g.ctx}));
+  await waitFor(() => v.getByRole('button', {name: 'Ouvrir CRM'}));
+  // Header: page title and a visible primary action.
+  assert.equal(v.getByRole('heading', {level: 1}).textContent, 'Projets');
+  const header = v.getByTestId('gallery-header');
+  assert.ok(within(header).getByRole('button', {name: 'Nouveau projet'}));
+  // Rich card.
+  const crm = v.getByRole('button', {name: 'Ouvrir CRM'});
+  assert.match(crm.textContent, /Refaire le CRM des électros/);
+  assert.match(crm.textContent, /acme\/crm · main/);
+  assert.match(crm.textContent, /Alice/, 'coordinator label comes from the project, not a fixed name');
+  assert.match(crm.textContent, /4 fils/);
+  assert.match(crm.textContent, /2 en cours/);
+  assert.match(crm.textContent, /1 attend ta réponse/);
+  assert.match(within(crm).getByTestId('card-unread').textContent, /1 nouveau retour/);
+  assert.match(crm.textContent, /Actif il y a 2 h/);
+  const dev = v.getByRole('button', {name: 'Ouvrir Hermes Dev'});
+  assert.match(dev.textContent, /…\/hermes\/agent/);
+  assert.match(dev.textContent, /1 bloqué\b/); assert.doesNotMatch(dev.textContent, /1 bloqués/);
+  assert.match(v.getByRole('button', {name: 'Ouvrir Projet d’origine'}).textContent, /Pas encore de description/);
+  // Recent activity first; archived hidden; Archived tab offered.
+  const order = () => v.getAllByRole('button', {name: /^Ouvrir /}).map(b => b.getAttribute('aria-label'));
+  assert.deepEqual(order(), ['Ouvrir Hermes Dev', 'Ouvrir CRM', 'Ouvrir Projet d’origine']);
+  assert.equal(v.queryByRole('button', {name: 'Ouvrir Vieux'}), null);
+  assert.ok(v.getByText('Archivés (1)'));
+  // Sort by name.
+  fireEvent.change(v.getByRole('combobox', {name: 'Trier les projets'}), {target: {value: 'name'}});
+  assert.deepEqual(order(), ['Ouvrir CRM', 'Ouvrir Hermes Dev', 'Ouvrir Projet d’origine']);
+  // Search on name, goal, repo, folder.
+  const search = v.getByLabelText('Rechercher un projet');
+  fireEvent.change(search, {target: {value: 'électros'}});
+  assert.deepEqual(order(), ['Ouvrir CRM']);
+  fireEvent.change(search, {target: {value: 'hermes/agent'}});
+  assert.deepEqual(order(), ['Ouvrir Hermes Dev']);
+  fireEvent.change(search, {target: {value: 'zzz'}});
+  assert.match(v.getByRole('status').textContent, /Aucun projet ne correspond à « zzz »/);
+  fireEvent.change(search, {target: {value: ''}});
+  // Pinned section first.
+  fireEvent.click(v.getByRole('button', {name: 'Épingler Projet d’origine dans Chats'}));
+  await waitFor(() => v.getByRole('region', {name: 'Épinglés'}));
+  assert.deepEqual(within(v.getByRole('region', {name: 'Épinglés'})).getAllByRole('button', {name: /^Ouvrir /}).map(b => b.getAttribute('aria-label')), ['Ouvrir Projet d’origine']);
+  assert.ok(v.getByRole('region', {name: 'Tous les projets'}));
+  // « Nouveau projet » opens a dialog with the creation form.
+  fireEvent.click(within(header).getByRole('button', {name: 'Nouveau projet'}));
+  const dlg = await waitFor(() => v.getByRole('dialog', {name: 'Nouveau projet'}));
+  assert.ok(within(dlg).getByLabelText('Nom du projet'));
+  fireEvent.click(within(dlg).getByRole('button', {name: 'Annuler'}));
+  await waitFor(() => assert.equal(v.queryByRole('dialog'), null));
+  v.unmount();
+});
+
+test('gallery: empty install shows a real empty state with a create button', async () => {
+  const g = galleryFixture([]); Object.assign(sdk.host, g.h);
+  const v = render(React.createElement(mod.ProjectsPage, {ctx: g.ctx}));
+  const empty = await waitFor(() => v.getByTestId('gallery-empty'));
+  assert.match(empty.textContent, /Aucun projet pour l’instant/);
+  assert.equal(v.queryByRole('combobox', {name: 'Trier les projets'}), null);
+  fireEvent.click(within(empty).getByRole('button', {name: 'Créer un projet'}));
+  await waitFor(() => v.getByRole('dialog', {name: 'Nouveau projet'}));
+  v.unmount();
+});
+
+// ── Commandes « / » et mentions « @ » (0.7.1) ─────────────────────────────────────────────────
+const CATALOG = {
+  pairs: [['/status', 'Show session info'], ['/new', 'Start a new session'], ['/title', 'Set a title'], ['/personality', 'Set a personality'], ['/browser', 'Terminal browser'], ['/work', 'Run the work skill'], ['/deploy', 'Quick: deploy']],
+  canon: {'/status': '/status', '/new': '/new', '/reset': '/new', '/title': '/title', '/personality': '/personality', '/browser': '/browser'},
+  commands: {'/status': {argument_mode: null, desktop: null, slash_exec: true}, '/new': {argument_mode: null, desktop: null, slash_exec: false}, '/reset': {argument_mode: null, desktop: null, slash_exec: false},
+    '/title': {argument_mode: 'text', desktop: null, slash_exec: true}, '/personality': {argument_mode: 'options', desktop: null, slash_exec: true}, '/browser': {argument_mode: null, desktop: 'terminal', slash_exec: true}},
+  categories: [{name: 'Session', pairs: [['/status', 'Show session info'], ['/new', 'Start a new session'], ['/title', 'Set a title']]}, {name: 'Configuration', pairs: [['/personality', 'Set a personality'], ['/browser', 'Terminal browser']]}, {name: 'User commands', pairs: [['/deploy', 'Quick: deploy']]}],
+  retired: {'/hatch': '/hatch a été remplacée par /pet hatch.'}, skills: {'/work': {usage: 3}}
+};
+function slashHost(f, extra = {}) {
+  return chatHost(f, {
+    'commands.catalog': (r, m, p) => { f.calls.push([r.targetProfile, m, p]); return CATALOG; },
+    'complete.slash': (r, m, p) => { f.calls.push([r.targetProfile, m, p]);
+      if (p.text.startsWith('/personality ')) return {items: [{text: 'pirate', display: 'pirate', meta: 'Arr'}, {text: 'sage', meta: 'Calme'}], replace_from: 13};
+      return {items: [{text: '/status', display: '/status', meta: [['', 'Show session, model, token, and context info']], kind: 'command'}, {text: '/work', meta: 'Run the work skill', kind: 'skill'}, {text: '/browser', meta: 'x', kind: 'command'}].filter(i => i.text.startsWith(p.text.trim())), replace_from: 1}; },
+    'complete.path': (r, m, p) => { f.calls.push([r.targetProfile, m, p]);
+      if (p.word === '@folder:src/') return {items: [{text: '@file:src/a.ts', display: 'a.ts', meta: 'fichier'}]};
+      return {items: p.word.startsWith('@sr') ? [{text: '@folder:src/', display: 'src/', meta: 'dossier'}, {text: '@file:sr.md', meta: ''}] : []}; },
+    'slash.exec': (r, m, p) => { f.calls.push([r.targetProfile, m, p]);
+      if (p.command === 'status') return {output: 'Session: ok\nModel: m1'};
+      if (p.command === 'undo') return {type: 'prefill', message: 'mon ancien message', notice: '↶ Annulé.'};
+      const e = Error('not owned by slash.exec'); e.code = 4011; throw e; },
+    'command.dispatch': (r, m, p) => { f.calls.push([r.targetProfile, m, p]);
+      if (p.name === 'work') return {type: 'skill', name: 'work', message: 'CORPS-DE-LA-COMPETENCE ' + p.arg, display: '/work ' + p.arg};
+      if (p.name === 'deploy') return {type: 'exec', output: 'déployé'};
+      throw Error('not a quick/plugin/skill command: ' + p.name); },
+    ...extra
+  });
+}
+const key = (el, k, o = {}) => React.act(async () => { fireEvent.keyDown(el, {key: k, ...o}); });
+const typeIn = async (el, value) => { await React.act(async () => { fireEvent.change(el, {target: {value}}); }); };
+
+test('slash/mention helpers: parse, trigger, visibility from the live catalog, completion rows', () => {
+  assert.deepEqual(mod.parseSlash('/Title  Mon  titre '), {name: 'title', arg: 'Mon  titre'});
+  assert.deepEqual(mod.parseSlash('/'), {name: '', arg: ''});
+  assert.ok(mod.SLASH_COMMAND_RE.test('/status') && mod.SLASH_COMMAND_RE.test('/work fix') && !mod.SLASH_COMMAND_RE.test('/usr/local') && !mod.SLASH_COMMAND_RE.test('voir /status'));
+  assert.deepEqual(mod.composerTrigger('/sta', 4), {kind: 'slash', text: '/sta', start: 0});
+  assert.equal(mod.composerTrigger('/usr/lo', 7), null, 'un chemin n’est pas une commande');
+  assert.equal(mod.composerTrigger('bonjour /sta', 12), null, 'commande seulement en tête, comme le natif');
+  assert.deepEqual(mod.composerTrigger('voir @src/a', 11), {kind: 'at', query: 'src/a', start: 5});
+  assert.equal(mod.composerTrigger('mail a@b', 8), null, 'une adresse n’est pas une mention');
+  assert.ok(mod.slashOffered(CATALOG, '/status'));
+  assert.ok(!mod.slashOffered(CATALOG, '/new') && !mod.slashOffered(CATALOG, '/reset'), 'non exécutable hors de l’app (slash_exec:false)');
+  assert.ok(!mod.slashOffered(CATALOG, '/browser'), 'réservée au terminal (desktop)');
+  assert.ok(mod.slashOffered(CATALOG, '/work') && mod.slashOffered(CATALOG, '/deploy'), 'extensions toujours proposées');
+  const all = mod.catalogItems(CATALOG);
+  assert.deepEqual(all.map(i => i.text), ['/status', '/title', '/personality', '/deploy', '/work']);
+  assert.deepEqual([...new Set(all.map(i => i.group))], ['Session', 'Configuration', 'User commands', 'skills']);
+  assert.equal(all.find(i => i.text === '/personality').args, true);
+  const rows = mod.slashCompletionItems('/', {items: [{text: '/work', kind: 'skill'}, {text: '/status', meta: [['', 'Info']], kind: 'command'}, {text: '/new', kind: 'command'}]}, CATALOG);
+  assert.deepEqual(rows.map(r => [r.text, r.group, r.meta]), [['/status', 'commands', 'Info'], ['/work', 'skills', '']]);
+  assert.deepEqual(mod.slashCompletionItems('/new', {items: [{text: '/new'}]}, CATALOG).map(r => r.text), ['/new'], 'tapée en entier : visible (Entrée explique la limite)');
+  const args = mod.slashCompletionItems('/personality pi', {items: [{text: 'pirate', meta: 'Arr'}], replace_from: 13}, CATALOG);
+  assert.deepEqual(args.map(r => [r.text, r.display, r.group]), [['/personality pirate', 'pirate', 'options']]);
+  assert.deepEqual(mod.pathCompletionItems('src', {items: [{text: '@folder:src/', meta: 'dossier'}]}).map(r => [r.text, r.display]), [['@folder:src/', 'src/']]);
+  assert.deepEqual(mod.pathCompletionItems('fi', {items: []}).map(r => r.text), ['@file:'], 'sans réponse : débuts de référence du cœur');
+});
+
+test('coordinator composer: « / » opens the native command list (catalog, groups, preview), arrows + Enter pick, Enter runs slash.exec on the SAME session — nothing sent to the model', async () => {
+  const f = fixture(); Object.assign(sdk.host, slashHost(f));
+  const {v, field, composer} = await openPilot(f);
+  const sid = await waitFor(() => { const x = Object.keys(f.sessions)[0]; assert.ok(x); return x; }), rt = f.sessions[sid].rt;
+  await typeIn(field, '/');
+  const list = await waitFor(() => { const l = within(composer).getByRole('listbox', {name: 'Commandes'}); assert.ok(within(l).getAllByRole('option').length >= 4); return l; });
+  const cat = f.calls.find(c => c[1] === 'commands.catalog');
+  assert.equal(cat[2].session_id, rt, 'catalogue de la session (compétences du projet)');
+  const names = within(list).getAllByRole('option').map(o => o.textContent);
+  assert.ok(names.some(n => n.startsWith('/status')) && names.some(n => n.startsWith('/work')) && names.some(n => n.startsWith('/deploy')));
+  assert.ok(!names.some(n => n.startsWith('/new')) && !names.some(n => n.startsWith('/browser')), 'rien de ce que le gateway refuse ou réserve au terminal');
+  assert.match(list.textContent, /Session/); assert.match(list.textContent, /Compétences/);
+  assert.equal(within(composer).getByTestId('completion-preview').textContent, 'Show session info', 'aperçu de la description');
+  await key(field, 'ArrowDown');
+  assert.equal(within(list).getAllByRole('option')[1].getAttribute('aria-selected'), 'true');
+  assert.equal(within(composer).getByTestId('completion-preview').textContent, 'Set a title');
+  await key(field, 'ArrowUp');
+  // Taper filtre via complete.slash ; Entrée prend la ligne → « /status » dans le champ, liste fermée.
+  await typeIn(field, '/sta');
+  await waitFor(() => assert.ok(f.calls.some(c => c[1] === 'complete.slash' && c[2].text === '/sta' && c[2].session_id === rt)));
+  await waitFor(() => assert.deepEqual(within(composer).getAllByTestId('completion-item').map(o => o.textContent.split(' ')[0].replace(/Show.*/, '')), ['/status']));
+  await key(field, 'Enter');
+  await waitFor(() => assert.equal(field.value, '/status '));
+  assert.equal(within(composer).queryByRole('listbox'), null);
+  assert.equal(f.calls.filter(c => c[1] === 'slash.exec').length, 0, 'choisir ne lance rien');
+  // Entrée envoie : slash.exec sur la même session, résultat en carte, pas de tour.
+  await key(field, 'Enter');
+  const ex = await waitFor(() => f.calls.find(c => c[1] === 'slash.exec'));
+  assert.deepEqual([ex[0], ex[2].session_id, ex[2].command], ['default', rt, 'status']);
+  await waitFor(() => assert.match(v.getByTestId('command-note').textContent, /\/status[\s\S]*Session: ok/));
+  assert.equal(f.calls.filter(c => c[1] === 'prompt.submit').length, 0, 'rien envoyé au modèle');
+  assert.equal(field.value, '');
+  // Échap ferme la liste sans rien effacer.
+  await typeIn(field, '/');
+  await waitFor(() => within(composer).getByRole('listbox'));
+  await key(field, 'Escape');
+  assert.equal(within(composer).queryByRole('listbox'), null); assert.equal(field.value, '/');
+  // Masquer la carte.
+  fireEvent.click(within(v.getByTestId('command-note')).getByRole('button', {name: 'Masquer ce résultat de commande'}));
+  await waitFor(() => assert.equal(v.queryByTestId('command-note'), null));
+  assert.equal(Object.keys(f.sessions).length, 1, 'aucune session recréée');
+  v.unmount();
+});
+
+test('slash execution: skill via command.dispatch is a real turn on the same session; quick command output; prefill back in the field; app-only and retired commands explained, never sent', async () => {
+  const f = fixture(); Object.assign(sdk.host, slashHost(f));
+  const {v, field, composer} = await openPilot(f);
+  const sid = await waitFor(() => { const x = Object.keys(f.sessions)[0]; assert.ok(x); return x; }), rt = f.sessions[sid].rt;
+  const send = () => React.act(async () => { fireEvent.click(within(composer).getByRole('button', {name: 'Envoyer'})); });
+  // Compétence : slash.exec refuse → command.dispatch → tour normal avec le corps, bulle = l'appel.
+  await typeIn(field, '/work corrige le bug'); await send();
+  const sub = await waitFor(() => f.calls.find(c => c[1] === 'prompt.submit'));
+  assert.equal(sub[2].session_id, rt); assert.match(sub[2].text, /CORPS-DE-LA-COMPETENCE corrige le bug/);
+  const disp = f.calls.find(c => c[1] === 'command.dispatch');
+  assert.deepEqual([disp[2].session_id, disp[2].name, disp[2].arg], [rt, 'work', 'corrige le bug']);
+  await waitFor(() => v.getByText('/work corrige le bug'));
+  assert.ok(!v.queryByText(/CORPS-DE-LA-COMPETENCE/), 'le corps de la compétence n’est pas affiché');
+  await React.act(async () => { f.sessions[sid].messages.push({role: 'assistant', content: 'ok'}); f.emit({type: 'message.complete', session_id: rt, payload: {text: 'ok'}}); });
+  await waitFor(() => assert.ok(!field.disabled));
+  // Commande rapide (quick_commands) : sortie en carte.
+  await typeIn(field, '/deploy'); await send();
+  await waitFor(() => assert.match(v.getAllByTestId('command-note').at(-1).textContent, /déployé/));
+  // /undo → prefill : le message revient dans le champ, rien n'est envoyé.
+  const before = f.calls.filter(c => c[1] === 'prompt.submit').length;
+  await typeIn(field, '/undo'); await send();
+  await waitFor(() => assert.equal(field.value, 'mon ancien message'));
+  assert.match(v.getAllByTestId('command-note').at(-1).textContent, /Annulé/);
+  // /new (et son alias /reset) : le catalogue dit « non exécutable ici » → expliqué, jamais envoyé.
+  await typeIn(field, '/reset'); await send();
+  await waitFor(() => assert.match(v.getAllByTestId('command-note').at(-1).textContent, /\/reset est gérée par l’app Hermes/));
+  assert.ok(!f.calls.some(c => ['slash.exec', 'command.dispatch'].includes(c[1]) && /reset|new/.test(c[2].command || c[2].name)));
+  // Commande retirée : la notice du cœur.
+  await typeIn(field, '/hatch'); await send();
+  await waitFor(() => assert.match(v.getAllByTestId('command-note').at(-1).textContent, /pet hatch/));
+  // Inconnue : l'erreur de slash.exec, pas le bruit de routage.
+  await typeIn(field, '/zzz'); await send();
+  await waitFor(() => assert.match(v.getAllByTestId('command-note').at(-1).textContent, /Erreur : not owned by slash\.exec/));
+  assert.equal(f.calls.filter(c => c[1] === 'prompt.submit').length, before, 'aucun tour pour ces commandes');
+  assert.equal(Object.keys(f.sessions).length, 1);
+  v.unmount();
+});
+
+test('coordinator composer: « @ » lists files from complete.path; a folder keeps the list open on its children; the picked @file: reference goes in the message', async () => {
+  const f = fixture(); Object.assign(sdk.host, slashHost(f));
+  const {v, field, composer} = await openPilot(f);
+  const sid = await waitFor(() => { const x = Object.keys(f.sessions)[0]; assert.ok(x); return x; }), rt = f.sessions[sid].rt;
+  await typeIn(field, 'regarde @sr');
+  const list = await waitFor(() => within(composer).getByRole('listbox', {name: 'Fichiers et dossiers'}));
+  const req = await waitFor(() => { const c = f.calls.find(c => c[1] === 'complete.path'); assert.ok(c); return c; });
+  assert.deepEqual([req[2].session_id, req[2].word], [rt, '@sr']);
+  await waitFor(() => assert.equal(within(list).getAllByRole('option').length, 2));
+  assert.equal(within(composer).getByTestId('completion-preview').textContent, 'dossier');
+  await key(field, 'Tab');
+  await waitFor(() => assert.equal(field.value, 'regarde @folder:src/'));
+  await waitFor(() => assert.ok(f.calls.some(c => c[1] === 'complete.path' && c[2].word === '@folder:src/')), 'le dossier liste ses enfants');
+  await waitFor(() => assert.match(within(composer).getByRole('listbox').textContent, /a\.ts/));
+  fireEvent.mouseDown(within(composer).getAllByTestId('completion-item')[0]);
+  await waitFor(() => assert.equal(field.value, 'regarde @file:src/a.ts '));
+  assert.equal(within(composer).queryByRole('listbox'), null);
+  await typeIn(field, field.value + 'stp');
+  await waitFor(() => assert.equal(within(composer).queryByRole('listbox'), null));
+  await key(field, 'Enter');
+  const sub = await waitFor(() => f.calls.find(c => c[1] === 'prompt.submit'));
+  assert.match(sub[2].text, /regarde @file:src\/a\.ts stp$/);
+  assert.equal(f.calls.filter(c => c[1] === 'slash.exec').length, 0);
+  v.unmount();
+});
+
+test('thread composer: the same « / » list and execution run on the THREAD session (its bot), not the coordinator', async () => {
+  const f = fixture(); Object.assign(sdk.host, slashHost(f));
+  let dk = 0; const pc = mod.createProjects(sdk.host, f.ctx, () => 'slashkey-' + (++dk));
+  const v = render(React.createElement(mod.ProjectsPage, {ctx: f.ctx, controller: pc}));
+  await waitFor(() => v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  fireEvent.click(v.getByRole('button', {name: 'Ouvrir Projet d’origine'}));
+  await waitFor(() => assert.ok(pc.state.views.main?.runtime));
+  const mainRt = pc.state.views.main.runtime;
+  f.emit({type: 'message.complete', session_id: mainRt, profile: 'default', seq: 10, payload: {text: '```hermes-delegate\n{"bot":"alice","chantier":"c","title":"Fil A","task":"Fais A."}\n```'}});
+  const k = await until(() => { const t = Object.keys(pc.state.project.threads); return t.length === 1 && pc.record(t[0]).session_id && t[0]; });
+  await waitFor(() => v.getByRole('button', {name: 'Retour aux fils'}));
+  await until(() => pc.state.views[k] && pc.state.views[k].running === false);
+  const trt = pc.state.views[k].runtime;
+  const tfield = await waitFor(() => { const b = v.getByRole('textbox', {name: 'Répondre à Alice…'}); assert.ok(!b.disabled); return b; });
+  const tcomp = tfield.closest('[data-plugin-composer]');
+  await typeIn(tfield, '/st');
+  await waitFor(() => within(tcomp).getByRole('listbox', {name: 'Commandes'}));
+  const cs = await waitFor(() => { const c = f.calls.filter(c => c[1] === 'complete.slash').at(-1); assert.ok(c); return c; });
+  await waitFor(() => assert.equal(within(tcomp).getAllByTestId('completion-item').length, 1));
+  assert.deepEqual([cs[0], cs[2].session_id], ['alice', trt]);
+  await key(tfield, 'Enter'); await key(tfield, 'Enter');
+  const ex = await waitFor(() => f.calls.find(c => c[1] === 'slash.exec'));
+  assert.deepEqual([ex[0], ex[2].session_id, ex[2].command], ['alice', trt, 'status']);
+  await waitFor(() => assert.match(v.getAllByTestId('command-note').at(-1).textContent, /Session: ok/));
+  assert.notEqual(trt, mainRt);
+  v.unmount(); pc.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// Images livrées par les bots (MEDIA:<chemin>) : vignette en ligne, agrandissement, repli.
+const PNG='data:image/png;base64,iVBORw0KGgo=';
+test('splitMedia : MEDIA:, ![](chemin local), ponctuation, blocs de code ignorés',()=>{
+  const parts=mod.splitMedia('Capture du test :\nMEDIA:/home/u/p/work/capture_ecran.png\nFin.');
+  assert.deepEqual(parts.map(x=>x.type),['text','media','text']);
+  assert.equal(parts[1].path,'/home/u/p/work/capture_ecran.png');assert.equal(parts[1].image,true);
+  assert.equal(mod.splitMedia('voir MEDIA:/tmp/a.png.')[1].path,'/tmp/a.png');
+  assert.equal(mod.splitMedia('MEDIA:"/tmp/mon fichier.jpg"')[0].path,'/tmp/mon fichier.jpg');
+  assert.equal(mod.splitMedia('`MEDIA:/tmp/b.webp`')[0].path,'/tmp/b.webp');
+  const md=mod.splitMedia('Voici ![schéma](/srv/x/schema.png) ok');assert.equal(md[1].path,'/srv/x/schema.png');assert.equal(md[1].alt,'schéma');
+  assert.equal(mod.splitMedia('![web](https://ex.com/a.png)').length,1,'image web : laissée au Markdown');
+  assert.equal(mod.splitMedia('```\nMEDIA:/tmp/a.png\n```')[0].type,'text','exemple dans un bloc de code');
+  assert.equal(mod.splitMedia('MEDIA:rapport').length,1,'pas un chemin');
+  const pdf=mod.splitMedia('MEDIA:/tmp/rapport.pdf');assert.equal(pdf[0].image,false);
+  assert.equal(mod.mediaAsNames('Capture :\nMEDIA:/a/b/c.png'),'Capture :\n[c.png]');
+  assert.equal(mod.summarize('MEDIA:/a/b/c.png\nsuite'),'[c.png]');
+  assert.equal(mod.mediaErrorCode(Error('403: media.outside')),'outside');
+  assert.equal(mod.mediaErrorCode(Error('404 Not Found')),'missingRoute');
+});
+
+test('carte de retour : MEDIA: devient une vignette cliquable qui s’agrandit, lue par le backend du projet',async()=>{
+  const asked=[];const read=async p=>{asked.push(p);return {name:'cap.png',mime:'image/png',bytes:8,data_url:PNG};};
+  const report={key:'thread-x',bot:'alice',title:'Pilote',status:'done',answer:'Capture du test :\nMEDIA:/home/u/projets/p/work/cap.png'};
+  const v=render(React.createElement(mod.MediaContext.Provider,{value:{read,key:'k1'}},React.createElement(mod.ReportCard,{report,defaultOpen:true})));
+  const fig=await waitFor(()=>v.getByTestId('media-image'));
+  assert.deepEqual(asked,['/home/u/projets/p/work/cap.png']);
+  assert.equal(fig.querySelector('img').getAttribute('src'),PNG);
+  assert.ok(!/MEDIA:/.test(v.container.textContent),'plus de chemin brut');
+  assert.ok(!/MEDIA:/.test(v.getByTestId('report-gist').textContent));
+  fireEvent.click(v.getByRole('button',{name:'Agrandir l’image cap.png'}));
+  const zoom=await waitFor(()=>v.getByTestId('media-zoom'));
+  assert.equal(zoom.querySelector('img').getAttribute('src'),PNG);
+  assert.equal(within(zoom).getByText('Télécharger').getAttribute('download'),'cap.png');
+  v.unmount();
+});
+
+test('image refusée par le backend → nom, raison et chemin ; route absente → rendu MEDIA natif ; jamais un faux data:',async()=>{
+  const refuse=async()=>{const e=Error('media.outside');e.status=403;throw e;};
+  const a=render(React.createElement(mod.MediaContext.Provider,{value:{read:refuse,key:'k2'}},React.createElement(mod.MediaImage,{path:'/etc/x/secret.png'})));
+  const fb=await waitFor(()=>a.getByTestId('media-fallback'));
+  assert.match(fb.textContent,/secret\.png/);assert.match(fb.textContent,/hors du projet/);assert.match(fb.textContent,/\/etc\/x\/secret\.png/);
+  a.unmount();
+  const old=async()=>{const e=Error('404: Not Found');e.status=404;throw e;};
+  const b=render(React.createElement(mod.MediaContext.Provider,{value:{read:old,key:'k3'}},React.createElement(mod.MediaImage,{path:'/srv/p/old.png'})));
+  const nat=await waitFor(()=>b.getByTestId('media-native'));
+  assert.match(nat.textContent,/MEDIA:\/srv\/p\/old\.png/,'le SDK reçoit la directive MEDIA native');
+  b.unmount();
+  const fake=async()=>({data_url:'data:text/html;base64,PHNjcmlwdD4='});
+  const c=render(React.createElement(mod.MediaContext.Provider,{value:{read:fake,key:'k4'}},React.createElement(mod.MediaImage,{path:'/srv/p/fake.png'})));
+  await waitFor(()=>c.getByTestId('media-fallback'));assert.equal(c.container.querySelector('img'),null);
+  c.unmount();
+});
+
+test('chat de Jarvis : une réponse avec MEDIA: affiche l’image via GET /projects/<id>/media',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const base=f.ctx.rest;f.ctx.rest=async(path,o)=>{
+    if(path.startsWith('/projects/test/media?')){f.calls.push(['rest','GET',path]);return {name:'capture.png',mime:'image/png',bytes:8,data_url:PNG};}
+    return base(path,o);};
+  const pc=mod.createProjects(sdk.host,f.ctx,()=>'mediakey-'+Math.random().toString(16).slice(2,10));
+  const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx,controller:pc}));
+  fireEvent.click(await waitFor(()=>v.getByRole('button',{name:'Ouvrir Projet d’origine'})));
+  await waitFor(()=>assert.ok(JSON.parse(f.files['project.json'].text).main?.session_id));
+  const mainId=JSON.parse(f.files['project.json'].text).main.session_id;
+  await until(()=>pc.state.views.main?.runtime);
+  const mainRt=pc.state.views.main.runtime;
+  const txt='Capture du test :\nMEDIA:/srv/hermes-projects/test/work/capture.png';
+  f.sessions[mainId].messages.push({role:'assistant',content:txt});
+  f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:10,payload:{text:txt}});
+  const main=v.getByRole('region',{name:'Agent principal'});
+  const fig=await waitFor(()=>within(main).getByTestId('media-image'));
+  assert.equal(fig.querySelector('img').getAttribute('src'),PNG);
+  assert.ok(f.calls.some(c=>c[0]==='rest'&&c[2]==='/projects/test/media?path='+encodeURIComponent('/srv/hermes-projects/test/work/capture.png')));
+  v.unmount();pc.dispose();
+});

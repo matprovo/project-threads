@@ -1,0 +1,98 @@
+# Bot inbox: let your Hermes bots write into a project
+
+A Hermes bot (your always-on main agent, a coding bot…) can drop a task into a project. The task shows
+up in the project's coordinator conversation **as a message from you**, tagged with the bot that relayed
+it ("Sent by Alice on your behalf"). The coordinator then handles it like anything you type: it answers
+and delegates it to a real thread. Work ends up inside the project instead of scattered across bots.
+
+## The one limit
+
+**A task reaches the coordinator only while the project is open in Hermes Desktop.** The coordinator
+conversation is driven by the Desktop plugin; the plugin moves queued tasks in when the project opens,
+after each coordinator reply, and every 15 seconds. While Desktop is closed (or another project is
+open), tasks wait in the project's queue, in order, and nothing is lost. The project's
+Settings → Environment → *Bot inbox* section shows this limit and the number of waiting tasks.
+
+## 1. Enable it (once, on the machine that hosts the Hermes data)
+
+The inbox is off until a token exists. Pick one:
+
+```sh
+# Option A (recommended, no service restart): a token file next to projects/
+umask 077
+python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > ~/hermes-projects/inbox.token
+chmod 600 ~/hermes-projects/inbox.token
+```
+
+Option B: set `HERMES_PROJECTS_INBOX_TOKEN` in the environment of the dashboard backend that serves
+`/api/plugins/hermes-projects` (needs a reload of that backend, never of the agent gateway).
+
+If you use `HERMES_PROJECTS_HOME`, the file goes in `$HERMES_PROJECTS_HOME/inbox.token`. Reopen the
+project in Desktop: Settings → Environment → *Bot inbox* now says "Enabled" and shows the exact command.
+
+## 2. How a bot drops a task (local, recommended)
+
+Any bot that can run a shell command on that machine, as the same user, uses the bundled script.
+It writes the project's queue directly (same lock as the backend), so it needs no network and no
+dashboard login:
+
+```sh
+python3 ~/.hermes/plugins/hermes-projects/scripts/project-inbox.py \
+  --project "My Project" --from research-bot "Fix the CSV export of the quotes page."
+```
+
+- `--project`: project **id** (`my-project`) or **name** (exact, case-insensitive, or a unique
+  part of it). `--list` prints every project with its id, name and waiting tasks. A default can be set
+  with `HERMES_PROJECTS_DEFAULT`.
+- `--from`: the bot's Hermes profile id, shown as the relay. Defaults to `HERMES_INBOX_FROM`, then
+  `HERMES_PROFILE`, then `bot`.
+- `--chantier`: optional stable slug (`csv-export`). It is passed to the coordinator so follow-ups on
+  the same work reuse the same thread.
+- The task text comes from the arguments or from stdin (8 KB max). The queue holds 50 tasks.
+- Exit codes: `0` queued, `2` unknown/ambiguous project or bad arguments, `3` inbox disabled,
+  `4` delivery error (e.g. queue full).
+
+Example instruction to give a bot (in its system prompt or a skill):
+
+> When I ask you to build or fix something that belongs to one of my projects, do not do the work
+> yourself. Run `python3 ~/.hermes/plugins/hermes-projects/scripts/project-inbox.py --list` to find the
+> project, then `… --project <id> --from <your profile id> "<the full task>"`, and tell me it is queued
+> for the project's coordinator (it is delivered when the project is open in Desktop).
+
+## 3. Remote bots (HTTP)
+
+A bot on another machine can call the plugin endpoint instead:
+
+```sh
+curl -sS -X POST "http://127.0.0.1:9122/api/plugins/hermes-projects/projects/my-project/inbox" \
+  -H "Content-Type: application/json" \
+  -H "X-Projects-Inbox-Token: $(cat ~/hermes-projects/inbox.token)" \
+  ${HERMES_AUTH:+-H "Authorization: $HERMES_AUTH"} \
+  -d '{"from": "research-bot", "text": "Fix the CSV export.", "chantier": "csv-export"}'
+```
+
+or `project-inbox.py --http --project <id> …` with `HERMES_PROJECTS_URL` (default
+`http://127.0.0.1:9122/api/plugins/hermes-projects`), `HERMES_PROJECTS_INBOX_TOKEN` and, when the
+dashboard is behind its own login, `HERMES_AUTH` (the full `Authorization` header value, as for
+`scripts/update.sh`). The endpoint answers `403` when the inbox is disabled, `401` on a wrong token,
+`422` on a bad sender/text, `429` when the queue is full. Use the project **id** here.
+
+## What it does not do
+
+- It does not wake the coordinator while Desktop is closed (see the limit above). An always-on relay
+  would need a persistent service holding a gateway connection; not part of this release.
+- It does not change any permission: the coordinator still delegates only to the bots allowed in the
+  project, and the inter-agent `messageagent` capability is not used.
+- Anyone who can run the script as your user, or who holds the token, can write in your name: keep
+  `inbox.token` at mode 600 and delete it to turn the inbox off.
+
+## API summary
+
+| Route | Auth | Effect |
+| --- | --- | --- |
+| `POST /projects/{id}/inbox` | `X-Projects-Inbox-Token` | queue `{from, text, chantier?}` |
+| `GET /projects/{id}/inbox` | dashboard | list waiting tasks (used by Desktop) |
+| `POST /projects/{id}/inbox/ack` | dashboard | remove delivered tasks `{ids: [...]}` |
+
+`GET /status` reports `inbox_enabled`. The queue is `projects/<id>/inbox.json` (never served by the
+file routes; `project.json` is untouched).

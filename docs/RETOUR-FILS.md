@@ -1,0 +1,102 @@
+# Retour des fils au coordinateur (0.6.21, Desktop fermé : 0.6.22)
+
+Comme dans Claude Projects : quand un fil que le coordinateur a délégué termine (ou échoue), le
+coordinateur en est prévenu et résume le résultat dans le chat principal, avec un lien vers le fil.
+
+## Constat avant 0.6.21 (sessions réelles du GX10, lues en lecture seule, 2026-12-12)
+- Projet « Hermes Dev » : Jarvis délègue à Julien à 02:32:17Z (bloc `hermes-delegate`), le fil reçoit
+  la consigne à 02:32:19Z et donne sa réponse finale à 02:45:48Z. **Aucun message** n'arrive ensuite
+  dans la session de Jarvis, et `project.json` garde le fil en `active`, résumé vide.
+- Projet « claude-project-plugin » : le fil échoue (« usage limit reached ») ; Jarvis n'en sait rien.
+
+## Fonctionnement
+1. Un tour **demandé par le coordinateur** (délégation, nouveau fil ou suite sur le même chantier) est
+   marqué `report_pending: true` dans `project.json`. Un tour tapé par la personne dans le fil ne l'est pas.
+2. À la fin de ce tour (`message.complete`), le plugin met à jour l'état du fil (statut, résumé) et
+   met en file un **retour** : la réponse finale (4000 caractères max) ou l'erreur.
+3. Le retour part dans la **vraie session du coordinateur** (`prompt.submit`, même voie qu'un message
+   tapé) quand celui-ci est inactif, **un à la fois** : plusieurs fils qui finissent ensemble ne relancent
+   pas le coordinateur en boucle. File gardée dans le stockage du plugin (`reports:<projet>`).
+4. Le message est enveloppé `[THREAD REPORT thread=… bot=… status=done|error title=…] … [/THREAD REPORT]`
+   avec la consigne « résume en 2 à 4 phrases, nomme le fil, ne redélègue pas sans raison ».
+   Le chat principal ne l'affiche pas comme une bulle : il montre une ligne
+   « ↩ Retour du fil « titre » (bot) · terminé » avec un bouton **Ouvrir le fil**, puis la réponse du coordinateur.
+5. **Rattrapage** : à l'ouverture du projet, chaque fil encore `active`/`creating` (ou `report_pending`)
+   est relu ; s'il a fini pendant que Desktop était fermé, son état réel est enregistré et, si c'était un
+   fil délégué (marqué, ou rattaché à un chantier), le retour est envoyé.
+
+## Desktop fermé (0.6.22) : `scripts/project-retour.py` en tâche planifiée native
+Vérifié en lecture seule dans le cœur installé sur le GX10 (hermes-agent 750c82d8c6) :
+- Le gateway est le seul propriétaire des sessions. `hermes chat --resume <session> --query-file f --oneshot`
+  passe par le gateway canonique (`hermes_cli/gateway_chat.py`) : session.resume puis prompt.submit, le tour
+  tourne DANS le gateway (pas de second écrivain). Auth = socket unix `~/.hermes/gateway.sock` (même utilisateur),
+  ticket à usage unique ; les sessions Desktop et CLI portent le même propriétaire (uid), la garde passe.
+- `hermes cron --deliver` ne sait pas viser une session (`session:<id>` n'existe pas) ; mais un job
+  `--no-agent --script` exécute un script de `~/.hermes/scripts/` dans le gateway, Desktop ouvert ou fermé.
+- Fin de tour fiable, lisible en sqlite `mode=ro` : `session_admissions` (status `terminal`, outcome
+  completed/failed/interrupted…) dans `~/.hermes/profiles/<bot>/state.db` ; texte = dernier message
+  assistant `finish_reason='stop'`.
+
+Ce que fait le script à chaque passage (rien sur stdout, journal `~/hermes-projects/retour.log`) :
+1. fils délégués (`report_pending`, ou rattachés à un chantier et encore `active`) dont le dernier tour est
+   terminé (ou échoué) depuis plus de 90 s (Desktop ouvert le rapporte lui-même en direct) ;
+2. saute si la session du coordinateur contient déjà ce retour (même fil, même `ref` = hash FNV-1a de la
+   réponse, calculé pareil dans plugin.js) et saute si le coordinateur est en plein tour ;
+3. sinon `hermes [-p bot] chat --resume <session coordinateur> --query-file … --oneshot -Q` ;
+4. un seul retour par passage.
+Desktop, à la réouverture, ne reposte pas un retour déjà présent (même `ref`).
+
+### Mise en place sur la machine Hermes (une fois, par la personne)
+```bash
+mkdir -p ~/.hermes/scripts
+cp ~/.hermes/plugins/hermes-projects/scripts/project-retour.py ~/.hermes/scripts/
+python3 ~/.hermes/scripts/project-retour.py --dry-run; tail -n 5 ~/hermes-projects/retour.log   # n'envoie rien
+hermes cron create "every 2m" --no-agent --script project-retour.py --deliver local --name hermes-projects-retour
+hermes cron list            # noter l'id ; `hermes cron pause <id>` / `hermes cron remove <id>` pour arrêter
+```
+Aucun redémarrage (ni gateway, ni :9122/:9135), aucune permission ni config de profil modifiée.
+`scripts/update.sh` rafraîchit la copie de `~/.hermes/scripts/` si elle existe ; il ne crée jamais la tâche.
+
+## Limites
+- Sans la tâche planifiée, un fil qui finit Desktop fermé est rattrapé à la réouverture, pas en direct.
+- Avec `display.busy_input_mode: steer`, un retour soumis pendant un tour du coordinateur pourrait être
+  glissé dans ce tour : le script attend donc que le coordinateur soit inactif (à confirmer en recette).
+- « Attend ta réponse » n'est pas détecté automatiquement : le gateway n'expose pas d'événement
+  d'attente fiable au plugin ; l'état reste réglable à la main dans le fil.
+- Un tour arrêté par la personne (interruption) n'est pas rapporté.
+
+## Coordinateur autonome (0.6.23)
+Constat (session réelle de Jarvis, projet hermes-dev, 2026-12-12) : la délégation marchait (2 blocs → 2 fils
+ouverts en 1–2 s), mais Jarvis attendait un « go » à chaque étape et faisait lui-même des vérifications
+(terminal) au lieu de déléguer ; à « qu'est-ce que t'en penses ? » il proposait sans lancer. La consigne
+n'était envoyée qu'au premier message (150 messages plus tôt), et le retour de fil disait « ne redélègue pas ».
+- Consigne coordinateur : déléguer d'office toute demande de faire/corriger/vérifier/enquêter/installer/préparer,
+  sans attendre de « go » ni lancer ses propres outils ; à une demande d'avis, répondre en 2–3 phrases et lancer
+  l'étape sûre et réversible ; enchaîner l'étape suivante quand un fil rend compte ; ne demander qu'avant
+  une action irréversible, la production, une dépense ou un changement d'objectif, par UNE question oui/non.
+- Retour de fil : « ne refais pas le travail du fil » + « enchaîne l'étape suivante sans redemander ».
+- Le contexte (avec ces règles) repart quand les règles ou la liste de bots changent (une nouvelle version les
+  renvoie donc une fois) et toutes les 12 réponses du coordinateur.
+
+## Aller-retour automatique coordinateur ↔ fil (0.6.24)
+Le retour remontait, mais la relance de Jarvis vers le fil n'était exécutée que par Desktop ouvert : Desktop
+fermé, la boucle s'arrêtait après le premier retour.
+- **Desktop fermé** : à chaque passage, `project-retour.py` lit les 3 dernières réponses du coordinateur ; une
+  consigne `hermes-delegate` vers un chantier qui a DÉJÀ son fil (même bot, fil non clos, fil au repos,
+  réponse vieille de plus de 60 s) est envoyée à ce fil (`hermes -p <bot> chat --resume <fil> --oneshot`,
+  détaché : le passage n'attend pas). Le fil est marqué `report_pending`, donc son retour remonte au
+  coordinateur au passage suivant → la boucle se ferme toute seule. Un NOUVEAU chantier reste pour Desktop.
+- **Desktop ouvert / à l'ouverture** : les consignes écrites pendant la fermeture sont exécutées une fois.
+- **Une seule exécution** : registre `main.delegated_refs` (hash de bot+chantier+tâche, même calcul JS/Python).
+  Au premier passage, l'historique existant est seulement enregistré, jamais rejoué.
+- **Garde-fou** : au plus 6 relances automatiques d'affilée par fil (`threads[k].auto_rounds`) ; au-delà, la
+  relance n'est pas envoyée et Desktop affiche pourquoi.
+- **Tu reprends la main** : un message de ta part au coordinateur ou dans le fil remet le compteur à zéro, et
+  un tour que tu tapes dans le fil n'est pas renvoyé au coordinateur.
+
+## Aucun nom figé (0.6.25)
+Le plugin ne fixe aucun nom de bot, de profil ni de modèle. Le coordinateur d'un projet vient de
+`main.bot`, puis `coordinator_bot` du projet, puis `default_coordinator_bot` de `settings.json`, et
+seulement en dernier du profil racine de Hermes (`default`, celui de `~/.hermes`). Même ordre dans le
+Desktop, le backend et `scripts/project-retour.py`. Les modèles sont toujours lus dans le catalogue
+Hermes de l'installation.
