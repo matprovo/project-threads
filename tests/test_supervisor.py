@@ -116,6 +116,22 @@ class Supervisor(Base):
         self.assertEqual((rec['session_id'], rec['status']), ('stored-late-7', 'active'))
         self.assertEqual(len(self.creates()), 1)
 
+    def test_creation_refused_by_hermes_ends_the_thread_in_error_not_creating(self):
+        self.directive()
+        self.env['FAKE_NO_SESSION'] = '1'
+        __import__('subprocess').run([sys.executable, '-I', str(SCRIPT), '--new-thread-settle', '1'],
+                                     env={**self.env, 'FAKE_CODE': '0'}, capture_output=True, text=True, timeout=90)
+        (key, rec), = self.proj()['threads'].items()
+        self.assertEqual(rec['status'], 'creating')
+        (self.root / '.retour-queue' / (key + '.err')).write_text(
+            "No session found matching 'demo · X' and a new titled session could not be created.\n")
+        self.run_script()
+        rec = self.proj()['threads'][key]
+        self.assertEqual((rec['session_id'], rec['status']), (None, 'error'))
+        self.assertNotIn('report_pending', rec, 'no session: nothing will ever be reported from it')
+        self.assertIn('could not be created', rec['summary'])
+        self.assertEqual(len(self.creates()), 1, 'never launched twice')
+
     def test_bot_not_allowed_in_the_project_is_never_launched(self):
         self.directive(text='```hermes-delegate\n{"bot":"mallory","task":"Fais X."}\n```')
         self.run_script()

@@ -94,6 +94,30 @@ class MandateReturn(Base):
         self.assertRegex(r['text'], r'^\[MANDATE RESULT id=%s project=demo status=failed\]' % self.mid)
         self.assertIn('N’appelle pas message_agent', r['text'])
 
+    def test_thread_never_created_ends_the_mandate_failed_and_returns_once(self):
+        # Seen on a real GX10: the gateway stalled, `chat --create-if-missing` exited before any session,
+        # the thread stayed without session_id and report_pending: the mandate must still come back.
+        for st in ('uncertain_create', 'error'):
+            with self.subTest(st=st):
+                self.mid = self.drop('Tâche %s.' % st, age=3600)
+                self.threads(session_id=None, status=st, report_pending=True, summary='')
+                before = len(self.results())
+                self.run_script()
+                r = self.results()[before:]
+                self.assertEqual(len(r), 1)
+                self.assertRegex(r[0]['text'], r'^\[MANDATE RESULT id=%s project=demo status=failed source=bob\]' % self.mid)
+                self.assertIn('(alice, %s)' % st, r[0]['text'])
+                self.assertEqual(self.record()['status'], 'failed')
+                self.run_script()
+                self.assertEqual(len(self.results()), before + 1, 'never returned twice')
+
+    def test_mandate_stuck_on_a_thread_gives_up_after_the_deadline(self):
+        self.mid = self.drop('Tâche figée.', age=8 * 86400)
+        self.threads(status='active', report_pending=True)
+        self.run_script()
+        (r,) = self.results()
+        self.assertRegex(r['text'], r'^\[MANDATE RESULT id=%s project=demo status=failed' % self.mid)
+
     def test_send_failure_is_recorded_and_not_retried_at_once(self):
         self.threads()
         self.turn(self.alice, 'th-1', text='Fini.')
