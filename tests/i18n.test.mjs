@@ -167,8 +167,8 @@ test('agent-facing text follows the language; transcripts read context markers o
 test('custom views saved with French state labels (≤ 0.6.2) migrate to stable ids',()=>{
   const out=mod.sanitizeViews([{name:'Old',buckets:['Attend ta réponse','À réviser','Clos','Terminés','En cours','Bloqués']}]);
   assert.deepEqual(out[0].buckets,['waiting','review','closed','done','running','blocked']);
-  mod.setLocale('en');assert.deepEqual(mod.GROUPS.map(mod.bucketLabel),['Waiting for you','Blocked','To review','Running','Done','Closed']);
-  mod.setLocale('fr');assert.deepEqual(mod.GROUPS.map(mod.bucketLabel),['Attend ta réponse','Bloqués','À réviser','En cours','Terminés','Clos']);
+  mod.setLocale('en');assert.deepEqual(mod.GROUPS.map(mod.bucketLabel),['Waiting on you','Blocked','Ready for review','In progress','Idle','Resolved']);
+  mod.setLocale('fr');assert.deepEqual(mod.GROUPS.map(mod.bucketLabel),['Attend ta réponse','Bloqués','Prêts pour revue','En cours','Inactifs','Résolus']);
   mod.setLocale('en');
 });
 

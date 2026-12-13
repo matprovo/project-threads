@@ -169,8 +169,9 @@ test('Claude-like journey: cards → project, Agent principal centre, thread rig
   f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:20,payload:{text:'Alice a listé trois mots : voir le fil.'}});
   await until(()=>pc.state.views.main.running===false);
   // back to list
+  { const tm=v.getByTestId('thread-meta'); for(const c of ['agent','engine','state','session'])assert.ok(tm.querySelector('[data-chip="'+c+'"]'),c); assert.match(tm.textContent,/Hermes Native/); }
   fireEvent.click(v.getByRole('button',{name:'Retour aux fils'}));
-  await waitFor(()=>v.getByRole('region',{name:'Terminés'}));assert.ok(within(v.getByRole('region',{name:'Terminés'})).getByText('un deux trois'));
+  await waitFor(()=>v.getByRole('region',{name:'Inactifs'}));assert.ok(within(v.getByRole('region',{name:'Inactifs'})).getByText('un deux trois'));
   // context
   fireEvent.click(v.getByRole('tab',{name:'Context'}));
   fireEvent.change(v.getByRole('textbox',{name:'CONTEXT.md'}),{target:{value:'# demo\nCTX-NEW'}});
@@ -227,13 +228,13 @@ test('the panel « + » adds a view (not a thread) and there is no manual thread
   fireEvent.click(v.getByRole('button',{name:'Ajouter une vue'}));
   const dlg=await waitFor(()=>v.getByRole('dialog',{name:'Ajouter une vue'}));
   assert.match(dlg.textContent,/Tâches planifiées/);assert.doesNotMatch(dlg.textContent,/Bientôt/);
-  fireEvent.change(within(dlg).getByRole('textbox',{name:'Nom de la vue'}),{target:{value:'À réviser'}});
-  fireEvent.click(within(dlg).getByRole('checkbox',{name:'À réviser'}));
+  fireEvent.change(within(dlg).getByRole('textbox',{name:'Nom de la vue'}),{target:{value:'Prêts pour revue'}});
+  fireEvent.click(within(dlg).getByRole('checkbox',{name:'Prêts pour revue'}));
   fireEvent.click(within(dlg).getByRole('button',{name:'Créer la vue'}));
   await waitFor(()=>assert.equal(JSON.parse(f.files['project.json'].text).views.length,1));
   const saved=JSON.parse(f.files['project.json'].text).views[0];
-  assert.equal(saved.name,'À réviser');assert.deepEqual(saved.buckets,['review']);
-  await waitFor(()=>v.getByRole('tab',{name:'À réviser'}));   // la vue apparaît comme onglet
+  assert.equal(saved.name,'Prêts pour revue');assert.deepEqual(saved.buckets,['review']);
+  await waitFor(()=>v.getByRole('tab',{name:'Prêts pour revue'}));   // la vue apparaît comme onglet
   v.unmount();
 });
 
@@ -2530,7 +2531,7 @@ test('restart the coordinator: stops its turn, new conversation, old one kept; f
   await pc.send('main', 'Où en est l’export ?');
   const first = f.sessions[pc.record('main').session_id].messages[0].content;
   assert.match(first, /Contexte du projet/);
-  assert.match(first, /\[Fils du projet[^\]]*\]\n- Export CSV · Alice · chantier export · Terminés — Export corrigé\./);
+  assert.match(first, /\[Fils du projet[^\]]*\]\n- Export CSV · Alice · chantier export · Inactifs — Export corrigé\./);
   assert.equal(mod.splitPrompt(first).body, 'Où en est l’export ?', 'context and snapshot hidden in the chat');
   // the snapshot is not part of the context hash: a later turn does not resend it
   f.emit({type: 'message.complete', session_id: pc.state.views.main.runtime, profile: 'default', seq: 20, payload: {text: 'ok'}});

@@ -135,6 +135,14 @@ def report_ref(text: str) -> str:
 DELEG = re.compile(r'```hermes-(?:delegate|suggest|memory)[ \t]*\r?\n[\s\S]*?```')   # every plugin block, hidden like PLUGIN_BLOCKS_RE
 DELEG_BODY = re.compile(r'```hermes-delegate[ \t]*\r?\n([\s\S]*?)```')
 MAX_AUTO_ROUNDS = 6   # same as plugin.js
+
+
+def max_rounds(conf=None):
+    """Automatic follow-up limit: settings.json delegation.max_auto_rounds (1-20, same rule as the
+    backend and plugin.js), else the built-in default."""
+    d = conf.get('delegation') if isinstance(conf, dict) and isinstance(conf.get('delegation'), dict) else {}
+    v = d.get('max_auto_rounds')
+    return v if isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 20 else MAX_AUTO_ROUNDS
 MANDATE_RE = re.compile(r'(?:m|in)-[0-9a-f]{12}')
 HARNESS_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,39}')
 NATIVE = 'hermes-native'
@@ -491,7 +499,7 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
                 r.pop('relaunched_at', None)
                 r['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
                 tag_mandate(r, d.get('mandate'))
-        if rounds >= MAX_AUTO_ROUNDS:
+        if rounds >= max_rounds(conf):
             if not dry:
                 write_project(pj, lambda p: mark(p, False))
             log('%s/%s: aller-retour automatique arrêté (%d relances)' % (pid, key, rounds))
@@ -508,7 +516,7 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
         try:
             # Detached: the thread works in the gateway; this pass does not wait for it.
             subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-            log('%s/%s: relance du fil par le coordinateur (tour %d/%d, ref=%s)' % (pid, key, rounds + 1, MAX_AUTO_ROUNDS, ref))
+            log('%s/%s: relance du fil par le coordinateur (tour %d/%d, ref=%s)' % (pid, key, rounds + 1, max_rounds(conf), ref))
             sent += 1
         except OSError as e:
             log('%s/%s: relance impossible (%s)' % (pid, key, e))
@@ -963,9 +971,9 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                     write_project(pj, queue)
                     log('%s/%s: suite mise en attente (tour en cours)' % (pid, old_key))
                     return 0
-                if int(old.get('auto_rounds') or 0) >= MAX_AUTO_ROUNDS:
+                if int(old.get('auto_rounds') or 0) >= max_rounds(conf):
                     write_project(pj, lambda p, r=ref: _finish_delegation(p, r))
-                    log('%s/%s: aller-retour automatique arrêté (%d relances)' % (pid, old_key, MAX_AUTO_ROUNDS))
+                    log('%s/%s: aller-retour automatique arrêté (%d relances)' % (pid, old_key, max_rounds(conf)))
                     continue
                 sid = (old.get('harness_session') or {}).get('session_id')
                 try:
