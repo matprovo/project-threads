@@ -31,6 +31,9 @@ THREAD_ID = re.compile(r'^[0-9A-Za-z][0-9A-Za-z-]{7,63}$')
 
 class Codex(H.Adapter):
     id, label = 'codex', 'Codex'
+    BINARY_NAMES = ('codex',)
+    INSTALL = ('curl -fsSL https://chatgpt.com/codex/install.sh | sh', 'npm install -g @openai/codex')
+    LOGIN = 'codex login'
     MIN_VERSION = (0, 30, 0)
     SANDBOX = {'read-only': 'read-only', 'workspace-write': 'workspace-write'}
     FLAGS = ('--json', '--sandbox', '--skip-git-repo-check', '--model', '--output-schema', '--cd', '--ignore-rules')
@@ -40,14 +43,11 @@ class Codex(H.Adapter):
     def auth_mode(self):
         return self.options.get('auth_mode', 'subscription')
 
-    def binary(self):
-        return self.options.get('binary') or shutil.which('codex', path=self.base_env.get('PATH'))
-
     def env(self):
         extra = list(self.options.get('env_pass') or []) + ['CODEX_HOME']   # where Codex keeps its own sign-in
         if self.auth_mode == 'api':
             extra.append('CODEX_API_KEY')
-        env = H.child_env(extra, self.base_env)
+        env = self.with_bin_path(H.child_env(extra, self.base_env))
         if self.auth_mode == 'subscription':
             for k in ('OPENAI_API_KEY', 'CODEX_API_KEY'):
                 env.pop(k, None)
@@ -56,7 +56,7 @@ class Codex(H.Adapter):
     def detect(self):
         b = self.binary()
         if not b:
-            return {'installed': False, 'binary': None, 'version': None}
+            return self.not_found()
         code, out, err = H._run([b, '--version'], self.env(), 15)
         m = H.VERSION_RE.search(out + err)
         if code != 0 or not m:

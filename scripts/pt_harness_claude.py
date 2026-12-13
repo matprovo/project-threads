@@ -41,6 +41,9 @@ class ClaudeCode(Adapter):
     (`--strict-mcp-config --mcp-config …`). Permissions: mode from the effective level, never
     bypassPermissions, prompts denied (`--permission-prompts none`) since nobody answers a background run."""
     id, label = 'claude-code', 'Claude Code'
+    BINARY_NAMES = ('claude',)
+    INSTALL = ('curl -fsSL https://claude.ai/install.sh | bash', 'npm install -g @anthropic-ai/claude-code@latest')
+    LOGIN = 'claude auth login'
     MIN_VERSION = (2, 0, 0)
     PERMISSION_MODE = {'read-only': 'plan', 'workspace-write': 'acceptEdits', 'full': 'auto'}
     SUBSCRIPTION_METHODS = ('claude.ai', 'oauth_token')
@@ -54,14 +57,11 @@ class ClaudeCode(Adapter):
     def auth_mode(self):
         return self.options.get('auth_mode', 'subscription')
 
-    def binary(self):
-        return self.options.get('binary') or shutil.which('claude', path=self.base_env.get('PATH'))
-
     def env(self):
         extra = list(self.options.get('env_pass') or [])
         if self.auth_mode == 'api':
             extra.append('ANTHROPIC_API_KEY')     # only in API mode, from the service's own environment
-        env = child_env(extra, self.base_env)
+        env = self.with_bin_path(child_env(extra, self.base_env))
         if self.auth_mode == 'subscription':
             for k in ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_SIMPLE'):
                 env.pop(k, None)
@@ -70,7 +70,7 @@ class ClaudeCode(Adapter):
     def detect(self):
         b = self.binary()
         if not b:
-            return {'installed': False, 'binary': None, 'version': None}
+            return self.not_found()
         code, out, err = _run([b, '--version'], self.env(), 15)
         m = VERSION_RE.search(out)
         if code != 0 or not m:

@@ -638,3 +638,12 @@ class HarnessDiagnostics(unittest.TestCase):
             self.assertEqual(probed['engines']['future-engine']['error'], 'not_implemented')
             self.assertIn('hermes-native', probed['implemented'])
             self.assertTrue((home / 'hermes-projects' / 'harnesses.status.json').is_file())
+            # « Re-detect » also reports the implemented engines that are not enabled yet
+            for hid in [h for h in probed['implemented'] if h != 'hermes-native']:
+                self.assertIn(hid, probed['engines'])
+                self.assertIn('searched', probed['engines'][hid])
+            # a typed path: only checked, never saved here
+            r = c.post('/harnesses/check-binary', json={'harness': 'codex', 'path': 'relative/codex'})
+            self.assertEqual(r.json(), {'ok': False, 'reason': 'not_absolute'})
+            self.assertEqual(c.post('/harnesses/check-binary', json={'harness': 'hermes-native', 'path': '/bin/sh'}).status_code, 422)
+            self.assertNotIn('binary', json.loads((home / 'hermes-projects' / 'settings.json').read_text())['harnesses']['engines'].get('codex', {}))

@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.8.11';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.8.12';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -860,8 +860,29 @@ export const MESSAGES = {
     'ps.h.defaultHint': 'Used for NEW work when neither the thread, the agent nor the project chooses. Existing projects, threads and sessions keep their engine.',
     'ps.h.notEnabled': '{engine} is not enabled.',
     'ps.h.engines': 'Engines',
-    'ps.h.test': 'Test again',
-    'ps.h.testing': 'Testing…',
+    'ps.h.test': 'Re-detect',
+    'ps.h.testing': 'Detecting…',
+    'ps.h.foundAt': 'Found at',
+    'ps.h.loginHint': 'Installed but not signed in. Run this once in a terminal on the machine that runs the sessions, then press Re-detect:',
+    'ps.h.copyCmd': 'Copy {cmd}',
+    'ps.h.why.notFound': '{engine} was not found on the machine that runs the sessions.',
+    'ps.h.why.configuredMissing': 'The saved path does not exist: {path}',
+    'ps.h.why.configuredNotExec': 'The saved path is not executable: {path}',
+    'ps.h.why.noVersion': 'Found {path}, but it did not answer --version.',
+    'ps.h.showSearched': 'Where I looked ({n})',
+    'ps.h.hideSearched': 'Hide the folders',
+    'ps.h.installHint': 'Official install command (run it yourself in a terminal; the plugin never installs anything):',
+    'ps.h.thenLogin': 'Then sign in once:',
+    'ps.h.orPath': 'Already installed elsewhere? Paste the full path of the program below.',
+    'ps.h.checkSave': 'Check and save',
+    'ps.h.checking': 'Checking…',
+    'ps.h.binaryCleared': 'Path removed: automatic search again.',
+    'ps.h.check.ok': 'OK: version {version}. Saved and re-detected.',
+    'ps.h.check.not_absolute': 'Give the full path starting with / (no ..).',
+    'ps.h.check.missing': 'No file at {path}.',
+    'ps.h.check.not_executable': '{path} is not executable.',
+    'ps.h.check.no_version': '{path} did not answer --version. {output}',
+    'ps.h.check.error': 'Check failed. {output}',
     'ps.h.probeFailed': 'Test failed: {error}',
     'ps.h.isDefault': 'default',
     'ps.h.alwaysOn': 'always on',
@@ -884,8 +905,8 @@ export const MESSAGES = {
     'ps.h.api': 'API',
     'ps.h.model': 'Model',
     'ps.h.modelHint': 'Empty = the engine’s own default.',
-    'ps.h.binary': 'Command',
-    'ps.h.binaryHint': 'Empty = found on the PATH of the machine that runs the sessions.',
+    'ps.h.binary': 'Program path',
+    'ps.h.binaryHint': 'Empty = automatic search (PATH, ~/.local/bin, npm, nvm, Homebrew…). Only “--version” is run to check it.',
     'ps.h.noSecrets': 'No token or key is ever stored here. Each engine keeps its own sign-in.',
     'ps.agents.intro': 'Profiles discovered from your Hermes roster on this connection. Models, skills and tools of a profile are set in Hermes.',
     'ps.agents.noRoster': 'No profile reachable on this connection. Open the Desktop on the machine that runs the bots, or check the connection.',
@@ -1737,8 +1758,29 @@ export const MESSAGES = {
     'ps.h.defaultHint': 'Utilisé pour les NOUVEAUX travaux quand ni le fil, ni l’agent, ni le projet ne choisit. Les projets, fils et sessions existants gardent leur moteur.',
     'ps.h.notEnabled': '{engine} n’est pas activé.',
     'ps.h.engines': 'Moteurs',
-    'ps.h.test': 'Tester à nouveau',
-    'ps.h.testing': 'Test en cours…',
+    'ps.h.test': 'Re-détecter',
+    'ps.h.testing': 'Détection…',
+    'ps.h.foundAt': 'Trouvé à',
+    'ps.h.loginHint': 'Installé mais pas connecté. Lance une fois cette commande dans un terminal de la machine qui fait tourner les sessions, puis clique sur Re-détecter :',
+    'ps.h.copyCmd': 'Copier {cmd}',
+    'ps.h.why.notFound': '{engine} est introuvable sur la machine qui fait tourner les sessions.',
+    'ps.h.why.configuredMissing': 'Le chemin enregistré n’existe pas : {path}',
+    'ps.h.why.configuredNotExec': 'Le chemin enregistré n’est pas exécutable : {path}',
+    'ps.h.why.noVersion': '{path} existe mais ne répond pas à --version.',
+    'ps.h.showSearched': 'Où j’ai cherché ({n})',
+    'ps.h.hideSearched': 'Masquer les dossiers',
+    'ps.h.installHint': 'Commande d’installation officielle (à lancer toi-même dans un terminal ; le plugin n’installe jamais rien) :',
+    'ps.h.thenLogin': 'Puis connecte-toi une fois :',
+    'ps.h.orPath': 'Déjà installé ailleurs ? Colle le chemin complet du programme ci-dessous.',
+    'ps.h.checkSave': 'Vérifier et enregistrer',
+    'ps.h.checking': 'Vérification…',
+    'ps.h.binaryCleared': 'Chemin retiré : recherche automatique.',
+    'ps.h.check.ok': 'OK : version {version}. Enregistré et re-détecté.',
+    'ps.h.check.not_absolute': 'Donne le chemin complet qui commence par / (sans ..).',
+    'ps.h.check.missing': 'Aucun fichier à {path}.',
+    'ps.h.check.not_executable': '{path} n’est pas exécutable.',
+    'ps.h.check.no_version': '{path} ne répond pas à --version. {output}',
+    'ps.h.check.error': 'Vérification impossible. {output}',
     'ps.h.probeFailed': 'Échec du test : {error}',
     'ps.h.isDefault': 'défaut',
     'ps.h.alwaysOn': 'toujours actif',
@@ -1761,8 +1803,8 @@ export const MESSAGES = {
     'ps.h.api': 'API',
     'ps.h.model': 'Modèle',
     'ps.h.modelHint': 'Vide = le défaut du moteur.',
-    'ps.h.binary': 'Commande',
-    'ps.h.binaryHint': 'Vide = trouvée dans le PATH de la machine qui fait tourner les sessions.',
+    'ps.h.binary': 'Chemin du programme',
+    'ps.h.binaryHint': 'Vide = recherche automatique (PATH, ~/.local/bin, npm, nvm, Homebrew…). Seul « --version » est lancé pour le vérifier.',
     'ps.h.noSecrets': 'Aucun jeton ni clé n’est jamais stocké ici. Chaque moteur garde sa propre connexion.',
     'ps.agents.intro': 'Profils découverts dans ton roster Hermes sur cette connexion. Modèles, skills et outils d’un profil se règlent dans Hermes.',
     'ps.agents.noRoster': 'Aucun profil joignable sur cette connexion. Ouvre le Desktop sur la machine des bots, ou vérifie la connexion.',
@@ -6305,7 +6347,12 @@ export function normalizeRegistry(raw, known = []) {
       capabilities: Object.entries(caps).filter(([, v]) => v && v !== 'none' && v !== 'unknown' && !(Array.isArray(v) && !v.length))
         .map(([k, v]) => v === true ? k : k + ': ' + (Array.isArray(v) ? v.join(' / ') : String(v))).sort(),
       unknowns: Array.isArray(e.unknowns) ? e.unknowns.map(String).slice(0, 20) : [],
-      probedAt: sv(e.probed_at), error: sv(e.error)};
+      probedAt: sv(e.probed_at), error: sv(e.error),
+      // Where the binary was found, or where it was looked for, and the official commands to copy.
+      binary: sv(e.binary), configured: sv(e.configured), reason: sv(e.reason), detectError: sv(e.detect_error),
+      searched: Array.isArray(e.searched) ? e.searched.filter(x => typeof x === 'string').slice(0, 40) : [],
+      install: Array.isArray(e.install) ? e.install.filter(x => typeof x === 'string').slice(0, 4) : [],
+      loginCmd: sv(e.login) || sv(auth.login)};
   });
   const errs = src.load_errors && typeof src.load_errors === 'object' ? src.load_errors : {};
   return {missing, contract: Number(src.contract) || 0, updatedAt: sv(src.updated_at),
@@ -6423,11 +6470,17 @@ export function settingsStore(ctx, h = host) {
     try { await ctx.rest('/harnesses/probe', {method: 'POST', body: {}}); emit({registry: await loadRegistry(), error: ''}); }
     catch (e) { emit({error: t('ps.h.probeFailed', {error: errText(e)})}); }
   }
+  // Chemin tapé par la personne : le backend vérifie qu'il existe, est exécutable, et n'exécute que
+  // « <chemin> --version ». Rien n'est enregistré ici.
+  async function checkBinary(harness, path) {
+    try { return await ctx.rest('/harnesses/check-binary', {method: 'POST', body: {harness, path}}); }
+    catch (e) { return {ok: false, reason: 'error', output: errText(e)}; }
+  }
   async function exportConfig() {
     try { const out = await ctx.rest('/settings/export'); emit({exported: JSON.stringify(out, null, 2)}); return out; }
     catch (e) { emit({error: settingsError(e)}); return null; }
   }
-  const store = {get: () => state, subscribe: f => { subs.add(f); return () => subs.delete(f); }, load, save, restore, probe, exportConfig, refreshStatus, stale};
+  const store = {get: () => state, subscribe: f => { subs.add(f); return () => subs.delete(f); }, load, save, restore, probe, exportConfig, refreshStatus, stale, checkBinary};
   STORES.set(ctx, store);
   return store;
 }
@@ -6529,7 +6582,7 @@ function EngineCard({e, conf, st, store}) {
   const enabled = conf.enabled.includes(e.id);
   const engineConf = conf.engines[e.id] && typeof conf.engines[e.id] === 'object' ? conf.engines[e.id] : {};
   const save = f => store.save(f).catch(() => {});
-  const [model, setModel] = useState(null), [binary, setBinary] = useState(null);
+  const [model, setModel] = useState(null);
   const installed = e.installed === true ? t('ps.h.installed', {version: e.version || t('ps.h.versionUnknown')}) : e.installed === false ? t('ps.h.notInstalled') : e.probed ? t('ps.h.notDetected') : t('ps.h.notProbed');
   const set = (k, v) => save(d => setPath(d, ['harnesses', 'engines', e.id, k], v));
   return jsxs('section', {'data-testid': 'ps-engine-' + e.id, 'aria-label': e.label, style: {border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', borderRadius: 8, padding: '10px 12px', margin: '8px 0', display: 'flex', flexDirection: 'column', gap: 6}, children: [
@@ -6544,7 +6597,11 @@ function EngineCard({e, conf, st, store}) {
       e.native ? null : jsxs('span', {'data-testid': 'ps-engine-auth', style: {display: 'inline-flex', alignItems: 'center', gap: 4}, children: [jsx(Dot, {tone: AUTH_TONE[e.auth.state]}), t('ps.h.auth.' + e.auth.state) + (e.auth.method ? ' · ' + e.auth.method : '')]}),
       e.probedAt ? jsx('span', {style: S.muted, children: t('ps.h.probedAt', {ago: ago(e.probedAt)})}) : null]}),
     e.error ? jsx('p', {role: 'alert', style: {margin: 0, ...S.small, color: 'var(--ui-red)'}, children: e.error}) : null,
-    !e.native && e.auth.state !== 'ok' && e.auth.login ? jsx(Note, {children: t('ps.h.login', {cmd: e.auth.login})}) : null,
+    !e.native && e.installed && e.binary ? jsxs('div', {'data-testid': 'ps-engine-found', 'data-selectable-text': 'true', style: {...S.small, ...S.muted, ...SELECTABLE}, children: [t('ps.h.foundAt') + ' ', jsx('code', {style: MONO, children: e.binary})]}) : null,
+    !e.native && e.implemented && e.installed === false ? jsx(EngineMissing, {e}) : null,
+    !e.native && e.installed && e.auth.state !== 'ok' && (e.loginCmd || e.auth.login) ? jsxs('div', {'data-testid': 'ps-engine-login', style: {display: 'flex', flexDirection: 'column', gap: 4}, children: [
+      jsx(Note, {children: t('ps.h.loginHint')}), jsx(CopyCommand, {cmd: e.loginCmd || e.auth.login})]}) : null,
+    !e.native && e.implemented ? jsx(BinaryPathRow, {e, engineConf, st, store}) : null,
     !e.native && !e.implemented ? jsx(Note, {tone: 'warn', children: t('ps.h.notImplemented')}) : null,
     e.capabilities.length ? jsx('div', {'data-testid': 'ps-engine-caps', style: {display: 'flex', flexWrap: 'wrap', gap: 4}, children: e.capabilities.map(c => jsx(Tag, {size: 'xs', children: c}, c))}) : null,
     e.unknowns.length ? jsx(Note, {children: t('ps.h.unknowns', {list: e.unknowns.join(', ')})}) : null,
@@ -6553,14 +6610,78 @@ function EngineCard({e, conf, st, store}) {
         onChange: v => set('auth_mode', v === 'subscription' ? undefined : v), options: [{id: 'subscription', label: t('ps.h.subscription')}, {id: 'api', label: t('ps.h.api')}]})}),
       jsx(Row, {title: t('ps.h.model'), description: t('ps.h.modelHint'), action: jsx(Field, {'aria-label': t('ps.h.model') + ' — ' + e.label, maxLength: 120, disabled: !st.meta, placeholder: t('ps.default'),
         value: model ?? (engineConf.model || ''), onChange: ev => setModel(ev.target.value), onBlur: () => { if (model !== null && model.trim() !== (engineConf.model || '')) set('model', model.trim()); setModel(null); }})}),
-      jsx(Row, {title: t('ps.h.binary'), description: t('ps.h.binaryHint'), action: jsx(Field, {'aria-label': t('ps.h.binary') + ' — ' + e.label, maxLength: 300, disabled: !st.meta, placeholder: t('ps.default'),
-        value: binary ?? (engineConf.binary || ''), onChange: ev => setBinary(ev.target.value), onBlur: () => { if (binary !== null && binary.trim() !== (engineConf.binary || '')) set('binary', binary.trim()); setBinary(null); }})})
     ]}) : null
   ]});
+}
+const MONO = {fontFamily: 'var(--portal-font-mono, var(--font-mono, ui-monospace, monospace))', fontSize: 12, overflowWrap: 'anywhere'};
+// Commande officielle à copier (installation, connexion) : jamais exécutée par le plugin.
+export function CopyCommand({cmd}) {
+  const [copied, setCopied] = useState(false);
+  const copy = () => Promise.resolve(navigator.clipboard?.writeText?.(cmd)).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); }).catch(() => {});
+  return jsxs('div', {'data-testid': 'copy-command', 'data-selectable-text': 'true', style: {display: 'flex', alignItems: 'center', gap: 6, padding: '4px 4px 4px 8px', borderRadius: 6,
+    border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', background: 'var(--ui-inline-code-background, transparent)', ...SELECTABLE}, children: [
+      jsx('code', {style: {...MONO, flex: 1, minWidth: 0}, children: cmd}),
+      jsx(Ghost, {icon: copied ? 'check' : 'copy', label: copied ? t('tr.copied') : t('ps.h.copyCmd', {cmd}), onClick: copy})]});
+}
+// Moteur introuvable : pourquoi, où on a cherché, commandes officielles d'installation et de connexion.
+function EngineMissing({e}) {
+  const [open, setOpen] = useState(false);
+  const why = e.reason === 'configured_missing' ? t('ps.h.why.configuredMissing', {path: e.configured})
+    : e.reason === 'configured_not_executable' ? t('ps.h.why.configuredNotExec', {path: e.configured})
+    : e.binary ? t('ps.h.why.noVersion', {path: e.binary}) : t('ps.h.why.notFound', {engine: e.label});
+  return jsxs('div', {'data-testid': 'ps-engine-missing', role: 'status', style: {display: 'flex', flexDirection: 'column', gap: 6, padding: '8px 10px', borderRadius: 6,
+    background: 'color-mix(in srgb, var(--ui-yellow) 8%, transparent)', border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
+      jsx('span', {style: {...S.small, color: 'var(--ui-text-primary)'}, children: why}),
+      e.detectError ? jsx('code', {style: {...MONO, color: 'var(--ui-text-tertiary)'}, children: e.detectError}) : null,
+      e.searched.length ? jsxs('div', {children: [
+        jsx(Button, {variant: 'link', size: 'xs', ...ND, style: NO_DRAG, 'aria-expanded': open, onClick: () => setOpen(v => !v), children: t(open ? 'ps.h.hideSearched' : 'ps.h.showSearched', {n: e.searched.length})}),
+        open ? jsx('ul', {'data-testid': 'ps-engine-searched', 'data-selectable-text': 'true', style: {margin: '4px 0 0', paddingLeft: 18, ...SELECTABLE}, children: e.searched.map(d => jsx('li', {style: MONO, children: d}, d))}) : null]}) : null,
+      e.install.length ? jsx('span', {style: {...S.small, ...S.muted}, children: t('ps.h.installHint')}) : null,
+      ...e.install.map(c => jsx(CopyCommand, {cmd: c}, c)),
+      e.loginCmd ? jsx('span', {style: {...S.small, ...S.muted}, children: t('ps.h.thenLogin')}) : null,
+      e.loginCmd ? jsx(CopyCommand, {cmd: e.loginCmd}) : null,
+      jsx('span', {style: {...S.small, ...S.muted}, children: t('ps.h.orPath')})]});
+}
+// Chemin du binaire : vérifié (existe, exécutable, « --version ») avant d'être enregistré, puis
+// re-détection. Vide = recherche automatique (PATH du service + emplacements courants).
+function BinaryPathRow({e, engineConf, st, store}) {
+  const [value, setValue] = useState(null), [busy, setBusy] = useState(false), [msg, setMsg] = useState(null);
+  const current = value ?? (engineConf.binary || '');
+  const apply = async () => {
+    const path = current.trim();
+    setBusy(true); setMsg(null);
+    try {
+      if (!path) {
+        await store.save(d => setPath(d, ['harnesses', 'engines', e.id, 'binary'], undefined));
+        await store.probe(); setValue(null); setMsg({ok: true, text: t('ps.h.binaryCleared')}); return;
+      }
+      const r = await store.checkBinary(e.id, path);
+      if (!r?.ok) { setMsg({ok: false, text: t('ps.h.check.' + (['not_absolute', 'missing', 'not_executable', 'no_version'].includes(r?.reason) ? r.reason : 'error'), {path, output: r?.output || ''})}); return; }
+      await store.save(d => setPath(d, ['harnesses', 'engines', e.id, 'binary'], path));
+      await store.probe(); setValue(null);
+      setMsg({ok: true, text: t('ps.h.check.ok', {version: r.version})});
+    } catch (err) { setMsg({ok: false, text: String(err?.message || err)}); }
+    finally { setBusy(false); }
+  };
+  return jsxs('div', {'data-testid': 'ps-engine-binary', style: {display: 'flex', flexDirection: 'column', gap: 4}, children: [
+    jsx(Row, {title: t('ps.h.binary'), description: t('ps.h.binaryHint'), action: jsxs('div', {style: {display: 'flex', gap: 6, alignItems: 'center'}, children: [
+      jsx(Field, {'aria-label': t('ps.h.binary') + ' — ' + e.label, maxLength: 500, disabled: !st.meta || busy, placeholder: e.binary || '/home/…/.local/bin/' + (e.id === 'antigravity' ? 'agy' : e.id === 'claude-code' ? 'claude' : e.id),
+        value: current, onChange: ev => { setValue(ev.target.value); setMsg(null); }, onKeyDown: ev => { if (ev.key === 'Enter') apply(); }}),
+      jsx(Button, {size: 'sm', variant: 'outline', ...ND, style: NO_DRAG, disabled: !st.meta || busy || value === null,
+        onClick: apply, children: busy ? t('ps.h.checking') : t('ps.h.checkSave')})]})}),
+    msg ? jsx('span', {role: msg.ok ? 'status' : 'alert', 'data-testid': 'ps-engine-binary-msg', style: {...S.small, color: msg.ok ? 'var(--ui-green, var(--ui-text-secondary))' : 'var(--ui-red)'}, children: msg.text}) : null]});
 }
 function PSHarnesses({ctx}) {
   const store = useSettingsStore(ctx), st = store.get(), conf = harnessConf(st.doc || {}), reg = st.registry;
   const [probing, setProbing] = useState(false);
+  const redetect = async () => { setProbing(true); try { await store.probe(); } finally { setProbing(false); } };
+  // Première ouverture : les moteurs implémentés jamais testés sont détectés tout de suite
+  // (détection seulement : version et état de connexion, aucune tâche).
+  const autoRef = useRef(false);
+  useEffect(() => {
+    if (autoRef.current || st.loading || reg.missing || !st.meta) return;
+    if (reg.engines.some(e => !e.native && e.implemented && !e.probed)) { autoRef.current = true; redetect(); }
+  }, [st.loading, reg.missing, !!st.meta, reg.engines.length]);
   const choices = reg.engines.filter(e => conf.enabled.includes(e.id));
   if (!choices.some(e => e.id === conf.default)) choices.push({id: conf.default, label: harnessLabel(conf.default)});
   return jsx(PageFrame, {page: 'harnesses', store, intro: t('ps.harnesses.intro'), children: [
@@ -6570,7 +6691,7 @@ function PSHarnesses({ctx}) {
         children: choices.map(e => jsx('option', {value: e.id, children: e.label}, e.id))})}),
     jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8, marginTop: 10}, children: [
       jsx(Heading, {children: t('ps.h.engines')}), jsx('span', {style: {flex: 1}}),
-      reg.missing ? null : jsx(Ghost, {icon: 'refresh', disabled: probing, onClick: async () => { setProbing(true); await store.probe(); setProbing(false); }, children: probing ? t('ps.h.testing') : t('ps.h.test')})]}),
+      reg.missing ? null : jsx(Ghost, {icon: 'refresh', disabled: probing, onClick: redetect, children: probing ? t('ps.h.testing') : t('ps.h.test')})]}),
     ...reg.engines.map(e => jsx(EngineCard, {e, conf, st, store}, e.id)),
     jsx(Note, {children: t('ps.h.noSecrets')})
   ]});
