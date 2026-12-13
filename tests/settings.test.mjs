@@ -349,7 +349,7 @@ test('Harnesses: a missing engine says where it looked, gives the official insta
   const reg={contract:1,implemented:['claude-code','codex','hermes-native'],load_errors:{},engines:{
     'claude-code':{installed:true,version:'2.1.300',binary:'/home/u/.local/bin/claude',auth:{state:'missing',login:'claude auth login'},login:'claude auth login',capabilities:{},probed_at:'2026-12-13T20:00:00Z'},
     codex:{installed:false,reason:'not_found',searched:['PATH (/usr/bin)','/home/u/.local/bin','/home/u/.nvm/versions/node/v22.11.0/bin'],
-      install:['curl -fsSL https://chatgpt.com/codex/install.sh | sh','npm install -g @openai/codex'],login:'codex login',auth:{state:'unknown'},capabilities:{},probed_at:'2026-12-13T20:00:00Z'}}};
+      install:['npm install -g @openai/codex','https://github.com/openai/codex'],login:'codex login',auth:{state:'unknown'},capabilities:{},probed_at:'2026-12-13T20:00:00Z'}}};
   const b=backend({settings:{harnesses:{enabled:['hermes-native']}},harnesses:reg});
   const checks=[];const rest=b.ctx.rest;
   b.ctx.rest=async(path,o={})=>{
@@ -363,7 +363,7 @@ test('Harnesses: a missing engine says where it looked, gives the official insta
   const codex=v.getByTestId('ps-engine-codex');
   const miss=codex.querySelector('[data-testid="ps-engine-missing"]');
   assert.match(miss.textContent,/Codex was not found/);
-  assert.match(miss.textContent,/chatgpt\.com\/codex\/install\.sh/);
+  assert.match(miss.textContent,/npm install -g @openai\/codex/);
   assert.match(miss.textContent,/codex login/);
   fireEvent.click(within(miss).getByRole('button',{name:/Where I looked \(3\)/}));
   assert.match(codex.querySelector('[data-testid="ps-engine-searched"]').textContent,/\.nvm\/versions\/node\/v22\.11\.0\/bin/);
