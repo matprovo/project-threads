@@ -69,10 +69,12 @@ if [ "$served" = "$target" ]; then
 fi
 
 # --- 3. redémarrage limité, avec confirmation ---------------------------------------------------
-# Unités utilisateur (systemctl --user) si elles existent, sinon unités système (sudo).
-scope=(--user); sudo_cmd=()
+# Unités utilisateur (systemctl --user) seulement. Ce script ne prend jamais de droits : pour des
+# unités système, il donne la commande à lancer soi-même et s'arrête.
 if ! "$SYSTEMCTL" --user cat "${SERVICES[0]}" >/dev/null 2>&1; then
-  scope=(); [ "$(id -u)" -ne 0 ] && sudo_cmd=(sudo)
+  echo "Fichiers posés. ${SERVICES[0]} n'est pas une unité utilisateur : redémarre toi-même ces services"
+  echo "(ex. : systemctl restart ${SERVICES[*]}), puis rouvre le Desktop."
+  exit 3
 fi
 say "Activation de la version $target"
 echo "Je vais redémarrer UNIQUEMENT : ${SERVICES[*]}"
@@ -87,7 +89,7 @@ if [ "$ASSUME_YES" != 1 ]; then
 fi
 for svc in "${SERVICES[@]}"; do
   echo "Redémarrage $svc…"
-  "${sudo_cmd[@]}" "$SYSTEMCTL" "${scope[@]}" restart "$svc"
+  "$SYSTEMCTL" --user restart "$svc"
 done
 
 # --- 4. vérification /status --------------------------------------------------------------------

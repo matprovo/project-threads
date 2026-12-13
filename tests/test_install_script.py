@@ -86,5 +86,16 @@ class InstallAndRestartTest(unittest.TestCase):
         self.assertIn('ÉCHEC', r.stderr)
 
 
+    def test_no_user_unit_never_takes_privileges(self):
+        # pas d'unité utilisateur : aucune élévation, la commande est donnée à la personne
+        _exe(self.bin / 'systemctl', f'echo "$*" >> "{self.calls}"\ncase "$*" in *cat*) exit 1;; esac\nexit 0\n')
+        _exe(self.bin / 'sudo', f'echo "sudo $*" >> "{self.calls}"\nexit 0\n')
+        r = self.run_script('--yes')
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(self.restarts(), [])
+        self.assertNotIn('sudo', self.calls.read_text() if self.calls.exists() else '')
+        self.assertIn("n'est pas une unité utilisateur", r.stdout)
+        self.assertNotIn('sudo', (Path(__file__).resolve().parent.parent / 'scripts' / 'install-and-restart.sh').read_text())
+
 if __name__ == '__main__':
     unittest.main()
