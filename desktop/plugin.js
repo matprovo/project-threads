@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.9.0';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.8.2';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -740,7 +740,7 @@ export const MESSAGES = {
     'ps.page.appearance': 'Appearance',
     'ps.page.security': 'Security',
     'ps.page.diagnostics': 'Diagnostics',
-    'ps.err.oldBackend': 'This plugin backend predates the settings page (0.9). Update the plugin on the machine that runs the sessions; the values below are read-only until then.',
+    'ps.err.oldBackend': 'This plugin backend predates the settings page (0.8.2). Update the plugin on the machine that runs the sessions; the values below are read-only until then.',
     'ps.err.save': 'Not saved: {error}',
     'ps.err.secret': 'Not saved: settings never hold a token, key or password. Sign in with the engine’s own command instead.',
     'ps.err.labels': 'Not saved: a display name is invalid (40 characters, no control characters).',
@@ -1539,7 +1539,7 @@ export const MESSAGES = {
     'ps.page.appearance': 'Apparence',
     'ps.page.security': 'Sécurité',
     'ps.page.diagnostics': 'Diagnostics',
-    'ps.err.oldBackend': 'Le backend du plugin est antérieur à la page de réglages (0.9). Mets le plugin à jour sur la machine qui fait tourner les sessions ; d’ici là, les valeurs ci-dessous sont en lecture seule.',
+    'ps.err.oldBackend': 'Le backend du plugin est antérieur à la page de réglages (0.8.2). Mets le plugin à jour sur la machine qui fait tourner les sessions ; d’ici là, les valeurs ci-dessous sont en lecture seule.',
     'ps.err.save': 'Non enregistré : {error}',
     'ps.err.secret': 'Non enregistré : les réglages ne contiennent jamais de jeton, clé ou mot de passe. Connecte-toi avec la commande propre au moteur.',
     'ps.err.labels': 'Non enregistré : un nom affiché est invalide (40 caractères, sans caractère de contrôle).',

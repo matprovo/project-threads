@@ -130,7 +130,7 @@ def load_settings(data_root: Path) -> dict:
 
 
 # -- Plugin settings page (Settings ▸ Plugins ▸ Project Threads) ----------------------------------
-# settings.json is versioned from 0.9 (schema_version 2). The migration is ADDITIVE: every v1 key is
+# settings.json is versioned from 0.8.2 (schema_version 2). The migration is ADDITIVE: every v1 key is
 # kept with its meaning, new sections are optional, unknown keys are preserved untouched, so an older
 # plugin keeps reading a v2 file (load_settings picks the keys it knows). The first v2 write saves the
 # original file as settings.json.bak-v1 (once, never overwritten); every write keeps the previous file

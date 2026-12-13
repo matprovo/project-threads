@@ -1,6 +1,6 @@
 # Settings page — Settings ▸ Plugins ▸ Project Threads
 
-From 0.9.0 the plugin has its own page in Hermes Desktop's native settings (`ctx.registerSettingsPage`,
+From 0.8.2 the plugin has its own page in Hermes Desktop's native settings (`ctx.registerSettingsPage`,
 contribution area `SETTINGS_PLUGINS_AREA`, SDK v0.23.6). One rail entry, seven pages. On an older
 Desktop build without that area, the gear in the project gallery opens the same pages in a dialog.
 
