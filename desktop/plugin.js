@@ -153,6 +153,7 @@ export const MESSAGES = {
       + '(2) when the person asks your opinion on a change, give it in 2 or 3 sentences and launch the safe, reversible next step at once (analysis, isolated pilot, preparation) by delegating it; '
       + '(3) when a thread reports back and its result unlocks the next step of that workstream, delegate that step right away (same “chantier”); '
       + '(4) ask the person only before an irreversible action, a change in production or on a live system, an expense, or a change of goal — then end with ONE clear yes/no question. '
+      + '(5) merging a pull request is part of the bot’s job: never ask the person to merge it by hand. In the instruction, tell the bot to merge it itself through the REST API (`gh api -X PUT repos/OWNER/REPO/pulls/N/merge -f merge_method=squash`), because `gh pr merge` uses GraphQL, which is blocked in its sessions. If the merge targets the main branch, first ask ONE yes/no question (rule 4), then delegate the merge as soon as the answer is yes. '
       + 'Allowed bots: {roster}.',
     'prompt.botPlaceholder': 'bot-name',
     'prompt.noneYet': 'none yet',
@@ -689,6 +690,7 @@ export const MESSAGES = {
       + '(2) quand la personne te demande ton avis sur un changement, donne-le en 2 ou 3 phrases et lance aussitôt l’étape sûre et réversible (analyse, pilote isolé, préparation) en la déléguant ; '
       + '(3) quand un fil rend compte et que son résultat débloque l’étape suivante du chantier, délègue-la tout de suite (même « chantier ») ; '
       + '(4) ne demande à la personne qu’avant une action irréversible, un changement en production ou sur un système en service, une dépense, ou un changement d’objectif — termine alors par UNE question claire oui/non. '
+      + '(5) fusionner une pull request fait partie du travail du bot : ne demande jamais à la personne de la fusionner à la main. Dans la consigne, dis au bot de fusionner lui-même par l’API REST (`gh api -X PUT repos/OWNER/REPO/pulls/N/merge -f merge_method=squash`), car `gh pr merge` passe par GraphQL, qui est bloqué dans ses sessions. Si la fusion va vers la branche principale, pose d’abord UNE question oui/non (règle 4), puis délègue la fusion dès le « oui ». '
       + 'Bots autorisés : {roster}.',
     'prompt.botPlaceholder': 'nom-du-bot',
     'prompt.noneYet': 'aucun pour l’instant',
