@@ -62,5 +62,10 @@ jobs:
           HERMES_DESKTOP_PACKAGE_JSON: ${{ runner.temp }}/deps/package.json
         run: node --test tests/i18n.test.mjs
 
+      - name: Mandats (Desktop)
+        env:
+          HERMES_DESKTOP_PACKAGE_JSON: ${{ runner.temp }}/deps/package.json
+        run: node --test --test-timeout=60000 tests/mandates.test.mjs
+
       - name: Backend et scripts (Python)
         run: python -m unittest discover -s tests -v

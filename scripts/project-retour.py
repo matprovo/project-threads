@@ -75,6 +75,12 @@ def _run_installed_copy():
 if __name__ == '__main__':
     _run_installed_copy()
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    import pt_mandates as M   # shared with project-inbox.py and the plugin backend
+except ImportError:           # a stale copy in ~/.hermes/scripts without the plugin next to it
+    M = None
+
 THREAD_KEY = re.compile(r'^thread-[a-zA-Z0-9-]{8,80}$')
 BOT = re.compile(r'^[a-z0-9][a-z0-9_-]{0,62}$')
 PID = re.compile(r'^[a-z0-9][a-z0-9-]{0,62}$')
@@ -114,6 +120,7 @@ def report_ref(text: str) -> str:
 DELEG = re.compile(r'```hermes-(?:delegate|suggest|memory)[ \t]*\r?\n[\s\S]*?```')   # every plugin block, hidden like PLUGIN_BLOCKS_RE
 DELEG_BODY = re.compile(r'```hermes-delegate[ \t]*\r?\n([\s\S]*?)```')
 MAX_AUTO_ROUNDS = 6   # same as plugin.js
+MANDATE_RE = re.compile(r'(?:m|in)-[0-9a-f]{12}')
 
 
 # Same rules as extractDeliverables/summarize in desktop/plugin.js: what a finished thread produced
@@ -230,8 +237,11 @@ def parse_delegations(text):
             continue
         if not isinstance(d, dict) or not isinstance(d.get('bot'), str) or not isinstance(d.get('task'), str) or not d['task'].strip():
             continue
-        out.append({'bot': d['bot'], 'task': d['task'], 'title': (d.get('title') or '').strip() if isinstance(d.get('title'), str) else '',
-                    'chantier': d['chantier'].strip() if isinstance(d.get('chantier'), str) else ''})
+        item = {'bot': d['bot'], 'task': d['task'], 'title': (d.get('title') or '').strip() if isinstance(d.get('title'), str) else '',
+                'chantier': d['chantier'].strip() if isinstance(d.get('chantier'), str) else ''}
+        if isinstance(d.get('mandate'), str) and MANDATE_RE.fullmatch(d['mandate'].strip()):
+            item['mandate'] = d['mandate'].strip()        # not part of delegation_ref (same as plugin.js)
+        out.append(item)
     return out
 
 
@@ -359,17 +369,23 @@ def write_project(path: Path, change, tries=5):
     """Read-modify-write of project.json (atomic replace). If the file changed while the change was
     prepared (the Desktop plugin writes it too, through the backend's compare-and-swap), re-read and
     re-apply instead of overwriting the other write. The Desktop side re-reads on its own conflicts."""
-    for attempt in range(tries):
-        before = path.read_bytes()
-        proj = json.loads(before.decode('utf-8'))
-        change(proj)
-        tmp = path.with_name('.project.json.retour')
-        tmp.write_text(json.dumps(proj, ensure_ascii=False, indent=2), encoding='utf-8')
-        if path.read_bytes() == before:
-            os.replace(tmp, path)
-            return proj
-        tmp.unlink(missing_ok=True)
-        time.sleep(0.05 * (attempt + 1))
+    # Same flock as the plugin backend's compare-and-swap on project.json (.project.lock).
+    lk = os.open(str(path.with_name('.project.lock')), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        for attempt in range(tries):
+            before = path.read_bytes()
+            proj = json.loads(before.decode('utf-8'))
+            change(proj)
+            tmp = path.with_name('.project.json.retour')
+            tmp.write_text(json.dumps(proj, ensure_ascii=False, indent=2), encoding='utf-8')
+            if path.read_bytes() == before:
+                os.replace(tmp, path)
+                return proj
+            tmp.unlink(missing_ok=True)
+            time.sleep(0.05 * (attempt + 1))
+    finally:
+        os.close(lk)
     raise OSError('project.json changed during %d attempts' % tries)
 
 
@@ -439,6 +455,7 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
                 # finished answer is the OLD one and must not be reported (see candidates()).
                 r['relaunched_at'] = now
                 r['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+                tag_mandate(r, d.get('mandate'))
         if rounds >= MAX_AUTO_ROUNDS:
             if not dry:
                 write_project(pj, lambda p: mark(p, False))
@@ -511,6 +528,14 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
     return sent
 
 
+def tag_mandate(rec, mid):
+    """A thread working for a bot's mandate carries its id (same as tagMandate() in plugin.js)."""
+    if isinstance(rec, dict) and isinstance(mid, str) and MANDATE_RE.fullmatch(mid):
+        lst = rec.get('mandates') if isinstance(rec.get('mandates'), list) else []
+        if mid not in lst:
+            rec['mandates'] = (lst + [mid])[-8:]
+
+
 def settle_thread(proj, key, state, answer=''):
     """After its report is sent: the thread is no longer « active » nor waiting to report."""
     r = (proj.get('threads') or {}).get(key)
@@ -533,6 +558,283 @@ def already_reported(db, session_id, key, ref):
     pat = '%[THREAD REPORT thread=' + key + ' %ref=' + ref + '%'
     return db.execute("SELECT 1 FROM messages WHERE session_id=? AND role='user' AND content LIKE ? LIMIT 1",
                       (session_id, pat)).fetchone() is not None
+
+
+# ---------- supervisor: one executor, new threads while Desktop is closed ----------
+# A single pass at a time across the install: supervisor.lease (data root) names the live holder. A
+# second pass started while one is still running (slow send, overlapping cron ticks) does nothing.
+LEASE_FILE, STATUS_FILE, LEASE_SECONDS = 'supervisor.lease', 'supervisor.status.json', 300
+INFLIGHT_SECONDS = 600          # a delegation claimed by someone (Desktop or a pass) is theirs for this long
+NEW_THREAD_SETTLE = 180.0       # an open Desktop creates a thread within seconds: only older directives here
+SESSION_LINE = re.compile(r'^Session: (\S+)\s*$', re.M)
+DISPLAY_NAME = 'Project Threads'
+# Same strings as the plugin.js catalogue (prompt.*): the Desktop hides this block in the transcript.
+# tests/test_supervisor.py checks they match the catalogue.
+PROMPT = {
+    'en': {'ctxOpen': '[Project context ', 'ctxClose': '[/Context]', 'emptyContext': '(empty context)',
+           'role': 'You are working in the project {name} ({app}, Hermes Desktop). Folder: {root}.{repo}{goal}',
+           'repo': ' Attached repository: {url}{branch}.', 'branch': ' (branch {branch})', 'goal': ' Project goal: {goal}',
+           'memoryOpen': '[Project memory — MEMORY.md]', 'memoryClose': '[/Memory]',
+           'memoryRule': 'Project memory: when the person asks you to remember (or forget) a requirement, a decision or a pitfall, or states a lasting preference about how to work, add ```hermes-memory\n{"remember":"one short sentence"}\n``` (or {"forget":"…"}) to your reply; every new thread and the coordinator start with this memory.'},
+    'fr': {'ctxOpen': '[Contexte du projet ', 'ctxClose': '[/Contexte]', 'emptyContext': '(contexte vide)',
+           'role': 'Tu échanges dans le projet {name} ({app}, Hermes Desktop). Dossier : {root}.{repo}{goal}',
+           'repo': ' Dépôt attaché : {url}{branch}.', 'branch': ' (branche {branch})', 'goal': ' Objectif du projet : {goal}',
+           'memoryOpen': '[Mémoire du projet — MEMORY.md]', 'memoryClose': '[/Mémoire]',
+           'memoryRule': 'Mémoire du projet : quand la personne te demande de retenir (ou d’oublier) une exigence, une décision ou un piège, ou exprime une préférence durable sur la façon de travailler, ajoute ```hermes-memory\n{"remember":"une phrase courte"}\n``` (ou {"forget":"…"}) à ta réponse ; chaque nouveau fil et le coordinateur démarrent avec cette mémoire.'},
+}
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def acquire_lease(root: Path, now: float) -> bool:
+    """Take or renew supervisor.lease. False when another live pass holds it."""
+    import socket
+    path = root / LEASE_FILE
+    host = socket.gethostname()
+    fd = os.open(str(root / '.supervisor.lock'), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            cur = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            cur = {}
+        cur = cur if isinstance(cur, dict) else {}
+        hb = to_epoch(cur.get('heartbeat_at')) or 0
+        if cur.get('pid') != os.getpid() and now - hb < LEASE_SECONDS and cur.get('host') == host and _pid_alive(cur.get('pid')):
+            return False
+        lease = {'holder': 'supervisor', 'pid': os.getpid(), 'host': host, 'heartbeat_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now)),
+                 'version': plugin_version()}
+        tmp = path.with_name('.supervisor.lease.tmp')
+        tmp.write_text(json.dumps(lease), encoding='utf-8')
+        os.replace(tmp, path)
+        return True
+    finally:
+        os.close(fd)
+
+
+def release_lease(root: Path, summary: dict) -> None:
+    """End of pass: the lease stays (its heartbeat says when the supervisor last ran) but is marked
+    finished so the next pass never waits for it; the pass summary goes to supervisor.status.json."""
+    try:
+        path = root / LEASE_FILE
+        cur = json.loads(path.read_text(encoding='utf-8'))
+        if isinstance(cur, dict) and cur.get('pid') == os.getpid():
+            cur['pid'] = None
+            cur['finished_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+            tmp = path.with_name('.supervisor.lease.tmp')
+            tmp.write_text(json.dumps(cur), encoding='utf-8')
+            os.replace(tmp, path)
+        st = root / STATUS_FILE
+        tmp = st.with_name('.supervisor.status.tmp')
+        tmp.write_text(json.dumps(summary, ensure_ascii=False), encoding='utf-8')
+        os.replace(tmp, st)
+    except (OSError, ValueError):
+        pass
+
+
+def plugin_version():
+    try:
+        for line in (Path(__file__).resolve().parent.parent / 'plugin.yaml').read_text(encoding='utf-8').splitlines():
+            if line.startswith('version:'):
+                return line.split(':', 1)[1].strip().strip('"\'')
+    except OSError:
+        pass
+    return ''
+
+
+def context_block(pid, proj, pdir: Path, lang):
+    """The project context a new thread starts with: same shape and markers as contextBlock(false) in
+    plugin.js (role line, memory rule and items, CONTEXT.md), so the transcript hides it the same way."""
+    P = PROMPT.get(lang, PROMPT['fr'])
+    name = str(proj.get('name') or pid)
+    root = proj.get('workdir') if isinstance(proj.get('workdir'), str) and proj.get('workdir') else str(pdir)
+    repo = str(proj.get('repo_url') or '').strip()
+    branch = P['branch'].format(branch=proj['repo_branch']) if repo and proj.get('repo_branch') else ''
+    role = P['role'].format(name=name, app=DISPLAY_NAME, root=root,
+                            repo=P['repo'].format(url=repo, branch=branch) if repo else '',
+                            goal=P['goal'].format(goal=proj['goal']) if proj.get('goal') else '')
+    try:
+        text = (pdir / 'CONTEXT.md').read_text(encoding='utf-8').strip()
+    except OSError:
+        text = ''
+    try:
+        mem = memory_items((pdir / 'MEMORY.md').read_text(encoding='utf-8'))
+    except OSError:
+        mem = []
+    memory = '\n\n' + P['memoryRule'] + ('\n' + P['memoryOpen'] + '\n' + '\n'.join('- ' + i for i in mem) + '\n' + P['memoryClose'] if mem else '')
+    return P['ctxOpen'] + name + ' — CONTEXT.md]\n' + role + memory + '\n\n' + (text or P['emptyContext']) + '\n' + P['ctxClose'] + '\n\n'
+
+
+def _claim_inflight(p, ref, holder, now):
+    """Mutation for write_project: reserve a delegation, or raise LookupError when it is done or held."""
+    m = p.get('main') if isinstance(p.get('main'), dict) else None
+    if m is None:
+        raise LookupError('no coordinator')
+    if ref in (m.get('delegated_refs') or []):
+        raise LookupError('done')
+    inf = m.get('delegations_inflight') if isinstance(m.get('delegations_inflight'), dict) else {}
+    c = inf.get(ref) if isinstance(inf.get(ref), dict) else None
+    if c and c.get('by') != holder and (to_epoch(c.get('until')) or 0) > now:
+        raise LookupError('held by ' + str(c.get('by')))
+    inf[ref] = {'by': holder, 'until': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now + INFLIGHT_SECONDS))}
+    m['delegations_inflight'] = inf
+
+
+def _finish_delegation(p, ref, key=None, slug='', session_id=None, status=None):
+    m = p.setdefault('main', {})
+    m['delegated_refs'] = list(dict.fromkeys((m.get('delegated_refs') or []) + [ref]))[-60:]
+    inf = m.get('delegations_inflight') if isinstance(m.get('delegations_inflight'), dict) else {}
+    inf.pop(ref, None)
+    if inf:
+        m['delegations_inflight'] = inf
+    else:
+        m.pop('delegations_inflight', None)
+    if key and key in (p.get('threads') or {}):
+        r = p['threads'][key]
+        if session_id:
+            r['session_id'] = session_id
+        if status:
+            r['status'] = status
+        r['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        if slug:
+            p.setdefault('chantiers', {})[slug] = key
+
+
+def _unique_title(bot, title):
+    """`chat -c <title> --create-if-missing` RESUMES a session that already has this title: never reuse
+    somebody else's conversation, suffix the title until it is free in that bot's store."""
+    try:
+        with ro(state_db(bot)) as db:
+            c = cols(db, 'sessions')
+            if not c or 'title' not in c:
+                return title
+            for n in range(1, 50):
+                cand = title if n == 1 else '%s (%d)' % (title, n)
+                if db.execute('SELECT 1 FROM sessions WHERE title=? LIMIT 1', (cand,)).fetchone() is None:
+                    return cand
+    except sqlite3.Error:
+        pass
+    return title
+
+
+def _session_from(err_path: Path):
+    try:
+        m = SESSION_LINE.search(err_path.read_text(encoding='utf-8', errors='replace')[:20000])
+    except OSError:
+        return None
+    return m.group(1) if m else None
+
+
+def reconcile_creating(pid, pj, proj, now):
+    """Threads the supervisor started but whose session id was not read yet: read it from the launch
+    log; after INFLIGHT_SECONDS with none, the thread is marked uncertain (never created twice)."""
+    qdir = data_root() / '.retour-queue'
+    for key, rec in list((proj.get('threads') or {}).items()):
+        if not isinstance(rec, dict) or rec.get('created_by') != 'supervisor' or rec.get('status') != 'creating' or rec.get('session_id'):
+            continue
+        sid = _session_from(qdir / ('%s.err' % key))
+        age = now - (to_epoch(rec.get('created_at')) or now)
+        if sid:
+            write_project(pj, lambda p, k=key, r=rec, s=sid: _finish_delegation(p, r.get('ref') or '', k, r.get('chantier') or '', s, 'active'))
+            log('%s/%s: fil créé Desktop fermé, session %s retrouvée' % (pid, key, sid))
+        elif age > INFLIGHT_SECONDS:
+            write_project(pj, lambda p, k=key, r=rec: _finish_delegation(p, r.get('ref') or '', k, '', None, 'uncertain_create'))
+            log('%s/%s: création du fil non confirmée, marqué incertain (pas de nouvel essai)' % (pid, key))
+
+
+def new_threads(pid, pj, proj, conf, lang, settle, now, dry, wait=20.0):
+    """Desktop closed: a coordinator directive for a NEW thread (no thread yet on its chantier) is run
+    here, through the canonical gateway path `hermes -p <bot> chat -c <title> --create-if-missing`. At
+    most one per project and pass. Directives younger than `settle` are left to an open Desktop; a
+    directive Desktop (or another pass) reserved is skipped. Returns 1 when a thread was started."""
+    import uuid
+    main = proj.get('main') or {}
+    msid, mbot = main.get('session_id'), coord_bot(proj, conf)
+    if not msid or not BOT.match(mbot) or not isinstance(main.get('delegated_refs'), list):
+        return 0
+    try:
+        with ro(state_db(mbot)) as cdb:
+            answers = recent_answers(cdb, msid)
+    except sqlite3.Error:
+        return 0
+    done = set(main['delegated_refs'])
+    allowed = [b for b in (proj.get('bots') or []) if isinstance(b, str)]
+    for text, ts in answers:
+        if ts is None or now - ts < settle:
+            continue
+        for d in parse_delegations(text):
+            ref, slug = delegation_ref(d), project_slug(d['chantier']) if d['chantier'] else ''
+            if ref in done:
+                continue
+            if slug and (proj.get('chantiers') or {}).get(slug):
+                continue                                  # existing chantier: follow_ups() relaunches it
+            title0 = (d['title'] or summarize(d['task'], 60) or 'Thread').strip()
+            if any(isinstance(r, dict) and r.get('bot') == d['bot'] and (r.get('ref') == ref or (
+                    r.get('title') == title0 and str(r.get('status') or '') in ('creating', 'uncertain_create')))
+                   for r in (proj.get('threads') or {}).values()):
+                log('%s: consigne %s déjà en cours de création (Desktop ou passe précédente)' % (pid, ref))
+                continue
+            if d['bot'] not in allowed or not BOT.match(d['bot']):
+                log('%s: consigne pour %s ignorée (bot non autorisé dans ce projet)' % (pid, d['bot']))
+                write_project(pj, lambda p, r=ref: _finish_delegation(p, r)) if not dry else None
+                continue
+            if len([r for r in (proj.get('threads') or {}).values() if r]) >= 32:   # MAX_THREADS in plugin.js
+                log('%s: limite de fils atteinte, consigne laissée au Desktop' % pid)
+                return 0
+            if dry:
+                log('%s: [dry-run] nouveau fil prêt pour %s (ref=%s)' % (pid, d['bot'], ref))
+                return 0
+            holder = 'supervisor:%s' % os.getpid()
+            try:
+                write_project(pj, lambda p: _claim_inflight(p, ref, holder, now))
+            except LookupError as e:
+                log('%s: consigne %s non reprise (%s)' % (pid, ref, e))
+                continue
+            key = 'thread-' + uuid.uuid4().hex[:12]
+            title = (d['title'] or summarize(d['task'], 60) or 'Thread').strip()
+            stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))
+            workdir = proj.get('workdir') if isinstance(proj.get('workdir'), str) and proj.get('workdir') else str(pj.parent)
+
+            def add(p):
+                p.setdefault('threads', {})[key] = {'session_id': None, 'bot': d['bot'], 'status': 'creating', 'title': title,
+                                                    'request_id': key, 'summary': '', 'cwd': workdir, 'created_at': stamp,
+                                                    'updated_at': stamp, 'created_by': 'supervisor', 'ref': ref,
+                                                    'chantier': slug, 'report_pending': True}
+                tag_mandate(p['threads'][key], d.get('mandate'))
+            write_project(pj, add)
+            qdir = data_root() / '.retour-queue'
+            qdir.mkdir(exist_ok=True)
+            qfile, err = qdir / ('%s.txt' % key), qdir / ('%s.err' % key)
+            qfile.write_text(context_block(pid, proj, pj.parent, lang) + d['task'], encoding='utf-8')
+            session_title = _unique_title(d['bot'], '%s · %s' % (proj.get('name') or pid, title))
+            cmd = hermes_cmd() + ([] if d['bot'] == 'default' else ['-p', d['bot']]) + [
+                'chat', '-c', session_title, '--create-if-missing', '--source', 'desktop', '--in', workdir,
+                '--query-file', str(qfile), '-Q']
+            try:
+                with open(err, 'wb') as ef:
+                    # Detached: the thread works in the gateway; the session id is printed first on stderr.
+                    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=ef, start_new_session=True)
+            except OSError as e:
+                write_project(pj, lambda p: _finish_delegation(p, ref, key, '', None, 'error'))
+                log('%s/%s: lancement du fil impossible (%s)' % (pid, key, e))
+                return 0
+            sid, t0 = None, time.time()
+            while time.time() - t0 < wait and not sid:
+                time.sleep(0.2)
+                sid = _session_from(err)
+            if sid:
+                write_project(pj, lambda p: _finish_delegation(p, ref, key, slug, sid, 'active'))
+                log('%s/%s: nouveau fil %s créé Desktop fermé (session %s, ref=%s)' % (pid, key, d['bot'], sid, ref))
+            else:
+                log('%s/%s: fil lancé, session pas encore confirmée (prochain passage)' % (pid, key))
+            return 1
+    return 0
 
 
 # ---------- hermes data ----------
@@ -651,10 +953,22 @@ def inbox_enabled(root: Path) -> bool:
         return False
 
 
-def wrap_out_of_band(sender, text):
-    """Same envelope as wrapOutOfBand() in desktop/plugin.js."""
-    return ('[OUT-OF-BAND USER MESSAGE' + (' from=' + sender if BOT.match(str(sender or '')) else '') + ']\n'
-            + str(text) + '\n[/OUT-OF-BAND USER MESSAGE]')
+def wrap_out_of_band(sender, text, mid=''):
+    """Same envelope as wrapOutOfBand() in desktop/plugin.js (attributes: from=, then mandate=)."""
+    attrs = (' from=' + sender if BOT.match(str(sender or '')) else '')
+    if mid and re.fullmatch(r'(?:m|in)-[0-9a-f]{12}', str(mid)):
+        attrs += ' mandate=' + mid
+    return '[OUT-OF-BAND USER MESSAGE' + attrs + ']\n' + str(text) + '\n[/OUT-OF-BAND USER MESSAGE]'
+
+
+def already_delivered(db, session_id, mid):
+    """The coordinator conversation already holds this mandate's envelope (a previous pass, or Desktop,
+    sent it and crashed before acknowledging): acknowledge only, never send twice."""
+    if not cols(db, 'messages') or not mid:
+        return False
+    pat = '%[OUT-OF-BAND USER MESSAGE%mandate=' + mid + ']%'
+    return db.execute("SELECT 1 FROM messages WHERE session_id=? AND role='user' AND content LIKE ? LIMIT 1",
+                      (session_id, pat)).fetchone() is not None
 
 
 def _inbox_rw(pdir: Path, change):
@@ -691,21 +1005,30 @@ def _inbox_rw(pdir: Path, change):
 
 
 def inbox_task(pid, pj, proj, conf, lang, settle, now, dry):
-    """Deliver ONE queued bot task to the coordinator while Desktop is closed. Returns 1 sent, 0 none, 4 failure."""
+    """Deliver ONE queued mandate to the coordinator while Desktop is closed. Returns 1 sent, 0 none, 4 failure.
+    Exactly once: the mandate is CLAIMED (lease) under the shared lock before it is sent, acknowledged after
+    the send, released after a failure. A re-claimed mandate (attempt > 1: an earlier claimer crashed) is
+    first looked up in the coordinator conversation and only acknowledged if it is already there."""
     main = proj.get('main') or {}
     msid, mbot = main.get('session_id'), coord_bot(proj, conf)
     if not msid or not BOT.match(mbot):
         return 0
+    if M is None:
+        log('%s: module pt_mandates absent, boîte d’entrée ignorée (mettre à jour le plugin)' % pid)
+        return 0
     pdir = pj.parent
+    holder = 'supervisor:%s' % os.getpid()
 
-    def oldest_ready(items):
+    def ready(items):
         for i in items:
-            if to_epoch(i.get('at')) is not None and now - to_epoch(i.get('at')) >= settle:
+            at = to_epoch(i.get('at'))
+            c = i.get('claim') if isinstance(i.get('claim'), dict) else None
+            if at is not None and now - at >= settle and not (c and (to_epoch(c.get('until')) or 0) > now):
                 return i
         return None
 
     try:
-        if _inbox_rw(pdir, lambda items: (items, oldest_ready(items))) is None:
+        if _inbox_rw(pdir, lambda items: (items, ready(items))) is None:
             return 0
         with ro(state_db(mbot)) as cdb:
             cstate, _ = latest_turn(cdb, msid)
@@ -713,29 +1036,55 @@ def inbox_task(pid, pj, proj, conf, lang, settle, now, dry):
         log('%s: boîte d’entrée illisible (%s)' % (pid, e))
         return 0
     if cstate == 'running':
-        log('%s: coordinateur occupé, tâche de bot remise au prochain passage' % pid)
+        log('%s: coordinateur occupé, mandat remis au prochain passage' % pid)
         return 0
     if dry:
-        log('%s: [dry-run] tâche de bot prête' % pid)
+        log('%s: [dry-run] mandat prêt' % pid)
         return 0
-
-    def claim(items):
-        it = oldest_ready(items)
-        return ([i for i in items if i is not it], it) if it else (items, None)
     try:
-        item = _inbox_rw(pdir, claim)            # removed under the lock: the Desktop cannot take it too
+        d = M.open_dir(pdir)
+        try:
+            with M.Locked(d):
+                item = M.claim(d, holder, now, settle=settle)
+        finally:
+            os.close(d)
     except (OSError, ValueError) as e:
-        log('%s: tâche de bot non retirée (%s)' % (pid, e))
+        log('%s: mandat non réservé (%s)' % (pid, e))
         return 0
     if not item:
         return 0
+    mid = str(item.get('id') or '')
+
+    def finish(op, **kw):
+        try:
+            d2 = M.open_dir(pdir)
+            try:
+                with M.Locked(d2):
+                    return op(d2, **kw)
+            finally:
+                os.close(d2)
+        except (OSError, ValueError) as e:
+            log('%s: mise à jour du mandat %s impossible (%s)' % (pid, mid, e))
+            return None
+
+    if item.get('attempt', 1) > 1:
+        try:
+            with ro(state_db(mbot)) as cdb:
+                seen = already_delivered(cdb, msid, mid)
+        except sqlite3.Error:
+            seen = False
+        if seen:
+            finish(lambda d2: M.ack(d2, [mid], holder, now, ref='found-in-session'))
+            log('%s: mandat %s déjà livré (trouvé dans la conversation), acquitté sans renvoi' % (pid, mid))
+            return 0
     text = str(item.get('text') or '')[:8192]
     if not text.strip():
+        finish(lambda d2: M.ack(d2, [mid], holder, now, ref='empty'))
         return 0
     if item.get('chantier') and BOT.match(str(item['chantier'])):
         text += '\n\n' + CHANTIER_NOTE.get(lang, CHANTIER_NOTE['fr']).format(slug=item['chantier'])
     with tempfile.NamedTemporaryFile('w', encoding='utf-8', suffix='.txt', delete=False) as f:
-        f.write(wrap_out_of_band(item.get('from'), text))
+        f.write(wrap_out_of_band(item.get('from'), text, mid))
         qpath = f.name
     cmd = hermes_cmd() + ([] if mbot == 'default' else ['-p', mbot]) + ['chat', '--resume', msid, '--query-file', qpath, '--oneshot', '-Q']
     try:
@@ -749,14 +1098,168 @@ def inbox_task(pid, pj, proj, conf, lang, settle, now, dry):
         except OSError:
             pass
     if code in (0, 3):
-        log('%s: tâche de %s (%s) livrée au coordinateur, Desktop fermé (code %s)' % (pid, item.get('from'), item.get('id'), code))
+        finish(lambda d2: M.ack(d2, [mid], holder, now, ref='supervisor'))
+        log('%s: mandat %s de %s livré au coordinateur, Desktop fermé (code %s)' % (pid, mid, item.get('from'), code))
         return 1
-    try:
-        _inbox_rw(pdir, lambda items: ([item] + items, None))   # back at the head of the queue
-    except (OSError, ValueError) as e:
-        log('%s: tâche %s PERDUE de la file (%s)' % (pid, item.get('id'), e))
-    log('%s: échec de livraison de la tâche %s (code %s) %s' % (pid, item.get('id'), code, err.strip()))
+    finish(lambda d2: M.release(d2, mid, holder, now, error='code %s' % code))
+    log('%s: échec de livraison du mandat %s (code %s) %s' % (pid, mid, code, err.strip()))
     return 4
+
+
+# ---------- return to the source Bot Chat (lot 2c) ----------
+# A delivered mandate whose threads are all finished gets ONE [MANDATE RESULT] envelope in the Bot Chat
+# of the bot that dropped it (B, `via`), sent with the same native transport as Bot Mode's own DMs
+# (`hermes -p B chat --in ~ -c "Bot Chat" -Q --query-file`). B relays it to the bot that asked (A) with
+# message_agent, expects_reply=false. No Bot Chat for B (not a Bot Mode install) = return failed, never
+# a new conversation. pt_mandates.begin_return/end_return keep it to one send.
+RESULT_SETTLE = 300.0       # every thread of the mandate idle this long after its last report
+NO_THREAD_WAIT = 1200.0     # delivered, no thread tagged: the coordinator answered it itself
+RETURN_GIVE_UP = 7 * 86400.0
+THREAD_RESULT_MAX = 1500
+BOT_CHAT_TITLE = 'Bot Chat'  # title Bot Mode gives its DM conversation (hermes-agent bots/dm_delivery.py)
+
+
+def _delivered_at(rec):
+    for h in reversed(rec.get('history') or []):
+        if isinstance(h, dict) and h.get('event') == 'delivered':
+            return to_epoch(h.get('at'))
+    return to_epoch(rec.get('updated_at'))
+
+
+def coordinator_reply_after(db, session_id, mid):
+    """First final coordinator answer after this mandate's envelope: None = envelope not found."""
+    c = cols(db, 'messages')
+    if not c:
+        return None
+    order = pick(c, 'id', 'timestamp') or 'rowid'
+    pat = '%[OUT-OF-BAND USER MESSAGE%mandate=' + mid + ']%'
+    row = db.execute("SELECT %s FROM messages WHERE session_id=? AND role='user' AND content LIKE ? ORDER BY %s LIMIT 1"
+                     % (order, order), (session_id, pat)).fetchone()
+    if not row:
+        return None
+    fin = 'finish_reason' in c
+    q = "SELECT content%s FROM messages WHERE session_id=? AND role='assistant' AND %s > ? ORDER BY %s LIMIT 20" % (
+        ', finish_reason' if fin else '', order, order)
+    for r in db.execute(q, (session_id, row[0])):
+        if fin and r[1] not in (None, 'stop', 'end_turn'):
+            continue
+        if isinstance(r[0], str) and r[0].strip():
+            return r[0]
+    return ''
+
+
+def _clean_answer(text, n=THREAD_RESULT_MAX):
+    t = DELEG.sub('', str(text or '')).strip()
+    return t if len(t) <= n else t[:n].rstrip() + ' …'
+
+
+def mandate_outcome(pid, pj, proj, rec, conf, now):
+    """(status, summary) when the mandate is finished, else None. status: done | failed."""
+    mid = rec['id']
+    threads = {k: r for k, r in (proj.get('threads') or {}).items() if isinstance(r, dict) and mid in (r.get('mandates') or [])}
+    if not threads:
+        delivered = _delivered_at(rec) or now
+        if now - delivered < NO_THREAD_WAIT:
+            return None
+        main = proj.get('main') or {}
+        msid, mbot = main.get('session_id'), coord_bot(proj, conf)
+        if not msid or not BOT.match(mbot):
+            return None
+        try:
+            with ro(state_db(mbot)) as db:
+                reply = coordinator_reply_after(db, msid, mid)
+        except sqlite3.Error:
+            return None
+        if not reply:
+            return ('failed', '') if now - delivered > RETURN_GIVE_UP else None
+        # The coordinator delegated without copying the mandate id: the threads of those chantiers work for it.
+        keys = [k for k in ((proj.get('chantiers') or {}).get(project_slug(d['chantier'])) for d in parse_delegations(reply) if d['chantier']) if k]
+        if keys:
+            write_project(pj, lambda p: [tag_mandate((p.get('threads') or {}).get(k), mid) for k in keys])
+            log('%s: mandat %s rattaché à %d fil(s) de la réponse du coordinateur' % (pid, mid, len(keys)))
+            return None
+        return 'done', _clean_answer(reply, 4000)
+    last = 0.0
+    for r in threads.values():
+        if not r.get('session_id') or r.get('report_pending') or str(r.get('status') or '') in ('creating', 'active') \
+                or r.get('pending_followups'):
+            return None
+        last = max(last, to_epoch(r.get('updated_at')) or now)
+    if now - last < RESULT_SETTLE:
+        return None
+    failed = any(str(r.get('status') or '') in ('error', 'uncertain_create') for r in threads.values())
+    parts = []
+    for r in threads.values():
+        answer = ''
+        try:
+            with ro(state_db(r.get('bot') or '')) as db:
+                answer = last_answer(db, r['session_id'])
+        except (sqlite3.Error, TypeError):
+            answer = ''
+        head = '### %s (%s, %s)' % (str(r.get('title') or '').strip() or '—', r.get('bot') or '?', r.get('status') or '?')
+        parts.append(head + '\n' + (_clean_answer(answer) or str(r.get('summary') or '').strip() or '—'))
+    return ('failed' if failed else 'done'), '\n\n'.join(parts)
+
+
+def mandate_returns(pid, pj, proj, conf, lang, now, dry):
+    """Send at most one mandate result per call. Returns 1 sent, 0 nothing, 4 failure."""
+    if M is None or (conf.get('mandates') or {}).get('return_to_bot_chat') is False:
+        return 0
+    try:
+        pfd = M.open_dir(pj.parent)
+    except OSError:
+        return 0
+    try:
+        for rec in M.list_records(pfd, ('delivered',)):
+            ret = rec.get('return') if isinstance(rec.get('return'), dict) else {}
+            if ret.get('state') in ('sending', 'sent', 'skipped'):
+                continue
+            src = rec.get('source') if isinstance(rec.get('source'), dict) else {}
+            via = str(src.get('via') or rec.get('from') or '')
+            out = mandate_outcome(pid, pj, proj, rec, conf, now)
+            if out is None:
+                continue
+            status, summary = out
+            if dry:
+                log('%s: [dry-run] résultat du mandat %s prêt pour %s (%s)' % (pid, rec['id'], via or '?', status))
+                return 0
+            with M.Locked(pfd):
+                got = M.begin_return(pfd, rec['id'], now)
+            if got is None:
+                continue
+            if not BOT.match(via):
+                with M.Locked(pfd):
+                    M.end_return(pfd, rec['id'], 'skipped', now, status=status, error='no source bot', result=summary[:2000])
+                log('%s: mandat %s terminé (%s), pas de bot source' % (pid, rec['id'], status))
+                continue
+            env = M.wrap_result(rec['id'], pid, proj.get('name') or pid, status, str(src.get('agent') or ''), via, summary, lang)
+            with tempfile.NamedTemporaryFile('w', encoding='utf-8', suffix='.txt', delete=False) as f:
+                f.write(env)
+                qpath = f.name
+            cmd = hermes_cmd() + ([] if via == 'default' else ['-p', via]) + [
+                'chat', '--in', str(Path.home()), '-c', BOT_CHAT_TITLE, '-Q', '--query-file', qpath]
+            try:
+                r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900, text=True)
+                code, err = r.returncode, (r.stderr or '')[-300:]
+            except subprocess.TimeoutExpired:
+                code, err = None, 'timeout'
+            except OSError as e:
+                code, err = -1, str(e)
+            finally:
+                try:
+                    os.unlink(qpath)
+                except OSError:
+                    pass
+            # 0 = admitted; a timeout may have gone through: never resent (state uncertain, visible).
+            state = 'sent' if code in (0, 3) else 'uncertain' if code is None else 'failed'
+            with M.Locked(pfd):
+                M.end_return(pfd, rec['id'], state, now, status=status if state != 'failed' else '',
+                             error='' if state == 'sent' else err.strip(), result=summary[:2000], returned_to=via)
+            log('%s: résultat du mandat %s → Bot Chat de %s : %s%s' % (pid, rec['id'], via, state, '' if state == 'sent' else ' (%s)' % err.strip()))
+            return 1 if state == 'sent' else 4
+    finally:
+        os.close(pfd)
+    return 0
 
 
 LOG = None
@@ -780,9 +1283,23 @@ def main(argv=None):
     ap.add_argument('--inbox-settle', type=float, default=60.0)
     ap.add_argument('--no-inbox', action='store_true')
     ap.add_argument('--once-project')
+    ap.add_argument('--new-thread-settle', type=float, default=NEW_THREAD_SETTLE)
     a = ap.parse_args(argv)
     root = data_root()
     LOG = root / 'retour.log'
+    if not a.dry_run and root.is_dir() and not acquire_lease(root, time.time()):
+        log('passe précédente encore en cours : rien à faire')
+        return 0
+    summary = {'started_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'threads_started': 0, 'version': plugin_version()}
+    try:
+        return _pass(a, root, summary)
+    finally:
+        if not a.dry_run:
+            summary['finished_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+            release_lease(root, summary)
+
+
+def _pass(a, root, summary):
     conf = settings(root)
     lang = os.environ.get('HERMES_PROJECTS_LANG') or conf.get('language') or 'fr'
     lang = 'en' if str(lang).lower().startswith('en') else 'fr'
@@ -797,8 +1314,13 @@ def main(argv=None):
         if isinstance(proj, dict) and proj.get('paused') is True:
             continue                                     # paused project: reports, relaunches and bot tasks wait for resume
         try:
+            reconcile_creating(pid, pj, proj, now)
             if follow_ups(pid, pj, proj, 60.0, now, a.dry_run, conf):
                 continue                                 # reports of this project: next pass, once the relaunch is admitted
+            proj = json.loads(pj.read_text(encoding='utf-8'))
+            if new_threads(pid, pj, proj, conf, lang, a.new_thread_settle, now, a.dry_run):
+                summary['threads_started'] += 1
+                continue
         except (OSError, ValueError) as e:
             log('%s: relances non traitées (%s)' % (pid, e))
         for mbot, msid, key, ref, env, tstate in candidates(pid, proj, conf, lang, a.settle, now):
@@ -854,7 +1376,25 @@ def main(argv=None):
                 return 0
             log('%s/%s: échec d’envoi (code %s) %s' % (pid, key, code, err.strip()))
             return 4
-    # No report this pass: one task a bot queued while Desktop was closed.
+    # No report this pass: one mandate result back to the source Bot Chat.
+    for pid, pj in projects(root):
+        if a.once_project and pid != a.once_project:
+            continue
+        try:
+            proj = json.loads(pj.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(proj, dict) or proj.get('paused') is True:
+            continue
+        try:
+            r = mandate_returns(pid, pj, proj, conf, lang, now, a.dry_run)
+        except (OSError, ValueError) as e:
+            log('%s: retours de mandat non traités (%s)' % (pid, e))
+            r = 0
+        if r:
+            summary['mandate_results'] = summary.get('mandate_results', 0) + (r == 1)
+            return 0 if r == 1 else r
+    # Nothing else this pass: one task a bot queued while Desktop was closed.
     if a.no_inbox or not inbox_enabled(root):
         return 0
     for pid, pj in projects(root):

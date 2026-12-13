@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.7.13';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.8.0';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -155,6 +155,7 @@ export const MESSAGES = {
       + '(3) when a thread reports back and its result unlocks the next step of that workstream, delegate that step right away (same “chantier”); '
       + '(4) ask the person only before an irreversible action, a change in production or on a live system, an expense, or a change of goal — then end with ONE clear yes/no question. '
       + 'When the person asks you to propose threads before starting them (or to wait for a go), do not delegate: put each proposal in a ```hermes-suggest``` block with the same JSON; the person starts them with one click. '
+      + 'When a request arrives in a message marked “mandate=<id>”, add "mandate":"<id>" to every hermes-delegate block that handles it: the result then goes back to the bot that dropped it. '
       + 'Allowed bots: {roster}.',
     'prompt.botPlaceholder': 'bot-name',
     'prompt.noneYet': 'none yet',
@@ -794,6 +795,7 @@ export const MESSAGES = {
       + '(3) quand un fil rend compte et que son résultat débloque l’étape suivante du chantier, délègue-la tout de suite (même « chantier ») ; '
       + '(4) ne demande à la personne qu’avant une action irréversible, un changement en production ou sur un système en service, une dépense, ou un changement d’objectif — termine alors par UNE question claire oui/non. '
       + 'Quand la personne te demande de proposer des fils avant de les lancer (ou d’attendre son go), ne délègue pas : mets chaque proposition dans un bloc ```hermes-suggest``` avec le même JSON ; la personne les lance d’un clic. '
+      + 'Quand une demande arrive dans un message marqué « mandate=<id> », ajoute "mandate":"<id>" à chaque bloc hermes-delegate qui la traite : le résultat repartira vers le bot qui l’a déposée. '
       + 'Bots autorisés : {roster}.',
     'prompt.botPlaceholder': 'nom-du-bot',
     'prompt.noneYet': 'aucun pour l’instant',
@@ -1500,8 +1502,20 @@ export function textOf(row) {
 // conversation wrapped like this. splitPrompt unwraps it and shows it as the person's message with
 // the relaying bot's name. A real message in the real session: nothing is simulated.
 const OOB_FROM = /^[a-z0-9][a-z0-9_-]{0,62}$/;
-export function wrapOutOfBand(sender, text) {
-  return '[OUT-OF-BAND USER MESSAGE' + (OOB_FROM.test(String(sender || '')) ? ' from=' + sender : '') + ']\n' + String(text) + '\n[/OUT-OF-BAND USER MESSAGE]';
+// A bot task is a MANDATE (scripts/pt_mandates.py): its id rides in the envelope (`mandate=m-…`) so
+// that a later claimer can see it was already delivered and never send it twice.
+const MANDATE_ID = /^(?:m|in)-[0-9a-f]{12}$/;
+export function wrapOutOfBand(sender, text, mandate = '') {
+  const attrs = (OOB_FROM.test(String(sender || '')) ? ' from=' + sender : '') + (MANDATE_ID.test(String(mandate || '')) ? ' mandate=' + mandate : '');
+  return '[OUT-OF-BAND USER MESSAGE' + attrs + ']\n' + String(text) + '\n[/OUT-OF-BAND USER MESSAGE]';
+}
+// True when one of these messages already carries the envelope of mandate `id`.
+export function mandateDelivered(messages, id) {
+  if (!MANDATE_ID.test(String(id || ''))) return false;
+  // The envelope may come after the project context the coordinator path prefixes: look at the whole
+  // message, but only at an envelope header line.
+  const re = new RegExp('\\[OUT-OF-BAND USER MESSAGE[^\\]\\n]*\\bmandate=' + id + '\\]');
+  return (messages || []).some(m => m?.role === 'user' && re.test(textOf(m)));
 }
 const unwrapOutOfBand = body => {
   const m = body.match(/^\[OUT-OF-BAND USER MESSAGE([^\]\n]*)\][ \t]*\r?\n([\s\S]*?)\r?\n\[\/OUT-OF-BAND USER MESSAGE\]\s*$/);
@@ -1644,7 +1658,9 @@ export function parseDelegations(text, re = DELEGATE_RE) {
     let d;
     try { d = JSON.parse(m[1]); } catch { continue; }
     if (!d || typeof d !== 'object' || typeof d.bot !== 'string' || typeof d.task !== 'string' || !d.task.trim()) continue;
-    out.push({bot: d.bot, task: String(d.task), title: typeof d.title === 'string' ? d.title.trim() : '', chantier: typeof d.chantier === 'string' ? d.chantier.trim() : ''});
+    const item = {bot: d.bot, task: String(d.task), title: typeof d.title === 'string' ? d.title.trim() : '', chantier: typeof d.chantier === 'string' ? d.chantier.trim() : ''};
+    if (typeof d.mandate === 'string' && MANDATE_ID.test(d.mandate.trim())) item.mandate = d.mandate.trim();  // not part of delegationRef
+    out.push(item);
   }
   return out;
 }
@@ -1727,6 +1743,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   // ce profil pour que project.json ne soit jamais lu sur un backend et écrit sur un autre.
   const activeProfile = h.state.profile.get() ?? null;
   let disposed = false, connection = '', qualified = false, queue = Promise.resolve(), delegating = Promise.resolve();
+  // Holder of inbox claims for this Desktop instance (lease owner in scripts/pt_mandates.py).
+  const inboxHolder = 'desktop:' + Math.random().toString(16).slice(2, 10);
   const subscribers = new Set(), leases = new Map(), seen = new Map();
   const state = {phase: 'idle', error: '', project: null, files: {}, views: {}, busy: {}, backend: null};
   const emit = () => { if (!disposed) for (const fn of subscribers) fn(); };
@@ -2145,12 +2163,55 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   const doneRefs = () => Array.isArray(state.project?.main?.delegated_refs) ? state.project.main.delegated_refs : [];
   // Ledger seed = every directive already in the loaded coordinator conversation (never replayed).
   const seedRefs = () => (state.views.main?.messages || []).filter(m => m.role === 'assistant').flatMap(m => parseDelegations(textOf(m))).map(delegationRef);
-  const markDone = ref => update(p => { if (!p.main) return; const l = Array.isArray(p.main.delegated_refs) ? p.main.delegated_refs : seedRefs(); p.main.delegated_refs = [...new Set([...l, ref])].slice(-60); });
+  const markDone = ref => update(p => {
+    if (!p.main) return;
+    const l = Array.isArray(p.main.delegated_refs) ? p.main.delegated_refs : seedRefs();
+    p.main.delegated_refs = [...new Set([...l, ref])].slice(-60);
+    const inf = p.main.delegations_inflight;
+    if (inf && typeof inf === 'object') { delete inf[ref]; if (!Object.keys(inf).length) delete p.main.delegations_inflight; }
+  });
+  // A directive is RESERVED in project.json before it runs (same field as scripts/project-retour.py):
+  // the Desktop-closed task, or another open Desktop, never runs it a second time. A reservation by
+  // someone else expires after INFLIGHT_MS (crash) and can then be taken over.
+  const INFLIGHT_MS = 10 * 60 * 1000;
+  async function claimDelegation(ref) {
+    const held = Object.assign(Error('held'), {held: true});
+    try {
+      await update(p => {
+        if (!p.main) throw held;
+        if (Array.isArray(p.main.delegated_refs) && p.main.delegated_refs.includes(ref)) throw held;
+        const inf = p.main.delegations_inflight && typeof p.main.delegations_inflight === 'object' ? p.main.delegations_inflight : {};
+        const c = inf[ref];
+        if (c && c.by !== inboxHolder && Date.parse(c.until || '') > Date.now()) throw held;
+        inf[ref] = {by: inboxHolder, until: new Date(Date.now() + INFLIGHT_MS).toISOString().replace(/\.\d{3}Z$/, 'Z')};
+        p.main.delegations_inflight = inf;
+      });
+      return true;
+    } catch (e) { if (e?.held) return false; throw e; }
+  }
+  async function releaseDelegation(ref) {
+    await update(p => {
+      const inf = p.main?.delegations_inflight;
+      if (inf && inf[ref] && inf[ref].by === inboxHolder) delete inf[ref];
+    });
+  }
+  // A thread working for a bot's mandate carries its id: the Desktop-closed task sends the result back
+  // to the source Bot Chat once every thread of the mandate is finished (scripts/project-retour.py).
+  async function tagMandate(key, mid) {
+    if (!key || !mid) return;
+    await update(p => {
+      const r = p.threads?.[key];
+      if (!r) return;
+      const list = Array.isArray(r.mandates) ? r.mandates : [];
+      if (!list.includes(mid)) r.mandates = [...list, mid].slice(-8);
+    });
+  }
   async function delegateOne(d) {
     if (disposed || !state.project) return;
     if (state.project.paused) throw Error(t('err.paused'));     // directive not marked done: it can run after resume
     const ref = delegationRef(d);
     if (doneRefs().includes(ref)) return;                     // already run (here, before a reload, or by the Desktop-closed job)
+    if (!(await claimDelegation(ref))) return;                // reserved (or just run) by the Desktop-closed job or another Desktop
     const slug = projectSlug(d.chantier);
     const existingKey = slug ? state.project.chantiers?.[slug] : '';
     const existing = existingKey && record(existingKey);
@@ -2168,6 +2229,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       if (await threadBusy(existingKey)) {
         await update(p => { const r = p.threads[existingKey]; if (r) r.pending_followups = [...(Array.isArray(r.pending_followups) ? r.pending_followups : []), {ref, task: d.task}].slice(-5); });
         await markDone(ref);
+        await tagMandate(existingKey, d.mandate);
         noteDelegation({key: existingKey, bot: existing.bot, title: existing.title, chantier: slug, queued: true});
         return;
       }
@@ -2177,11 +2239,13 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         if (String(e?.message || e) !== t('err.turnRunning')) throw e;
         await update(p => { const r = p.threads[existingKey]; if (r) r.pending_followups = [...(Array.isArray(r.pending_followups) ? r.pending_followups : []), {ref, task: d.task}].slice(-5); });
         await markDone(ref);
+        await tagMandate(existingKey, d.mandate);
         noteDelegation({key: existingKey, bot: existing.bot, title: existing.title, chantier: slug, queued: true});
         return;
       }
       await update(p => { const r = p.threads[existingKey]; if (r) r.auto_rounds = rounds + 1; });
       await markDone(ref);
+      await tagMandate(existingKey, d.mandate);
       noteDelegation({key: existingKey, bot: existing.bot, title: existing.title, chantier: slug, reused: true});
       return;
     }
@@ -2189,6 +2253,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     const key = await api.newThread(d.bot, d.title, d.task, [], {fromCoordinator: true}); // real session.create via host.requestProfile
     if (slug) await update(p => { if (!p.chantiers || typeof p.chantiers !== 'object') p.chantiers = {}; p.chantiers[slug] = key; });
     await markDone(ref);
+    await tagMandate(key, d.mandate);
     noteDelegation({key, bot: d.bot, title: d.title || record(key)?.title || '', chantier: slug, reused: false});
   }
   // Server truth (same check as submit): a stale local flag must never hold an instruction forever.
@@ -2248,7 +2313,11 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     delegating = delegating.then(async () => {
       for (const d of items) {
         try { await delegateOne(d); }
-        catch (e) { if (!disposed) noteDelegation({bot: d.bot, title: d.title, error: e.message || String(e)}); }
+        catch (e) {
+          if (disposed) continue;
+          noteDelegation({bot: d.bot, title: d.title, error: e.message || String(e)});
+          releaseDelegation(delegationRef(d)).catch(() => {});  // failed here: let a retry (or the Desktop-closed job) take it
+        }
       }
     }).catch(() => {});
   }
@@ -2757,21 +2826,36 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       if (disposed || !state.project || state.project.paused || !state.backend?.inbox_enabled) return 0;
       const main = state.views.main;
       if (!state.project.main?.session_id || !main || main.running || state.busy.main) return 0;
-      let data;
-      try { data = await rest('/projects/' + projectId + '/inbox'); } catch { return 0; }
-      state.inbox = {pending: Number(data?.pending) || 0};
-      const item = Array.isArray(data?.items) ? data.items[0] : null;
+      // Exactly once: with a backend that supports it, the mandate is CLAIMED (lease) before it is sent,
+      // so another Desktop or the Desktop-closed task cannot send it too. Older backend: list + ack.
+      const claimMode = state.backend?.inbox_claim === true;
+      let item = null, attempt = 1;
+      try {
+        if (claimMode) {
+          const r = await rest('/projects/' + projectId + '/inbox/claim', {method: 'POST', body: {holder: inboxHolder}});
+          state.inbox = {pending: Number(r?.pending) || 0};
+          item = r?.item || null;
+          attempt = Number(item?.attempt) || 1;
+        } else {
+          const data = await rest('/projects/' + projectId + '/inbox');
+          state.inbox = {pending: Number(data?.pending) || 0};
+          item = Array.isArray(data?.items) ? data.items[0] : null;
+        }
+      } catch { return 0; }
       if (!item) { emit(); return 0; }
-      const ack = () => rest('/projects/' + projectId + '/inbox/ack', {method: 'POST', body: {ids: [item.id]}});
+      const ack = ref => rest('/projects/' + projectId + '/inbox/ack', {method: 'POST', body: claimMode ? {ids: [item.id], holder: inboxHolder, ref} : {ids: [item.id]}});
+      const release = reason => claimMode ? rest('/projects/' + projectId + '/inbox/release', {method: 'POST', body: {id: item.id, holder: inboxHolder, error: String(reason || '').slice(0, 300)}}).catch(() => {}) : Promise.resolve();
+      // A previous claim expired (crash, timeout): it may already be in the conversation.
+      if (attempt > 1 && mandateDelivered(main.messages, item.id)) { await ack('found-in-session').catch(() => {}); emit(); return 0; }
       const sender = OOB_FROM.test(String(item.from || '')) ? item.from : '';
       let text = String(item.text || '').slice(0, 8192);
-      if (!text.trim()) { await ack().catch(() => {}); return 0; }
+      if (!text.trim()) { await ack('empty').catch(() => {}); return 0; }
       if (item.chantier && OOB_FROM.test(item.chantier)) text += '\n\n' + t('inbox.chantier', {slug: item.chantier});
-      try { await api.send('main', wrapOutOfBand(sender, text), [], [], {auto: true}); }
-      catch (e) { state.error = t('err.inboxSend', {reason: e.message || e}); emit(); return 0; }
-      try { const r = await ack(); state.inbox = {pending: Number(r?.pending) || 0}; }
+      try { await api.send('main', wrapOutOfBand(sender, text, item.id), [], [], {auto: true}); }
+      catch (e) { await release(e.message || e); state.error = t('err.inboxSend', {reason: e.message || e}); emit(); return 0; }
+      try { const r = await ack('desktop'); state.inbox = {pending: Number(r?.pending) || 0}; }
       catch (e) { state.error = t('err.inboxAck', {reason: e.message || e}); }
-      state.lastInbox = {from: sender, at: now()};
+      state.lastInbox = {from: sender, at: now(), mandate: item.id};
       emit();
       return 1;
     },

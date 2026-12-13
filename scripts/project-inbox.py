@@ -15,36 +15,49 @@ Two ways to deliver:
 The inbox is opt-in: it is enabled only when a token exists, either HERMES_PROJECTS_INBOX_TOKEN in the
 environment of the dashboard backend or the file <data root>/inbox.token (mode 0600).
 
+Each task is a MANDATE with an id (m-…) and an idempotency key: dropping the same mandate twice (same
+--idempotency-key, or same project + source + text + chantier within 24 h) returns the existing mandate
+instead of queuing a duplicate. The project is found by its exact id, exact name or an exact alias
+(project.json "aliases"), case and accents ignored; never by a partial match.
+
 Examples:
   project-inbox.py --list
   project-inbox.py --project "My Project" --from research-bot "Fix the CSV export of the quotes page."
   echo "Long task..." | project-inbox.py --project my-project --from assistant --chantier csv-export
   project-inbox.py --http --project recette --from research-bot "Task"   # remote, see --help
+  project-inbox.py --project my-project --from tech-lead --source assistant --idempotency-key dlv-123 --json "Task"
+  project-inbox.py --project my-project --status m-0123456789ab --json
 
 Environment: HERMES_PROJECTS_HOME (data root, default ~/hermes-projects), HERMES_PROJECTS_DEFAULT
 (default project), HERMES_INBOX_FROM / HERMES_PROFILE (default sender), HERMES_PROJECTS_URL (default
 http://127.0.0.1:9122/api/plugins/hermes-projects), HERMES_PROJECTS_INBOX_TOKEN, HERMES_AUTH.
-Exit codes: 0 queued, 2 usage/project error, 3 inbox disabled, 4 delivery error.
+Exit codes: 0 queued (or duplicate), 2 usage/project error (unknown or ambiguous project), 3 inbox disabled,
+4 delivery error.
 """
 import argparse
-import fcntl
 import json
 import os
 from pathlib import Path
 import re
-import stat
 import sys
 import time
 import urllib.error
 import urllib.request
-import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pt_mandates as M  # noqa: E402
 
 SLUG = re.compile(r'^[a-z0-9][a-z0-9_-]{0,62}$')
 PID = re.compile(r'^[a-z0-9][a-z0-9-]{0,62}$')
 INBOX_MAX, INBOX_TEXT, LIMIT = 50, 8 * 1024, 64 * 1024
 
 
-def die(code, msg):
+JSON_OUT = False
+
+
+def die(code, msg, **extra):
+    if JSON_OUT:
+        print(json.dumps({'ok': False, 'code': code, 'error': msg, **extra}, ensure_ascii=False))
     print('project-inbox: ' + msg, file=sys.stderr)
     sys.exit(code)
 
@@ -81,9 +94,11 @@ def projects(root: Path) -> list[dict]:
                 out.append({'id': e.name, 'dir': e})
     for p in out:
         try:
-            p['name'] = json.loads((p['dir'] / 'project.json').read_text(encoding='utf-8')).get('name') or p['id']
+            doc = json.loads((p['dir'] / 'project.json').read_text(encoding='utf-8'))
+            p['name'] = doc.get('name') or p['id']
+            p['aliases'] = M.project_aliases(doc)
         except (OSError, ValueError, AttributeError):
-            p['name'] = p['id']
+            p['name'], p['aliases'] = p['id'], []
         try:
             p['pending'] = len(json.loads((p['dir'] / 'inbox.json').read_text(encoding='utf-8')).get('items') or [])
         except (OSError, ValueError, AttributeError):
@@ -93,70 +108,56 @@ def projects(root: Path) -> list[dict]:
 
 def resolve(root: Path, want: str) -> dict:
     rows = projects(root)
-    w = want.strip()
-    for r in rows:
-        if r['id'] == w:
-            return r
-    exact = [r for r in rows if str(r['name']).strip().lower() == w.lower()]
-    if len(exact) == 1:
-        return exact[0]
-    part = [r for r in rows if w.lower() in str(r['name']).lower() or w.lower() in r['id']]
-    if len(part) == 1:
-        return part[0]
-    names = ', '.join(f"{r['id']} ({r['name']})" for r in rows) or 'none'
-    die(2, ('ambiguous' if part else 'unknown') + f' project "{want}". Projects: {names}')
+    verdict, hit = M.resolve_project(rows, want)
+    if verdict == 'ok':
+        return hit
+    cands = hit if verdict == 'ambiguous' else rows
+    names = ', '.join(f"{r['id']} ({r['name']})" for r in cands) or 'none'
+    die(2, ('ambiguous' if verdict == 'ambiguous' else 'unknown') + f' project "{want}". '
+        + ('Candidates' if verdict == 'ambiguous' else 'Projects') + f': {names}. Use the exact id.',
+        verdict=verdict, candidates=[{'id': r['id'], 'name': r['name']} for r in cands])
 
 
-def queue_local(project: dict, item: dict) -> int:
-    d = os.open(str(project['dir']), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+def queue_local(project: dict, item: dict) -> dict:
+    d = M.open_dir(project['dir'])
     try:
-        lk = os.open('.inbox.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=d)
-        try:
-            fcntl.flock(lk, fcntl.LOCK_EX)
+        with M.Locked(d):
             try:
-                f = os.open('inbox.json', os.O_RDONLY | os.O_NOFOLLOW, dir_fd=d)
-                with os.fdopen(f, 'rb') as s:
-                    if not stat.S_ISREG(os.fstat(s.fileno()).st_mode):
-                        die(4, 'inbox.json is not a plain file')
-                    data = json.loads(s.read(LIMIT + 1).decode('utf-8') or '{}')
-            except FileNotFoundError:
-                data = {}
-            except ValueError:
-                data = {}
-            data = data if isinstance(data, dict) else {}
-            items = [i for i in data.get('items') or [] if isinstance(i, dict)]
-            if len(items) >= INBOX_MAX:
-                die(4, 'project inbox full; open the project in Desktop so it drains, then retry')
-            items.append(item)
-            seq = data.get('seq') if isinstance(data.get('seq'), int) else 0
-            payload = json.dumps({'items': items, 'seq': seq + 1}, ensure_ascii=False, indent=1).encode('utf-8')
-            if len(payload) > LIMIT:
-                die(4, 'project inbox too large')
-            tmp = '.mp-' + uuid.uuid4().hex + '.tmp'
-            t = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=d)
-            with os.fdopen(t, 'wb') as s:
-                s.write(payload)
-                s.flush()
-                os.fsync(s.fileno())
-            os.replace(tmp, 'inbox.json', src_dir_fd=d, dst_dir_fd=d)
-            os.fsync(d)
-            return len(items)
-        finally:
-            os.close(lk)
+                return M.submit(d, project['id'], item)
+            except M.QueueFull:
+                die(4, 'project inbox full; open the project in Desktop (or wait for the scheduled task) so it drains, then retry')
+            except ValueError as e:
+                die(4, str(e))
     finally:
         os.close(d)
 
 
-def queue_http(pid: str, item: dict, tok: str) -> int:
+def mandate_status(project: dict, mid: str) -> dict:
+    d = M.open_dir(project['dir'])
+    try:
+        with M.Locked(d):
+            rec = M.read_record(d, mid)
+    finally:
+        os.close(d)
+    if not rec:
+        die(2, f'unknown mandate {mid} in {project["id"]}')
+    return {k: rec.get(k) for k in ('id', 'project', 'status', 'source', 'from', 'chantier', 'created_at', 'updated_at',
+                                    'coordinator_ref', 'threads', 'result', 'return', 'returned_to') if k in rec}
+
+
+def queue_http(pid: str, item: dict, tok: str) -> dict:
     url = os.environ.get('HERMES_PROJECTS_URL', 'http://127.0.0.1:9122/api/plugins/hermes-projects').rstrip('/')
-    body = json.dumps({'from': item['from'], 'text': item['text'], 'chantier': item['chantier'] or None}).encode('utf-8')
+    body = json.dumps({'from': item['from'], 'text': item['text'], 'chantier': item['chantier'] or None,
+                       'idempotency_key': item.get('key') or None, 'source': item.get('source') or None}).encode('utf-8')
     req = urllib.request.Request(f'{url}/projects/{pid}/inbox', data=body, method='POST',
                                  headers={'Content-Type': 'application/json', 'X-Projects-Inbox-Token': tok})
     if os.environ.get('HERMES_AUTH'):
         req.add_header('Authorization', os.environ['HERMES_AUTH'])
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
-            return int(json.loads(r.read().decode('utf-8')).get('pending') or 0)
+            res = json.loads(r.read().decode('utf-8'))
+            return {'mandate_id': res.get('id') or res.get('mandate_id') or item['id'], 'duplicate': bool(res.get('duplicate')),
+                    'status': res.get('status') or 'queued', 'pending': int(res.get('pending') or 0)}
     except urllib.error.HTTPError as e:
         die(3 if e.code == 403 else 4, f'HTTP {e.code}: {e.read().decode("utf-8", "replace")[:300]}')
     except OSError as e:
@@ -164,19 +165,36 @@ def queue_http(pid: str, item: dict, tok: str) -> int:
 
 
 def main():
+    global JSON_OUT
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     ap.add_argument('text', nargs='*', help='the task (reads stdin when omitted)')
-    ap.add_argument('--project', '-p', default=os.environ.get('HERMES_PROJECTS_DEFAULT', ''), help='project id or name')
+    ap.add_argument('--project', '-p', default=os.environ.get('HERMES_PROJECTS_DEFAULT', ''), help='exact project id, name or alias')
     ap.add_argument('--from', dest='sender', default=os.environ.get('HERMES_INBOX_FROM') or os.environ.get('HERMES_PROFILE') or 'bot',
                     help='sending bot (Hermes profile id), shown as the relay')
+    ap.add_argument('--source', default='', help='profile that asked the sending bot (Bot A), for the return to its Bot Chat')
+    ap.add_argument('--idempotency-key', '-k', default='', help='stable key of this request (e.g. the message_agent delivery id)')
     ap.add_argument('--chantier', '-c', default='', help='stable slug to keep follow-ups in the same thread')
     ap.add_argument('--list', action='store_true', help='list projects and their pending tasks')
+    ap.add_argument('--status', metavar='MANDATE_ID', help='show the state of a mandate (needs --project)')
+    ap.add_argument('--json', action='store_true', help='machine-readable output on stdout')
     ap.add_argument('--http', action='store_true', help='deliver through the plugin endpoint instead of the local queue')
     a = ap.parse_args()
+    JSON_OUT = a.json
     root = data_root()
     if a.list:
-        for r in projects(root):
+        rows = projects(root)
+        if a.json:
+            print(json.dumps([{'id': r['id'], 'name': r['name'], 'aliases': r.get('aliases') or [], 'pending': r['pending']} for r in rows],
+                             ensure_ascii=False))
+            return
+        for r in rows:
             print(f"{r['id']}\t{r['name']}\t{r['pending']} pending")
+        return
+    if a.status:
+        if not a.project:
+            die(2, '--status needs --project')
+        st = mandate_status(resolve(root, a.project), a.status.strip())
+        print(json.dumps(st, ensure_ascii=False) if a.json else f"{st['id']}: {st.get('status')} (updated {st.get('updated_at')})")
         return
     tok = token(root)
     if not tok:
@@ -188,22 +206,36 @@ def main():
         die(2, 'empty task')
     if len(text) > INBOX_TEXT:
         die(2, f'task too long ({len(text)} > {INBOX_TEXT} characters)')
+    if M.is_mandate_result(text):
+        die(2, 'this is a mandate result, not a new mandate: it is never queued again (no loop)')
     sender = a.sender.strip().lower()
+    source = a.source.strip().lower()
     chantier = a.chantier.strip().lower()
     if not SLUG.fullmatch(sender):
         die(2, 'invalid --from (lowercase Hermes profile id)')
+    if source and not SLUG.fullmatch(source):
+        die(2, 'invalid --source (lowercase Hermes profile id)')
     if chantier and not SLUG.fullmatch(chantier):
         die(2, 'invalid --chantier (lowercase slug)')
-    item = {'id': 'in-' + uuid.uuid4().hex[:12], 'from': sender, 'text': text, 'chantier': chantier,
-            'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
+    key_in = a.idempotency_key.strip()
+    if key_in and not M.clean_key(key_in):
+        die(2, 'invalid --idempotency-key (1-128 chars: letters, digits, . _ : / -)')
     if a.http:
         pid = a.project if PID.fullmatch(a.project) else die(2, '--http needs the project id (see --list)')
-        pending = queue_http(pid, item, tok)
     else:
         p = resolve(root, a.project)
         pid = p['id']
-        pending = queue_local(p, item)
-    print(f'queued {item["id"]} in {pid} ({pending} pending). It reaches the coordinator when the project is open in Hermes Desktop.')
+    key = key_in or M.derive_key(pid, source or sender, text, chantier)
+    item = M.new_item(sender, text, chantier, key=key, source=source, via=sender)
+    res = queue_http(pid, item, tok) if a.http else queue_local(p, item)
+    if a.json:
+        print(json.dumps({'ok': True, 'project': pid, **res}, ensure_ascii=False))
+        return
+    if res['duplicate']:
+        print(f'already queued as {res["mandate_id"]} in {pid} (status {res["status"]}); nothing added.')
+    else:
+        print(f'queued {res["mandate_id"]} in {pid} ({res["pending"]} pending). It reaches the coordinator when the project '
+              'is open in Hermes Desktop, or through the scheduled task while Desktop is closed.')
 
 
 if __name__ == '__main__':

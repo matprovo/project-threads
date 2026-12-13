@@ -92,7 +92,75 @@ dashboard is behind its own login, `HERMES_AUTH` (the full `Authorization` heade
 | --- | --- | --- |
 | `POST /projects/{id}/inbox` | `X-Projects-Inbox-Token` | queue `{from, text, chantier?}` |
 | `GET /projects/{id}/inbox` | dashboard | list waiting tasks (used by Desktop) |
-| `POST /projects/{id}/inbox/ack` | dashboard | remove delivered tasks `{ids: [...]}` |
+| `POST /projects/{id}/inbox/ack` | dashboard | delivered: remove `{ids, holder?, ref?}`, mandate record → `delivered` |
+| `POST /projects/{id}/inbox/claim` | dashboard | reserve the oldest mandate `{holder}` (lease 180 s) → `{item: {…, attempt}}` |
+| `POST /projects/{id}/inbox/release` | dashboard | send failed: drop the claim `{id, holder, error?}` |
+| `GET /projects/{id}/mandates/{mid}` | dashboard | the mandate record (state, source, history) |
 
 `GET /status` reports `inbox_enabled`. The queue is `projects/<id>/inbox.json` (never served by the
 file routes; `project.json` is untouched).
+
+## Mandates: exactly once (0.8 line)
+
+Every task a bot drops is a **mandate** (`m-` + 12 hex). Shared logic: `scripts/pt_mandates.py`,
+used by `project-inbox.py`, the plugin backend and `project-retour.py`.
+
+- **Strict project lookup.** `--project` matches the exact id, the exact name or an exact alias
+  (`"aliases": [...]` in `project.json`), case and accents ignored. A partial name is refused (exit 2)
+  with the candidates; nothing is dropped. There is no fuzzy search.
+- **Idempotent drop.** `--idempotency-key` (for example the `message_agent` delivery id the bot was
+  given), or a key derived from project + source + text + chantier. The same key within 24 h returns the
+  existing mandate (`duplicate: true`) and adds nothing. `--source <profile>` records who asked the
+  dropping bot (the result is relayed to it, see below). `--json` prints
+  `{ok, project, mandate_id, duplicate, status, pending}`; `--status <mandate_id>` prints its state.
+- **Claimed before sent.** Desktop (backend reporting `inbox_claim: true`) and the Desktop-closed task
+  claim the oldest mandate under the shared lock with a lease; nobody else can take it while the lease
+  runs. Acknowledged after the send, released after a failure. A claim that expired without an
+  acknowledgement (crash, timeout) gives the next claimer `attempt > 1`: it first looks for
+  `[OUT-OF-BAND USER MESSAGE … mandate=<id>]` in the coordinator conversation and only acknowledges if
+  it is already there. Two open Desktops can no longer deliver the same task twice.
+- **No loop.** A text starting with `[MANDATE RESULT` is never queued as a new mandate.
+- **Record.** `projects/<id>/mandates/<mid>.json`: source, key, status (`queued → claimed → delivered`),
+  history. Older Desktops keep working (list + ack); older items (`in-…`) are still delivered.
+
+Example, from a bot's Bot Chat after a teammate asked it through `message_agent`:
+
+```bash
+python3 ~/.hermes/plugins/hermes-projects/scripts/project-inbox.py --json \
+  --project "<exact project name>" --from "$HERMES_PROFILE" --source <asking-profile> \
+  --idempotency-key <delivery-id-or-stable-ref> "Task for the project coordinator"
+```
+
+## Result back to the source Bot Chat
+
+When every thread working for a mandate is finished, the Desktop-closed task (`project-retour.py`)
+sends **one** result to the Bot Chat of the bot that dropped it (B):
+
+```
+[MANDATE RESULT id=m-… project=<id> status=done|failed source=<A>]
+Result of mandate m-… …
+<last answer of each thread, plugin blocks removed>
+Instruction: relay this result to <A> with message_agent (expects_reply=false), once …
+[/MANDATE RESULT]
+```
+
+- **Which threads.** The coordinator copies the id into its blocks (`"mandate": "m-…"` in
+  `hermes-delegate`, asked by its instructions); the thread record gets `mandates: [...]`. If it forgot,
+  the chantiers it delegated in its first answer after the mandate are attached. If it answered without
+  delegating, that answer is the result (after 20 min).
+- **When.** No thread creating, active, waiting to report or holding queued instructions, and the last
+  one idle for 5 minutes. A thread in error makes the result `failed`.
+- **Transport.** The same native CLI path Bot Mode uses for its own DMs:
+  `hermes -p <B> chat --in ~ -c "Bot Chat" -Q --query-file …`, **without** `--create-if-missing`: a bot
+  with no Bot Chat (not a Bot Mode install) gets no return (`return.state = failed`), never a new
+  conversation. B relays to A with the native `message_agent`, `expects_reply=false`; the native hop
+  limit (`gateway.bot_loop_guard.max_hops`) applies on top.
+- **Once.** `return.state` goes `sending → sent | failed | uncertain` under the inbox lock. `failed`
+  (CLI error) is retried at most 3 times, 10 min apart; `uncertain` (timeout, it may have gone through)
+  is never resent. Without `source`, B is told to inform the person and not to call `message_agent`.
+- **Off switch.** `"mandates": {"return_to_bot_chat": false}` in `settings.json`.
+- `--status <mandate_id>` shows `return` and `returned_to`.
+
+**Skill.** `skills/project-threads-mandate/SKILL.md` teaches a bot the whole loop (find the project,
+drop the mandate, relay the result). It is provided, not imposed: copy the folder into the `skills/`
+folder of the Hermes profiles that should use it. Nothing in SOUL.md or Bot Mode changes.
