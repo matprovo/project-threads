@@ -169,7 +169,7 @@ test('Claude-like journey: cards → project, Agent principal centre, thread rig
   f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:20,payload:{text:'Alice a listé trois mots : voir le fil.'}});
   await until(()=>pc.state.views.main.running===false);
   // back to list
-  { const tm=v.getByTestId('thread-meta'); for(const c of ['agent','engine','state','session'])assert.ok(tm.querySelector('[data-chip="'+c+'"]'),c); assert.match(tm.textContent,/Hermes Native/); }
+  { const tm=v.getByTestId('thread-meta'); for(const c of ['agent','engine','state','session'])assert.ok(tm.querySelector('[data-chip="'+c+'"]'),c); assert.match(tm.textContent,/Hermes Native/); assert.ok(document.querySelector('[data-selectable-text="true"][data-session]'),'native selectable scope'); }
   fireEvent.click(v.getByRole('button',{name:'Retour aux fils'}));
   await waitFor(()=>v.getByRole('region',{name:'Inactifs'}));assert.ok(within(v.getByRole('region',{name:'Inactifs'})).getByText('un deux trois'));
   // context
