@@ -34,9 +34,13 @@ Know these limits before giving a bot access to a project:
   project A from reading project B's files (or any file your user can read) if its profile has file or
   terminal tools. The plugin's HTTP routes, on the other hand, only touch the project named in the URL
   (strict ids, no symlinks followed, only `CONTEXT.md`, `MEMORY.md` and `project.json`).
-- **The bot inbox token is install-wide.** Whoever holds it can drop a task into any project, under any
-  sender name, and the task is shown as written by you. Keep `inbox.token` at mode 600 and delete it to
-  turn the inbox off.
+- **The bot inbox token is install-wide.** Whoever holds it can drop a task into any project whose
+  allowed-bots list is empty, under any sender name, and the task is shown as written by you. List the
+  allowed bots per project (`inbox_allowed_from`, see docs/BOT-INBOX.md); the name is declared, not
+  proven. Keep `inbox.token` at mode 600 and delete it to turn the inbox off.
+- **Coordinator autonomy** (`ask` / `pr` / `merge`, see docs/SETTINGS.md) says what a coordinator may
+  decide alone; deployment, production, irreversible actions, expenses and goal changes are always asked,
+  and no level bypasses engine, Hermes or GitHub protections.
 - **Text from bots, threads and web pages is untrusted.** Envelope markers inside it
   (`[OUT-OF-BAND USER MESSAGE]`, `[THREAD REPORT]`, `[MANDATE RESULT]`, `[SESSION IMPORT]`) are neutralized
   so that it cannot forge a message from you, and the coordinator is told that a thread's answer is content

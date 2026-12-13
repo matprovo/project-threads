@@ -391,6 +391,59 @@ class BotInbox(unittest.TestCase):
             self.assertEqual(c.post(path, json={**body, 'text': 'x' * 9000}, headers=hdr).status_code, 422)
             self.assertEqual(c.post('/projects/ghost/inbox', json=body, headers=hdr).status_code, 404)
 
+    def test_allowed_senders_per_project(self):
+        """project.json inbox_allowed_from: empty = open (as before), else only those bots, over HTTP and
+        through the local CLI; a malformed list refuses everyone and the API refuses to write one."""
+        import json, os, subprocess, sys
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = FastAPI()
+            app.include_router(make_router(root / 'projects', bootstrap_from=root))
+            c = TestClient(app)
+            c.post('/projects', json={'id': 'recette', 'name': 'Recette'})
+            c.post('/projects', json={'id': 'autre', 'name': 'Autre'})
+            (root / 'inbox.token').write_text('s3cret\n')
+            os.chmod(root / 'inbox.token', 0o600)
+            hdr = {'X-Projects-Inbox-Token': 's3cret'}
+            post = lambda pid, sender, text: c.post('/projects/%s/inbox' % pid, json={'from': sender, 'text': text}, headers=hdr)
+            self.assertEqual(post('recette', 'mallory', 'open by default').status_code, 200)
+
+            def set_allowed(pid, value):
+                cur = c.get('/projects/%s/files/project.json' % pid).json()
+                doc = json.loads(cur['text'])
+                doc['inbox_allowed_from'] = value
+                return c.put('/projects/%s/files/project.json' % pid, json={'text': json.dumps(doc), 'expected_sha256': cur['sha256']})
+
+            self.assertEqual(set_allowed('recette', ['alice', 'Bob']).status_code, 200)
+            self.assertEqual(set_allowed('recette', ['Bad Name']).status_code, 422)
+            self.assertEqual(set_allowed('recette', 'alice').status_code, 422)
+            r = post('recette', 'mallory', 'refused')
+            self.assertEqual(r.status_code, 403)
+            self.assertIn('inbox.senderNotAllowed', r.json()['detail'])
+            self.assertEqual(post('recette', 'alice', 'accepted').status_code, 200)
+            self.assertEqual(post('recette', 'bob', 'accepted too').status_code, 200)
+            self.assertEqual(post('autre', 'mallory', 'other project stays open').status_code, 200)
+            self.assertEqual([i['from'] for i in c.get('/projects/recette/inbox').json()['items']], ['mallory', 'alice', 'bob'])
+
+            cli = Path(__file__).resolve().parent.parent / 'scripts' / 'project-inbox.py'
+            env = {**os.environ, 'HERMES_PROJECTS_HOME': str(root), 'HOME': str(root)}
+            run = lambda *a: subprocess.run([sys.executable, '-I', str(cli), *a], env=env, capture_output=True, text=True)
+            r = run('--project', 'recette', '--from', 'mallory', '--json', 'via the CLI')
+            self.assertEqual(r.returncode, 5, r.stderr)
+            self.assertEqual(json.loads(r.stdout.splitlines()[0])['code_name'], 'sender_not_allowed')
+            self.assertEqual(run('--project', 'recette', '--from', 'alice', 'via the CLI').returncode, 0)
+
+            # A list made malformed by hand refuses everyone (fails closed).
+            pj = root / 'projects' / 'recette' / 'project.json'
+            doc = json.loads(pj.read_text())
+            doc['inbox_allowed_from'] = 'alice'
+            pj.write_text(json.dumps(doc))
+            self.assertEqual(post('recette', 'alice', 'malformed list').status_code, 403)
+            # Empty list = open again.
+            doc['inbox_allowed_from'] = []
+            pj.write_text(json.dumps(doc))
+            self.assertEqual(post('recette', 'mallory', 'open again').status_code, 200)
+
 
 class ProjectLifecycle(unittest.TestCase):
     """Archive / restore / delete-to-trash. Fake `hermes cron` (tests/fake_hermes.py), throwaway dirs."""
