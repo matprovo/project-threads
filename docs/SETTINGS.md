@@ -1,0 +1,47 @@
+# Settings page — Settings ▸ Plugins ▸ Project Threads
+
+From 0.9.0 the plugin has its own page in Hermes Desktop's native settings (`ctx.registerSettingsPage`,
+contribution area `SETTINGS_PLUGINS_AREA`, SDK v0.23.6). One rail entry, seven pages. On an older
+Desktop build without that area, the gear in the project gallery opens the same pages in a dialog.
+
+Nothing here duplicates a native Hermes setting: a profile's model, skills, tools and connectors, the
+theme and the scheduled-task list stay in Hermes; the page says where.
+
+| Page | What it sets | Stored in | Read by |
+|---|---|---|---|
+| General | default coordinator (live roster), coordinator display name, UI language, language of background reports, automatic follow-ups per thread, result back to the source Bot Chat | `settings.json` (UI language: this Desktop) | backend `/status`, Desktop, supervisor |
+| Harnesses | engines enabled, global default engine, detection, sign-in state, capabilities, test, per-engine options (billing mode, model, command) | `settings.json` → `harnesses` | adapter contract (`scripts/pt_harness.py`) |
+| Agents | roster discovered from Hermes, display names, offered to new projects, hidden, preferred engine per agent | `settings.json` → `labels`, `default_bots`, `hidden_bots`, `agents` | Desktop, contract |
+| Execution | Desktop-closed supervisor state (native `hermes cron` task) | read only | — |
+| Appearance | right panel open by default, width, first tab, density, fields shown on a thread row | this Desktop (`ctx.storage`) | project view |
+| Security | permission ceiling, policy when an engine is unavailable, bot inbox state, extra image folders | `settings.json` → `harnesses`, `media_roots` | contract, backend |
+| Diagnostics | versions, native kit, backend capabilities, contract, backups and restore, export without secrets | read only (+ restore) | — |
+
+## Engine resolution
+
+Owned by the adapter contract (see [HARNESSES.md](HARNESSES.md)): security first (global ∩ project ∩
+agent, then detection and sign-in), then the most specific preference (thread > agent > project >
+global > Hermes Native). Changing the global default only affects NEW work: a project, thread or
+session keeps the engine it was created with.
+
+## settings.json v2 migration (versioned, additive, reversible)
+
+- Read: every v1 key keeps its meaning; new sections are optional; unknown keys are preserved.
+- First write from the page: the original file is copied once to `settings.json.bak-v1` (never
+  overwritten), `schema_version: 2` is added. Every later write keeps the previous file as
+  `settings.json.bak`.
+- Rollback: Diagnostics ▸ Restore v1 (or previous). A restore is itself undoable (the current file
+  becomes `settings.json.bak`). An older plugin reads a v2 file unchanged: it only picks the keys it knows.
+- Writes are compare-and-swap (`expected_sha256`) under `.settings.lock`, mode 0600.
+- No secret: any key that looks like a credential (`token`, `secret`, `password`, `api_key`, …) is
+  refused on write and redacted on export. Engines keep their own official sign-in.
+
+## Backend routes
+
+`GET /settings`, `PUT /settings {settings, expected_sha256}`, `POST /settings/restore {backup: v1|previous, expected_sha256}`,
+`GET /settings/export`. `/status` reports `settings_page: 2`.
+
+## What a green CI does not prove
+
+The page is tested in jsdom with doubles of the native components. Its real rendering inside Hermes
+Desktop (rail entry, sub-pages, light and dark themes, native rows) must be checked on a real Desktop.

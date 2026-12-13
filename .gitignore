@@ -7,3 +7,5 @@ node_modules/
 .venv/
 /tests/_plugin_i18n.gen.mjs
 /tests/_plugin_mandates.gen.mjs
+/tests/_plugin_harness.gen.mjs
+/tests/_plugin_settings.gen.mjs

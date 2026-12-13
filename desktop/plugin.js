@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.8.0';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.9.0';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -19,7 +19,8 @@ const SLUG = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
 // Réglages propres à l'installation (settings.json côté backend, relayé par /status). Valeurs neutres
 // par défaut : chaque stack Hermes nomme ses bots comme il veut, rien n'est supposé ici.
-export const DEFAULT_SETTINGS = Object.freeze({labels: {}, coordinator_label: '', default_bots: [], default_coordinator_bot: '', hidden_bots: [], pilot_name: '', max_auto_rounds: 0});
+export const DEFAULT_SETTINGS = Object.freeze({labels: {}, coordinator_label: '', default_bots: [], default_coordinator_bot: '', hidden_bots: [], pilot_name: '', max_auto_rounds: 0,
+  harnesses: Object.freeze({enabled: ['hermes-native'], default: 'hermes-native', on_unavailable: 'ask', agents: {}})});
 let SETTINGS = {...DEFAULT_SETTINGS};
 export function applySettings(raw) {
   const r = raw && typeof raw === 'object' ? raw : {};
@@ -27,10 +28,34 @@ export function applySettings(raw) {
   const str = v => typeof v === 'string' ? v.trim() : '';
   const labels = {};
   if (r.labels && typeof r.labels === 'object') for (const [k, v] of Object.entries(r.labels)) if (str(v)) labels[k] = str(v);
+  const hs = r.harnesses && typeof r.harnesses === 'object' ? r.harnesses : {};
+  const enabled = list(hs.enabled).filter(x => HARNESS_ID.test(x));
+  const harnesses = {enabled: enabled.includes(NATIVE_HARNESS) ? enabled : [NATIVE_HARNESS, ...enabled],
+    default: HARNESS_ID.test(str(hs.default)) ? str(hs.default) : NATIVE_HARNESS,
+    on_unavailable: ['ask', 'next', 'fail'].includes(hs.on_unavailable) ? hs.on_unavailable : 'ask',
+    agents: hs.agents && typeof hs.agents === 'object' ? hs.agents : {}};
   SETTINGS = {labels, coordinator_label: str(r.coordinator_label), default_bots: list(r.default_bots),
-    default_coordinator_bot: str(r.default_coordinator_bot), hidden_bots: list(r.hidden_bots), pilot_name: str(r.pilot_name),
+    default_coordinator_bot: str(r.default_coordinator_bot), hidden_bots: list(r.hidden_bots), pilot_name: str(r.pilot_name), harnesses,
     max_auto_rounds: Number.isInteger(r.max_auto_rounds) && r.max_auto_rounds >= 1 && r.max_auto_rounds <= 20 ? r.max_auto_rounds : 0};
   return SETTINGS;
+}
+// Harness contract (scripts/pt_harness.py is the authority; same vectors: tests/harness_cases.json).
+// The Desktop only needs the PREFERENCE (thread > agent in project > agent > project > global > Hermes
+// Native): an external engine runs on the service side (the supervisor), never in the Desktop.
+export const NATIVE_HARNESS = 'hermes-native';
+const HARNESS_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
+export function preferredHarness(conf, project, bot, requested) {
+  const ok = v => typeof v === 'string' && HARNESS_ID.test(v);
+  const c = conf && typeof conf === 'object' ? conf : {}, p = project && typeof project === 'object' ? project : {};
+  const hs = c.harnesses && typeof c.harnesses === 'object' ? c.harnesses : {};
+  const agents = (c.agents && typeof c.agents === 'object' ? c.agents : null) || (hs.agents && typeof hs.agents === 'object' ? hs.agents : {});
+  if (ok(requested)) return [requested, 'thread'];
+  const inProject = p.agent_prefs && typeof p.agent_prefs === 'object' ? p.agent_prefs[bot] : null;
+  if (inProject && ok(inProject.harness)) return [inProject.harness, 'agent'];
+  if (agents[bot] && ok(agents[bot].harness)) return [agents[bot].harness, 'agent'];
+  if (p.defaults && ok(p.defaults.harness)) return [p.defaults.harness, 'project'];
+  if (ok(hs.default) && hs.default !== NATIVE_HARNESS) return [hs.default, 'global'];
+  return [NATIVE_HARNESS, 'default'];
 }
 export const settings = () => SETTINGS;
 // Coordinator profile when a project names none: this install's settings.json default_coordinator_bot,
@@ -704,6 +729,7 @@ export const MESSAGES = {
     'ps.open': 'Project Threads settings',
     'ps.saved': 'Saved',
     'ps.default': 'Default',
+    'ps.defaultOf': 'Default ({value})',
     'ps.yes': 'yes',
     'ps.no': 'no',
     'ps.unreachable': 'not reachable on this connection',
@@ -727,6 +753,7 @@ export const MESSAGES = {
     'ps.err.delegation': 'Not saved: the limit must be between 1 and 20.',
     'ps.err.tooLarge': 'Not saved: settings.json would exceed 64 KB.',
     'ps.err.noBackup': 'This backup does not exist.',
+    'ps.err.binary': 'Not saved: the command must be an absolute path (or empty to use the PATH).',
     'ps.general.intro': 'Defaults for this Hermes install. A project can override them in its own settings (gear in the project). Changing a default never touches an existing project, thread or session.',
     'ps.general.projects': 'New projects',
     'ps.general.coordinator': 'Default coordinator',
@@ -745,7 +772,9 @@ export const MESSAGES = {
     'ps.general.returnHint': 'When a bot dropped a mandate, its result goes back to that bot’s Bot Chat through the native Hermes channel.',
     'ps.general.notifyNote': 'Notifications are chosen per project (project gear ▸ General); the system permission stays Hermes’.',
     'ps.harnesses.intro': 'Engines that can run delegated work. Hermes Native (your Hermes bots) needs no subscription and stays available. Configure only the engines you use.',
-    'ps.h.simulated': 'Simulated preview: the adapter contract is not installed on this backend yet. Engine states below are placeholders, not a detection. Hermes Native is real.',
+    'ps.h.noContract': 'This plugin backend has no adapter contract yet (older than 0.8.1): only Hermes Native is available. Update the plugin on the machine that runs the sessions.',
+    'ps.h.notProbed': 'not tested yet',
+    'ps.h.notImplemented': 'No adapter for this engine in this plugin version yet: it cannot run work.',
     'ps.h.default': 'Default engine',
     'ps.h.defaultHint': 'Used for NEW work when neither the thread, the agent nor the project chooses. Existing projects, threads and sessions keep their engine.',
     'ps.h.notEnabled': '{engine} is not enabled.',
@@ -786,7 +815,7 @@ export const MESSAGES = {
     'ps.agents.engine': 'Preferred engine',
     'ps.agents.inherit': 'Inherit ({engine})',
     'ps.agents.nativeNote': 'A project can restrict its agents and engines; the most restrictive setting always wins.',
-    'ps.agents.prefPreview': 'Engine preferences are saved now and applied once the adapter contract is installed on this backend.',
+    'ps.agents.prefPreview': 'Engine preferences are saved now and applied once this backend has the adapter contract.',
     'ps.execution.intro': 'How work continues when Desktop is closed.',
     'ps.exec.closed': 'Desktop closed',
     'ps.exec.supervisor': 'Supervisor',
@@ -847,7 +876,7 @@ export const MESSAGES = {
     'ps.diag.kit': 'Native UI kit',
     'ps.diag.backendCaps': 'Backend capabilities',
     'ps.diag.contract': 'Adapter contract',
-    'ps.diag.contractMissing': 'not installed (simulated preview)',
+    'ps.diag.contractMissing': 'not on this backend',
     'ps.diag.contractValue': 'v{n} · {list}',
     'ps.diag.unreachable': 'unreachable',
     'ps.diag.noSettingsApi': 'backend without settings API',
@@ -1499,6 +1528,7 @@ export const MESSAGES = {
     'ps.open': 'Réglages de Project Threads',
     'ps.saved': 'Enregistré',
     'ps.default': 'Défaut',
+    'ps.defaultOf': 'Défaut ({value})',
     'ps.yes': 'oui',
     'ps.no': 'non',
     'ps.unreachable': 'injoignable sur cette connexion',
@@ -1522,6 +1552,7 @@ export const MESSAGES = {
     'ps.err.delegation': 'Non enregistré : la limite va de 1 à 20.',
     'ps.err.tooLarge': 'Non enregistré : settings.json dépasserait 64 Ko.',
     'ps.err.noBackup': 'Cette sauvegarde n’existe pas.',
+    'ps.err.binary': 'Non enregistré : la commande doit être un chemin absolu (ou vide pour utiliser le PATH).',
     'ps.general.intro': 'Valeurs par défaut de cette installation Hermes. Un projet peut les remplacer dans ses propres réglages (engrenage du projet). Changer un défaut ne touche jamais un projet, un fil ou une session existants.',
     'ps.general.projects': 'Nouveaux projets',
     'ps.general.coordinator': 'Coordinateur par défaut',
@@ -1540,7 +1571,9 @@ export const MESSAGES = {
     'ps.general.returnHint': 'Quand un bot a déposé un mandat, son résultat revient dans le Bot Chat de ce bot par le canal natif de Hermes.',
     'ps.general.notifyNote': 'Les notifications se règlent par projet (engrenage du projet ▸ Général) ; l’autorisation système reste celle de Hermes.',
     'ps.harnesses.intro': 'Moteurs capables d’exécuter un travail délégué. Hermes Native (tes bots Hermes) ne demande aucun abonnement et reste disponible. Configure seulement les moteurs que tu utilises.',
-    'ps.h.simulated': 'Aperçu simulé : le contrat d’adaptateurs n’est pas encore installé sur ce backend. Les états des moteurs ci-dessous sont des exemples, pas une détection. Hermes Native est réel.',
+    'ps.h.noContract': 'Ce backend du plugin n’a pas encore le contrat d’adaptateurs (antérieur à 0.8.1) : seul Hermes Native est disponible. Mets le plugin à jour sur la machine qui fait tourner les sessions.',
+    'ps.h.notProbed': 'pas encore testé',
+    'ps.h.notImplemented': 'Pas encore d’adaptateur pour ce moteur dans cette version du plugin : il ne peut pas exécuter de travail.',
     'ps.h.default': 'Moteur par défaut',
     'ps.h.defaultHint': 'Utilisé pour les NOUVEAUX travaux quand ni le fil, ni l’agent, ni le projet ne choisit. Les projets, fils et sessions existants gardent leur moteur.',
     'ps.h.notEnabled': '{engine} n’est pas activé.',
@@ -1581,7 +1614,7 @@ export const MESSAGES = {
     'ps.agents.engine': 'Moteur préféré',
     'ps.agents.inherit': 'Hériter ({engine})',
     'ps.agents.nativeNote': 'Un projet peut restreindre ses agents et ses moteurs ; le réglage le plus restrictif gagne toujours.',
-    'ps.agents.prefPreview': 'Les préférences de moteur sont enregistrées dès maintenant et appliquées une fois le contrat d’adaptateurs installé sur ce backend.',
+    'ps.agents.prefPreview': 'Les préférences de moteur sont enregistrées dès maintenant et appliquées dès que ce backend aura le contrat d’adaptateurs.',
     'ps.execution.intro': 'Comment le travail continue quand Desktop est fermé.',
     'ps.exec.closed': 'Desktop fermé',
     'ps.exec.supervisor': 'Superviseur',
@@ -1642,7 +1675,7 @@ export const MESSAGES = {
     'ps.diag.kit': 'Kit UI natif',
     'ps.diag.backendCaps': 'Capacités du backend',
     'ps.diag.contract': 'Contrat d’adaptateurs',
-    'ps.diag.contractMissing': 'non installé (aperçu simulé)',
+    'ps.diag.contractMissing': 'absent de ce backend',
     'ps.diag.contractValue': 'v{n} · {list}',
     'ps.diag.unreachable': 'injoignable',
     'ps.diag.noSettingsApi': 'backend sans API de réglages',
@@ -5765,8 +5798,8 @@ const META = {display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12
 // profil, outils, connecteurs, thème) : on renvoie à leur emplacement natif.
 // Données : settings.json de l'installation (backend GET/PUT /settings, versionné, compare-and-swap)
 // pour ce que le superviseur et le backend lisent ; ctx.storage (par Desktop) pour l'apparence.
-// Moteurs : GET /harnesses (contrat d'adaptateurs). Absent de ce backend → aperçu SIMULÉ, affiché
-// comme tel, jamais présenté comme une détection.
+// Moteurs : GET /harnesses (contrat d'adaptateurs, scripts/pt_harness.py). Backend plus ancien → seul
+// Hermes Native est montré, avec la raison ; aucun état de moteur n'est jamais inventé.
 export const SETTINGS_PAGES = ['general', 'harnesses', 'agents', 'execution', 'appearance', 'security', 'diagnostics'];
 const PAGE_ICONS = {general: 'settings-gear', harnesses: 'server-process', agents: 'organization', execution: 'run-all', appearance: 'symbol-color', security: 'shield', diagnostics: 'pulse'};
 export const NATIVE_ENGINE = 'hermes-native';
@@ -5776,36 +5809,35 @@ const AUTH_STATES = ['ok', 'missing', 'expired', 'unknown'];
 const AUTH_TONE = {ok: 'good', missing: 'bad', expired: 'warn', unknown: 'muted'};
 const PERMISSIONS = ['read-only', 'workspace-write', 'full'];
 const ON_UNAVAILABLE = ['ask', 'next', 'fail'];
-// Aperçu tant que le contrat n'est pas sur ce backend : la forme exacte de GET /harnesses, sans
-// aucune détection (installed/auth = inconnus), Hermes Native seul réellement disponible.
-export const SIMULATED_REGISTRY = Object.freeze({contract: 0, implemented: [NATIVE_ENGINE], load_errors: [], engines: {
-  'hermes-native': {installed: true, version: null, auth: {state: 'ok'}, capabilities: {resume: true, steer: true, cancel: true}},
-  'claude-code': {installed: null, version: null, auth: {state: 'unknown'}, capabilities: {}},
-  codex: {installed: null, version: null, auth: {state: 'unknown'}, capabilities: {}},
-  antigravity: {installed: null, version: null, auth: {state: 'unknown'}, capabilities: {}}}});
-
+// Backend sans contrat d'adaptateurs : Hermes Native seul (il ne dépend d'aucune détection).
+const NO_CONTRACT = Object.freeze({contract: 0, implemented: [], load_errors: {}, engines: {}});
 // Registre de moteurs normalisé pour l'affichage. Hermes Native est toujours présent et en tête.
-export function normalizeRegistry(raw, simulated = false) {
-  const src = raw && typeof raw === 'object' && raw.engines && typeof raw.engines === 'object' ? raw : SIMULATED_REGISTRY;
-  const sim = simulated || src === SIMULATED_REGISTRY;
-  const ids = Object.keys(src.engines).filter(id => /^[a-z0-9][a-z0-9-]{0,39}$/.test(id));
-  if (!ids.includes(NATIVE_ENGINE)) ids.unshift(NATIVE_ENGINE);
+// `known` = moteurs à lister même s'ils n'ont pas encore été sondés (activés dans les réglages).
+export function normalizeRegistry(raw, known = []) {
+  const missing = !(raw && typeof raw === 'object' && raw.engines && typeof raw.engines === 'object');
+  const src = missing ? NO_CONTRACT : raw;
+  const okId = id => /^[a-z0-9][a-z0-9-]{0,39}$/.test(id);
+  const ids = [...new Set([NATIVE_ENGINE, ...Object.keys(src.engines), ...(missing ? [] : [...(Array.isArray(src.implemented) ? src.implemented : []), ...known])])].filter(okId);
   ids.sort((a, b) => (a === NATIVE_ENGINE ? -1 : b === NATIVE_ENGINE ? 1 : 0));
   const engines = ids.map(id => {
     const e = src.engines[id] && typeof src.engines[id] === 'object' ? src.engines[id] : {};
     const auth = e.auth && typeof e.auth === 'object' ? e.auth : {};
     const caps = e.capabilities && typeof e.capabilities === 'object' ? e.capabilities : {};
-    return {id, label: engineLabel(id), native: id === NATIVE_ENGINE,
-      installed: id === NATIVE_ENGINE ? true : e.installed === true ? true : e.installed === false ? false : null,
+    const probed = id in src.engines;
+    return {id, label: engineLabel(id), native: id === NATIVE_ENGINE, probed,
+      implemented: id === NATIVE_ENGINE || (Array.isArray(src.implemented) && src.implemented.includes(id)),
+      installed: id === NATIVE_ENGINE ? true : probed && e.installed === true ? true : probed && e.installed === false ? false : null,
       version: typeof e.version === 'string' ? e.version : null,
       auth: {state: AUTH_STATES.includes(auth.state) ? auth.state : 'unknown', method: sv(auth.method), mode: sv(auth.mode), login: sv(auth.login), detail: sv(auth.detail || auth.reason), expires_at: sv(auth.expires_at)},
-      capabilities: Object.keys(caps).filter(k => caps[k] && caps[k] !== 'none').sort(),
+      capabilities: Object.entries(caps).filter(([, v]) => v && v !== 'none' && v !== 'unknown' && !(Array.isArray(v) && !v.length))
+        .map(([k, v]) => v === true ? k : k + ': ' + (Array.isArray(v) ? v.join(' / ') : String(v))).sort(),
       unknowns: Array.isArray(e.unknowns) ? e.unknowns.map(String).slice(0, 20) : [],
       probedAt: sv(e.probed_at), error: sv(e.error)};
   });
-  return {simulated: sim, contract: Number(src.contract) || 0, updatedAt: sv(src.updated_at),
+  const errs = src.load_errors && typeof src.load_errors === 'object' ? src.load_errors : {};
+  return {missing, contract: Number(src.contract) || 0, updatedAt: sv(src.updated_at),
     implemented: Array.isArray(src.implemented) ? src.implemented.map(String) : [],
-    loadErrors: Array.isArray(src.load_errors) ? src.load_errors.map(x => typeof x === 'string' ? x : JSON.stringify(x)).slice(0, 10) : [], engines};
+    loadErrors: (Array.isArray(errs) ? errs.map(String) : Object.entries(errs).map(([k, v]) => k + ': ' + String(v))).slice(0, 10), engines};
 }
 function sv(v) { return typeof v === 'string' ? v : ''; }
 
@@ -5850,7 +5882,7 @@ const STORES = new WeakMap();
 export function settingsStore(ctx, h = host) {
   if (STORES.has(ctx)) return STORES.get(ctx);
   const subs = new Set();
-  let state = {loading: true, error: '', saved: '', doc: {}, meta: null, status: null, registry: normalizeRegistry(null, true), roster: [], exported: null};
+  let state = {loading: true, error: '', saved: '', doc: {}, meta: null, status: null, registry: normalizeRegistry(null), roster: [], exported: null};
   const emit = patch => { state = {...state, ...patch}; for (const f of subs) f(); };
   const errText = e => String(e?.message || e || '');
   async function loadRoster() {
@@ -5860,13 +5892,14 @@ export function settingsStore(ctx, h = host) {
       return [...new Set(routes.filter(r => !conn || r.connectionId === conn).map(r => r.targetProfile || r.profile).filter(Boolean))].sort((a, b) => a === COORDINATOR ? -1 : b === COORDINATOR ? 1 : a.localeCompare(b));
     } catch { return []; }
   }
-  async function loadRegistry() {
-    try { return normalizeRegistry(await ctx.rest('/harnesses'), false); } catch { return normalizeRegistry(null, true); }
+  async function loadRegistry(doc = state.doc) {
+    try { return normalizeRegistry(await ctx.rest('/harnesses'), harnessConf(doc).enabled); } catch { return normalizeRegistry(null); }
   }
   async function load() {
     emit({loading: true, error: ''});
     try {
-      const [status, meta, registry, roster] = await Promise.all([ctx.rest('/status'), ctx.rest('/settings').catch(e => ({unsupported: true, error: errText(e)})), loadRegistry(), loadRoster()]);
+      const [status, meta, roster] = await Promise.all([ctx.rest('/status'), ctx.rest('/settings').catch(e => ({unsupported: true, error: errText(e)})), loadRoster()]);
+      const registry = await loadRegistry(meta?.settings || {});
       if (status?.settings) applySettings(status.settings);
       emit({loading: false, status, meta: meta?.unsupported ? null : meta, doc: meta?.unsupported ? {} : (meta.settings || {}), registry, roster,
         error: meta?.unsupported ? t('ps.err.oldBackend') : ''});
@@ -5884,6 +5917,7 @@ export function settingsStore(ctx, h = host) {
         const out = await ctx.rest('/settings', {method: 'PUT', body: {settings: next, expected_sha256: state.meta.sha256}});
         emit({meta: out, doc: out.settings || {}, saved: t('ps.saved'), error: ''});
         await refreshStatus();
+        emit({registry: await loadRegistry(out.settings || {})});
         return out;
       } catch (e) {
         if (isConflict(e) && attempt < CAS_RETRIES) {
@@ -5913,7 +5947,7 @@ export function settingsStore(ctx, h = host) {
   STORES.set(ctx, store);
   return store;
 }
-const SETTINGS_ERRORS = ['secret', 'labels', 'language', 'media_roots', 'harnesses', 'engines', 'env_pass', 'agents', 'delegation', 'tooLarge', 'noBackup'];
+const SETTINGS_ERRORS = ['secret', 'labels', 'language', 'media_roots', 'harnesses', 'engines', 'env_pass', 'agents', 'delegation', 'tooLarge', 'noBackup', 'binary'];
 export function settingsError(e) {
   const m = String(e?.message || e || '').match(/settings\.(\w+)/);
   return m && SETTINGS_ERRORS.includes(m[1]) ? t('ps.err.' + m[1]) : t('ps.err.save', {error: String(e?.message || e || '')});
@@ -5965,10 +5999,10 @@ function PageFrame({page, store, children, intro}) {
 const Heading = ({children}) => jsx(SectionLabel, {style: {padding: '18px 0 2px'}, children});
 const Note = ({children, testid, tone}) => jsx('p', {'data-testid': testid, style: {...S.small, margin: '6px 0', color: tone === 'warn' ? 'var(--ui-yellow)' : 'var(--ui-text-tertiary)', lineHeight: 1.45}, children});
 
-function SimulatedBanner({registry}) {
-  if (!registry.simulated) return null;
-  return jsxs('div', {'data-testid': 'ps-simulated', role: 'note', style: {display: 'flex', gap: 8, alignItems: 'flex-start', padding: '8px 10px', margin: '6px 0', borderRadius: 6,
-    border: '1px dashed var(--ui-yellow)', ...S.small, color: 'var(--ui-text-secondary)'}, children: [jsx(Icon, {name: 'beaker'}), jsx('span', {children: t('ps.h.simulated')})]});
+function NoContractBanner({registry}) {
+  if (!registry.missing) return null;
+  return jsxs('div', {'data-testid': 'ps-no-contract', role: 'note', style: {display: 'flex', gap: 8, alignItems: 'flex-start', padding: '8px 10px', margin: '6px 0', borderRadius: 6,
+    border: '1px dashed var(--ui-yellow)', ...S.small, color: 'var(--ui-text-secondary)'}, children: [jsx(Icon, {name: 'warning'}), jsx('span', {children: t('ps.h.noContract')})]});
 }
 
 // General — coordinateur par défaut, langue, délégation.
@@ -6010,7 +6044,7 @@ function EngineCard({e, conf, st, store}) {
   const engineConf = conf.engines[e.id] && typeof conf.engines[e.id] === 'object' ? conf.engines[e.id] : {};
   const save = f => store.save(f).catch(() => {});
   const [model, setModel] = useState(null), [binary, setBinary] = useState(null);
-  const installed = e.installed === true ? t('ps.h.installed', {version: e.version || t('ps.h.versionUnknown')}) : e.installed === false ? t('ps.h.notInstalled') : t('ps.h.notDetected');
+  const installed = e.installed === true ? t('ps.h.installed', {version: e.version || t('ps.h.versionUnknown')}) : e.installed === false ? t('ps.h.notInstalled') : e.probed ? t('ps.h.notDetected') : t('ps.h.notProbed');
   const set = (k, v) => save(d => setPath(d, ['harnesses', 'engines', e.id, k], v));
   return jsxs('section', {'data-testid': 'ps-engine-' + e.id, 'aria-label': e.label, style: {border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', borderRadius: 8, padding: '10px 12px', margin: '8px 0', display: 'flex', flexDirection: 'column', gap: 6}, children: [
     jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [
@@ -6025,6 +6059,7 @@ function EngineCard({e, conf, st, store}) {
       e.probedAt ? jsx('span', {style: S.muted, children: t('ps.h.probedAt', {ago: ago(e.probedAt)})}) : null]}),
     e.error ? jsx('p', {role: 'alert', style: {margin: 0, ...S.small, color: 'var(--ui-red)'}, children: e.error}) : null,
     !e.native && e.auth.state !== 'ok' && e.auth.login ? jsx(Note, {children: t('ps.h.login', {cmd: e.auth.login})}) : null,
+    !e.native && !e.implemented ? jsx(Note, {tone: 'warn', children: t('ps.h.notImplemented')}) : null,
     e.capabilities.length ? jsx('div', {'data-testid': 'ps-engine-caps', style: {display: 'flex', flexWrap: 'wrap', gap: 4}, children: e.capabilities.map(c => jsx(Tag, {size: 'xs', children: c}, c))}) : null,
     e.unknowns.length ? jsx(Note, {children: t('ps.h.unknowns', {list: e.unknowns.join(', ')})}) : null,
     e.native ? jsx(Note, {children: t('ps.h.nativeNote')}) : enabled ? jsxs('div', {style: {display: 'flex', flexDirection: 'column', gap: 0}, children: [
@@ -6043,13 +6078,13 @@ function PSHarnesses({ctx}) {
   const choices = reg.engines.filter(e => conf.enabled.includes(e.id));
   if (!choices.some(e => e.id === conf.default)) choices.push({id: conf.default, label: engineLabel(conf.default)});
   return jsx(PageFrame, {page: 'harnesses', store, intro: t('ps.harnesses.intro'), children: [
-    jsx(SimulatedBanner, {registry: reg}),
+    jsx(NoContractBanner, {registry: reg}),
     jsx(Row, {testid: 'ps-default-engine', title: t('ps.h.default'), description: t('ps.h.defaultHint'), action:
       jsx(Choice, {'aria-label': t('ps.h.default'), value: conf.default, disabled: !st.meta, onChange: e => store.save(d => setDefaultEngine(d, e.target.value)).catch(() => {}),
         children: choices.map(e => jsx('option', {value: e.id, children: e.label}, e.id))})}),
     jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8, marginTop: 10}, children: [
       jsx(Heading, {children: t('ps.h.engines')}), jsx('span', {style: {flex: 1}}),
-      reg.simulated ? null : jsx(Ghost, {icon: 'refresh', disabled: probing, onClick: async () => { setProbing(true); await store.probe(); setProbing(false); }, children: probing ? t('ps.h.testing') : t('ps.h.test')})]}),
+      reg.missing ? null : jsx(Ghost, {icon: 'refresh', disabled: probing, onClick: async () => { setProbing(true); await store.probe(); setProbing(false); }, children: probing ? t('ps.h.testing') : t('ps.h.test')})]}),
     ...reg.engines.map(e => jsx(EngineCard, {e, conf, st, store}, e.id)),
     jsx(Note, {children: t('ps.h.noSecrets')})
   ]});
@@ -6087,7 +6122,7 @@ function PSAgents({ctx}) {
               ...engines.map(e => jsx('option', {value: e.id, children: e.label}, e.id))]})]})]})]});
     }),
     jsx(Note, {children: t('ps.agents.nativeNote')}),
-    st.registry.simulated ? jsx(Note, {tone: 'warn', children: t('ps.agents.prefPreview')}) : null
+    st.registry.missing ? jsx(Note, {tone: 'warn', children: t('ps.agents.prefPreview')}) : null
   ]});
 }
 
@@ -6151,7 +6186,7 @@ function PSSecurity({ctx}) {
     jsx(Heading, {children: t('ps.sec.engines')}),
     jsx(Row, {title: t('ps.sec.allowed'), description: t('ps.sec.allowedHint'), action: jsx('span', {'data-testid': 'ps-allowed', style: {...S.small, ...S.muted, textAlign: 'right'}, children: conf.enabled.map(engineLabel).join(', ')})}),
     jsx(Row, {testid: 'ps-permission', title: t('ps.sec.permission'), description: t('ps.sec.permissionHint'), action: jsx(Segmented, {label: t('ps.sec.permission'), value: conf.permission, disabled: !st.meta,
-      onChange: v => save(d => setPath(d, ['harnesses', 'permission'], v)), options: [{id: '', label: t('ps.default')}, ...PERMISSIONS.map(id => ({id, label: t('ps.perm.' + id)}))]})}),
+      onChange: v => save(d => setPath(d, ['harnesses', 'permission'], v)), options: [{id: '', label: t('ps.defaultOf', {value: t('ps.perm.workspace-write')})}, ...PERMISSIONS.map(id => ({id, label: t('ps.perm.' + id)}))]})}),
     jsx(Row, {testid: 'ps-on-unavailable', title: t('ps.sec.unavailable'), description: t('ps.sec.unavailableHint'), action: jsx(Segmented, {label: t('ps.sec.unavailable'), value: conf.on_unavailable || 'ask', disabled: !st.meta,
       onChange: v => save(d => setPath(d, ['harnesses', 'on_unavailable'], v === 'ask' ? undefined : v)), options: ON_UNAVAILABLE.map(id => ({id, label: t('ps.unav.' + id)}))})}),
     jsx(Heading, {children: t('ps.sec.data')}),
@@ -6170,7 +6205,7 @@ export function diagnostics({status, meta, registry}, mod = sdk) {
   return {desktop: VERSION, backend: status?.version || null, schema: meta ? meta.schema_version : null, latestSchema: meta?.latest_schema || null,
     settingsPage: typeof mod.SETTINGS_PLUGINS_AREA === 'string', settingsRows: !!(mod.ListRow && mod.ToggleRow), kit: kit.native.length + '/' + NATIVE_PARTS.length,
     backendCaps: ['multiproject', 'workdir', 'lifecycle', 'media', 'inbox_claim', 'settings_page'].filter(k => status?.[k]),
-    contract: registry?.simulated ? null : registry?.contract ?? null, implemented: registry?.implemented || [], loadErrors: registry?.loadErrors || []};
+    contract: !registry || registry.missing ? null : registry.contract, implemented: registry?.implemented || [], loadErrors: registry?.loadErrors || []};
 }
 function PSDiagnostics({ctx}) {
   const store = useSettingsStore(ctx), st = store.get();

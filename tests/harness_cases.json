@@ -1,0 +1,41 @@
+{
+  "_doc": "Shared vectors: preferred() in scripts/pt_harness.py and preferredHarness() in desktop/plugin.js must agree; resolve() cases are Python only (availability is probed by the supervisor). Synthetic profiles only.",
+  "preferred": [
+    {"name": "no settings: Hermes Native", "conf": {}, "project": {}, "bot": "alpha", "requested": null, "expect": ["hermes-native", "default"]},
+    {"name": "global default", "conf": {"harnesses": {"enabled": ["claude-code"], "default": "claude-code"}}, "project": {}, "bot": "alpha", "requested": null, "expect": ["claude-code", "global"]},
+    {"name": "project beats global", "conf": {"harnesses": {"default": "claude-code"}}, "project": {"defaults": {"harness": "hermes-native"}}, "bot": "alpha", "requested": null, "expect": ["hermes-native", "project"]},
+    {"name": "agent (global) beats project", "conf": {"agents": {"bravo": {"harness": "claude-code"}}}, "project": {"defaults": {"harness": "codex"}}, "bot": "bravo", "requested": null, "expect": ["claude-code", "agent"]},
+    {"name": "agent in project beats agent global", "conf": {"agents": {"bravo": {"harness": "claude-code"}}}, "project": {"agent_prefs": {"bravo": {"harness": "hermes-native"}}}, "bot": "bravo", "requested": null, "expect": ["hermes-native", "agent"]},
+    {"name": "other agent unaffected", "conf": {"agents": {"bravo": {"harness": "claude-code"}}}, "project": {}, "bot": "charlie", "requested": null, "expect": ["hermes-native", "default"]},
+    {"name": "thread beats all", "conf": {"harnesses": {"default": "codex"}}, "project": {"defaults": {"harness": "antigravity"}}, "bot": "alpha", "requested": "claude-code", "expect": ["claude-code", "thread"]},
+    {"name": "invalid ids ignored", "conf": {"harnesses": {"default": "Bad Id!"}}, "project": {"defaults": {"harness": 7}}, "bot": "alpha", "requested": "../x", "expect": ["hermes-native", "default"]}
+  ],
+  "resolve": [
+    {"name": "default install", "conf": {}, "project": {}, "bot": "alpha", "requested": null, "availability": {},
+     "expect": {"harness": "hermes-native", "decision": "run", "resolved_by": "default"}},
+    {"name": "project default available", "conf": {"harnesses": {"enabled": ["claude-code"]}}, "project": {"defaults": {"harness": "claude-code"}}, "bot": "alpha", "requested": null, "availability": "claude_ok",
+     "expect": {"harness": "claude-code", "decision": "run", "resolved_by": "project", "permission": "workspace-write"}},
+    {"name": "security first: project forbids it, global prefers it", "conf": {"harnesses": {"enabled": ["claude-code"], "default": "claude-code", "on_unavailable": "next"}}, "project": {"access": {"harnesses": ["hermes-native"]}}, "bot": "alpha", "requested": null, "availability": "claude_ok",
+     "expect": {"harness": "hermes-native", "decision": "run", "skipped": [["claude-code", "not_allowed"]]}},
+    {"name": "explicit thread choice not allowed: refused, never replaced", "conf": {}, "project": {}, "bot": "alpha", "requested": "claude-code", "availability": "claude_ok",
+     "expect": {"harness": null, "decision": "fail", "refused": ["claude-code", "not_allowed"]}},
+    {"name": "inherited preference unavailable, policy ask", "conf": {"harnesses": {"enabled": ["claude-code"], "default": "claude-code"}}, "project": {}, "bot": "alpha", "requested": null, "availability": "claude_logged_out",
+     "expect": {"harness": null, "decision": "ask", "refused": ["claude-code", "auth_missing"]}},
+    {"name": "inherited preference unavailable, policy next", "conf": {"harnesses": {"enabled": ["claude-code"], "default": "claude-code", "on_unavailable": "next"}}, "project": {}, "bot": "alpha", "requested": null, "availability": "claude_logged_out",
+     "expect": {"harness": "hermes-native", "decision": "run", "skipped": [["claude-code", "auth_missing"]]}},
+    {"name": "project requires no network: Claude Code not eligible", "conf": {"harnesses": {"enabled": ["claude-code"]}}, "project": {"defaults": {"harness": "claude-code"}, "security": {"network": "none", "on_unavailable": "fail"}}, "bot": "alpha", "requested": null, "availability": "claude_ok",
+     "expect": {"harness": null, "decision": "fail", "refused": ["claude-code", "security:network"]}},
+    {"name": "codex not implemented yet", "conf": {"harnesses": {"enabled": ["codex"], "default": "codex", "on_unavailable": "next"}}, "project": {}, "bot": "alpha", "requested": null, "availability": {},
+     "expect": {"harness": "hermes-native", "decision": "run", "skipped": [["codex", "not_implemented"]]}},
+    {"name": "permission is the minimum of the ceilings", "conf": {"harnesses": {"enabled": ["claude-code"], "permission": "full"}, "agents": {"alpha": {"permission": "full"}}}, "project": {"defaults": {"harness": "claude-code"}, "security": {"permission": "read-only"}}, "bot": "alpha", "requested": null, "availability": "claude_ok",
+     "expect": {"harness": "claude-code", "decision": "run", "permission": "read-only"}},
+    {"name": "agent restricted to native", "conf": {"harnesses": {"enabled": ["claude-code"], "default": "claude-code", "on_unavailable": "next"}, "agents": {"alpha": {"harnesses": ["hermes-native"]}}}, "project": {}, "bot": "alpha", "requested": null, "availability": "claude_ok",
+     "expect": {"harness": "hermes-native", "decision": "run", "skipped": [["claude-code", "not_allowed"]]}}
+  ],
+  "availability": {
+    "claude_ok": {"claude-code": {"detect": {"installed": true, "version": "2.1.330"}, "auth": {"state": "ok", "method": "claude.ai"},
+                  "manifest": {"capabilities": {"permission.levels": ["read-only", "workspace-write", "full"], "network.restrict": "partial", "model.local": false, "approvals.delegated": false}}}},
+    "claude_logged_out": {"claude-code": {"detect": {"installed": true, "version": "2.1.330"}, "auth": {"state": "missing", "method": "none"},
+                  "manifest": {"capabilities": {"permission.levels": ["read-only", "workspace-write", "full"]}}}}
+  }
+}

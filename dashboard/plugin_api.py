@@ -98,7 +98,8 @@ def load_settings(data_root: Path) -> dict:
     Read on every /status so an edit applies on the next reopen, without a restart.
     """
     out = {'labels': {}, 'coordinator_label': '', 'default_bots': [], 'default_coordinator_bot': '',
-           'hidden_bots': [], 'pilot_name': '', 'media_roots': [], 'max_auto_rounds': 0}
+           'hidden_bots': [], 'pilot_name': '', 'media_roots': [], 'max_auto_rounds': 0,
+           'harnesses': public_harness_settings({})}
     try:
         st = os.lstat(data_root / SETTINGS_FILE)
         if not stat.S_ISREG(st.st_mode) or st.st_size > LIMIT:
@@ -124,6 +125,7 @@ def load_settings(data_root: Path) -> dict:
         out['media_roots'] = list(dict.fromkeys(r.strip() for r in raw['media_roots'][:16]
                                                 if isinstance(r, str) and r.strip().startswith('/') and len(r) <= WORKDIR_LIMIT
                                                 and not any(ord(c) < 32 for c in r) and '..' not in Path(r.strip()).parts))
+    out['harnesses'] = public_harness_settings(raw)
     return out
 
 
@@ -260,6 +262,8 @@ def validate_settings(doc) -> dict:
             for k in ('binary', 'model'):
                 if k in e and (not isinstance(e[k], str) or len(e[k]) > 300 or any(ord(c) < 32 for c in e[k])):
                     _bad('engines')
+            if e.get('binary') and (not e['binary'].startswith('/') or '..' in Path(e['binary']).parts):
+                _bad('binary')
     if 'agents' in out:
         a = out['agents']
         if not isinstance(a, dict) or len(a) > 64:
@@ -997,6 +1001,42 @@ def _load_mandates():
 
 
 M = _load_mandates()
+
+
+def _load_harness():
+    # Harness contract (scripts/pt_harness.py): the backend only READS the engines' status the
+    # supervisor probed, and can force a light probe (detection + official sign-in status). It never runs a task.
+    import sys as _sys
+    if 'pt_harness' in _sys.modules:
+        return _sys.modules['pt_harness']
+    path = Path(__file__).resolve().parent.parent / 'scripts' / 'pt_harness.py'
+    spec = _ilu.spec_from_file_location('pt_harness', path)
+    mod = _ilu.module_from_spec(spec)
+    _sys.modules['pt_harness'] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        _sys.modules.pop('pt_harness', None)
+        raise
+    return mod
+
+
+try:
+    HX = _load_harness()
+except Exception:      # an older install without the module: the native path is unaffected
+    HX = None
+
+
+def public_harness_settings(raw) -> dict:
+    """Harness settings as the Desktop sees them: ids, defaults, permission ceilings. The explicit MCP
+    server definitions stay on the service side (only their names are shown)."""
+    if HX is None:
+        return {'enabled': ['hermes-native'], 'default': 'hermes-native', 'on_unavailable': 'ask', 'permission': 'workspace-write', 'engines': {}, 'agents': {}}
+    g = HX.harness_settings(raw if isinstance(raw, dict) else {})
+    for opts in g['engines'].values():
+        if 'mcp_servers' in opts:
+            opts['mcp_servers'] = sorted(map(str, opts['mcp_servers']))[:32]
+    return g
 INBOX_FILE = 'inbox.json'
 INBOX_LOCK = '.inbox.lock'
 INBOX_MAX = 50
@@ -1216,6 +1256,25 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
         return {'exported_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'plugin': 'hermes-projects',
                 'version': PLUGIN_VERSION, 'schema_version': doc['schema_version'], 'settings': redact_settings(doc['settings']),
                 'inbox_enabled': inbox_token(base.parent) is not None, 'supervisor': supervisor_status(base.parent)}
+
+    @router.get('/harnesses')
+    def harnesses():
+        if HX is None:
+            raise HTTPException(503, 'harness module missing')
+        return HX.public_status(base.parent)
+
+    @router.post('/harnesses/probe')
+    def harnesses_probe():
+        # Detection + official sign-in status of the ENABLED engines (no task, no quota used).
+        if HX is None:
+            raise HTTPException(503, 'harness module missing')
+        try:
+            raw = json.loads((base.parent / SETTINGS_FILE).read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            raw = {}
+        with lock:
+            HX.availability(raw if isinstance(raw, dict) else {}, base.parent, force=True)
+        return HX.public_status(base.parent)
 
     @router.post('/workdir/check')
     def check_folder(body: CheckFolder):

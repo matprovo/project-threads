@@ -1,0 +1,184 @@
+// Page de réglages du plugin (Réglages ▸ Plugins ▸ Project Threads) : inscription native, sous-pages,
+// écriture de settings.json par le backend (compare-and-swap), moteur par défaut sans effet rétroactif.
+// Roster fictif (« ops », « scout ») : aucun nom d'agent d'une installation réelle.
+import test, {afterEach} from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {createRequire} from 'node:module';
+const require=createRequire(process.env.HERMES_DESKTOP_PACKAGE_JSON || import.meta.url);
+const {JSDOM}=require('jsdom');
+const dom=new JSDOM('<!doctype html><html><body></body></html>',{url:'https://fixture.invalid/'});
+for(const k of ['window','document','HTMLElement','Node','MutationObserver','Element','Blob'])Object.defineProperty(globalThis,k,{value:dom.window[k],configurable:true,writable:true});
+Object.defineProperty(globalThis,'navigator',{value:dom.window.navigator,configurable:true});
+globalThis.IS_REACT_ACT_ENVIRONMENT=true;
+const React=require('react');
+const {render,fireEvent,waitFor,cleanup}=require('@testing-library/react');
+afterEach(()=>cleanup());
+const reactPath=require.resolve('react'), jsxPath=require.resolve('react/jsx-runtime');
+const SDK_MOCK=process.env.SDK_MOCK==='min'?'./sdk-mock.mjs':'./sdk-mock-native.mjs';
+const src=fs.readFileSync(new URL('../desktop/plugin.js',import.meta.url),'utf8')
+  .replace("'@hermes/plugin-sdk'","'"+new URL(SDK_MOCK,import.meta.url).href+"'")
+  .replace("from 'react';","from 'file://"+reactPath+"';").replace("from 'react/jsx-runtime';","from 'file://"+jsxPath+"';")
+  .replace("const DEFAULT_LOCALE_PREF = 'auto';","const DEFAULT_LOCALE_PREF = 'en';");
+const tmp=new URL('./_plugin_settings.gen.mjs',import.meta.url);fs.writeFileSync(tmp,src);
+const mod=await import(tmp.href);
+const sdk=await import(new URL(SDK_MOCK,import.meta.url).href);
+const NATIVE=process.env.SDK_MOCK!=='min';
+
+const REGISTRY={contract:1,updated_at:'2026-12-13T20:00:00Z',implemented:['claude-code','hermes-native'],load_errors:{},engines:{
+  'claude-code':{installed:true,version:'2.1.0',auth:{state:'ok',method:'claude.ai',mode:'subscription'},capabilities:{'run.headless':true,'session.resume':true,'turn.cancel':'signal','models.list':false,'network.restrict':'unknown'},unknowns:['usage.quota'],probed_at:'2026-12-13T20:00:00Z'},
+  codex:{installed:false,auth:{state:'unknown',login:'codex login'},capabilities:{}}}};
+
+function backend({settings={}, sha='s0', harnesses=REGISTRY, conflictOnce=false}={}){
+  const calls=[];let doc=JSON.parse(JSON.stringify(settings)), rev=sha, n=0, clash=conflictOnce;
+  const meta=()=>({settings:JSON.parse(JSON.stringify(doc)),sha256:rev,exists:true,valid:true,schema_version:doc.schema_version||1,latest_schema:2,backups:{v1:true,previous:false}});
+  const store={};
+  const ctx={storage:{get:(k,d)=>(k in store?store[k]:d),set:(k,v)=>{store[k]=v;}},register:(c)=>calls.push(['register',c]),
+    rest:async(path,o={})=>{calls.push([o.method||'GET',path,o.body]);
+      if(path==='/status')return {plugin:'hermes-projects',version:'9.9.9',multiproject:true,settings_page:2,inbox_enabled:false,settings:{labels:doc.labels||{}},supervisor:{active:true,heartbeat_at:new Date().toISOString().slice(0,19)+'Z'}};
+      if(path==='/settings'&&!o.method)return meta();
+      if(path==='/settings'&&o.method==='PUT'){
+        if(clash){clash=false;doc={...doc,other_writer:true};rev='other';}
+        if(o.body.expected_sha256!==rev){const e=Error('409: Revision conflict; reread before explicit retry');e.status=409;throw e;}
+        doc={...o.body.settings,schema_version:2};rev='s'+(++n);return meta();}
+      if(path==='/settings/restore')return (doc={labels:{}},rev='r'+(++n),meta());
+      if(path==='/settings/export')return {plugin:'hermes-projects',settings:{nested:{password:'[redacted]'}}};
+      if(path==='/harnesses'){if(!harnesses){const e=Error('404 Not Found');e.status=404;throw e;}return harnesses;}
+      if(path==='/harnesses/probe')return harnesses;
+      throw Error('unexpected '+path);}};
+  const routes=['default','ops','scout'].map(p=>({connectionId:'local',profile:p,targetProfile:p}));
+  Object.assign(sdk.host,{profileRoutes:async()=>routes});
+  return {ctx,calls,store,doc:()=>doc,puts:()=>calls.filter(c=>c[0]==='PUT')};
+}
+
+test('registered natively in Settings ▸ Plugins with seven pages, else through the area, else a dialog fallback',()=>{
+  const pages=[];const viaPage={registerSettingsPage:p=>pages.push(p),storage:{get:(k,d)=>d,set(){}},register(){}};
+  assert.equal(mod.registerPluginSettings(viaPage),'page');
+  assert.equal(pages[0].title,'Project Threads');
+  assert.deepEqual(pages[0].children.map(c=>c.id),['harnesses','agents','execution','appearance','security','diagnostics']);
+  assert.ok(pages[0].children.every(c=>typeof c.render==='function'&&c.title));
+  const regs=[];const viaArea={register:c=>regs.push(c),storage:{get:(k,d)=>d,set(){}}};
+  assert.equal(mod.registerPluginSettings(viaArea,{SETTINGS_PLUGINS_AREA:'settings.plugins'}),'area');
+  assert.equal(regs[0].area,'settings.plugins');assert.equal(regs[0].data.children.length,6);
+  assert.equal(mod.registerPluginSettings({register(){},storage:{get:(k,d)=>d,set(){}}},{}),'none');
+  let opened=0;assert.equal(mod.openPluginSettings({},()=>opened++,{}),'dialog');assert.equal(opened,1);
+});
+
+test('General: default coordinator comes from the live roster and is written to settings.json (no project touched)',async()=>{
+  const b=backend({settings:{labels:{ops:'Ops'},custom:'kept'}});
+  const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'general'}));
+  const sel=await waitFor(()=>v.getByLabelText('Default coordinator'));
+  const opts=[...sel.querySelectorAll('option')].map(o=>o.value);
+  assert.deepEqual(opts,['','ops','scout'],'roster discovered, main profile first');
+  fireEvent.change(sel,{target:{value:'scout'}});
+  await waitFor(()=>assert.equal(b.doc().default_coordinator_bot,'scout'));
+  assert.equal(b.doc().custom,'kept','unknown keys preserved');
+  assert.ok(!b.calls.some(c=>/\/projects/.test(c[1])),'no project read or written');
+  const rounds=v.getByLabelText('Automatic follow-ups per thread');
+  fireEvent.change(rounds,{target:{value:'3'}});
+  await waitFor(()=>assert.equal(b.doc().delegation?.max_auto_rounds,3));
+  mod.applySettings({max_auto_rounds:3});assert.equal(mod.maxAutoRounds(),3);
+  mod.applySettings({});assert.equal(mod.maxAutoRounds(),mod.MAX_AUTO_ROUNDS);
+});
+
+test('Harnesses: real registry, native always on, default engine only among enabled ones, disabling the default falls back to native',async()=>{
+  const b=backend({settings:{harnesses:{enabled:['hermes-native']}}});
+  const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'harnesses'}));
+  await waitFor(()=>v.getByTestId('ps-engine-claude-code'));
+  assert.equal(v.queryByTestId('ps-no-contract'),null);
+  assert.match(v.getByTestId('ps-engine-claude-code').textContent,/installed · 2\.1\.0/);
+  assert.match(v.getByTestId('ps-engine-claude-code').textContent,/signed in · claude\.ai/);
+  assert.match(v.getByTestId('ps-engine-claude-code').textContent,/turn\.cancel: signal/);
+  assert.doesNotMatch(v.getByTestId('ps-engine-claude-code').textContent,/network\.restrict/,'unknown capability not shown as supported');
+  assert.match(v.getByTestId('ps-engine-codex').textContent,/not installed/);
+  assert.match(v.getByTestId('ps-engine-codex').textContent,/No adapter for this engine/);
+  assert.match(v.getByTestId('ps-engine-hermes-native').textContent,/always on/);
+  let sel=v.getByLabelText('Default engine');
+  assert.deepEqual([...sel.querySelectorAll('option')].map(o=>o.value),['hermes-native'],'only enabled engines are offered');
+  assert.throws(()=>mod.setDefaultEngine({},'claude-code'),/not enabled/);
+  // enable Claude Code, then make it the default
+  const sw=v.getByLabelText('Enable Claude Code');
+  NATIVE?fireEvent.click(sw):fireEvent.click(sw);
+  await waitFor(()=>assert.deepEqual(b.doc().harnesses.enabled,['hermes-native','claude-code']));
+  sel=v.getByLabelText('Default engine');
+  await waitFor(()=>assert.ok([...sel.querySelectorAll('option')].some(o=>o.value==='claude-code')));
+  fireEvent.change(sel,{target:{value:'claude-code'}});
+  await waitFor(()=>assert.equal(b.doc().harnesses.default,'claude-code'));
+  assert.ok(!b.calls.some(c=>/\/projects/.test(c[1])),'changing the default touches no project, thread or session');
+  // pure rules
+  const d=mod.toggleEngine({harnesses:{enabled:['claude-code'],default:'claude-code'}},'claude-code',false);
+  assert.equal(d.harnesses.default,'hermes-native');
+  assert.deepEqual(mod.toggleEngine({x:1},'hermes-native',false),{x:1},'native cannot be disabled');
+  // probe
+  fireEvent.click(v.getByText('Test again'));
+  await waitFor(()=>assert.ok(b.calls.some(c=>c[1]==='/harnesses/probe'&&c[0]==='POST')));
+});
+
+test('Harnesses: a backend without the contract shows only Hermes Native, with the reason, never invented states',async()=>{
+  const b=backend({harnesses:null});
+  const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'harnesses'}));
+  await waitFor(()=>v.getByTestId('ps-no-contract'));
+  assert.ok(v.getByTestId('ps-engine-hermes-native'));
+  assert.equal(v.queryByTestId('ps-engine-claude-code'),null);
+  const r=mod.normalizeRegistry(null);assert.equal(r.missing,true);assert.deepEqual(r.engines.map(e=>e.id),['hermes-native']);
+});
+
+test('a concurrent writer is reread and our change reapplied (compare-and-swap)',async()=>{
+  const b=backend({settings:{labels:{}},conflictOnce:true});
+  const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'agents'}));
+  const box=await waitFor(()=>v.getByLabelText('Hidden — scout'));
+  fireEvent.click(box);
+  await waitFor(()=>assert.deepEqual(b.doc().hidden_bots,['scout']));
+  assert.equal(b.doc().other_writer,true,'the other write is kept');
+  assert.equal(b.puts().length,2);
+});
+
+test('Agents: per-agent engine preference among enabled engines, label saved on blur',async()=>{
+  const b=backend({settings:{harnesses:{enabled:['hermes-native','claude-code']}}});
+  const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'agents'}));
+  const pick=await waitFor(()=>v.getByLabelText('Preferred engine — ops'));
+  assert.deepEqual([...pick.querySelectorAll('option')].map(o=>o.value),['','hermes-native','claude-code']);
+  fireEvent.change(pick,{target:{value:'claude-code'}});
+  await waitFor(()=>assert.equal(b.doc().agents.ops.harness,'claude-code'));
+  const name=v.getByLabelText('Name — scout');fireEvent.change(name,{target:{value:'Scout'}});fireEvent.blur(name);
+  await waitFor(()=>assert.equal(b.doc().labels.scout,'Scout'));
+});
+
+test('Security: permission ceiling and unavailable policy, banner, secret refusal explained',async()=>{
+  const b=backend();
+  const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'security'}));
+  await waitFor(()=>v.getByTestId('ps-security-banner'));
+  assert.match(v.getByTestId('ps-security-banner').textContent,/never replace them/);
+  fireEvent.click(v.getByText('Read only'));
+  await waitFor(()=>assert.equal(b.doc().harnesses?.permission,'read-only'));
+  fireEvent.click(v.getByText('Fail'));
+  await waitFor(()=>assert.equal(b.doc().harnesses?.on_unavailable,'fail'));
+  assert.match(mod.settingsError(Error('422: settings.secret')),/never hold a token/);
+});
+
+test('Appearance: per-Desktop preferences read by the project view',async()=>{
+  const b=backend();
+  assert.deepEqual(mod.appearance(b.ctx),{...mod.APPEARANCE_DEFAULTS});
+  const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'appearance'}));
+  await waitFor(()=>v.getByTestId('ps-density'));
+  fireEvent.click(v.getByText('Compact'));
+  fireEvent.click(v.getByLabelText('Show the agent'));
+  const a=mod.appearance(b.ctx);
+  assert.equal(a.density,'compact');assert.equal(a.rowAgent,false);
+  assert.ok(!b.puts().length,'appearance stays on this Desktop, settings.json untouched');
+});
+
+test('Diagnostics: versions, contract, export without secrets, restore asks for confirmation',async()=>{
+  const b=backend({settings:{schema_version:2}});
+  const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'diagnostics'}));
+  await waitFor(()=>v.getByTestId('ps-diag-backend'));
+  assert.match(v.getByTestId('ps-diag-backend').textContent,/9\.9\.9/);
+  assert.match(v.getByTestId('ps-diag-contract').textContent,/v1/);
+  fireEvent.click(v.getByTestId('ps-export'));
+  await waitFor(()=>v.getByTestId('ps-export-json'));
+  assert.match(v.getByTestId('ps-export-json').textContent,/\[redacted\]/);
+  fireEvent.click(v.getByText('Restore v1'));
+  assert.ok(!b.calls.some(c=>c[1]==='/settings/restore'),'one click only arms the restore');
+  fireEvent.click(v.getByText('Confirm: restore v1'));
+  await waitFor(()=>assert.ok(b.calls.some(c=>c[1]==='/settings/restore'&&c[2].backup==='v1')));
+});
