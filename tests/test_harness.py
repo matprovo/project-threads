@@ -221,5 +221,24 @@ class Availability(unittest.TestCase):
         self.assertEqual(again['fake-harness']['probed_at'], av['fake-harness']['probed_at'])
 
 
+    def test_an_explicit_test_also_finds_installed_engines_that_are_not_enabled(self):
+        # Real GX10: claude/codex/agy installed in ~/.local/bin, never shown because only enabled engines
+        # were probed. A forced probe now looks for them (detection only) and the status lists them.
+        root = Path(tempfile.mkdtemp())
+        conf = {'harnesses': {'enabled': ['hermes-native']}}
+        H.availability(conf, root, env={'PATH': ''}, force=True)
+        pub = H.public_status(root)
+        self.assertIn('fake-harness', pub['engines'])
+        e = pub['engines']['fake-harness']
+        self.assertTrue(e['discovered'])
+        self.assertTrue(e['installed'])
+        self.assertEqual(e['auth'], {}, 'no sign-in check for an engine that is not enabled')
+        # a later unforced pass keeps what was found
+        H.availability(conf, root, env={'PATH': ''})
+        self.assertIn('fake-harness', H.public_status(root)['engines'])
+        # once enabled it is probed for real, no longer "discovered"
+        H.availability({'harnesses': {'enabled': ['hermes-native', 'fake-harness']}}, root, env={'PATH': ''}, force=True)
+        self.assertNotIn('discovered', H.public_status(root)['engines']['fake-harness'])
+
 if __name__ == '__main__':
     unittest.main()

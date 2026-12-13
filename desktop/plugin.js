@@ -855,6 +855,7 @@ export const MESSAGES = {
     'ps.harnesses.intro': 'Engines that can run delegated work. Hermes Native (your Hermes bots) needs no subscription and stays available. Configure only the engines you use.',
     'ps.h.noContract': 'This plugin backend has no adapter contract yet (older than 0.8.1): only Hermes Native is available. Update the plugin on the machine that runs the sessions.',
     'ps.h.notProbed': 'not tested yet',
+    'ps.h.readyToEnable': '{engine} is installed on the machine that runs the sessions. Turn it on with the switch to use it in projects.',
     'ps.h.notImplemented': 'No adapter for this engine in this plugin version yet: it cannot run work.',
     'ps.h.default': 'Default engine',
     'ps.h.defaultHint': 'Used for NEW work when neither the thread, the agent nor the project chooses. Existing projects, threads and sessions keep their engine.',
@@ -1732,6 +1733,7 @@ export const MESSAGES = {
     'ps.harnesses.intro': 'Moteurs capables d’exécuter un travail délégué. Hermes Native (tes bots Hermes) ne demande aucun abonnement et reste disponible. Configure seulement les moteurs que tu utilises.',
     'ps.h.noContract': 'Ce backend du plugin n’a pas encore le contrat d’adaptateurs (antérieur à 0.8.1) : seul Hermes Native est disponible. Mets le plugin à jour sur la machine qui fait tourner les sessions.',
     'ps.h.notProbed': 'pas encore testé',
+    'ps.h.readyToEnable': '{engine} est installé sur la machine qui fait tourner les sessions. Active-le avec l’interrupteur pour l’utiliser dans les projets.',
     'ps.h.notImplemented': 'Pas encore d’adaptateur pour ce moteur dans cette version du plugin : il ne peut pas exécuter de travail.',
     'ps.h.default': 'Moteur par défaut',
     'ps.h.defaultHint': 'Utilisé pour les NOUVEAUX travaux quand ni le fil, ni l’agent, ni le projet ne choisit. Les projets, fils et sessions existants gardent leur moteur.',
@@ -6305,7 +6307,7 @@ export function normalizeRegistry(raw, known = []) {
       capabilities: Object.entries(caps).filter(([, v]) => v && v !== 'none' && v !== 'unknown' && !(Array.isArray(v) && !v.length))
         .map(([k, v]) => v === true ? k : k + ': ' + (Array.isArray(v) ? v.join(' / ') : String(v))).sort(),
       unknowns: Array.isArray(e.unknowns) ? e.unknowns.map(String).slice(0, 20) : [],
-      probedAt: sv(e.probed_at), error: sv(e.error)};
+      probedAt: sv(e.probed_at), error: sv(e.error), discovered: e.discovered === true};
   });
   const errs = src.load_errors && typeof src.load_errors === 'object' ? src.load_errors : {};
   return {missing, contract: Number(src.contract) || 0, updatedAt: sv(src.updated_at),
@@ -6544,6 +6546,7 @@ function EngineCard({e, conf, st, store}) {
       e.native ? null : jsxs('span', {'data-testid': 'ps-engine-auth', style: {display: 'inline-flex', alignItems: 'center', gap: 4}, children: [jsx(Dot, {tone: AUTH_TONE[e.auth.state]}), t('ps.h.auth.' + e.auth.state) + (e.auth.method ? ' · ' + e.auth.method : '')]}),
       e.probedAt ? jsx('span', {style: S.muted, children: t('ps.h.probedAt', {ago: ago(e.probedAt)})}) : null]}),
     e.error ? jsx('p', {role: 'alert', style: {margin: 0, ...S.small, color: 'var(--ui-red)'}, children: e.error}) : null,
+    !e.native && !enabled && e.installed === true ? jsx(Note, {testid: 'ps-engine-ready', children: t('ps.h.readyToEnable', {engine: e.label})}) : null,
     !e.native && e.auth.state !== 'ok' && e.auth.login ? jsx(Note, {children: t('ps.h.login', {cmd: e.auth.login})}) : null,
     !e.native && !e.implemented ? jsx(Note, {tone: 'warn', children: t('ps.h.notImplemented')}) : null,
     e.capabilities.length ? jsx('div', {'data-testid': 'ps-engine-caps', style: {display: 'flex', flexWrap: 'wrap', gap: 4}, children: e.capabilities.map(c => jsx(Tag, {size: 'xs', children: c}, c))}) : null,
@@ -6561,6 +6564,13 @@ function EngineCard({e, conf, st, store}) {
 function PSHarnesses({ctx}) {
   const store = useSettingsStore(ctx), st = store.get(), conf = harnessConf(st.doc || {}), reg = st.registry;
   const [probing, setProbing] = useState(false);
+  const autoProbed = useRef(false);
+  // First visit: engines never tested (installed but not enabled yet) are looked for once, on their own.
+  useEffect(() => {
+    if (autoProbed.current || !st.meta || reg.missing || !reg.engines.some(e => !e.native && e.implemented && !e.probed)) return;
+    autoProbed.current = true;
+    setProbing(true); store.probe().finally(() => setProbing(false));
+  }, [st.meta, reg]);
   const choices = reg.engines.filter(e => conf.enabled.includes(e.id));
   if (!choices.some(e => e.id === conf.default)) choices.push({id: conf.default, label: harnessLabel(conf.default)});
   return jsx(PageFrame, {page: 'harnesses', store, intro: t('ps.harnesses.intro'), children: [

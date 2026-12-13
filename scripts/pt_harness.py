@@ -518,9 +518,24 @@ def availability(conf, root: Path, max_age=STATUS_MAX_AGE, force=False, env=None
         st['options_sig'] = sig
         out[hid] = st
         changed = True
+    discovered = read_status(root).get('discovered') or {}
+    if force:
+        # An explicit test also LOOKS for the engines that are installed but not enabled yet (binary and
+        # version only: no sign-in check, no task), so the settings page can say "installed, turn it on".
+        discovered = {}
+        for hid in sorted(ADAPTERS):
+            if hid in g['enabled']:
+                continue
+            try:
+                d = adapter(hid, conf, env).detect()
+            except Exception as e:  # noqa: BLE001 — discovery never breaks the probe of enabled engines
+                d = {'installed': False, 'error': str(e)[:200]}
+            discovered[hid] = {'detect': d, 'probed_at': now_iso()}
+        changed = True
     if changed:
         try:
-            _atomic_write(Path(root) / STATUS_FILE, {'contract': CONTRACT, 'updated_at': now_iso(), 'engines': out})
+            _atomic_write(Path(root) / STATUS_FILE, {'contract': CONTRACT, 'updated_at': now_iso(), 'engines': out,
+                                                     'discovered': discovered})
         except OSError:
             pass
     return out
@@ -544,6 +559,12 @@ def public_status(root: Path) -> dict:
                         'auth': {k: a.get(k) for k in ('state', 'method', 'expires_at', 'mode', 'reason', 'detail', 'login') if a.get(k) is not None},
                         'capabilities': m.get('capabilities') or {}, 'unknowns': m.get('unknowns') or [],
                         'probed_at': e.get('probed_at'), 'error': e.get('error')}
+    for hid, e in (st.get('discovered') or {}).items():
+        if hid in engines or not isinstance(e, dict):
+            continue
+        d = e.get('detect') or {}
+        engines[hid] = {'installed': bool(d.get('installed')), 'version': d.get('version'), 'auth': {}, 'capabilities': {},
+                        'unknowns': [], 'probed_at': e.get('probed_at'), 'error': None, 'discovered': True}
     _load_engines()
     return {'contract': CONTRACT, 'updated_at': st.get('updated_at'), 'engines': engines, 'implemented': sorted(ADAPTERS),
             'load_errors': dict(LOAD_ERRORS)}

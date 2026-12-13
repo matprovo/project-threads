@@ -114,6 +114,20 @@ test('Harnesses: real registry, native always on, default engine only among enab
   await waitFor(()=>assert.ok(b.calls.some(c=>c[1]==='/harnesses/probe'&&c[0]==='POST')));
 });
 
+test('Harnesses: first visit looks for installed engines on its own and says they only need to be turned on',async()=>{
+  const reg={contract:1,updated_at:null,implemented:['codex','hermes-native'],load_errors:{},engines:{}};
+  const found={...reg,updated_at:'2026-12-13T22:40:00Z',engines:{codex:{installed:true,version:'0.154.0',auth:{},capabilities:{},discovered:true,probed_at:'2026-12-13T22:40:00Z'}}};
+  const b=backend({settings:{},harnesses:reg});
+  const rest=b.ctx.rest;let probed=false;
+  b.ctx.rest=async(path,o={})=>{if(path==='/harnesses/probe'){probed=true;b.calls.push(['POST',path]);return found;}if(path==='/harnesses'&&probed)return found;return rest(path,o);};
+  const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'harnesses'}));
+  await waitFor(()=>assert.ok(b.calls.some(c=>c[1]==='/harnesses/probe'),'probed once without a click'));
+  await waitFor(()=>v.getByTestId('ps-engine-ready'));
+  assert.match(v.getByTestId('ps-engine-codex').textContent,/installed · 0\.154\.0/);
+  assert.match(v.getByTestId('ps-engine-ready').textContent,/Turn it on/);
+  assert.equal(b.calls.filter(c=>c[1]==='/harnesses/probe').length,1,'only once');
+});
+
 test('Harnesses: a backend without the contract shows only Hermes Native, with the reason, never invented states',async()=>{
   const b=backend({harnesses:null});
   const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'harnesses'}));
