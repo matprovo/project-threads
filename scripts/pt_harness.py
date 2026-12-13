@@ -337,6 +337,99 @@ def _run(argv, env, timeout=20.0, cwd=None):
 VERSION_RE = re.compile(r'(\d+\.\d+\.\d+)')
 
 
+# ---------------------------------------------------------------------------------------------------
+# Finding an installed CLI. The dashboard runs as a service whose PATH rarely holds the person's
+# ~/.local/bin, npm prefix or nvm: an engine installed by its official installer was then « not
+# detected ». Order: the path saved in the settings (must exist and be executable), the service PATH,
+# then the usual install locations. Nothing is installed or run here: only os.stat / os.access.
+# ---------------------------------------------------------------------------------------------------
+
+def _nvm_bins(home: Path) -> list:
+    root = home / '.nvm' / 'versions' / 'node'
+    try:
+        vers = sorted((d for d in root.iterdir() if d.is_dir()), key=lambda d: version_tuple(d.name) or (0,), reverse=True)
+    except OSError:
+        return []
+    return [str(d / 'bin') for d in vers[:8]]
+
+
+def search_dirs(env=None) -> list:
+    """Usual install locations of the official installers (native script, npm -g, brew, nvm…)."""
+    env = os.environ if env is None else env
+    home = Path(env.get('HOME') or os.path.expanduser('~'))
+    dirs = [home / '.local' / 'bin', home / 'bin', home / '.claude' / 'local', home / '.codex' / 'bin',
+            home / '.npm-global' / 'bin', home / '.local' / 'share' / 'npm' / 'bin', home / '.volta' / 'bin',
+            home / '.bun' / 'bin', home / '.local' / 'share' / 'pnpm', home / '.yarn' / 'bin']
+    prefix = env.get('NPM_CONFIG_PREFIX') or env.get('npm_config_prefix')
+    if prefix and prefix.startswith('/'):
+        dirs.insert(1, Path(prefix) / 'bin')
+    out = [str(d) for d in dirs] + _nvm_bins(home) + ['/usr/local/bin', '/opt/homebrew/bin', '/usr/bin', '/snap/bin', '/opt/bin']
+    seen, uniq = set(), []
+    for d in out:
+        if d not in seen:
+            seen.add(d)
+            uniq.append(d)
+    return uniq
+
+
+def is_executable(path) -> bool:
+    try:
+        return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+    except (OSError, ValueError):
+        return False
+
+
+def find_binary(names, explicit=None, env=None):
+    """(path or None, searched, reason). `searched` lists where we looked (shown to the person)."""
+    env = os.environ if env is None else env
+    if explicit:
+        if is_executable(explicit):
+            return explicit, [explicit], ''
+        return None, [explicit], 'configured_not_executable' if os.path.exists(explicit) else 'configured_missing'
+    path = env.get('PATH') or ''
+    searched = []
+    for n in names:
+        hit = shutil.which(n, path=path)
+        if hit:
+            return hit, ['PATH'], ''
+    searched.append('PATH (' + path + ')' if path else 'PATH (vide)')
+    for d in search_dirs(env):
+        for n in names:
+            cand = os.path.join(d, n)
+            if is_executable(cand):
+                return cand, searched + [d], ''
+        searched.append(d)
+    return None, searched, 'not_found'
+
+
+def with_binary_dir(env: dict, binary) -> dict:
+    """Child PATH gets the binary's own folder first (an npm/nvm launcher needs its node next to it)."""
+    if not binary:
+        return env
+    d = os.path.dirname(binary)
+    parts = [p for p in (env.get('PATH') or '').split(os.pathsep) if p]
+    if d and d not in parts:
+        env = dict(env)
+        env['PATH'] = os.pathsep.join([d] + parts)
+    return env
+
+
+def check_binary(path, env=None, timeout=10.0) -> dict:
+    """A path the person typed: absolute, exists, executable, then ONLY `<path> --version`."""
+    p = str(path or '').strip()
+    if not p.startswith('/') or '..' in Path(p).parts or len(p) > 511:
+        return {'ok': False, 'reason': 'not_absolute'}
+    if not os.path.exists(p):
+        return {'ok': False, 'reason': 'missing'}
+    if not is_executable(p):
+        return {'ok': False, 'reason': 'not_executable'}
+    code, out, err = _run([p, '--version'], with_binary_dir(child_env((), env), p), timeout)
+    m = VERSION_RE.search(out + err)
+    if code != 0 or not m:
+        return {'ok': False, 'reason': 'no_version', 'output': redact(err or out, 200)}
+    return {'ok': True, 'version': m.group(1), 'binary': p}
+
+
 def version_tuple(v):
     m = VERSION_RE.search(str(v or ''))
     return tuple(int(x) for x in m.group(1).split('.')) if m else None
@@ -350,10 +443,30 @@ class Adapter:
     id = ''
     label = ''
     kind = 'external'          # 'native' | 'external'
+    BINARY_NAMES = ()          # executable names to look for
+    INSTALL = ()               # official install commands, shown to copy (never run here)
+    LOGIN = ''                 # official sign-in command, shown to copy
 
     def __init__(self, options=None, env=None):
         self.options = options or {}
         self.base_env = os.environ if env is None else env
+        self._found = None
+
+    def locate(self):
+        if self._found is None:
+            self._found = find_binary(self.BINARY_NAMES, self.options.get('binary'), self.base_env)
+        return self._found
+
+    def binary(self):
+        return self.locate()[0]
+
+    def with_bin_path(self, env):
+        return with_binary_dir(env, self.binary())
+
+    def not_found(self) -> dict:
+        _, searched, reason = self.locate()
+        return {'installed': False, 'binary': None, 'version': None, 'reason': reason, 'searched': searched,
+                'install': list(self.INSTALL), 'login': self.LOGIN, 'configured': self.options.get('binary') or None}
 
     def manifest(self, detect, auth, caps):
         full = dict(CAPABILITY_DEFAULTS)
@@ -493,13 +606,16 @@ def read_status(root: Path) -> dict:
         return {}
 
 
-def availability(conf, root: Path, max_age=STATUS_MAX_AGE, force=False, env=None) -> dict:
-    """Status of every ENABLED engine (probing those whose cache is stale or whose options changed)."""
+def availability(conf, root: Path, max_age=STATUS_MAX_AGE, force=False, env=None, every=False) -> dict:
+    """Status of every ENABLED engine (probing those whose cache is stale or whose options changed).
+    every=True (the « Re-detect » button) also probes the implemented engines not enabled yet, so the
+    person sees what is installed before turning it on. Detection only: no task, no quota."""
     _load_engines()
     g = harness_settings(conf)
     cached = read_status(root).get('engines') or {}
     out, changed = {}, False
-    for hid in g['enabled']:
+    ids = list(g['enabled']) + ([h for h in sorted(ADAPTERS) if h not in g['enabled']] if every else [])
+    for hid in ids:
         if hid not in ADAPTERS:
             out[hid] = {'detect': {'installed': False}, 'auth': {'state': 'unknown'}, 'manifest': None,
                         'error': 'not_implemented', 'probed_at': now_iso()}
@@ -520,7 +636,7 @@ def availability(conf, root: Path, max_age=STATUS_MAX_AGE, force=False, env=None
         changed = True
     if changed:
         try:
-            _atomic_write(Path(root) / STATUS_FILE, {'contract': CONTRACT, 'updated_at': now_iso(), 'engines': out})
+            _atomic_write(Path(root) / STATUS_FILE, {'contract': CONTRACT, 'updated_at': now_iso(), 'engines': {**cached, **out}})
         except OSError:
             pass
     return out
@@ -540,7 +656,11 @@ def public_status(root: Path) -> dict:
             continue
         a = e.get('auth') or {}
         m = e.get('manifest') or {}
-        engines[hid] = {'installed': bool((e.get('detect') or {}).get('installed')), 'version': (e.get('detect') or {}).get('version'),
+        d = e.get('detect') or {}
+        engines[hid] = {'installed': bool(d.get('installed')), 'version': d.get('version'),
+                        'binary': d.get('binary'), 'searched': d.get('searched') or [], 'reason': d.get('reason'),
+                        'install': d.get('install') or [], 'login': d.get('login') or a.get('login'),
+                        'configured': d.get('configured'), 'detect_error': d.get('error'),
                         'auth': {k: a.get(k) for k in ('state', 'method', 'expires_at', 'mode', 'reason', 'detail', 'login') if a.get(k) is not None},
                         'capabilities': m.get('capabilities') or {}, 'unknowns': m.get('unknowns') or [],
                         'probed_at': e.get('probed_at'), 'error': e.get('error')}

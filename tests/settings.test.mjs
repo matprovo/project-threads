@@ -12,7 +12,7 @@ for(const k of ['window','document','HTMLElement','Node','MutationObserver','Ele
 Object.defineProperty(globalThis,'navigator',{value:dom.window.navigator,configurable:true});
 globalThis.IS_REACT_ACT_ENVIRONMENT=true;
 const React=require('react');
-const {render,fireEvent,waitFor,cleanup}=require('@testing-library/react');
+const {render,fireEvent,waitFor,cleanup,within}=require('@testing-library/react');
 afterEach(()=>cleanup());
 const reactPath=require.resolve('react'), jsxPath=require.resolve('react/jsx-runtime');
 const SDK_MOCK=process.env.SDK_MOCK==='min'?'./sdk-mock.mjs':'./sdk-mock-native.mjs';
@@ -110,7 +110,7 @@ test('Harnesses: real registry, native always on, default engine only among enab
   assert.equal(d.harnesses.default,'hermes-native');
   assert.deepEqual(mod.toggleEngine({x:1},'hermes-native',false),{x:1},'native cannot be disabled');
   // probe
-  fireEvent.click(v.getByText('Test again'));
+  fireEvent.click(v.getByText('Re-detect'));
   await waitFor(()=>assert.ok(b.calls.some(c=>c[1]==='/harnesses/probe'&&c[0]==='POST')));
 });
 
@@ -343,4 +343,42 @@ test('conversation text is selectable and a long instruction can be copied whole
 test('conversation typography follows the native chat text scale (same scope as the native thread)',()=>{
   for(const k of ['--conversation-text-font-size','--conversation-caption-font-size','--conversation-line-height'])
     assert.match(mod.CONVERSATION_SCOPE[k],/var\(--chat-text-scale, 1\)/,k);
+});
+
+test('Harnesses: a missing engine says where it looked, gives the official install and sign-in commands, and a typed path is checked before saving',async()=>{
+  const reg={contract:1,implemented:['claude-code','codex','hermes-native'],load_errors:{},engines:{
+    'claude-code':{installed:true,version:'2.1.300',binary:'/home/u/.local/bin/claude',auth:{state:'missing',login:'claude auth login'},login:'claude auth login',capabilities:{},probed_at:'2026-12-13T20:00:00Z'},
+    codex:{installed:false,reason:'not_found',searched:['PATH (/usr/bin)','/home/u/.local/bin','/home/u/.nvm/versions/node/v22.11.0/bin'],
+      install:['curl -fsSL https://chatgpt.com/codex/install.sh | sh','npm install -g @openai/codex'],login:'codex login',auth:{state:'unknown'},capabilities:{},probed_at:'2026-12-13T20:00:00Z'}}};
+  const b=backend({settings:{harnesses:{enabled:['hermes-native']}},harnesses:reg});
+  const checks=[];const rest=b.ctx.rest;
+  b.ctx.rest=async(path,o={})=>{
+    if(path==='/harnesses/check-binary'){checks.push(o.body);return o.body.path.endsWith('/codex')?{ok:true,version:'0.144.1',binary:o.body.path}:{ok:false,reason:'not_executable'};}
+    return rest(path,o);};
+  const copied=[];Object.defineProperty(globalThis.navigator,'clipboard',{value:{writeText:async x=>{copied.push(x);}},configurable:true});
+  const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'harnesses'}));
+  const claude=await waitFor(()=>v.getByTestId('ps-engine-claude-code'));
+  assert.match(claude.textContent,/Found at \/home\/u\/\.local\/bin\/claude/);
+  assert.match(claude.querySelector('[data-testid="ps-engine-login"]').textContent,/claude auth login/);
+  const codex=v.getByTestId('ps-engine-codex');
+  const miss=codex.querySelector('[data-testid="ps-engine-missing"]');
+  assert.match(miss.textContent,/Codex was not found/);
+  assert.match(miss.textContent,/chatgpt\.com\/codex\/install\.sh/);
+  assert.match(miss.textContent,/codex login/);
+  fireEvent.click(within(miss).getByRole('button',{name:/Where I looked \(3\)/}));
+  assert.match(codex.querySelector('[data-testid="ps-engine-searched"]').textContent,/\.nvm\/versions\/node\/v22\.11\.0\/bin/);
+  fireEvent.click(within(miss).getByRole('button',{name:'Copy npm install -g @openai/codex'}));
+  await waitFor(()=>assert.deepEqual(copied,['npm install -g @openai/codex']));
+  // a wrong path is refused and NOT saved
+  const field=within(codex).getByLabelText('Program path — Codex');
+  fireEvent.change(field,{target:{value:'/opt/tools/notcodex'}});
+  fireEvent.click(within(codex).getByRole('button',{name:'Check and save'}));
+  await waitFor(()=>assert.match(within(codex).getByTestId('ps-engine-binary-msg').textContent,/not executable/));
+  assert.equal(b.puts().length,0);
+  // a good path is checked (only --version, server side), saved, then re-detected
+  fireEvent.change(field,{target:{value:'/opt/tools/codex'}});
+  fireEvent.click(within(codex).getByRole('button',{name:'Check and save'}));
+  await waitFor(()=>assert.equal(b.doc().harnesses?.engines?.codex?.binary,'/opt/tools/codex'));
+  await waitFor(()=>assert.ok(b.calls.some(c=>c[1]==='/harnesses/probe')));
+  assert.deepEqual(checks.map(c=>c.harness),['codex','codex']);
 });
