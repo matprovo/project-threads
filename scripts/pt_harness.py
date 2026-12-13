@@ -1,0 +1,843 @@
+"""Project Threads harness contract: one coordination core, thin execution adapters ("harnesses").
+
+Stdlib only, shared by the supervisor (scripts/project-retour.py) and the plugin backend
+(dashboard/plugin_api.py, read-only diagnostics). The Desktop mirrors the pure preference part in
+plugin.js (preferredHarness) and both are checked against the same vectors (tests/harness_cases.json).
+
+The contract (contract version CONTRACT):
+
+  * Every adapter DECLARES what it can do after PROBING the installed tool (version, --help), never
+    from its vendor name. A capability that is not proven is False / 'none' / 'unknown', and the UI
+    offers no action for it (no Cancel button if turn.cancel == 'none').
+  * detect()       binary + version, no implicit install.
+  * auth_status()  official status command of the tool; state ok | missing | expired | blocked | unknown,
+                   the method name only. A secret is never read, copied or written by the plugin.
+  * probe()        capability manifest (cached per version in <data root>/harnesses.status.json).
+  * start()/resume() one detached process per turn ("run" level), session id pre-assigned when the
+                   tool allows it; the run record is written BEFORE the process starts (state
+                   'starting'), so a crash never leads to a second launch.
+  * poll()         normalized events (runs/<rid>.events.jsonl) and the run state.
+  * cancel()       only when turn.cancel != 'none'; the answer is 'requested' until the tool confirms.
+  * Errors and quotas are categories (ERROR_CATEGORIES), detected on the tool's own events, never
+    guessed; a usage limit puts the run in blocked_quota and nothing is relaunched automatically.
+
+Resolution (resolve()): first what is ALLOWED (global ∩ project ∩ agent ∩ detected+authenticated+
+meets the project's security requirements: security always wins), then what is PREFERRED (thread >
+agent > project > global > hermes-native). An explicit thread choice outside the allowed set is
+refused with its reason, never silently replaced. The harness is fixed when a thread (segment) is
+created; switching engine opens a NEW, explicitly identified thread linked with `continues_from`:
+each provider keeps its own sessions.
+
+Hermes Native is the reference adapter and the default. Its threads keep running through the
+existing native paths (Desktop session.create / prompt.submit, `hermes chat` in the supervisor):
+this module only describes it (manifest, detection) and never reroutes it.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+CONTRACT = 1
+NATIVE = 'hermes-native'
+KNOWN = ('hermes-native', 'claude-code', 'codex', 'antigravity')   # ids reserved; only implemented ones run
+HARNESS_ID = re.compile(r'^[a-z0-9][a-z0-9-]{0,39}$')
+BOT = re.compile(r'^[a-z0-9][a-z0-9_-]{0,62}$')
+RUN_ID = re.compile(r'^r-[0-9a-f]{12}$')
+UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+MODEL_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}$')
+
+# Normalized run states (feed the Threads buckets) and error categories.
+STATES = ('queued', 'starting', 'running', 'waiting_approval', 'waiting_input', 'completed', 'failed',
+          'canceled', 'interrupted', 'blocked_auth', 'blocked_quota', 'harness_unavailable', 'unknown')
+TERMINAL = frozenset(('completed', 'failed', 'canceled', 'interrupted', 'blocked_auth', 'blocked_quota',
+                      'harness_unavailable', 'unknown'))
+ERROR_CATEGORIES = ('auth', 'quota', 'rate_limit', 'billing', 'model_not_found', 'permission_denied', 'sandbox',
+                    'timeout', 'max_turns', 'harness_crash', 'invalid_request', 'not_subscription', 'unknown')
+EVENT_KINDS = ('session.started', 'message', 'tool.started', 'tool.completed', 'approval.denied', 'retry',
+               'usage', 'turn.completed', 'error', 'canceled')
+
+# Permission levels, weakest first. The effective level is the MINIMUM of every ceiling and the
+# thread's request; a preference can never raise it.
+PERMISSION_LEVELS = ('read-only', 'workspace-write', 'full')
+DEFAULT_PERMISSION = 'workspace-write'
+ON_UNAVAILABLE = ('ask', 'next', 'fail')
+
+# Every capability key of the manifest and its "not proven" value.
+CAPABILITY_DEFAULTS = {
+    'run.headless': False, 'events.stream': False, 'session.preassign_id': False, 'session.resume': False,
+    'session.fork': False, 'turn.cancel': 'none', 'turn.steer': False, 'result.schema': False,
+    'approvals.delegated': False, 'approvals.denials_reported': False, 'permission.levels': [],
+    'network.restrict': 'unknown', 'model.local': 'unknown', 'models.list': False, 'models.select': False,
+    'usage.cost': False, 'usage.quota': False, 'worktree.native': False, 'guard.project_config': False,
+}
+
+LIMIT_TEXT = re.compile(r'usage[ _-]?limit|rate[ _-]?limit|quota|too many requests|\b429\b|limit (?:was )?reached|'
+                        r'insufficient[ _-]?(?:credit|balance)', re.I)
+SECRET_PATTERNS = [re.compile(p) for p in (
+    r'sk-ant-[A-Za-z0-9_-]{8,}', r'sk-[A-Za-z0-9_-]{20,}', r'gh[pousr]_[A-Za-z0-9]{20,}', r'github_pat_[A-Za-z0-9_]{20,}',
+    r'AIza[0-9A-Za-z_-]{20,}', r'xox[abposr]-[A-Za-z0-9-]{10,}', r'(?i)bearer\s+[A-Za-z0-9._~+/=-]{16,}',
+    r'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}')]
+
+STATUS_FILE = 'harnesses.status.json'
+STATUS_MAX_AGE = 600.0
+RUNS_DIR = 'runs'
+TEXT_MAX = 4000
+EVENTS_MAX = 2000          # lines kept per run journal
+OUT_MAX = 8 * 1024 * 1024  # raw stdout read per poll
+
+
+def now_iso(t: float | None = None) -> str:
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() if t is None else t))
+
+
+def redact(text, limit: int = TEXT_MAX) -> str:
+    s = str(text or '')
+    for p in SECRET_PATTERNS:
+        s = p.sub('[redacted]', s)
+    return s if len(s) <= limit else s[:limit] + '…'
+
+
+# ---------------------------------------------------------------------------------------------------
+# Settings (global settings.json, project.json) — sanitized, unknown keys ignored, nothing secret.
+# ---------------------------------------------------------------------------------------------------
+
+def _ids(v) -> list[str]:
+    return list(dict.fromkeys(x.strip() for x in v if isinstance(x, str) and HARNESS_ID.match(x.strip()))) if isinstance(v, list) else []
+
+
+def _level(v) -> str:
+    return v if v in PERMISSION_LEVELS else ''
+
+
+def harness_settings(conf) -> dict:
+    """Global harness settings (settings.json → `harnesses`). Hermes Native is always enabled."""
+    raw = conf.get('harnesses') if isinstance(conf, dict) and isinstance(conf.get('harnesses'), dict) else {}
+    enabled = _ids(raw.get('enabled'))
+    if NATIVE not in enabled:
+        enabled.insert(0, NATIVE)
+    default = raw.get('default') if isinstance(raw.get('default'), str) and HARNESS_ID.match(raw['default']) else NATIVE
+    out = {'enabled': enabled, 'default': default,
+           'on_unavailable': raw.get('on_unavailable') if raw.get('on_unavailable') in ON_UNAVAILABLE else 'ask',
+           'permission': _level(raw.get('permission')) or DEFAULT_PERMISSION, 'engines': {}}
+    engines = raw.get('engines') if isinstance(raw.get('engines'), dict) else {}
+    for hid, opts in list(engines.items())[:16]:
+        if HARNESS_ID.match(str(hid)) and isinstance(opts, dict):
+            out['engines'][hid] = engine_options(hid, opts)
+    agents = conf.get('agents') if isinstance(conf, dict) and isinstance(conf.get('agents'), dict) else {}
+    out['agents'] = {}
+    for bot, a in list(agents.items())[:64]:
+        if BOT.match(str(bot)) and isinstance(a, dict):
+            out['agents'][bot] = {'harness': a['harness'] if isinstance(a.get('harness'), str) and HARNESS_ID.match(a['harness']) else '',
+                                  'harnesses': _ids(a.get('harnesses')) if isinstance(a.get('harnesses'), list) else None,
+                                  'permission': _level(a.get('permission'))}
+    return out
+
+
+def engine_options(hid, opts) -> dict:
+    """Per-engine options. Never a token: only the binary path, the billing mode, limits."""
+    o = {}
+    b = opts.get('binary')
+    if isinstance(b, str) and b.strip().startswith('/') and '..' not in Path(b.strip()).parts and len(b) < 512:
+        o['binary'] = b.strip()
+    if opts.get('auth_mode') in ('subscription', 'api'):
+        o['auth_mode'] = opts['auth_mode']
+    if isinstance(opts.get('model'), str) and MODEL_RE.match(opts['model']):
+        o['model'] = opts['model']
+    if isinstance(opts.get('max_turns'), int) and not isinstance(opts['max_turns'], bool) and 0 < opts['max_turns'] <= 500:
+        o['max_turns'] = opts['max_turns']
+    if isinstance(opts.get('mcp_servers'), dict) and len(json.dumps(opts['mcp_servers'])) < 16384:
+        o['mcp_servers'] = opts['mcp_servers']          # passed explicitly; the folder's own .mcp.json never loads
+    if isinstance(opts.get('disable_skills'), bool):
+        o['disable_skills'] = opts['disable_skills']
+    if isinstance(opts.get('env_pass'), list):          # names only (e.g. a proxy variable), never values
+        o['env_pass'] = [n for n in opts['env_pass'][:16] if isinstance(n, str) and re.fullmatch(r'[A-Z][A-Z0-9_]{0,63}', n)]
+    return o
+
+
+def project_harness(project) -> dict:
+    p = project if isinstance(project, dict) else {}
+    access = p.get('access') if isinstance(p.get('access'), dict) else {}
+    defaults = p.get('defaults') if isinstance(p.get('defaults'), dict) else {}
+    security = p.get('security') if isinstance(p.get('security'), dict) else {}
+    prefs = p.get('agent_prefs') if isinstance(p.get('agent_prefs'), dict) else {}
+    return {
+        'allowed': _ids(access.get('harnesses')) if isinstance(access.get('harnesses'), list) else None,
+        'default': defaults['harness'] if isinstance(defaults.get('harness'), str) and HARNESS_ID.match(defaults['harness']) else '',
+        'permission': _level(security.get('permission')),
+        'network': security.get('network') if security.get('network') in ('none', 'any') else 'any',
+        'data': security.get('data') if security.get('data') in ('local-only', 'any') else 'any',
+        'approvals': security.get('approvals') if security.get('approvals') in ('human', 'policy') else 'policy',
+        'on_unavailable': security.get('on_unavailable') if security.get('on_unavailable') in ON_UNAVAILABLE else '',
+        'agent_prefs': {b: v['harness'] for b, v in prefs.items()
+                        if BOT.match(str(b)) and isinstance(v, dict) and isinstance(v.get('harness'), str) and HARNESS_ID.match(v['harness'])},
+    }
+
+
+# ---------------------------------------------------------------------------------------------------
+# Resolution: allowed (security first), then preferred (most specific first).
+# ---------------------------------------------------------------------------------------------------
+
+def preferred(conf, project, bot, requested=None):
+    """(harness, level) of the first preference: thread > agent (project) > agent (global) > project > global > native.
+    Pure; mirrored by preferredHarness() in plugin.js."""
+    g, p = harness_settings(conf), project_harness(project)
+    if isinstance(requested, str) and HARNESS_ID.match(requested):
+        return requested, 'thread'
+    if bot in p['agent_prefs']:
+        return p['agent_prefs'][bot], 'agent'
+    a = g['agents'].get(bot) or {}
+    if a.get('harness'):
+        return a['harness'], 'agent'
+    if p['default']:
+        return p['default'], 'project'
+    if g['default'] != NATIVE:
+        return g['default'], 'global'
+    return NATIVE, 'default'
+
+
+def allowed(conf, project, bot) -> list[str]:
+    """Configured allowed set (before detection): global ∩ project ∩ agent. Native is always in it."""
+    g, p = harness_settings(conf), project_harness(project)
+    out = list(g['enabled'])
+    if p['allowed'] is not None:
+        out = [h for h in out if h in p['allowed'] or h == NATIVE]
+    a = g['agents'].get(bot) or {}
+    if a.get('harnesses') is not None:
+        out = [h for h in out if h in a['harnesses'] or h == NATIVE]
+    return out
+
+
+def effective_permission(conf, project, bot, requested=None) -> str:
+    g, p = harness_settings(conf), project_harness(project)
+    levels = [g['permission'], p['permission'], (g['agents'].get(bot) or {}).get('permission'), _level(requested)]
+    return PERMISSION_LEVELS[min(PERMISSION_LEVELS.index(lv) for lv in levels if lv in PERMISSION_LEVELS)]
+
+
+def security_gaps(project, manifest) -> list[str]:
+    """Project security requirements this engine cannot enforce (an engine that cannot apply a
+    restriction is not eligible: we never rely on it to respect it). Native is governed by Hermes."""
+    p, caps = project_harness(project), (manifest or {}).get('capabilities') or {}
+    gaps = []
+    if p['network'] == 'none' and caps.get('network.restrict') != 'full':
+        gaps.append('network')
+    if p['data'] == 'local-only' and caps.get('model.local') is not True:
+        gaps.append('data')
+    if p['approvals'] == 'human' and caps.get('approvals.delegated') is not True:
+        gaps.append('approvals')
+    return gaps
+
+
+def resolve(conf, project, bot, requested=None, availability=None) -> dict:
+    """Which harness runs this thread. `availability` maps harness id → status entry (detect/auth/manifest),
+    as returned by availability(); an engine missing from it is 'not_probed'.
+
+    Returns {harness, resolved_by, permission, skipped:[{harness, reason}], refused: {harness, reason}|None,
+    decision: 'run'|'ask'|'fail'}. decision 'ask'/'fail' leaves harness None: the thread waits for the person
+    (or fails) with the reason, nothing is replaced in silence."""
+    _load_engines()
+    availability = availability or {}
+    g, p = harness_settings(conf), project_harness(project)
+    configured = allowed(conf, project, bot)
+    policy = p['on_unavailable'] or g['on_unavailable']
+    want, by = preferred(conf, project, bot, requested)
+    chain = [(want, by)]
+    rest = []
+    if bot in p['agent_prefs']:
+        rest.append((p['agent_prefs'][bot], 'agent'))
+    if (g['agents'].get(bot) or {}).get('harness'):
+        rest.append((g['agents'][bot]['harness'], 'agent'))
+    if p['default']:
+        rest.append((p['default'], 'project'))
+    if g['default'] != NATIVE:
+        rest.append((g['default'], 'global'))
+    rest.append((NATIVE, 'default'))
+    for item in rest:
+        if item[0] not in [c[0] for c in chain]:
+            chain.append(item)
+    skipped = []
+    perm = effective_permission(conf, project, bot)
+
+    def unavailable(h):
+        if h == NATIVE:
+            return None
+        if h not in configured:
+            return 'not_allowed'
+        if h not in ADAPTERS:
+            return 'not_implemented'
+        st = availability.get(h)
+        if not st:
+            return 'not_probed'
+        if not (st.get('detect') or {}).get('installed'):
+            return 'not_installed'
+        auth = (st.get('auth') or {}).get('state')
+        if auth != 'ok':
+            return 'auth_' + (auth or 'unknown')
+        gaps = security_gaps(project, st.get('manifest'))
+        if gaps:
+            return 'security:' + ','.join(gaps)
+        levels = ((st.get('manifest') or {}).get('capabilities') or {}).get('permission.levels') or []
+        if perm not in levels:
+            return 'permission_level'
+        return None
+
+    for i, (h, how) in enumerate(chain):
+        why = unavailable(h)
+        if why is None:
+            return {'harness': h, 'resolved_by': how, 'permission': perm, 'skipped': skipped, 'refused': None, 'decision': 'run'}
+        if how == 'thread':
+            # Explicit choice: refused with its reason, never replaced.
+            return {'harness': None, 'resolved_by': how, 'permission': perm, 'skipped': skipped,
+                    'refused': {'harness': h, 'reason': why}, 'decision': 'fail'}
+        skipped.append({'harness': h, 'reason': why})
+        if policy != 'next':
+            return {'harness': None, 'resolved_by': how, 'permission': perm, 'skipped': skipped,
+                    'refused': {'harness': h, 'reason': why}, 'decision': policy}
+    return {'harness': NATIVE, 'resolved_by': 'default', 'permission': perm, 'skipped': skipped, 'refused': None, 'decision': 'run'}
+
+
+# ---------------------------------------------------------------------------------------------------
+# Child process environment: an allow-list, never Hermes' own environment (provider keys, tokens).
+# ---------------------------------------------------------------------------------------------------
+ENV_ALLOW = ('PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LANGUAGE', 'LC_ALL', 'LC_CTYPE', 'TERM', 'TMPDIR', 'TZ',
+             'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR',
+             'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'https_proxy', 'http_proxy', 'no_proxy',
+             'SYSTEMROOT', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA')
+
+
+def child_env(extra=(), base=None) -> dict:
+    base = os.environ if base is None else base
+    names = list(ENV_ALLOW) + [n for n in extra if isinstance(n, str)]
+    return {n: base[n] for n in names if n in base}
+
+
+def _run(argv, env, timeout=20.0, cwd=None):
+    try:
+        r = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           env=env, timeout=timeout, text=True, cwd=cwd)
+        return r.returncode, r.stdout or '', r.stderr or ''
+    except (OSError, subprocess.TimeoutExpired, ValueError) as e:
+        return None, '', str(e)
+
+
+VERSION_RE = re.compile(r'(\d+\.\d+\.\d+)')
+
+
+def version_tuple(v):
+    m = VERSION_RE.search(str(v or ''))
+    return tuple(int(x) for x in m.group(1).split('.')) if m else None
+
+
+# ---------------------------------------------------------------------------------------------------
+# Adapters
+# ---------------------------------------------------------------------------------------------------
+
+class Adapter:
+    id = ''
+    label = ''
+    kind = 'external'          # 'native' | 'external'
+
+    def __init__(self, options=None, env=None):
+        self.options = options or {}
+        self.base_env = os.environ if env is None else env
+
+    def manifest(self, detect, auth, caps):
+        full = dict(CAPABILITY_DEFAULTS)
+        full.update(caps or {})
+        return {'adapter': self.id, 'label': self.label, 'kind': self.kind, 'contract': CONTRACT,
+                'detected': detect, 'auth': auth, 'capabilities': full,
+                'unknowns': sorted(k for k, v in full.items() if v == 'unknown')}
+
+    # -- What every adapter implements -----------------------------------------------------------
+    def detect(self) -> dict:                       # {installed, binary, version}
+        raise NotImplementedError
+
+    def auth_status(self) -> dict:                  # {state, method, expires_at?, detail?, login?}
+        raise NotImplementedError
+
+    def probe(self, detect=None) -> dict:           # manifest() built from the probed tool
+        raise NotImplementedError
+
+    # -- What an EXTERNAL adapter implements (run level: one process per turn) --------------------
+    def env(self) -> dict:                          # allow-listed child environment
+        return child_env(base=self.base_env)
+
+    def command(self, manifest, *, session_id, resume, permission, model=None) -> list:
+        raise NotImplementedError
+
+    @staticmethod
+    def normalize(line: dict) -> list:              # one JSON line of the tool → [(kind, data)]
+        return []
+
+    def final_state(self, run: dict):               # (state, error category|None) once the process ended
+        return ('completed', None) if run.get('exit_code') == 0 else ('failed', 'harness_crash')
+
+    def status(self):
+        d = self.detect()
+        a = self.auth_status() if d.get('installed') else {'state': 'unknown', 'method': None, 'detail': 'not installed'}
+        m = self.probe(d) if d.get('installed') else self.manifest(d, a, {})
+        m['auth'] = a
+        return {'detect': d, 'auth': a, 'manifest': m, 'probed_at': now_iso()}
+
+
+class HermesNative(Adapter):
+    """Reference adapter. Describes Hermes' own path; execution stays in the existing native code
+    (Desktop: session.create/prompt.submit; supervisor: `hermes chat`). Never rerouted here."""
+    id, label, kind = NATIVE, 'Hermes Native', 'native'
+
+    def hermes_cmd(self):
+        env = self.base_env.get('HERMES_CLI', '').strip()
+        if env:
+            import shlex
+            return shlex.split(env)
+        exe = shutil.which('hermes', path=self.base_env.get('PATH'))
+        return [exe] if exe else None
+
+    def detect(self):
+        cmd = self.hermes_cmd()
+        if not cmd:
+            return {'installed': True, 'binary': None, 'version': None, 'note': 'gateway path (CLI not on PATH)'}
+        code, out, err = _run(cmd + ['--version'], child_env(base=self.base_env), 10)
+        m = VERSION_RE.search(out + err)
+        return {'installed': True, 'binary': cmd[0], 'version': m.group(1) if m else None}
+
+    def auth_status(self):
+        return {'state': 'ok', 'method': 'hermes', 'detail': "Hermes' own providers and profiles"}
+
+    def probe(self, detect=None):
+        detect = detect or self.detect()
+        return self.manifest(detect, self.auth_status(), {
+            'run.headless': True, 'events.stream': True, 'session.resume': True, 'turn.cancel': 'graceful',
+            'turn.steer': True, 'approvals.delegated': True, 'approvals.denials_reported': True,
+            'permission.levels': list(PERMISSION_LEVELS), 'network.restrict': 'inherit', 'model.local': 'inherit',
+            'models.list': True, 'models.select': True, 'usage.cost': False, 'usage.quota': False,
+            'execution': 'native-path'})
+
+
+class HarnessError(Exception):
+    def __init__(self, category, message):
+        super().__init__(message)
+        self.category = category if category in ERROR_CATEGORIES or category in STATES else 'unknown'
+
+
+ADAPTERS = {NATIVE: HermesNative}
+
+
+def register(cls) -> None:
+    """An engine = one module pt_harness_<name>.py next to this one, calling register(); the
+    coordination never changes."""
+    ADAPTERS[cls.id] = cls
+
+
+def _load_engines() -> None:
+    here = Path(__file__).resolve().parent
+    for path in sorted(here.glob('pt_harness_*.py')):
+        name = path.stem
+        if name in sys.modules:
+            continue
+        try:
+            import importlib.util as ilu
+            spec = ilu.spec_from_file_location(name, path)
+            mod = ilu.module_from_spec(spec)
+            sys.modules[name] = mod
+            spec.loader.exec_module(mod)
+        except Exception as e:   # a broken engine module never breaks the native path
+            sys.modules.pop(name, None)
+            LOAD_ERRORS[name] = redact(str(e), 300)
+
+
+LOAD_ERRORS: dict = {}
+
+
+def adapter(hid, conf=None, env=None) -> Adapter:
+    _load_engines()
+    if hid not in ADAPTERS:
+        raise HarnessError('harness_unavailable', 'harness %r is not implemented' % hid)
+    opts = harness_settings(conf or {})['engines'].get(hid) or {}
+    return ADAPTERS[hid](opts, env)
+
+
+# ---------------------------------------------------------------------------------------------------
+# Availability (cached probe), written by the supervisor, read by the backend.
+# ---------------------------------------------------------------------------------------------------
+
+def _atomic_write(path: Path, data) -> None:
+    tmp = path.with_name('.%s.%s.tmp' % (path.name, uuid.uuid4().hex[:8]))
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding='utf-8')
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def read_status(root: Path) -> dict:
+    try:
+        d = json.loads((Path(root) / STATUS_FILE).read_text(encoding='utf-8'))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def availability(conf, root: Path, max_age=STATUS_MAX_AGE, force=False, env=None) -> dict:
+    """Status of every ENABLED engine (probing those whose cache is stale or whose options changed)."""
+    _load_engines()
+    g = harness_settings(conf)
+    cached = read_status(root).get('engines') or {}
+    out, changed = {}, False
+    for hid in g['enabled']:
+        if hid not in ADAPTERS:
+            out[hid] = {'detect': {'installed': False}, 'auth': {'state': 'unknown'}, 'manifest': None,
+                        'error': 'not_implemented', 'probed_at': now_iso()}
+            continue
+        opts = g['engines'].get(hid) or {}
+        sig = json.dumps(opts, sort_keys=True)
+        c = cached.get(hid)
+        try:
+            fresh = c and c.get('options_sig') == sig and time.time() - _epoch(c.get('probed_at')) < max_age
+        except (TypeError, ValueError):
+            fresh = False
+        if fresh and not force:
+            out[hid] = c
+            continue
+        st = adapter(hid, conf, env).status()
+        st['options_sig'] = sig
+        out[hid] = st
+        changed = True
+    if changed:
+        try:
+            _atomic_write(Path(root) / STATUS_FILE, {'contract': CONTRACT, 'updated_at': now_iso(), 'engines': out})
+        except OSError:
+            pass
+    return out
+
+
+def _epoch(iso):
+    import calendar
+    return float(calendar.timegm(time.strptime(str(iso), '%Y-%m-%dT%H:%M:%SZ')))
+
+
+def public_status(root: Path) -> dict:
+    """What the backend exposes: detection, auth state/method, capabilities. Never a secret (none is read)."""
+    st = read_status(root)
+    engines = {}
+    for hid, e in (st.get('engines') or {}).items():
+        if not isinstance(e, dict):
+            continue
+        a = e.get('auth') or {}
+        m = e.get('manifest') or {}
+        engines[hid] = {'installed': bool((e.get('detect') or {}).get('installed')), 'version': (e.get('detect') or {}).get('version'),
+                        'auth': {k: a.get(k) for k in ('state', 'method', 'expires_at', 'mode', 'reason', 'detail', 'login') if a.get(k) is not None},
+                        'capabilities': m.get('capabilities') or {}, 'unknowns': m.get('unknowns') or [],
+                        'probed_at': e.get('probed_at'), 'error': e.get('error')}
+    _load_engines()
+    return {'contract': CONTRACT, 'updated_at': st.get('updated_at'), 'engines': engines, 'implemented': sorted(ADAPTERS),
+            'load_errors': dict(LOAD_ERRORS)}
+
+
+# ---------------------------------------------------------------------------------------------------
+# Runs: projects/<id>/runs/<rid>.json (+ .events.jsonl, .out, .err, .prompt, .exit)
+# ---------------------------------------------------------------------------------------------------
+
+def runs_dir(pdir: Path) -> Path:
+    d = Path(pdir) / RUNS_DIR
+    d.mkdir(mode=0o700, exist_ok=True)
+    return d
+
+
+def run_path(pdir: Path, rid: str) -> Path:
+    if not RUN_ID.match(str(rid)):
+        raise HarnessError('invalid_request', 'invalid run id')
+    return runs_dir(pdir) / ('%s.json' % rid)
+
+
+def load_run(pdir: Path, rid: str) -> dict | None:
+    try:
+        d = json.loads(run_path(pdir, rid).read_text(encoding='utf-8'))
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError, HarnessError):
+        return None
+
+
+def save_run(pdir: Path, run: dict) -> None:
+    run['updated_at'] = now_iso()
+    _atomic_write(run_path(pdir, run['id']), run)
+
+
+def _append_events(pdir: Path, run: dict, events) -> None:
+    if not events:
+        return
+    path = runs_dir(pdir) / ('%s.events.jsonl' % run['id'])
+    seq = int(run.get('last_event_seq') or 0)
+    with open(path, 'a', encoding='utf-8') as f:
+        for kind, data in events:
+            seq += 1
+            f.write(json.dumps({'seq': seq, 'at': now_iso(), 'kind': kind, 'data': data}, ensure_ascii=False) + '\n')
+    run['last_event_seq'], run['last_event_at'] = seq, now_iso()
+    try:
+        lines = path.read_text(encoding='utf-8').splitlines()
+        if len(lines) > EVENTS_MAX:
+            path.write_text('\n'.join(lines[-EVENTS_MAX:]) + '\n', encoding='utf-8')
+    except OSError:
+        pass
+
+
+def start(pdir: Path, ad: Adapter, manifest: dict, *, thread: str, bot: str, prompt: str, cwd: str, permission: str,
+          session_id: str | None = None, model: str | None = None, mandate: str | None = None, wrapper=None) -> dict:
+    """Start one turn, detached. The run record (state 'starting', session id when the tool lets us
+    choose it) is written BEFORE the process exists: a crash between the two is reconciled as
+    'unknown' by poll() and never relaunched. Returns the run record."""
+    if ad.kind != 'external':
+        raise HarnessError('invalid_request', 'Hermes Native runs through its own native path')
+    if permission not in PERMISSION_LEVELS:
+        raise HarnessError('invalid_request', 'invalid permission level')
+    if not cwd or not Path(cwd).is_dir():
+        raise HarnessError('invalid_request', 'working folder missing')
+    resume = bool(session_id)
+    sid = session_id or str(uuid.uuid4())
+    argv = ad.command(manifest, session_id=sid, resume=resume, permission=permission, model=model)
+    rid = 'r-' + uuid.uuid4().hex[:12]
+    d = runs_dir(pdir)
+    run = {'id': rid, 'contract': CONTRACT, 'thread': thread, 'bot': bot, 'harness': ad.id,
+           'harness_version': ((manifest or {}).get('detected') or {}).get('version'),
+           'session_id': sid if (resume or (manifest.get('capabilities') or {}).get('session.preassign_id')) else None,
+           'resumed': resume, 'cwd': str(cwd), 'permission': permission, 'mandate': mandate,
+           'state': 'starting', 'started_at': now_iso(), 'pid': None, 'last_event_seq': 0, 'out_offset': 0,
+           'result': None, 'error': None, 'argv': argv}
+    save_run(pdir, run)
+    pfile = d / ('%s.prompt' % rid)
+    fd = os.open(str(pfile), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        f.write(prompt)
+    wrapper = wrapper or [sys.executable, str(Path(__file__).resolve()), 'exec']
+    try:
+        p = subprocess.Popen(wrapper + [str(run_path(pdir, rid))], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, env=ad.env(), cwd=str(cwd), start_new_session=True)
+    except OSError as e:
+        run.update(state='failed', error={'category': 'harness_crash', 'message': redact(str(e), 300)}, ended_at=now_iso())
+        save_run(pdir, run)
+        return run
+    run['wrapper_pid'] = p.pid
+    save_run(pdir, run)
+    return run
+
+
+def exec_run(path: str) -> int:
+    """Detached wrapper: runs the stored argv with the prompt on stdin, records pid and exit code."""
+    rpath = Path(path)
+    run = json.loads(rpath.read_text(encoding='utf-8'))
+    d = rpath.parent
+    rid = run['id']
+    with open(d / ('%s.prompt' % rid), 'rb') as stdin, open(d / ('%s.out' % rid), 'ab') as out, open(d / ('%s.err' % rid), 'ab') as err:
+        try:
+            p = subprocess.Popen(run['argv'], stdin=stdin, stdout=out, stderr=err, cwd=run['cwd'])
+        except OSError as e:
+            (d / ('%s.exit' % rid)).write_text(json.dumps({'code': 127, 'error': str(e)[:300]}))
+            return 127
+        (d / ('%s.pid' % rid)).write_text(str(p.pid))   # own file: never races with poll() rewriting the record
+
+        def forward(signum, _frame):
+            try:
+                p.send_signal(signum)
+            except OSError:
+                pass
+        for s in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(s, forward)
+        code = p.wait()
+    (d / ('%s.exit' % rid)).write_text(json.dumps({'code': code, 'at': now_iso()}))
+    try:
+        os.unlink(d / ('%s.prompt' % rid))
+    except OSError:
+        pass
+    return code
+
+
+def _alive(pid) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:   # a zombie child of this very process counts as gone
+        with open('/proc/%d/stat' % pid) as f:
+            return f.read().split(')')[-1].split()[0] != 'Z'
+    except OSError:
+        return True
+
+
+def poll(pdir: Path, rid: str, ad: Adapter) -> dict | None:
+    """Read new output, append normalized events, settle the state when the process is gone."""
+    run = load_run(pdir, rid)
+    if not run or run.get('state') in TERMINAL:
+        return run
+    d = runs_dir(pdir)
+    if not run.get('pid'):
+        try:
+            run['pid'] = int((d / ('%s.pid' % rid)).read_text().strip())
+            if run.get('state') == 'starting':
+                run['state'] = 'running'
+        except (OSError, ValueError):
+            pass
+    outp = d / ('%s.out' % rid)
+    events = []
+    try:
+        with open(outp, 'rb') as f:
+            f.seek(int(run.get('out_offset') or 0))
+            chunk = f.read(OUT_MAX)
+        last_nl = chunk.rfind(b'\n')
+        if last_nl >= 0:
+            run['out_offset'] = int(run.get('out_offset') or 0) + last_nl + 1
+            for raw in chunk[:last_nl].splitlines():
+                try:
+                    line = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(line, dict):
+                    events += ad.normalize(line)
+    except OSError:
+        pass
+    for kind, data in events:
+        if kind == 'session.started' and data.get('session_id') and not run.get('session_id'):
+            run['session_id'] = data['session_id']
+        elif kind == 'session.started' and data.get('session_id') and data['session_id'] != run.get('session_id'):
+            run['session_note'] = 'tool reported another session id'
+        if kind == 'session.started':
+            run['model'] = data.get('model')
+            if run.get('state') == 'starting':
+                run['state'] = 'running'
+        elif kind == 'retry':
+            run['last_retry'] = data.get('category')
+        elif kind == 'usage':
+            run['usage'] = data
+        elif kind == 'turn.completed':
+            run['result'] = data
+            if data.get('session_id') and not run.get('session_id'):
+                run['session_id'] = data['session_id']
+        elif kind == 'approval.denied':
+            run['denials'] = int(run.get('denials') or 0) + 1
+    _append_events(pdir, run, events)
+    exitf = d / ('%s.exit' % rid)
+    ended = None
+    if exitf.exists():
+        try:
+            ended = json.loads(exitf.read_text())
+        except ValueError:
+            ended = {'code': None}
+    elif not _alive(run.get('pid')) and not _alive(run.get('wrapper_pid')):
+        if run.get('state') in ('starting', 'running') and time.time() - _epoch(run.get('started_at')) > 5:
+            run.update(state='unknown', ended_at=now_iso(),
+                       error={'category': 'harness_crash', 'message': 'process gone without an exit record (not relaunched)'})
+        save_run(pdir, run)
+        return run
+    if ended is not None:
+        run['exit_code'] = ended.get('code')
+        try:
+            run['stderr_tail'] = redact((d / ('%s.err' % rid)).read_text(encoding='utf-8', errors='replace')[-1500:], 1500)
+        except OSError:
+            pass
+        state, cat = ad.final_state(run)
+        run['state'], run['ended_at'] = state, now_iso()
+        if cat:
+            msg = (run.get('result') or {}).get('result') or run.get('stderr_tail') or ''
+            run['error'] = {'category': cat, 'message': redact(msg, 600)}
+    save_run(pdir, run)
+    return run
+
+
+def cancel(pdir: Path, rid: str) -> str:
+    """SIGINT (Claude Code ends the turn cleanly). 'requested' until the process is gone."""
+    run = load_run(pdir, rid)
+    if not run:
+        return 'unknown_run'
+    if run.get('state') in TERMINAL:
+        return 'already_ended'
+    run['cancel_requested'] = now_iso()
+    save_run(pdir, run)
+    for pid in (run.get('pid'), run.get('wrapper_pid')):
+        if _alive(pid):
+            try:
+                os.kill(pid, signal.SIGINT)
+                return 'requested'
+            except OSError:
+                pass
+    return 'requested'
+
+
+def result_text(run: dict, lang='fr') -> str:
+    """Text of the report for the coordinator: the tool's own result, or an honest failure line."""
+    fr = lang == 'fr'
+    st = run.get('state')
+    res = (run.get('result') or {}).get('result') or ''
+    if st == 'completed':
+        tail = ''
+        if run.get('denials'):
+            tail = ('\n\n(%d action(s) refusée(s) par les permissions du moteur.)' if fr else '\n\n(%d action(s) denied by the engine permissions.)') % run['denials']
+        return (res or ('Terminé sans texte de résultat.' if fr else 'Finished without a result text.')) + tail
+    err = run.get('error') or {}
+    label = {'blocked_auth': 'connexion requise' if fr else 'sign-in required',
+             'blocked_quota': "limite d'usage atteinte" if fr else 'usage limit reached',
+             'canceled': 'arrêté' if fr else 'stopped', 'interrupted': 'interrompu' if fr else 'interrupted',
+             'unknown': 'état inconnu' if fr else 'unknown state', 'harness_unavailable': 'moteur indisponible' if fr else 'engine unavailable'
+             }.get(st, 'échec' if fr else 'failed')
+    msg = err.get('message') or res
+    return '%s (%s%s)%s' % (run.get('harness') or '', label, ', ' + err['category'] if err.get('category') else '', (' : ' if fr else ': ') + msg if msg else '')
+
+
+# ---------------------------------------------------------------------------------------------------
+# CLI: probe / resolve / exec (wrapper) / cancel
+# ---------------------------------------------------------------------------------------------------
+
+def _data_root() -> Path:
+    env = os.environ.get('HERMES_PROJECTS_HOME', '').strip()
+    return Path(env) if env and Path(env).is_absolute() else Path.home() / 'hermes-projects'
+
+
+def main(argv=None) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(prog='pt_harness', description='Project Threads harnesses (probe, resolve, cancel).')
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    sub.add_parser('probe', help='detect, check sign-in and capabilities of the enabled engines (writes harnesses.status.json)')
+    r = sub.add_parser('resolve', help='which engine would run a thread')
+    r.add_argument('--project', required=True)
+    r.add_argument('--bot', required=True)
+    r.add_argument('--harness')
+    e = sub.add_parser('exec')
+    e.add_argument('run')
+    c = sub.add_parser('cancel')
+    c.add_argument('--project', required=True)
+    c.add_argument('run')
+    a = ap.parse_args(argv)
+    if a.cmd == 'exec':
+        return exec_run(a.run)
+    root = _data_root()
+    try:
+        conf = json.loads((root / 'settings.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        conf = {}
+    if a.cmd == 'probe':
+        availability(conf, root, force=True)
+        print(json.dumps(public_status(root), indent=1, ensure_ascii=False))
+        return 0
+    pdir = root / 'projects' / a.project
+    if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}', a.project) or not pdir.is_dir():
+        print('unknown project', file=sys.stderr)
+        return 2
+    if a.cmd == 'resolve':
+        proj = json.loads((pdir / 'project.json').read_text(encoding='utf-8'))
+        print(json.dumps(resolve(conf, proj, a.bot, a.harness, availability(conf, root)), indent=1))
+        return 0
+    if a.cmd == 'cancel':
+        print(cancel(pdir, a.run))
+        return 0
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

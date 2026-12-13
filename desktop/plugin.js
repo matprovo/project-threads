@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.8.0';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.8.1';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -19,7 +19,8 @@ const SLUG = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
 // Réglages propres à l'installation (settings.json côté backend, relayé par /status). Valeurs neutres
 // par défaut : chaque stack Hermes nomme ses bots comme il veut, rien n'est supposé ici.
-export const DEFAULT_SETTINGS = Object.freeze({labels: {}, coordinator_label: '', default_bots: [], default_coordinator_bot: '', hidden_bots: [], pilot_name: ''});
+export const DEFAULT_SETTINGS = Object.freeze({labels: {}, coordinator_label: '', default_bots: [], default_coordinator_bot: '', hidden_bots: [], pilot_name: '',
+  harnesses: Object.freeze({enabled: ['hermes-native'], default: 'hermes-native', on_unavailable: 'ask', agents: {}})});
 let SETTINGS = {...DEFAULT_SETTINGS};
 export function applySettings(raw) {
   const r = raw && typeof raw === 'object' ? raw : {};
@@ -27,9 +28,33 @@ export function applySettings(raw) {
   const str = v => typeof v === 'string' ? v.trim() : '';
   const labels = {};
   if (r.labels && typeof r.labels === 'object') for (const [k, v] of Object.entries(r.labels)) if (str(v)) labels[k] = str(v);
+  const hs = r.harnesses && typeof r.harnesses === 'object' ? r.harnesses : {};
+  const enabled = list(hs.enabled).filter(x => HARNESS_ID.test(x));
+  const harnesses = {enabled: enabled.includes(NATIVE_HARNESS) ? enabled : [NATIVE_HARNESS, ...enabled],
+    default: HARNESS_ID.test(str(hs.default)) ? str(hs.default) : NATIVE_HARNESS,
+    on_unavailable: ['ask', 'next', 'fail'].includes(hs.on_unavailable) ? hs.on_unavailable : 'ask',
+    agents: hs.agents && typeof hs.agents === 'object' ? hs.agents : {}};
   SETTINGS = {labels, coordinator_label: str(r.coordinator_label), default_bots: list(r.default_bots),
-    default_coordinator_bot: str(r.default_coordinator_bot), hidden_bots: list(r.hidden_bots), pilot_name: str(r.pilot_name)};
+    default_coordinator_bot: str(r.default_coordinator_bot), hidden_bots: list(r.hidden_bots), pilot_name: str(r.pilot_name), harnesses};
   return SETTINGS;
+}
+// Harness contract (scripts/pt_harness.py is the authority; same vectors: tests/harness_cases.json).
+// The Desktop only needs the PREFERENCE (thread > agent in project > agent > project > global > Hermes
+// Native): an external engine runs on the service side (the supervisor), never in the Desktop.
+export const NATIVE_HARNESS = 'hermes-native';
+const HARNESS_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
+export function preferredHarness(conf, project, bot, requested) {
+  const ok = v => typeof v === 'string' && HARNESS_ID.test(v);
+  const c = conf && typeof conf === 'object' ? conf : {}, p = project && typeof project === 'object' ? project : {};
+  const hs = c.harnesses && typeof c.harnesses === 'object' ? c.harnesses : {};
+  const agents = (c.agents && typeof c.agents === 'object' ? c.agents : null) || (hs.agents && typeof hs.agents === 'object' ? hs.agents : {});
+  if (ok(requested)) return [requested, 'thread'];
+  const inProject = p.agent_prefs && typeof p.agent_prefs === 'object' ? p.agent_prefs[bot] : null;
+  if (inProject && ok(inProject.harness)) return [inProject.harness, 'agent'];
+  if (agents[bot] && ok(agents[bot].harness)) return [agents[bot].harness, 'agent'];
+  if (p.defaults && ok(p.defaults.harness)) return [p.defaults.harness, 'project'];
+  if (ok(hs.default) && hs.default !== NATIVE_HARNESS) return [hs.default, 'global'];
+  return [NATIVE_HARNESS, 'default'];
 }
 export const settings = () => SETTINGS;
 // Coordinator profile when a project names none: this install's settings.json default_coordinator_bot,
