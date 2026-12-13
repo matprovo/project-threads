@@ -828,10 +828,11 @@ def _thread_not_created(p, key, status, why=''):
             r['summary'] = why
 
 
-def reconcile_creating(pid, pj, proj, now):
+def reconcile_creating(pid, pj, proj, now, dry=False):
     """Threads the supervisor started but whose session id was not read yet: read it from the launch
     log; after INFLIGHT_SECONDS with none, the thread is marked uncertain (never created twice)."""
     qdir = data_root() / '.retour-queue'
+    _write = (lambda *_a, **_k: None) if dry else write_project   # --dry-run writes nothing
     for key, rec in list((proj.get('threads') or {}).items()):
         if not isinstance(rec, dict) or rec.get('created_by') != 'supervisor' or rec.get('session_id'):
             continue
@@ -839,9 +840,9 @@ def reconcile_creating(pid, pj, proj, now):
             # Marked uncertain by an older pass: the launch log may still prove nothing was created.
             failed = _create_failure(qdir / ('%s.err' % key))
             if failed:
-                write_project(pj, lambda p, k=key, r=rec, w=failed: (_finish_delegation(p, r.get('ref') or '', k, '', None, 'error'),
+                _write(pj, lambda p, k=key, r=rec, w=failed: (_finish_delegation(p, r.get('ref') or '', k, '', None, 'error'),
                                                               _thread_not_created(p, k, 'error', w)))
-                log('%s/%s: création du fil refusée par Hermes (journal relu), fil en erreur (%s)' % (pid, key, failed))
+                log(('[dry-run] ' if dry else '') + '%s/%s: création du fil refusée par Hermes (journal relu), fil en erreur (%s)' % (pid, key, failed))
             continue
         if rec.get('status') != 'creating':
             continue
@@ -849,17 +850,17 @@ def reconcile_creating(pid, pj, proj, now):
         age = now - (to_epoch(rec.get('created_at')) or now)
         failed = None if sid else _create_failure(qdir / ('%s.err' % key))
         if sid:
-            write_project(pj, lambda p, k=key, r=rec, s=sid: _finish_delegation(p, r.get('ref') or '', k, r.get('chantier') or '', s, 'active'))
-            log('%s/%s: fil créé Desktop fermé, session %s retrouvée' % (pid, key, sid))
+            _write(pj, lambda p, k=key, r=rec, s=sid: _finish_delegation(p, r.get('ref') or '', k, r.get('chantier') or '', s, 'active'))
+            log(('[dry-run] ' if dry else '') + '%s/%s: fil créé Desktop fermé, session %s retrouvée' % (pid, key, sid))
         elif failed:
             # The CLI said nothing was created: the thread ends in error (visible), never left creating.
-            write_project(pj, lambda p, k=key, r=rec, w=failed: (_finish_delegation(p, r.get('ref') or '', k, '', None, 'error'),
+            _write(pj, lambda p, k=key, r=rec, w=failed: (_finish_delegation(p, r.get('ref') or '', k, '', None, 'error'),
                                                                  _thread_not_created(p, k, 'error', w)))
-            log('%s/%s: création du fil refusée par Hermes, fil en erreur (%s)' % (pid, key, failed))
+            log(('[dry-run] ' if dry else '') + '%s/%s: création du fil refusée par Hermes, fil en erreur (%s)' % (pid, key, failed))
         elif age > INFLIGHT_SECONDS:
-            write_project(pj, lambda p, k=key, r=rec: (_finish_delegation(p, r.get('ref') or '', k, '', None, 'uncertain_create'),
+            _write(pj, lambda p, k=key, r=rec: (_finish_delegation(p, r.get('ref') or '', k, '', None, 'uncertain_create'),
                                                        _thread_not_created(p, k, 'uncertain_create')))
-            log('%s/%s: création du fil non confirmée, marqué incertain (pas de nouvel essai)' % (pid, key))
+            log(('[dry-run] ' if dry else '') + '%s/%s: création du fil non confirmée, marqué incertain (pas de nouvel essai)' % (pid, key))
 
 
 # ---------- external engines (harness contract, scripts/pt_harness.py) ----------
@@ -1945,7 +1946,7 @@ def _pass(a, root, summary):
         if isinstance(proj, dict) and proj.get('paused') is True:
             continue                                     # paused project: reports, relaunches and bot tasks wait for resume
         try:
-            reconcile_creating(pid, pj, proj, now)
+            reconcile_creating(pid, pj, proj, now, a.dry_run)
             if external_threads(pid, pj, proj, conf, lang, now, a.dry_run):
                 summary['external_runs'] = summary.get('external_runs', 0) + 1
                 continue

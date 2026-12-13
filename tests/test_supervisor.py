@@ -149,6 +149,19 @@ class Supervisor(Base):
         self.assertNotIn('report_pending', p['threads']['thread-dead00000001'])
         self.assertEqual(len(self.creates()), 1, 'the new delegation gets its thread')
 
+    def test_dry_run_never_rewrites_a_thread_being_reconciled(self):
+        stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 3600))
+        self.write({'thread-dead00000002': {'session_id': None, 'bot': 'alice', 'status': 'uncertain_create', 'title': 'Export',
+                                            'created_by': 'supervisor', 'ref': 'old-ref', 'created_at': stamp,
+                                            'updated_at': stamp, 'report_pending': True}}, refs=['old-ref'])
+        q = self.root / '.retour-queue'
+        q.mkdir(exist_ok=True)
+        (q / 'thread-dead00000002.err').write_text('a new titled session could not be created.\n')
+        before = (self.root / 'projects' / 'demo' / 'project.json').read_bytes()
+        self.run_script('--dry-run')
+        self.assertEqual((self.root / 'projects' / 'demo' / 'project.json').read_bytes(), before)
+        self.assertIn('[dry-run]', (self.root / 'retour.log').read_text())
+
     def test_bot_not_allowed_in_the_project_is_never_launched(self):
         self.directive(text='```hermes-delegate\n{"bot":"mallory","task":"Fais X."}\n```')
         self.run_script()
