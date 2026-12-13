@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.8.6';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.8.8';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -2668,7 +2668,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const last = [...(v.messages || [])].reverse().find(m => m.role === 'assistant' && textOf(m).trim());
       const rec = record(key);
       const finalText = last ? textOf(last) : '';
-      await update(p => { const r = p.threads[key]; if (!r) return; if (['creating', 'active'].includes(r.status)) r.status = 'idle'; if (finalText) { r.summary = summarize(finalText); r.deliverables = extractDeliverables(finalText); } r.updated_at = now(); r.unread = !v.focused; delete r.report_pending; delete r.relaunched_at; }).catch(() => {});
+      await update(p => { const r = p.threads[key]; if (!r) return; if (['creating', 'active'].includes(r.status)) r.status = 'idle'; if (finalText) { r.summary = summarize(finalText); r.deliverables = extractDeliverables(finalText); } r.updated_at = now(); r.unread = !v.focused; delete r.report_pending; delete r.relaunched_at; delete r.relaunch_seq; }).catch(() => {});
       if (finalText) { const ops = parseMemoryOps(finalText); if (ops.length) await applyMemory(ops).catch(() => {}); }
       const delegated = rec?.report_pending || Object.values(state.project?.chantiers || {}).includes(key);
       if (delegated && (rec?.report_pending || ['creating', 'active'].includes(rec?.status)) && finalText) queueReport({key, bot: rec.bot || '', title: rec.title || '', status: 'done', text: finalText});
