@@ -56,6 +56,12 @@ export function preferredHarness(conf, project, bot, requested) {
   if (ok(hs.default) && hs.default !== NATIVE_HARNESS) return [hs.default, 'global'];
   return [NATIVE_HARNESS, 'default'];
 }
+// A thread run by an external engine (Claude Code, Codex, …): no Hermes session, its provider session
+// lives in harness_session and its turns are run by the supervisor (scripts/project-retour.py).
+export const isExternal = rec => !!rec && typeof rec.harness === 'string' && rec.harness !== NATIVE_HARNESS;
+const ENGINE_LABELS = {'hermes-native': 'Hermes', 'claude-code': 'Claude Code', codex: 'Codex', antigravity: 'Antigravity'};
+export const engineLabel = id => ENGINE_LABELS[id] || String(id || '');
+const externalEngines = () => (SETTINGS.harnesses?.enabled || []).filter(h => h !== NATIVE_HARNESS);
 export const settings = () => SETTINGS;
 // Coordinator profile when a project names none: this install's settings.json default_coordinator_bot,
 // else Hermes' own root profile (`default`). No bot or model name is fixed in the plugin.
@@ -332,6 +338,17 @@ export const MESSAGES = {
     'deleg.refused': 'Delegation refused ({bot}): {reason}',
     'deleg.followup': 'Follow-up handed to {bot}',
     'deleg.handed': 'Handed to {bot}',
+    'deleg.handoff': 'Handed to {bot} on {engine}: run by the Project Threads background task',
+    'prompt.harnesses': 'Execution engines: by default a thread runs on its bot in Hermes. To run one thread with another engine, add "harness":"<id>" to its hermes-delegate block (available: {list}). Only use it when the person asks for that engine.',
+    'ext.noRun': 'No run for this thread yet.',
+    'ext.state': '{engine}: {state}',
+    'ext.session': 'Provider session: {id}',
+    'ext.continues': 'Continues the thread “{title}” (other engine, its sessions are kept).',
+    'ext.cancelAsked': 'Stop requested: applied by the background task within a minute or two.',
+    'ext.followUp': 'To continue, write to the coordinator: the same workstream resumes this same session.',
+    'ext.st.queued': 'queued', 'ext.st.starting': 'starting', 'ext.st.running': 'running', 'ext.st.completed': 'finished',
+    'ext.st.failed': 'failed', 'ext.st.canceled': 'stopped', 'ext.st.interrupted': 'interrupted', 'ext.st.blocked_auth': 'sign-in required',
+    'ext.st.blocked_quota': 'usage limit reached', 'ext.st.harness_unavailable': 'engine unavailable', 'ext.st.unknown': 'unknown state',
     'deleg.queued': 'Instruction waiting for {bot}: sent when the current turn ends',
     'deleg.open': 'Open thread',
     'deleg.dismiss': 'Hide delegation',
@@ -968,6 +985,17 @@ export const MESSAGES = {
     'deleg.refused': 'Délégation refusée ({bot}) : {reason}',
     'deleg.followup': 'Suivi confié à {bot}',
     'deleg.handed': 'Confié à {bot}',
+    'deleg.handoff': 'Confié à {bot} sur {engine} : exécuté par la tâche de fond Project Threads',
+    'prompt.harnesses': 'Moteurs d’exécution : par défaut un fil tourne sur son bot dans Hermes. Pour faire tourner un fil sur un autre moteur, ajoute "harness":"<id>" à son bloc hermes-delegate (disponibles : {list}). Ne le fais que si la personne demande ce moteur.',
+    'ext.noRun': 'Pas encore d’exécution pour ce fil.',
+    'ext.state': '{engine} : {state}',
+    'ext.session': 'Session du fournisseur : {id}',
+    'ext.continues': 'Suite du fil « {title} » (autre moteur, ses sessions sont conservées).',
+    'ext.cancelAsked': 'Arrêt demandé : appliqué par la tâche de fond d’ici une à deux minutes.',
+    'ext.followUp': 'Pour continuer, écris au coordinateur : le même chantier reprend cette même session.',
+    'ext.st.queued': 'en file', 'ext.st.starting': 'démarrage', 'ext.st.running': 'en cours', 'ext.st.completed': 'terminé',
+    'ext.st.failed': 'échec', 'ext.st.canceled': 'arrêté', 'ext.st.interrupted': 'interrompu', 'ext.st.blocked_auth': 'connexion requise',
+    'ext.st.blocked_quota': 'limite d’usage atteinte', 'ext.st.harness_unavailable': 'moteur indisponible', 'ext.st.unknown': 'état inconnu',
     'deleg.queued': 'Consigne en attente pour {bot} : envoyée à la fin du tour en cours',
     'deleg.open': 'Ouvrir le fil',
     'deleg.dismiss': 'Masquer la délégation',
@@ -1685,6 +1713,7 @@ export function parseDelegations(text, re = DELEGATE_RE) {
     if (!d || typeof d !== 'object' || typeof d.bot !== 'string' || typeof d.task !== 'string' || !d.task.trim()) continue;
     const item = {bot: d.bot, task: String(d.task), title: typeof d.title === 'string' ? d.title.trim() : '', chantier: typeof d.chantier === 'string' ? d.chantier.trim() : ''};
     if (typeof d.mandate === 'string' && MANDATE_ID.test(d.mandate.trim())) item.mandate = d.mandate.trim();  // not part of delegationRef
+    if (typeof d.harness === 'string' && HARNESS_ID.test(d.harness.trim())) item.harness = d.harness.trim();  // explicit engine (not part of the ref)
     out.push(item);
   }
   return out;
@@ -1987,6 +2016,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     if (forCoordinator) {
       const roster = (state.availableBots?.length ? state.availableBots : (state.project?.bots || [])).map(botLabel).join(', ');
       extra = '\n\n' + t('prompt.coordinator', {bot: state.project?.default_bot || t('prompt.botPlaceholder'), roster: roster || t('prompt.noneYet')});
+      if (externalEngines().length) extra += '\n' + t('prompt.harnesses', {list: [NATIVE_HARNESS, ...externalEngines()].join(', ')});
     }
     const mem = memoryItems(state.files['MEMORY.md']?.text);
     const memory = '\n\n' + t('prompt.memoryRule') + (mem.length ? '\n' + t('prompt.memoryOpen') + '\n' + mem.map(i => '- ' + i).join('\n') + '\n' + t('prompt.memoryClose') : '');
@@ -2186,6 +2216,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   }
   // Create (or reuse by « chantier ») a real thread for one coordinator directive.
   const doneRefs = () => Array.isArray(state.project?.main?.delegated_refs) ? state.project.main.delegated_refs : [];
+  const handedOff = new Set();
   // Ledger seed = every directive already in the loaded coordinator conversation (never replayed).
   const seedRefs = () => (state.views.main?.messages || []).filter(m => m.role === 'assistant').flatMap(m => parseDelegations(textOf(m))).map(delegationRef);
   const markDone = ref => update(p => {
@@ -2236,6 +2267,16 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     if (state.project.paused) throw Error(t('err.paused'));     // directive not marked done: it can run after resume
     const ref = delegationRef(d);
     if (doneRefs().includes(ref)) return;                     // already run (here, before a reload, or by the Desktop-closed job)
+    // External engine (preference, existing chantier thread, or the supervisor's own routing): it runs
+    // on the service side, never here. The Desktop only says so, once.
+    const route = state.project.main?.harness_routes?.[ref];
+    const chantierRec = d.chantier ? record(state.project.chantiers?.[projectSlug(d.chantier)]) : null;
+    const engine = route || (isExternal(chantierRec) && chantierRec.review !== 'resolved' && chantierRec.status !== 'resolved' && (!d.harness || d.harness === chantierRec.harness)
+      ? chantierRec.harness : preferredHarness(SETTINGS, state.project, d.bot, d.harness)[0]);
+    if (engine !== NATIVE_HARNESS) {
+      if (!handedOff.has(ref)) { handedOff.add(ref); noteDelegation({bot: d.bot, title: d.title, handoff: engine}); }
+      return;
+    }
     if (!(await claimDelegation(ref))) return;                // reserved (or just run) by the Desktop-closed job or another Desktop
     const slug = projectSlug(d.chantier);
     const existingKey = slug ? state.project.chantiers?.[slug] : '';
@@ -2291,6 +2332,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   async function flushPending(key) {
     const rec = record(key);
     const q = Array.isArray(rec?.pending_followups) ? rec.pending_followups : [];
+    if (isExternal(rec)) return false;                        // the supervisor sends it in the provider session
     if (disposed || !q.length || rec.review === 'resolved' || rec.status === 'resolved' || await threadBusy(key)) return false;
     const [next] = q;
     await update(p => { const r = p.threads[key]; if (r) r.pending_followups = (r.pending_followups || []).slice(1); if (r && !r.pending_followups.length) delete r.pending_followups; });
@@ -2546,6 +2588,13 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   }
 
   const api = {
+    // External engine run of a thread: read-only state, and a stop request the supervisor applies.
+    runInfo: async key => { const r = record(key); return r?.run ? rest('/projects/' + projectId + '/runs/' + r.run) : null; },
+    cancelRun: async key => {
+      const r = record(key);
+      if (!r?.run) throw Error(t('ext.noRun'));
+      return rest('/projects/' + projectId + '/runs/' + r.run + '/cancel', {method: 'POST', body: {}});
+    },
     react: (key, msg, emoji) => react(key, msg, emoji),
     completeSlash: (key, text) => completeSlash(key, text),
     completePath: (key, query) => completePath(key, query),
@@ -2691,6 +2740,12 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       return state.project?.main?.session_id || '';
     },
     openThread: key => guard(key, async () => {
+      if (isExternal(record(key))) {                         // no Hermes session to resume: the view reads the run
+        if (record(key)?.unread) await update(p => { p.threads[key].unread = false; });
+        for (const k of Object.keys(state.views)) state.views[k].focused = false;
+        emit();
+        return null;
+      }
       const v = await refresh(key);
       if (record(key)?.unread) await update(p => { p.threads[key].unread = false; });
       for (const k of Object.keys(state.views)) state.views[k].focused = k === key;
@@ -4016,7 +4071,8 @@ function ThreadRow({rec, onOpen}) {
       jsxs('span', {style: {display: 'flex', gap: 6, alignItems: 'center', minWidth: 0}, children: [
         jsx('span', {style: {fontSize: 13, fontWeight: 500, color: 'var(--ui-text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: rec.title || t('row.thread')}),
         rec.unread ? jsx('span', {'aria-label': t('row.newResult'), title: t('row.newResult'), style: {display: 'inline-flex'}, children: jsx(Dot, {tone: 'good'})}) : null,
-        jsx(Tag, {size: 'xs', children: botLabel(rec.bot)})
+        jsx(Tag, {size: 'xs', children: botLabel(rec.bot)}),
+        isExternal(rec) ? jsx(Tag, {size: 'xs', 'data-testid': 'engine-tag', children: engineLabel(rec.harness)}) : null
       ]}),
       jsx('span', {style: {...S.small, ...S.muted, overflow: 'hidden', textOverflow: 'ellipsis', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical'}, children: rec.summary || st.label})
     ]}),
@@ -4183,7 +4239,8 @@ function DelegationNotices({items, onOpen, onDismiss}) {
       jsx(Icon, {name: d.error ? 'warning' : 'comment-discussion', size: 14, style: d.error ? {color: 'var(--ui-yellow)'} : S.muted}),
       jsx('span', {style: {flex: 1}, children: d.error
         ? t('deleg.refused', {bot: botLabel(d.bot), reason: d.error})
-        : t(d.queued ? 'deleg.queued' : d.reused ? 'deleg.followup' : 'deleg.handed', {bot: botLabel(d.bot)}) + (d.title ? ' · ' + d.title : '')}),
+        : (d.handoff ? t('deleg.handoff', {bot: botLabel(d.bot), engine: engineLabel(d.handoff)})
+          : t(d.queued ? 'deleg.queued' : d.reused ? 'deleg.followup' : 'deleg.handed', {bot: botLabel(d.bot)})) + (d.title ? ' · ' + d.title : '')}),
       d.key && !d.error ? jsx(Button, {variant: 'link', size: 'xs', ...ND, style: NO_DRAG, onClick: () => onOpen(d.key), children: t('deleg.open')}) : null,
       jsx(Ghost, {icon: 'close', label: t('deleg.dismiss'), onClick: () => onDismiss(i)})
     ]}, (d.key || 'err') + ':' + i))});
@@ -4876,6 +4933,41 @@ export function CoordinatorBotPicker({p, setNotice}) {
   ]});
 }
 
+// Thread run by an external engine: its state, provider session and result, read from the run the
+// supervisor keeps. Follow-ups go through the coordinator (same chantier → same provider session).
+const RUN_STATES = ['queued', 'starting', 'running', 'completed', 'failed', 'canceled', 'interrupted', 'blocked_auth', 'blocked_quota', 'harness_unavailable', 'unknown'];
+export function ExternalThreadView({p, k, onBack, setNotice}) {
+  const rec = p.record(k);
+  const [run, setRun] = useState(null);
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    let off = false;
+    p.runInfo(k).then(r => { if (!off) setRun(r); }).catch(e => { if (!off) setRun({error: {message: e.message || String(e)}}); });
+    const timer = setTimeout(() => setTick(x => x + 1), 5000);
+    return () => { off = true; clearTimeout(timer); };
+  }, [k, rec?.run, rec?.status, tick]);
+  const state = run?.state || (rec?.harness_block ? rec.harness_block.state : '');
+  const session = run?.session_id || rec?.harness_session?.session_id || '';
+  return jsxs('div', {'data-testid': 'external-thread', style: {...S.col, flex: 1, overflow: 'auto'}, children: [
+    jsxs('div', {style: {...S.bar, padding: '6px 8px'}, children: [
+      jsx(Ghost, {icon: 'arrow-left', label: t('thread.back'), onClick: onBack}),
+      jsxs('div', {style: {...S.col, flex: 1}, children: [
+        jsx('strong', {style: {fontSize: 13, fontWeight: 600}, children: rec?.title || t('row.thread')}),
+        jsx('span', {style: {...S.small, ...S.muted}, children: [botLabel(rec?.bot), engineLabel(rec?.harness), run?.model, statusLabel(rec?.review || rec?.status)].filter(Boolean).join(' · ')})
+      ]}),
+      run?.cancelable && !run?.cancel_marked ? jsx(Ghost, {icon: 'debug-stop', onClick: () => p.cancelRun(k).then(() => setTick(x => x + 1)).catch(e => setNotice(e.message)), children: t('thread.stop')}) : null
+    ]}),
+    jsxs('div', {style: {padding: '8px 16px', display: 'flex', flexDirection: 'column', gap: 6, ...S.small}, children: [
+      jsx('div', {role: 'status', 'data-testid': 'run-state', children: t('ext.state', {engine: engineLabel(rec?.harness), state: RUN_STATES.includes(state) ? t('ext.st.' + state) : (state || t('ext.st.unknown'))})}),
+      session ? jsx('div', {style: S.muted, children: t('ext.session', {id: session})}) : null,
+      rec?.continues_from ? jsx('div', {style: S.muted, children: t('ext.continues', {title: p.record(rec.continues_from)?.title || rec.continues_from})}) : null,
+      run?.cancel_marked && !['completed', 'failed', 'canceled', 'interrupted'].includes(state) ? jsx('div', {style: S.muted, children: t('ext.cancelAsked')}) : null,
+      run?.result || run?.error?.message || rec?.summary ? jsx('div', {'data-testid': 'run-result', style: {whiteSpace: 'pre-wrap'}, children: run?.result || run?.error?.message || rec?.summary}) : null,
+      jsx('div', {style: S.muted, children: t('ext.followUp')})
+    ]})
+  ]});
+}
+
 function ThreadView({p, k, onBack, attachments, onDrop, setNotice}) {
   const rec = p.record(k), view = p.state.views[k];
   const running = !!view?.running;
@@ -5157,6 +5249,7 @@ function ProjectView({ctx, p, onBack}) {
         addView ? jsx(AddViewMenu, {p, setNotice, onClose: () => setAddView(false), onCreated: id => { setAddView(false); if (id) { setOpen(null); p.closeThread(); setTab(id); } }}) : null,
         knownTab === 'context' ? jsx(ContextPanel, {ctx, p, attachments, onAttach: toggleAttach, setNotice, onOpenThread: openThread}) :
           currentView?.kind === 'schedules' ? jsx(SchedulesPanel, {p, setNotice}, currentView.id) :
+            open && isExternal(p.record(open)) ? jsx(ExternalThreadView, {p, k: open, setNotice, onBack: () => { setOpen(null); p.closeThread(); }}) :
             open ? jsx(ThreadView, {p, k: open, attachments, onDrop: drop, setNotice, onBack: () => { setOpen(null); p.closeThread(); }}) :
               jsx(ThreadList, {p, onOpen: openThread, view: currentView})
       ]}) : null

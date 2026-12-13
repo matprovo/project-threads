@@ -9,12 +9,18 @@ const {JSDOM}=require('jsdom');
 const dom=new JSDOM('<!doctype html><html><body></body></html>',{url:'https://fixture.invalid/'});
 for(const k of ['window','document','HTMLElement','Node','MutationObserver','Element'])Object.defineProperty(globalThis,k,{value:dom.window[k],configurable:true,writable:true});
 Object.defineProperty(globalThis,'navigator',{value:dom.window.navigator,configurable:true});
+globalThis.IS_REACT_ACT_ENVIRONMENT=true;
+const React=require('react');
+const {render,fireEvent,waitFor,cleanup}=require('@testing-library/react');
 const reactPath=require.resolve('react'), jsxPath=require.resolve('react/jsx-runtime');
 const src=fs.readFileSync(new URL('../desktop/plugin.js',import.meta.url),'utf8')
   .replace("'@hermes/plugin-sdk'","'"+new URL('./sdk-mock-native.mjs',import.meta.url).href+"'")
-  .replace("from 'react';","from 'file://"+reactPath+"';").replace("from 'react/jsx-runtime';","from 'file://"+jsxPath+"';");
+  .replace("from 'react';","from 'file://"+reactPath+"';").replace("from 'react/jsx-runtime';","from 'file://"+jsxPath+"';")
+  .replace("const DEFAULT_LOCALE_PREF = 'auto';","const DEFAULT_LOCALE_PREF = 'fr';");
 const tmp=new URL('./_plugin_harness.gen.mjs',import.meta.url);fs.writeFileSync(tmp,src);
 const mod=await import(tmp.href);
+mod.setLocale('fr');
+const sdk=await import(new URL('./sdk-mock.mjs',import.meta.url).href);
 const CASES=JSON.parse(fs.readFileSync(new URL('./harness_cases.json',import.meta.url),'utf8'));
 
 test('preferredHarness matches the shared vectors', () => {
@@ -34,4 +40,78 @@ test('settings keep Hermes Native enabled and default', () => {
   assert.deepEqual(s.harnesses.enabled, ['hermes-native', 'claude-code']);
   assert.equal(s.harnesses.on_unavailable, 'next');
   mod.applySettings(null);
+});
+
+function fixture(settings, project){
+  const files={'project.json':{name:'project.json',text:JSON.stringify({id:'test',name:'Demo',...(project||{})}),sha256:'a'},'CONTEXT.md':{name:'CONTEXT.md',text:'# Fixture\n',sha256:'b'}};
+  let n=0;const listeners=[];const calls=[];const sessions={};
+  const routes=['default','alice','bob'].map(p=>({connectionId:'local',profile:p,targetProfile:p,mode:'local',primary:true}));
+  const h={profileRoutes:async()=>routes,retainProfile:async()=>()=>{},openSession:async()=>{},
+    requestProfile:async(r,m,p)=>{calls.push([r.targetProfile,m,p]);
+      if(m==='session.create'){const s='stored-'+(++n);sessions[s]={rt:'rt-'+n,profile:r.targetProfile,messages:[],title:p.title};return snap(s);}
+      if(m==='session.resume')return snap(p.session_id,p.omit_messages);
+      if(m==='prompt.submit'){const s=Object.keys(sessions).find(k=>sessions[k].rt===p.session_id);sessions[s].messages.push({role:'user',content:p.text});return {status:'accepted'};}
+      throw Error('unexpected '+m);}};
+  function snap(s,omit){const x=sessions[s];return {session_id:x.rt,stored_session_id:s,running:false,execution_generation:1,messages:omit?undefined:x.messages,messages_omitted:!!omit,info:{profile_name:x.profile,cwd:'/srv/hermes-projects/test',title:x.title}};}
+  const ctx={rest:async(path,o)=>{calls.push(['rest',o?.method||'GET',path]);
+      if(path==='/status')return {plugin:'hermes-projects',root:'/srv/hermes-projects/test',settings};
+      if(path==='/projects/test')return {project:'test',files:JSON.parse(JSON.stringify(files))};
+      const m=path.match(/^\/projects\/test\/files\/(.+)$/);
+      if(!m){const e=Error('Only test');e.status=403;throw e;}
+      if(o?.method==='PUT'){files[m[1]]={name:m[1],text:o.body.text,sha256:'s'+(++n)};return files[m[1]];}
+      return files[m[1]];},
+    onEvent:(t,f)=>{listeners.push(f);return()=>{}},storage:{get:(k,d)=>d,set(){}},files:{folders:async()=>[]}};
+  return {h,ctx,files,calls,sessions,emit:e=>listeners.forEach(f=>f(e))};
+}
+const until=async(fn,ms=3000)=>{const t=Date.now();for(;;){let r;try{r=await fn();}catch{r=false;}if(r)return r;if(Date.now()-t>ms)throw Error('timeout');await new Promise(z=>setTimeout(z,5));}};
+const SETTINGS={labels:{},default_bots:['alice'],harnesses:{enabled:['hermes-native','claude-code'],default:'claude-code',on_unavailable:'ask',agents:{}}};
+
+test('external engine: the Desktop hands the directive to the supervisor, creates no Hermes thread', async () => {
+  const f=fixture(SETTINGS,{bots:['alice']});Object.assign(sdk.host,f.h);
+  const p=mod.createProjects(sdk.host,f.ctx,(()=>{let i=0;return ()=>'extkey-'+(++i);})());
+  await p.load();await p.openMain();
+  await p.send('main','Salut');
+  const first=f.sessions[p.record('main').session_id].messages[0].content;
+  assert.match(first,/"harness":"<id>"/,'the coordinator learns the optional engine field');
+  assert.match(first,/hermes-native, claude-code/);
+  const before=f.calls.filter(c=>c[1]==='session.create').length;
+  f.emit({type:'message.complete',session_id:p.state.views.main.runtime,profile:'default',seq:5,payload:{text:'```hermes-delegate\n{"bot":"alice","chantier":"export","title":"Export","task":"Corrige."}\n```'}});
+  await until(()=>p.state.delegations?.some(d=>d.handoff==='claude-code'));
+  await new Promise(z=>setTimeout(z,50));
+  assert.equal(f.calls.filter(c=>c[1]==='session.create').length,before,'no native thread');
+  assert.deepEqual(Object.keys(p.state.project.threads||{}),[]);
+  assert.ok(!(p.state.project.main.delegated_refs||[]).length,'not marked done: the supervisor runs and records it');
+  p.dispose();
+});
+
+test('Hermes Native stays the default: same directive creates a real Hermes thread', async () => {
+  const f=fixture({labels:{},default_bots:['alice']},{bots:['alice']});Object.assign(sdk.host,f.h);
+  const p=mod.createProjects(sdk.host,f.ctx,(()=>{let i=0;return ()=>'natkey-'+(++i);})());
+  await p.load();await p.openMain();
+  await p.send('main','Salut');
+  assert.doesNotMatch(f.sessions[p.record('main').session_id].messages[0].content,/"harness":"<id>"/);
+  f.emit({type:'message.complete',session_id:p.state.views.main.runtime,profile:'default',seq:5,payload:{text:'```hermes-delegate\n{"bot":"alice","chantier":"export","title":"Export","task":"Corrige."}\n```'}});
+  const key=await until(()=>{const t=Object.keys(p.state.project.threads||{});return t.length===1&&p.record(t[0]).session_id&&t[0];});
+  assert.ok(!mod.isExternal(p.record(key)));
+  p.dispose();
+});
+
+test('external thread view: engine, state, provider session, result, stop request', async () => {
+  const rec={bot:'alice',harness:'claude-code',status:'active',title:'Export',run:'r-0123456789ab',harness_session:{session_id:'11111111-2222-4333-8444-555555555555'}};
+  const cancels=[];
+  const p={record:()=>rec,state:{project:{threads:{}}},
+    runInfo:async()=>({state:'running',session_id:rec.harness_session.session_id,model:'claude-test',cancelable:true}),
+    cancelRun:async k=>{cancels.push(k);return {cancel:'requested'};}};
+  const v=render(React.createElement(mod.ExternalThreadView,{p,k:'thread-x',onBack(){},setNotice(){}}));
+  await waitFor(()=>assert.match(v.getByTestId('run-state').textContent,/Claude Code : en cours/));
+  assert.ok(v.getByText(/Session du fournisseur : 11111111/));
+  fireEvent.click(v.getByText('Arrêter ce fil'));
+  await waitFor(()=>assert.deepEqual(cancels,['thread-x']));
+  cleanup();
+  const done={...rec,status:'idle'};
+  const p2={...p,record:()=>done,runInfo:async()=>({state:'completed',result:'Export corrigé.',cancelable:false})};
+  const v2=render(React.createElement(mod.ExternalThreadView,{p:p2,k:'thread-x',onBack(){},setNotice(){}}));
+  await waitFor(()=>assert.equal(v2.getByTestId('run-result').textContent,'Export corrigé.'));
+  assert.equal(v2.queryByText('Arrêter ce fil'),null);
+  cleanup();
 });

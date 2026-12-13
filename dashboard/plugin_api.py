@@ -1463,6 +1463,80 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
     def inbox_release(project: str, body: InboxRelease):
         return with_inbox(_pid(project), lambda pfd: {'released': M.release(pfd, body.id, body.holder, error=body.error or '')})
 
+    # -- External engine runs (written by the supervisor; read-only here, cancel = a marker file) --
+    RUN_RE = re.compile(r'^r-[0-9a-f]{12}$')
+
+    def with_runs(pid, fn):
+        with lock:
+            fd = open_data()
+            try:
+                pfd = open_project(fd, pid)
+                try:
+                    try:
+                        rfd = os.open('runs', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=pfd)
+                    except OSError:
+                        raise HTTPException(404, 'Unknown run') from None
+                    try:
+                        return fn(rfd)
+                    finally:
+                        os.close(rfd)
+                finally:
+                    os.close(pfd)
+            finally:
+                os.close(fd)
+
+    def _read_small(rfd, name, limit=LIMIT * 4):
+        try:
+            f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=rfd)
+        except OSError:
+            return None
+        with os.fdopen(f, 'rb') as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return None
+            return fh.read(limit).decode('utf-8', 'replace')
+
+    @router.get('/projects/{project}/runs/{run}')
+    def run_get(project: str, run: str):
+        if HX is None or not RUN_RE.fullmatch(run):
+            raise HTTPException(404, 'Unknown run')
+
+        def get(rfd):
+            raw = _read_small(rfd, run + '.json')
+            try:
+                rec = json.loads(raw) if raw else None
+            except ValueError:
+                rec = None
+            if not isinstance(rec, dict):
+                raise HTTPException(404, 'Unknown run')
+            events = []
+            for line in (_read_small(rfd, run + '.events.jsonl', 512 * 1024) or '').splitlines()[-40:]:
+                try:
+                    events.append(json.loads(line))
+                except ValueError:
+                    pass
+            out = HX.public_run(rec, events)
+            out['cancel_marked'] = _read_small(rfd, run + '.cancel') is not None
+            return out
+        return with_runs(_pid(project), get)
+
+    @router.post('/projects/{project}/runs/{run}/cancel')
+    def run_cancel(project: str, run: str):
+        # The backend never signals a process: it leaves a marker the supervisor acts on (SIGINT).
+        if HX is None or not RUN_RE.fullmatch(run):
+            raise HTTPException(404, 'Unknown run')
+
+        def mark(rfd):
+            if _read_small(rfd, run + '.json') is None:
+                raise HTTPException(404, 'Unknown run')
+            try:
+                f = os.open(run + '.cancel', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=rfd)
+                os.write(f, time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()).encode())
+                os.close(f)
+            except FileExistsError:
+                pass
+            return {'run': run, 'cancel': 'requested'}
+        return with_runs(_pid(project), mark)
+
     @router.get('/projects/{project}/mandates/{mandate}')
     def mandate_get(project: str, mandate: str):
         def get(pfd):

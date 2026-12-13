@@ -1,0 +1,125 @@
+"""Supervisor with an external engine (Claude Code through a fake `claude` CLI): the directive runs on
+the service side, the thread keeps its provider session for follow-ups, the result is reported to the
+coordinator once, and an unavailable engine is stated, never replaced in silence. Synthetic data only."""
+import json
+from pathlib import Path
+import time
+import unittest
+
+import test_supervisor as TS
+
+FAKE_CLAUDE = str(Path(__file__).resolve().parent / 'fake_claude.py')
+DIRECTIVE = 'Je confie ça.\n```hermes-delegate\n{"bot":"alice","chantier":"Export CSV","title":"Export","task":"Corrige l’export."}\n```'
+FOLLOW = 'Suite.\n```hermes-delegate\n{"bot":"alice","chantier":"Export CSV","title":"Export","task":"Ajoute un test."}\n```'
+
+
+class External(TS.Supervisor):
+    locals().update({n: None for n in dir(TS.Supervisor) if n.startswith('test')})   # only this file's tests run here
+    def setUp(self):
+        super().setUp()
+        self.env['HOME'] = str(self.tmp)
+        self.settings({'harnesses': {'enabled': ['claude-code'], 'default': 'claude-code',
+                                     'engines': {'claude-code': {'binary': FAKE_CLAUDE}}}})
+        self.fake({})
+
+    def settings(self, extra):
+        (self.root / 'settings.json').write_text(json.dumps({'labels': {'alice': 'Alice'}, 'language': 'fr', **extra}))
+
+    def fake(self, cfg):
+        (self.tmp / 'fake-claude.json').write_text(json.dumps(cfg))
+
+    def claude_calls(self):
+        p = self.tmp / 'claude-argv.log'
+        return [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
+
+    def runs(self):
+        return [c for c in self.claude_calls() if '-p' in c['argv']]
+
+    def wait_run(self, n=1):
+        t0 = time.time()
+        while time.time() - t0 < 15:
+            exits = list((self.root / 'projects' / 'demo' / 'runs').glob('*.exit'))
+            if len(exits) >= n:
+                return
+            time.sleep(0.1)
+        self.fail('run did not finish')
+
+    def test_directive_runs_on_claude_code_and_is_reported_once(self):
+        self.directive()
+        self.assertEqual(self.run_script(), 0)
+        self.assertEqual(self.creates(), [], 'no Hermes Native thread for an external directive')
+        (key, rec), = self.proj()['threads'].items()
+        self.assertEqual((rec['harness'], rec['bot'], rec['resolved_by'], rec['permission']), ('claude-code', 'alice', 'global', 'workspace-write'))
+        self.assertIsNone(rec['session_id'], 'no fake Hermes session for an external thread')
+        sid = rec['harness_session']['session_id']
+        self.assertEqual(self.proj()['chantiers'], {'export-csv': key})
+        self.wait_run()
+        argv = self.runs()[0]['argv']
+        self.assertEqual(argv[argv.index('--session-id') + 1], sid)
+        self.assertIn('--strict-mcp-config', argv)
+        self.assertNotIn('ANTHROPIC_API_KEY', self.runs()[0]['env'])
+        self.run_script()                                   # settles the run, then reports it
+        rec = self.proj()['threads'][key]
+        self.assertEqual((rec['status'], rec['run_state']), ('idle', 'completed'))
+        reports = [s for s in self.sent() if '[THREAD REPORT' in s['text']]
+        self.assertEqual(len(reports), 1)
+        self.assertIn('thread=%s bot=alice status=done' % key, reports[0]['text'])
+        self.assertIn('Export corrigé', reports[0]['text'])
+        self.assertIn('Alice · claude-code', reports[0]['text'])
+        self.coord.execute('INSERT INTO messages (session_id, role, content) VALUES (?,?,?)', ('main-1', 'user', reports[0]['text']))
+        self.coord.commit()
+        self.run_script()
+        self.assertEqual(len([s for s in self.sent() if '[THREAD REPORT' in s['text']]), 1, 'reported once')
+        self.assertEqual(len(self.runs()), 1, 'never launched twice')
+        # follow-up on the same chantier: same provider session resumed
+        self.directive(text=FOLLOW)
+        self.run_script()
+        self.wait_run(2)
+        argv = self.runs()[-1]['argv']
+        self.assertEqual(argv[argv.index('--resume') + 1], sid)
+        self.assertEqual(len(self.proj()['threads']), 1)
+
+    def test_logged_out_engine_is_stated_and_waits_for_the_person(self):
+        self.fake({'auth': {'authMethod': 'none'}, 'auth_code': 1})
+        self.directive()
+        self.run_script()
+        (key, rec), = self.proj()['threads'].items()
+        self.assertEqual(rec['review'], 'awaiting_input')
+        self.assertEqual(rec['harness_block']['category'], 'auth_missing')
+        self.assertIn('claude-code', rec['summary'])
+        self.assertEqual(self.runs(), [], 'nothing launched')
+        self.assertEqual(self.creates(), [], 'never replaced by another engine in silence')
+
+    def test_fallback_next_hands_the_directive_to_hermes_native(self):
+        self.settings({'harnesses': {'enabled': ['claude-code'], 'default': 'claude-code', 'on_unavailable': 'next',
+                                     'engines': {'claude-code': {'binary': str(self.tmp / 'absent')}}}})
+        self.directive()
+        self.run_script()
+        self.assertEqual(self.proj()['main']['harness_routes'].popitem()[1], 'hermes-native')
+        self.run_script()
+        self.assertEqual(len(self.creates()), 1, 'the native path created the thread')
+        (key, rec), = self.proj()['threads'].items()
+        self.assertNotIn('harness', rec)
+
+    def test_api_billing_is_refused_in_subscription_mode(self):
+        self.fake({'auth': {'authMethod': 'api_key'}})
+        self.directive(text='```hermes-delegate\n{"bot":"alice","harness":"claude-code","task":"Fais X."}\n```')
+        self.run_script()
+        (key, rec), = self.proj()['threads'].items()
+        self.assertEqual((rec['status'], rec['harness_block']['category']), ('error', 'auth_blocked'))
+        self.assertEqual(self.runs(), [])
+
+
+class NativeUntouched(TS.Supervisor):
+    locals().update({n: None for n in dir(TS.Supervisor) if n.startswith('test')})
+    def test_without_harness_settings_nothing_changes(self):
+        self.directive()
+        self.run_script()
+        (key, rec), = self.proj()['threads'].items()
+        self.assertEqual(len(self.creates()), 1)
+        self.assertNotIn('harness', rec)
+        self.assertNotIn('harness_routes', self.proj()['main'])
+
+
+if __name__ == '__main__':
+    unittest.main()
