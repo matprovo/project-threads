@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.7.12';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.7.13';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -1819,7 +1819,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   const record = key => key === 'main' ? state.project?.main : state.project?.threads?.[key];
   const botOf = key => record(key)?.bot ?? (key === 'main' ? coordinatorBot() : undefined);
 
-  // A session's stored route names the Desktop connection that created it (e.g. the GX10's local
+  // A session's stored route names the Desktop connection that created it (e.g. the bots machine's local
   // connection). The same Hermes session seen from another Desktop (e.g. a laptop over HTTPS) has a
   // different route. A changed route is only accepted after refresh() has resumed the SAME durable
   // session on it (same stored id, same owner profile, same folder): that verified route is kept in
@@ -3135,7 +3135,7 @@ export function mediaErrorCode(e) {
   const raw = [e?.detail, e?.body?.detail, e?.message].filter(x => typeof x === 'string').join(' ');
   const m = raw.match(/media\.([A-Za-z]+)/);
   if (m) return m[1];
-  // Route inconnue (backend du GX10 pas encore à jour) : 404/405 génériques de FastAPI.
+  // Route inconnue (backend distant pas encore à jour) : 404/405 génériques de FastAPI.
   return /\b(?:404|405)\b|Not Found|Method Not Allowed/i.test(raw) ? 'missingRoute' : 'other';
 }
 function loadMedia(reader, key, path) {

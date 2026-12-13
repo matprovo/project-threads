@@ -184,7 +184,7 @@ class AllerRetour(Base):
         self.assertNotIn('relaunched_at', rec)
 
     def test_relaunch_never_reports_the_previous_answer(self):
-        # GX10 recette 2026-12-12: the relaunch and the old « FIL B — prêt » answer were sent in one pass.
+        # Recette réelle 2026-12-12: the relaunch and the old « FIL B — prêt » answer were sent in one pass.
         self.turn(self.alice, 'th-1', text='Ancien rapport.')
         self.answer('rien')
         self.run_script()                                                  # ledger seeded

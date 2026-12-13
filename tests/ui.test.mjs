@@ -1496,13 +1496,13 @@ test('lifecycleError translates backend codes, leaves other errors as they are',
 });
 
 test('a coordinator conversation created from another Desktop connection resumes here, or is replaced; never stuck', async () => {
-  // Bug Asus : le CRM a été ouvert la 1re fois sur le Desktop du GX10 (route « gx10-local »). Depuis
+  // Bug multi-postes : le projet a été ouvert la 1re fois sur le Desktop de la machine des bots (route « host-local »). Depuis
   // le portable (connexion « local » ici, pont HTTPS en vrai) la route diffère : avant, « aucune
   // reprise de remplacement » et chargement infini.
   const mk = ({sessionExists, pilot}) => {
     const f = fixture();
     const id = pilot ? 'test' : 'crm';
-    const oldRoute = {connectionId:'gx10-local', profile:'default', targetProfile:'default', mode:'local'};
+    const oldRoute = {connectionId:'host-local', profile:'default', targetProfile:'default', mode:'local'};
     const main = {session_id:'dur-old', bot:'default', route:oldRoute, status:'idle', cwd:'/acc/'+id};
     const projects = {[id]: {'project.json':{text:JSON.stringify({id, name: pilot ? 'Pilote' : 'CRM', main, threads:{}, bots:['alice'], default_bot:'alice'}),sha256:'seed'},'CONTEXT.md':{text:'# C',sha256:'seed'}}};
     let stamp = 0, next = 0; const snaps = new Map(), calls = [];
@@ -1899,10 +1899,10 @@ test('fil : liens de PR détectés (toute forge), fils cités, long retour repli
 });
 
 test('thread report: envelope from the Desktop-closed script (other language, leading blank, long answer) is recognized', () => {
-  const env='\n[THREAD REPORT thread=thread-dddd4444 bot=luc status=error ref=0a1b2c3d title=Recette B]\nThe thread “Recette B” (Luc) you delegated has failed.\n\nFinal answer of the thread:\nLigne 1\n- point **gras**\n[/THREAD REPORT]\n';
+  const env='\n[THREAD REPORT thread=thread-dddd4444 bot=bob status=error ref=0a1b2c3d title=Recette B]\nThe thread “Recette B” (Bob) you delegated has failed.\n\nFinal answer of the thread:\nLigne 1\n- point **gras**\n[/THREAD REPORT]\n';
   const r=mod.splitPrompt(env).report;
   assert.ok(r,'recognized');
-  assert.deepEqual([r.key,r.bot,r.status,r.title,r.answer],['thread-dddd4444','luc','error','Recette B','Ligne 1\n- point **gras**']);
+  assert.deepEqual([r.key,r.bot,r.status,r.title,r.answer],['thread-dddd4444','bob','error','Recette B','Ligne 1\n- point **gras**']);
   const own=mod.unwrapThreadReport(mod.wrapThreadReport({key:'thread-eeee5555',bot:'alice',title:'T',status:'done',text:'Fait.\n```hermes-delegate\n{}\n```'}));
   assert.equal(own.answer,'Fait.');
   assert.equal(mod.unwrapThreadReport('Bonjour [THREAD REPORT thread=x bot=y status=done title=z]\nfoo\n[/THREAD REPORT]'),null,'only at the start of the message');
@@ -2351,7 +2351,10 @@ test('carte de retour : MEDIA: devient une vignette cliquable qui s’agrandit, 
   assert.deepEqual(asked,['/home/u/projets/p/work/cap.png']);
   assert.equal(fig.querySelector('img').getAttribute('src'),PNG);
   assert.ok(!/MEDIA:/.test(v.container.textContent),'plus de chemin brut');
-  assert.ok(!/MEDIA:/.test(v.getByTestId('report-gist').textContent));
+  // 0.7.1 : l'aperçu du fil (bulle au survol du lien « ⌒ Titre ») remplace l'ancien report-gist.
+  fireEvent.focus(v.getByTestId('thread-link'));
+  assert.ok(!/MEDIA:/.test(v.getByTestId('peek-gist').textContent));
+  fireEvent.blur(v.getByTestId('thread-link'));
   fireEvent.click(v.getByRole('button',{name:'Agrandir l’image cap.png'}));
   const zoom=await waitFor(()=>v.getByTestId('media-zoom'));
   assert.equal(zoom.querySelector('img').getAttribute('src'),PNG);
@@ -2376,7 +2379,7 @@ test('image refusée par le backend → nom, raison et chemin ; route absente �
   c.unmount();
 });
 
-test('chat de Jarvis : une réponse avec MEDIA: affiche l’image via GET /projects/<id>/media',async()=>{
+test('chat du coordinateur : une réponse avec MEDIA: affiche l’image via GET /projects/<id>/media',async()=>{
   const f=fixture();Object.assign(sdk.host,f.h);
   const base=f.ctx.rest;f.ctx.rest=async(path,o)=>{
     if(path.startsWith('/projects/test/media?')){f.calls.push(['rest','GET',path]);return {name:'capture.png',mime:'image/png',bytes:8,data_url:PNG};}

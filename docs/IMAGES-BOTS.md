@@ -11,7 +11,7 @@ Un bot Hermes livre un fichier par une ligne `MEDIA:<chemin absolu>` (convention
 - Fichier non image (`MEDIA:/…/rapport.pdf`) : nom + chemin + copier (pas d'aperçu).
 
 ## Où l'image est lue
-Le fichier est sur la machine des bots (le GX10), pas forcément sur celle qui affiche le chat (l'Asus). Le Desktop demande l'image au backend du plugin, qui tourne sur la machine des bots :
+Le fichier est sur la machine des bots, pas forcément sur celle qui affiche le chat (un autre poste relié à distance). Le Desktop demande l'image au backend du plugin, qui tourne sur la machine des bots :
 
 `GET /projects/<id>/media?path=<chemin>` → `{path, name, mime, bytes, data_url}`
 
