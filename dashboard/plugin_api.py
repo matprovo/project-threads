@@ -1080,15 +1080,37 @@ def _load_mandates():
 M = _load_mandates()
 
 
+def _harness_sig(scripts: Path):
+    """Path, size and mtime of the harness module and its engine modules: changes with any update."""
+    out = []
+    for f in sorted(scripts.glob('pt_harness*.py')):
+        try:
+            st = f.stat()
+        except OSError:
+            continue
+        out.append((str(f), st.st_size, st.st_mtime_ns))
+    return tuple(out)
+
+
 def _load_harness():
     # Harness contract (scripts/pt_harness.py): the backend only READS the engines' status the
     # supervisor probed, and can force a light probe (detection + official sign-in status). It never runs a task.
+    # A long-lived host (the gateway) re-imports this file when the plugin is reactivated after an update,
+    # but keeps the modules it loaded before: reuse pt_harness only if it is THIS install's unchanged file,
+    # otherwise drop it and its engine modules so the new code is what runs (seen on the GX10:
+    # availability() got an unexpected keyword argument after 0.8.16 was activated).
     import sys as _sys
-    if 'pt_harness' in _sys.modules:
-        return _sys.modules['pt_harness']
-    path = Path(__file__).resolve().parent.parent / 'scripts' / 'pt_harness.py'
+    scripts = Path(__file__).resolve().parent.parent / 'scripts'
+    path = scripts / 'pt_harness.py'
+    sig = _harness_sig(scripts)
+    cached = _sys.modules.get('pt_harness')
+    if cached is not None and getattr(cached, '_PT_SIG', None) == sig:
+        return cached
+    for name in [n for n in _sys.modules if n == 'pt_harness' or n.startswith('pt_harness_')]:
+        _sys.modules.pop(name, None)
     spec = _ilu.spec_from_file_location('pt_harness', path)
     mod = _ilu.module_from_spec(spec)
+    mod._PT_SIG = sig
     _sys.modules['pt_harness'] = mod
     try:
         spec.loader.exec_module(mod)
