@@ -1834,6 +1834,13 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     queue = run.catch(() => {});
     return run;
   }
+  // Rereads every file AND the parsed project together, in the project.json write queue: a reload
+  // outside update() (e.g. a MEMORY.md conflict) must never leave state.project older than its revision.
+  function reloadProject() {
+    const run = queue.then(async () => { await reloadFiles(); const p = parseProject(); if (p) state.project = normalize(p); });
+    queue = run.catch(() => {});
+    return run;
+  }
   const record = key => key === 'main' ? state.project?.main : state.project?.threads?.[key];
   const botOf = key => record(key)?.bot ?? (key === 'main' ? coordinatorBot() : undefined);
 
@@ -2129,7 +2136,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       catch (e) {
         const conflict = e?.status === 409 || /(?:^|\D)409\b|Revision conflict/.test(String(e?.message || e));
         if (!conflict || attempt >= 3) throw e;
-        await reloadFiles();
+        await reloadProject();
       }
     }
   }
@@ -2711,7 +2718,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     setReview: (key, review) => guard(key, async () => {
       if (key === 'main' || !['', 'awaiting_input', 'ready_review', 'resolved'].includes(review))
         throw Error(t('err.badReview'));
-      await update(p => { const r = p.threads[key]; if (!r) throw Error(t('err.threadMissing')); r.review = review; });
+      await update(p => { const r = p.threads[key]; if (!r) throw Error(t('err.threadMissing')); r.review = review; if (review === 'resolved') delete r.limit; });
     }),
     interrupt: key => guard(key, async () => {
       const v = await refresh(key, false);
@@ -2731,7 +2738,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     async resumeLimited(nowMs = Date.now()) {
       if (disposed || !state.project || state.project.paused || state.project.auto_resume === false) return 0;
       const due = [['main', state.project.main], ...Object.entries(state.project.threads || {})]
-        .filter(([, r]) => r && r.session_id && r.limit && r.status === 'error' && nowMs - Date.parse(r.limit.at || 0) >= limitDelay(r.limit.tries));
+        .filter(([, r]) => r && r.session_id && r.limit && r.status === 'error' && r.review !== 'resolved' && nowMs - Date.parse(r.limit.at || 0) >= limitDelay(r.limit.tries));
       for (const [key, r] of due) {
         if (state.busy[key] || state.views[key]?.running) continue;
         const tries = (r.limit.tries || 0) + 1;

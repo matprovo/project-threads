@@ -2609,6 +2609,23 @@ test('project memory: the coordinator remembers, new threads start with it, Cont
   v.unmount(); pc.dispose();
 });
 
+test('a MEMORY.md conflict rereads project.json too: the next project write keeps the other writer\'s change', async () => {
+  const f = fixture(); Object.assign(sdk.host, f.h);
+  const pc = mod.createProjects(sdk.host, f.ctx, () => 'memconf-' + Math.random().toString(16).slice(2, 8));
+  await pc.load();
+  await pc.rememberNote('Première note.');
+  // another Desktop changes both files
+  const d = JSON.parse(f.files['project.json'].text); d.goal = 'But écrit ailleurs'; f.files['project.json'] = {name: 'project.json', text: JSON.stringify(d), sha256: 'other-pj'};
+  f.files['MEMORY.md'] = {name: 'MEMORY.md', text: f.files['MEMORY.md'].text + '- Note écrite ailleurs.\n', sha256: 'other-mem'};
+  await pc.rememberNote('Deuxième note.');
+  assert.match(f.files['MEMORY.md'].text, /Note écrite ailleurs[\s\S]*Deuxième note|Deuxième note[\s\S]*Note écrite ailleurs/);
+  await pc.setNotify('off');
+  const saved = JSON.parse(f.files['project.json'].text);
+  assert.equal(saved.goal, 'But écrit ailleurs', 'external goal kept');
+  assert.equal(saved.notify, 'off');
+  pc.dispose();
+});
+
 test('usage limit: a stopped turn continues in the same session after the wait, report kept for the real end; can be turned off', async () => {
   assert.ok(mod.isLimitError('Error: usage limit reached, try later')); assert.ok(mod.isLimitError('HTTP 429 Too Many Requests'));
   assert.ok(!mod.isLimitError('tool crashed')); assert.equal(mod.limitDelay(0), 15 * 60e3); assert.equal(mod.limitDelay(9), 2 * 3600e3);
@@ -2647,6 +2664,17 @@ test('usage limit: a stopped turn continues in the same session after the wait, 
   f.emit({type: 'message.complete', session_id: rt, profile: 'alice', seq: 3, payload: {status: 'error', error: 'rate limit'}});
   await until(() => mainSess.messages.some(m => /THREAD REPORT[^\]]*status=error/.test(m.content)));
   assert.equal(pc.record(key).limit, undefined);
+  // a thread the person resolved is never continued, even with a pending limit retry
+  await pc.setAutoResume(true);
+  const ext = fn => { const d = JSON.parse(f.files['project.json'].text); fn(d); f.files['project.json'] = {name: 'project.json', text: JSON.stringify(d), sha256: 'ext' + Math.random()}; };
+  ext(p => { const r = p.threads[key]; r.status = 'error'; r.limit = {at: new Date(0).toISOString(), tries: 0}; }); await pc.rereadContext();
+  await pc.setReview(key, 'resolved');
+  assert.equal(pc.record(key).limit, undefined, 'resolving drops the pending retry');
+  ext(p => { p.threads[key].limit = {at: new Date(0).toISOString(), tries: 0}; }); await pc.rereadContext();
+  const sent = ts.messages.length;
+  assert.equal(await pc.resumeLimited(Date.now() + 3 * 3600e3), 0);
+  assert.equal(ts.messages.length, sent, 'nothing submitted');
+  assert.equal(pc.record(key).review, 'resolved');
   pc.dispose();
 });
 
