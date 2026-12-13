@@ -94,6 +94,30 @@ class MandateReturn(Base):
         self.assertRegex(r['text'], r'^\[MANDATE RESULT id=%s project=demo status=failed\]' % self.mid)
         self.assertIn('N’appelle pas message_agent', r['text'])
 
+    def test_thread_never_created_ends_the_mandate_failed_and_returns_once(self):
+        # Seen on a real GX10: the gateway stalled, `chat --create-if-missing` exited before any session,
+        # the thread stayed without session_id and report_pending: the mandate must still come back.
+        for st in ('uncertain_create', 'error'):
+            with self.subTest(st=st):
+                self.mid = self.drop('Tâche %s.' % st, age=3600)
+                self.threads(session_id=None, status=st, report_pending=True, summary='')
+                before = len(self.results())
+                self.run_script()
+                r = self.results()[before:]
+                self.assertEqual(len(r), 1)
+                self.assertRegex(r[0]['text'], r'^\[MANDATE RESULT id=%s project=demo status=failed source=bob\]' % self.mid)
+                self.assertIn('(alice, %s)' % st, r[0]['text'])
+                self.assertEqual(self.record()['status'], 'failed')
+                self.run_script()
+                self.assertEqual(len(self.results()), before + 1, 'never returned twice')
+
+    def test_mandate_stuck_on_a_thread_gives_up_after_the_deadline(self):
+        self.mid = self.drop('Tâche figée.', age=8 * 86400)
+        self.threads(status='active', report_pending=True)
+        self.run_script()
+        (r,) = self.results()
+        self.assertRegex(r['text'], r'^\[MANDATE RESULT id=%s project=demo status=failed' % self.mid)
+
     def test_send_failure_is_recorded_and_not_retried_at_once(self):
         self.threads()
         self.turn(self.alice, 'th-1', text='Fini.')
@@ -157,6 +181,29 @@ class MandateReturn(Base):
         self.assertEqual(self.results(), [])
         p = json.loads((self.pdir / 'project.json').read_text())
         self.assertEqual(p['threads']['thread-aaaa1111']['mandates'], [self.mid])
+
+    def test_coordinator_hand_off_without_any_thread_is_never_reported_done(self):
+        # Real GX10: the coordinator delegated, no thread was ever created, and its "Je confie…" answer was
+        # sent back as the mandate's result with status=done after NO_THREAD_WAIT.
+        self.project({})
+        env = M.wrap_out_of_band('carol', 'Prépare l’export du mois.', self.mid)
+        self.coord.execute('INSERT INTO messages (session_id, role, content) VALUES (?,?,?)', ('main-1', 'user', env))
+        self.coord.execute('INSERT INTO messages (session_id, role, content, finish_reason) VALUES (?,?,?,?)',
+                           ('main-1', 'assistant', 'Je confie ça.\n```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Fais-le."}\n```', 'stop'))
+        self.coord.commit()
+        self.run_script('--no-inbox')
+        self.assertEqual(self.results(), [], 'a hand-off is not a result')
+        self.mid = self.drop('Autre export.', age=8 * 86400)
+        env = M.wrap_out_of_band('carol', 'Autre export.', self.mid)
+        self.coord.execute('INSERT INTO messages (session_id, role, content) VALUES (?,?,?)', ('main-1', 'user', env))
+        self.coord.execute('INSERT INTO messages (session_id, role, content, finish_reason) VALUES (?,?,?,?)',
+                           ('main-1', 'assistant', '```hermes-delegate\n{"bot":"alice","chantier":"autre","task":"Fais-le."}\n```', 'stop'))
+        self.coord.commit()
+        self.run_script('--no-inbox')
+        r = [x for x in self.results() if 'id=%s ' % self.mid in x['text']]
+        self.assertEqual(len(r), 1)
+        self.assertIn('status=failed', r[0]['text'])
+        self.assertIn('aucun fil', r[0]['text'])
 
     def test_parse_delegations_keeps_the_mandate_out_of_the_ref(self):
         from importlib import util

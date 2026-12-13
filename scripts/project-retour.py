@@ -640,6 +640,9 @@ LEASE_FILE, STATUS_FILE, LEASE_SECONDS = 'supervisor.lease', 'supervisor.status.
 INFLIGHT_SECONDS = 600          # a delegation claimed by someone (Desktop or a pass) is theirs for this long
 NEW_THREAD_SETTLE = 180.0       # an open Desktop creates a thread within seconds: only older directives here
 SESSION_LINE = re.compile(r'^Session: (\S+)\s*$', re.M)
+# What `hermes chat -c <title> --create-if-missing` prints when it exits BEFORE any session exists
+# (hermes_cli/main.py: the gateway refused or timed out the create, no local fallback): definitive.
+CREATE_FAILED = re.compile(r'(?:a new titled session could not be created|Failed to create titled session)[^\n]*', re.I)
 DISPLAY_NAME = 'Project Threads'
 # Same strings as the plugin.js catalogue (prompt.*): the Desktop hides this block in the transcript.
 # tests/test_supervisor.py checks they match the catalogue.
@@ -804,20 +807,58 @@ def _session_from(err_path: Path):
     return m.group(1) if m else None
 
 
+def _create_failure(err_path: Path):
+    """The CLI's own 'nothing was created' line from the launch log, or None."""
+    try:
+        txt = err_path.read_text(encoding='utf-8', errors='replace')[:20000]
+    except OSError:
+        return None
+    if SESSION_LINE.search(txt):
+        return None
+    m = CREATE_FAILED.search(txt)
+    return m.group(0).strip()[:300] if m else None
+
+
+def _thread_not_created(p, key, status, why=''):
+    """No session exists for this thread: nothing will ever be reported from it."""
+    r = (p.get('threads') or {}).get(key)
+    if isinstance(r, dict):
+        r.pop('report_pending', None)
+        if why and not r.get('summary'):
+            r['summary'] = why
+
+
 def reconcile_creating(pid, pj, proj, now):
     """Threads the supervisor started but whose session id was not read yet: read it from the launch
     log; after INFLIGHT_SECONDS with none, the thread is marked uncertain (never created twice)."""
     qdir = data_root() / '.retour-queue'
     for key, rec in list((proj.get('threads') or {}).items()):
-        if not isinstance(rec, dict) or rec.get('created_by') != 'supervisor' or rec.get('status') != 'creating' or rec.get('session_id'):
+        if not isinstance(rec, dict) or rec.get('created_by') != 'supervisor' or rec.get('session_id'):
+            continue
+        if rec.get('status') == 'uncertain_create':
+            # Marked uncertain by an older pass: the launch log may still prove nothing was created.
+            failed = _create_failure(qdir / ('%s.err' % key))
+            if failed:
+                write_project(pj, lambda p, k=key, r=rec, w=failed: (_finish_delegation(p, r.get('ref') or '', k, '', None, 'error'),
+                                                              _thread_not_created(p, k, 'error', w)))
+                log('%s/%s: création du fil refusée par Hermes (journal relu), fil en erreur (%s)' % (pid, key, failed))
+            continue
+        if rec.get('status') != 'creating':
             continue
         sid = _session_from(qdir / ('%s.err' % key))
         age = now - (to_epoch(rec.get('created_at')) or now)
+        failed = None if sid else _create_failure(qdir / ('%s.err' % key))
         if sid:
             write_project(pj, lambda p, k=key, r=rec, s=sid: _finish_delegation(p, r.get('ref') or '', k, r.get('chantier') or '', s, 'active'))
             log('%s/%s: fil créé Desktop fermé, session %s retrouvée' % (pid, key, sid))
+        elif failed:
+            # The CLI said nothing was created: the thread ends in error (visible), never left creating.
+            write_project(pj, lambda p, k=key, r=rec, w=failed: (_finish_delegation(p, r.get('ref') or '', k, '', None, 'error'),
+                                                                 _thread_not_created(p, k, 'error', w)))
+            log('%s/%s: création du fil refusée par Hermes, fil en erreur (%s)' % (pid, key, failed))
         elif age > INFLIGHT_SECONDS:
-            write_project(pj, lambda p, k=key, r=rec: _finish_delegation(p, r.get('ref') or '', k, '', None, 'uncertain_create'))
+            write_project(pj, lambda p, k=key, r=rec: (_finish_delegation(p, r.get('ref') or '', k, '', None, 'uncertain_create'),
+                                                       _thread_not_created(p, k, 'uncertain_create')))
             log('%s/%s: création du fil non confirmée, marqué incertain (pas de nouvel essai)' % (pid, key))
 
 
@@ -1724,6 +1765,14 @@ def _clean_answer(text, n=THREAD_RESULT_MAX):
     return t if len(t) <= n else t[:n].rstrip() + ' …'
 
 
+NOT_CREATED = ('error', 'uncertain_create')
+
+
+def _stuck_summary(threads):
+    return '\n'.join('### %s (%s, %s)\n—' % (str(r.get('title') or '').strip() or '—', r.get('bot') or '?',
+                                               r.get('status') or '?') for r in threads.values())
+
+
 def mandate_outcome(pid, pj, proj, rec, conf, now):
     """(status, summary) when the mandate is finished, else None. status: done | failed."""
     mid = rec['id']
@@ -1744,29 +1793,44 @@ def mandate_outcome(pid, pj, proj, rec, conf, now):
         if not reply:
             return ('failed', '') if now - delivered > RETURN_GIVE_UP else None
         # The coordinator delegated without copying the mandate id: the threads of those chantiers work for it.
-        keys = [k for k in ((proj.get('chantiers') or {}).get(project_slug(d['chantier'])) for d in parse_delegations(reply) if d['chantier']) if k]
+        delegs = parse_delegations(reply)
+        keys = [k for k in ((proj.get('chantiers') or {}).get(project_slug(d['chantier'])) for d in delegs if d['chantier']) if k]
         if keys:
             write_project(pj, lambda p: [tag_mandate((p.get('threads') or {}).get(k), mid) for k in keys])
             log('%s: mandat %s rattaché à %d fil(s) de la réponse du coordinateur' % (pid, mid, len(keys)))
             return None
+        if delegs:
+            # The coordinator handed the work to a thread that does not exist (yet): its answer is a hand-off,
+            # never the result. Wait for the thread; past the deadline the mandate failed, with the reason.
+            if now - delivered > RETURN_GIVE_UP:
+                return 'failed', 'Délégué par le coordinateur, mais aucun fil n’a été créé.\n\n' + _clean_answer(reply, 2000)
+            return None
         return 'done', _clean_answer(reply, 4000)
     last = 0.0
     for r in threads.values():
-        if not r.get('session_id') or r.get('report_pending') or str(r.get('status') or '') in ('creating', 'active') \
+        st = str(r.get('status') or '')
+        if not r.get('session_id') and st in NOT_CREATED:
+            # Never created (or not confirmed): finished, failed. Nothing will ever report from it.
+            last = max(last, to_epoch(r.get('updated_at')) or now)
+            continue
+        if not r.get('session_id') or r.get('report_pending') or st in ('creating', 'active') \
                 or r.get('pending_followups'):
+            if now - (_delivered_at(rec) or now) > RETURN_GIVE_UP:
+                return 'failed', _stuck_summary(threads)
             return None
         last = max(last, to_epoch(r.get('updated_at')) or now)
     if now - last < RESULT_SETTLE:
         return None
-    failed = any(str(r.get('status') or '') in ('error', 'uncertain_create') for r in threads.values())
+    failed = any(str(r.get('status') or '') in NOT_CREATED for r in threads.values())
     parts = []
     for r in threads.values():
         answer = ''
-        try:
-            with ro(state_db(r.get('bot') or '')) as db:
-                answer = last_answer(db, r['session_id'])
-        except (sqlite3.Error, TypeError):
-            answer = ''
+        if r.get('session_id'):
+            try:
+                with ro(state_db(r.get('bot') or '')) as db:
+                    answer = last_answer(db, r['session_id'])
+            except (sqlite3.Error, TypeError):
+                answer = ''
         head = '### %s (%s, %s)' % (str(r.get('title') or '').strip() or '—', r.get('bot') or '?', r.get('status') or '?')
         parts.append(head + '\n' + (_clean_answer(answer) or str(r.get('summary') or '').strip() or '—'))
     return ('failed' if failed else 'done'), '\n\n'.join(parts)

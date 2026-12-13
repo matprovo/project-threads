@@ -820,7 +820,8 @@ export const MESSAGES = {
     'ps.page.diagnostics': 'Diagnostics',
     'ps.err.backendChanged': 'The active profile or connection changed: the settings of the new backend are being reloaded. Nothing was saved; try again once they appear.',
     'ps.err.loading': 'The settings are still loading; nothing was saved.',
-    'ps.err.oldBackend': 'This plugin backend predates the settings page (0.8.3). Update the plugin on the machine that runs the sessions; the values below are read-only until then.',
+    'ps.err.oldBackend': 'The plugin backend this Desktop talks to is version {version}, older than the settings page (0.8.3). The files may already be up to date: the Hermes process serving this Desktop (often the gateway) still runs the copy it loaded at start. Reload its plugins or restart it; the values below are read-only until then.',
+    'ps.err.settingsRead': 'The settings could not be read from the plugin backend ({error}); the values below are read-only.',
     'ps.err.save': 'Not saved: {error}',
     'ps.err.secret': 'Not saved: settings never hold a token, key or password. Sign in with the engine’s own command instead.',
     'ps.err.labels': 'Not saved: a display name is invalid (40 characters, no control characters).',
@@ -1696,7 +1697,8 @@ export const MESSAGES = {
     'ps.page.diagnostics': 'Diagnostics',
     'ps.err.backendChanged': 'Le profil ou la connexion active a changé : les réglages du nouveau backend se rechargent. Rien n’a été enregistré ; réessaie quand ils apparaissent.',
     'ps.err.loading': 'Les réglages se chargent encore ; rien n’a été enregistré.',
-    'ps.err.oldBackend': 'Le backend du plugin est antérieur à la page de réglages (0.8.3). Mets le plugin à jour sur la machine qui fait tourner les sessions ; d’ici là, les valeurs ci-dessous sont en lecture seule.',
+    'ps.err.oldBackend': 'Le backend du plugin que ce Desktop interroge est en version {version}, antérieure à la page de réglages (0.8.3). Les fichiers sont peut-être déjà à jour : le processus Hermes qui sert ce Desktop (souvent le gateway) garde la copie chargée à son démarrage. Recharge ses plugins ou redémarre-le ; d’ici là, les valeurs ci-dessous sont en lecture seule.',
+    'ps.err.settingsRead': 'Les réglages n’ont pas pu être lus sur le backend du plugin ({error}) ; les valeurs ci-dessous sont en lecture seule.',
     'ps.err.save': 'Non enregistré : {error}',
     'ps.err.secret': 'Non enregistré : les réglages ne contiennent jamais de jeton, clé ou mot de passe. Connecte-toi avec la commande propre au moteur.',
     'ps.err.labels': 'Non enregistré : un nom affiché est invalide (40 caractères, sans caractère de contrôle).',
@@ -6379,7 +6381,8 @@ export function settingsStore(ctx, h = host) {
       if (status?.settings) applySettings(status.settings);
       if (store.loadedKey !== key) return;   // un autre chargement (nouveau backend) a pris le relais
       emit({loading: false, status, meta: meta?.unsupported ? null : meta, doc: meta?.unsupported ? {} : (meta.settings || {}), registry, roster,
-        error: meta?.unsupported ? t('ps.err.oldBackend') : ''});
+        error: !meta?.unsupported ? '' : /\b404\b|not found/i.test(meta.error || '') || !meta.error
+          ? t('ps.err.oldBackend', {version: status?.version || '?'}) : t('ps.err.settingsRead', {error: meta.error})});
     } catch (e) { if (store.loadedKey === key) emit({loading: false, error: errText(e)}); }
   }
   const stale = () => store.loadStarted && store.loadedKey !== backendKey();
@@ -6390,7 +6393,7 @@ export function settingsStore(ctx, h = host) {
   async function save(change) {
     if (stale()) { load(); throw Error(t('ps.err.backendChanged')); }
     if (state.loading) throw Error(t('ps.err.loading'));
-    if (!state.meta) throw Error(t('ps.err.oldBackend'));
+    if (!state.meta) throw Error(t('ps.err.oldBackend', {version: state.status?.version || '?'}));
     for (let attempt = 0; ; attempt++) {
       const next = change(JSON.parse(JSON.stringify(state.doc || {})));
       try {
