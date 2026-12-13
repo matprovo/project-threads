@@ -5814,6 +5814,8 @@ export function threadWork(rec, view, project) {
   return {prs: prs.slice(0, WORK_MAX), branches: branches.slice(0, WORK_MAX), commits: commits.slice(0, WORK_MAX), kanban: kanban.slice(0, 12)};
 }
 // Colonnes natives du Kanban Hermes (DEFAULT_WORKFLOW v0.23.6) ; un état inconnu s'affiche tel quel.
+export let KANBAN_REFRESH_MS = 30000;
+export const setKanbanRefreshMs = ms => { KANBAN_REFRESH_MS = ms; };
 const KANBAN_ACTIVE = new Set(['triage', 'todo', 'scheduled', 'ready', 'running', 'review']);
 const kanbanTone = s => s === 'done' ? 'good' : s === 'blocked' ? 'bad' : s === 'running' || s === 'review' ? 'warn' : 'muted';
 export function kanbanColumn(status) { const k = 'kb.col.' + String(status || ''); const v = t(k); return v === k ? String(status || '?') : v; }
@@ -5869,12 +5871,21 @@ export function ThreadKanban({p, rec, view, project}) {
   const ids = threadWork(rec, view, project).kanban;
   const key = ids.join(',');
   const [cards, setCards] = useState(null);
+  const [tick, setTick] = useState(0);
   useEffect(() => {
     let off = false;
     if (!key || typeof p?.kanbanCards !== 'function') { setCards(null); return; }
     Promise.resolve(p.kanbanCards(ids)).then(r => { if (!off) setCards(r?.available && Array.isArray(r.tasks) ? r.tasks : null); }).catch(() => { if (!off) setCards(null); });
     return () => { off = true; };
-  }, [key, view?.running]);
+  }, [key, view?.running, tick]);
+  // Une carte encore active change sur le tableau même si le fil reste inactif : relecture périodique
+  // (lecture seule) tant qu'au moins une carte liée n'est pas terminée, arrêtée dès qu'elles le sont.
+  const active = !!cards?.some(c => KANBAN_ACTIVE.has(c.status) || c.status === 'blocked');
+  useEffect(() => {
+    if (!active) return;
+    const id = setInterval(() => setTick(n => n + 1), KANBAN_REFRESH_MS);
+    return () => clearInterval(id);
+  }, [active, key]);
   if (!cards || !cards.length) return null;
   const elsewhere = !view?.running && cards.some(c => KANBAN_ACTIVE.has(c.status));
   return jsxs('div', {'data-testid': 'thread-kanban', 'data-selectable-text': 'true', style: {...SELECTABLE, ...S.col, gap: 4, padding: '4px 12px 6px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [

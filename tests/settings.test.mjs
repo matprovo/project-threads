@@ -439,3 +439,15 @@ test('thread work: a plain word after "branche" is not a branch unless quoted or
   const w=mod.threadWork({},{messages:[{role:'assistant',content:'Sur la branche principale, puis branche `main` et branch: hotfix_2.'}]},{});
   assert.deepEqual(w.branches,['main','hotfix_2']);
 });
+
+test('thread Kanban: active cards are re-read while the thread stays idle, and polling stops once they are done',async()=>{
+  mod.setKanbanRefreshMs(25);
+  let n=0;
+  const p={kanbanCards:async()=>{n++;return {available:true,tasks:[{id:'t_8171f55e',title:'Fix',status:n>=2?'done':'running',assignee:null,board:'default'}]};}};
+  const v=render(React.createElement(mod.ThreadKanban,{p,rec:{status:'idle'},view:{messages:[{role:'assistant',content:'card t_8171f55e'}]},project:{}}));
+  await waitFor(()=>assert.match(v.getByTestId('thread-kanban').textContent,/Done/));
+  assert.equal(v.queryByTestId('thread-kanban-elsewhere'),null);
+  const after=n; await new Promise(r=>setTimeout(r,120));
+  assert.equal(n,after,'no polling once every card is done');
+  mod.setKanbanRefreshMs(30000);
+});
