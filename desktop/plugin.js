@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.8.12';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.8.14';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -690,6 +690,16 @@ export const MESSAGES = {
     'tm.repo': 'Project repository: {repo}',
     'tm.branch': 'Project branch',
     'tm.limit': 'Paused by a usage limit',
+    'tm.cited': 'cited in this thread (not checked on GitHub)',
+    'tm.citedBranch': 'Branch cited in this thread (not checked on GitHub)',
+    'tm.citedCommit': 'Commit {sha} cited in this thread (not checked on GitHub)',
+    'tm.liveTurn': 'A turn is running in this thread right now',
+    'kb.title': 'Linked Kanban cards',
+    'kb.open': 'Open Kanban',
+    'kb.openTitle': 'Open the native Hermes Kanban board',
+    'kb.elsewhere': 'This thread is idle, but its Kanban cards are still in progress: the work continues on the board.',
+    'kb.col.triage': 'Triage', 'kb.col.todo': 'Todo', 'kb.col.scheduled': 'Scheduled', 'kb.col.ready': 'Ready',
+    'kb.col.running': 'Running', 'kb.col.blocked': 'Blocked', 'kb.col.review': 'Review', 'kb.col.done': 'Done', 'kb.col.archived': 'Archived',
     'gallery.engine': 'Default engine of the project',
     'thread.back': 'Back to threads',
     'thread.openInHermes': 'Open in Hermes',
@@ -1590,6 +1600,16 @@ export const MESSAGES = {
     'tm.repo': 'Dépôt du projet : {repo}',
     'tm.branch': 'Branche du projet',
     'tm.limit': 'En pause : limite d’usage',
+    'tm.cited': 'cité dans ce fil (non vérifié sur GitHub)',
+    'tm.citedBranch': 'Branche citée dans ce fil (non vérifiée sur GitHub)',
+    'tm.citedCommit': 'Commit {sha} cité dans ce fil (non vérifié sur GitHub)',
+    'tm.liveTurn': 'Un tour est en cours dans ce fil',
+    'kb.title': 'Cartes Kanban liées',
+    'kb.open': 'Ouvrir le Kanban',
+    'kb.openTitle': 'Ouvrir le tableau Kanban natif de Hermes',
+    'kb.elsewhere': 'Ce fil est inactif, mais ses cartes Kanban sont encore en cours : le travail continue sur le tableau.',
+    'kb.col.triage': 'Triage', 'kb.col.todo': 'À faire', 'kb.col.scheduled': 'Planifiée', 'kb.col.ready': 'Prête',
+    'kb.col.running': 'En cours', 'kb.col.blocked': 'Bloquée', 'kb.col.review': 'En revue', 'kb.col.done': 'Terminée', 'kb.col.archived': 'Archivée',
     'gallery.engine': 'Moteur par défaut du projet',
     'thread.back': 'Retour aux fils',
     'thread.openInHermes': 'Ouvrir dans Hermes',
@@ -3168,6 +3188,15 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   }
 
   const api = {
+    // Cartes du Kanban natif citées par un fil, par id exact, en LECTURE SEULE (route backend qui ouvre
+    // les bases du Kanban en mode=ro). { available, tasks:[{id,title,status,assignee,branch_name,board}] }.
+    kanbanCards: async ids => {
+      const list = (ids || []).filter(i => /^t_[0-9a-f]{8}$/.test(i)).slice(0, 12);
+      if (!list.length) return {available: true, tasks: []};
+      return rest('/kanban/lookup', {method: 'POST', body: {ids: list}});
+    },
+    // Ouvre la page Kanban native (la route /kanban n'accepte pas d'id de carte en v0.23.6).
+    openKanban: () => { if (typeof h?.navigate !== 'function') return false; h.navigate('/kanban'); return true; },
     // External engine run of a thread: read-only state, and a stop request the supervisor applies.
     runInfo: async key => { const r = record(key); return r?.run ? rest('/projects/' + projectId + '/runs/' + r.run) : null; },
     cancelRun: async key => {
@@ -5706,6 +5735,7 @@ function ThreadView({p, k, onBack, attachments, onDrop, setNotice}) {
       jsx(Ghost, {icon: 'link-external', title: t('thread.openInHermesTitle'), label: t('thread.openInHermes'), onClick: () => p.openInHermes(k).catch(e => setNotice(e.message))})
     ]}),
     rec ? jsx(ThreadMeta, {rec, view, project: p.state.project}) : null,
+    rec ? jsx(ThreadKanban, {p, rec, view, project: p.state.project}) : null,
     jsxs('div', {style:{...S.bar, padding:'4px 8px', minHeight: 36}, children:[
       jsxs('label', {style:{...S.small, ...S.muted, display: 'inline-flex', alignItems: 'center', gap: 6}, children:[t('thread.followUp') + ' ', jsx(Choice, {'aria-label':t('thread.followUpAria'), value:rec?.review || '', disabled:!rec?.session_id || !!p.state.busy[k], onChange:e=>p.setReview(k,e.target.value).catch(err=>setNotice(err.message)), children:[
         jsx('option',{value:'',children:t('thread.auto')}), jsx('option',{value:'awaiting_input',children:bucketLabel('waiting')}),
@@ -5737,6 +5767,57 @@ function ThreadView({p, k, onBack, attachments, onDrop, setNotice}) {
   ]});
 }
 
+// Travail cité par le fil : PR, branches, commits et cartes Kanban relevés MOT POUR MOT dans les
+// messages du fil (réponses de l'agent + réponse finale enregistrée). Rien n'est deviné : une PR « #N »
+// n'a de lien que si le dépôt du projet est sur GitHub ; une branche n'est retenue que derrière un mot
+// qui la désigne (branch/branche, git push origin, checkout -b, switch -c, --head) ; une carte Kanban
+// seulement par son id exact (t_ + 8 hex, format natif). Ce n'est PAS une vérification sur GitHub.
+const WORK_MAX = 6;
+const KANBAN_ID_RE = /(?<![\w-])t_[0-9a-f]{8}(?![\w-])/g;
+const PR_NUM_RE = /\b(?:PR|pull request|pull-request|MR)\s*(?:n[°o]\s*)?#(\d{1,6})\b/gi;
+const BRANCH_TOKEN = '`?([A-Za-z0-9][A-Za-z0-9._/-]{0,99})`?';
+const BRANCH_RES = [
+  new RegExp('\\b(?:branche|branch)\\b\\s*(?:name)?\\s*(?:[:=]|\\b(?:est|is|named|nomm\\u00e9e)\\b)?\\s*' + BRANCH_TOKEN, 'gi'),
+  new RegExp('\\bgit\\s+push\\s+(?:-[-\\w]+\\s+)*origin\\s+(?:HEAD:)?' + BRANCH_TOKEN, 'g'),
+  new RegExp('\\bgit\\s+(?:checkout\\s+-[bB]|switch\\s+-[cC])\\s+' + BRANCH_TOKEN, 'g'),
+  new RegExp('--head[ =]' + BRANCH_TOKEN, 'g')
+];
+const COMMIT_RE = /\b(?:commit|commité|committed)\s*(?:[:=]\s*)?`?([0-9a-f]{7,40})`?\b/gi;
+const NOT_BRANCH = new Set(['de', 'du', 'la', 'le', 'the', 'a', 'an', 'on', 'to', 'of', 'in', 'is', 'est', 'et', 'and', 'name', 'named', 'that', 'this', 'cette', 'ce', 'sur', 'from', 'with', 'avec', 'pour', 'for', 'protection', 'prot\u00e9g\u00e9e', 'default', 'par', 'une', 'un']);
+function cleanBranch(b) {
+  b = String(b || '').replace(/[.,;:!?)\]]+$/, '').replace(/^\/+|\/+$/g, '');
+  if (!b || b.length < 2 || NOT_BRANCH.has(b.toLowerCase()) || /^[0-9a-f]{7,40}$/.test(b) || /^https?:/.test(b) || b.includes('..')) return '';
+  if (!/[A-Za-z]/.test(b)) return '';
+  return b;
+}
+export function threadWork(rec, view, project) {
+  const texts = [];
+  for (const m of view?.messages || []) if (m.role === 'assistant') texts.push(stripDelegations(textOf(m)));
+  if (rec?.summary) texts.push(String(rec.summary));
+  const src = texts.join('\n');
+  const repo = String(project?.repo_url || '').match(/^(?:https:\/\/github\.com\/|git@github\.com:)([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/);
+  const prs = [], branches = [], commits = [], kanban = [];
+  const addPr = (num, url) => {
+    const n = String(num);
+    const ex = prs.find(x => x.num === n && (!url || !x.url || x.url === url));
+    if (ex) { if (url && !ex.url) ex.url = url; return; }
+    prs.push({num: n, url: url || ''});
+  };
+  for (const d of Array.isArray(rec?.deliverables) ? rec.deliverables : []) if (d?.kind === 'pr' && typeof d.ref === 'string') { const m = d.ref.match(/\/pull\/(\d+)/); if (m) addPr(m[1], d.ref); }
+  for (const m of src.matchAll(PR_RE)) addPr(m[1], m[0]);
+  for (const m of src.replace(PR_RE, ' ').matchAll(PR_NUM_RE)) addPr(m[1], repo ? 'https://github.com/' + repo[1] + '/pull/' + m[1] : '');
+  // Derrière le simple mot « branche », un nom n'est retenu qu'entre `backticks` ou s'il a la forme d'une
+  // branche (/, -, _ ou .) : « la branche principale » n'en est pas une. Les commandes git font foi.
+  BRANCH_RES.forEach((re, i) => { for (const m of src.matchAll(re)) { const b = cleanBranch(m[1]); if (!b || branches.includes(b)) continue; if (i === 0 && !m[0].includes('`') && !/[/_.-]/.test(b)) continue; branches.push(b); } });
+  for (const m of src.matchAll(COMMIT_RE)) { const c = m[1].toLowerCase(); if (!commits.some(x => x.startsWith(c) || c.startsWith(x))) commits.push(c); }
+  for (const m of src.matchAll(KANBAN_ID_RE)) if (!kanban.includes(m[0])) kanban.push(m[0]);
+  return {prs: prs.slice(0, WORK_MAX), branches: branches.slice(0, WORK_MAX), commits: commits.slice(0, WORK_MAX), kanban: kanban.slice(0, 12)};
+}
+// Colonnes natives du Kanban Hermes (DEFAULT_WORKFLOW v0.23.6) ; un état inconnu s'affiche tel quel.
+const KANBAN_ACTIVE = new Set(['triage', 'todo', 'scheduled', 'ready', 'running', 'review']);
+const kanbanTone = s => s === 'done' ? 'good' : s === 'blocked' ? 'bad' : s === 'running' || s === 'review' ? 'warn' : 'muted';
+export function kanbanColumn(status) { const k = 'kb.col.' + String(status || ''); const v = t(k); return v === k ? String(status || '?') : v; }
+
 // Fiche d'un fil natif (façon Claude Projects) : agent, moteur, modèle, état, dernière activité
 // vérifiée, session (copiable), dépôt/branche du projet, PR et erreur. Chaque puce n'existe que si la
 // donnée existe : rien n'est deviné. La dernière activité = updated_at écrit par le plugin (pas une
@@ -5748,13 +5829,17 @@ export function threadMeta(rec, view, project) {
   out.push({id: 'engine', icon: 'server-process', label: harnessLabel(rec.harness || NATIVE_ENGINE), title: t('tm.engine')});
   if (view?.model) out.push({id: 'model', icon: 'sparkle', label: view.model, title: t('tm.model')});
   const st = statusOf(rec.review || rec.status);
-  out.push({id: 'state', tone: st.tone, label: bucketLabel(threadBucket(rec)), title: st.label || t('tm.state')});
+  // Un tour visible en cours dans la session du fil prime sur l'état enregistré (souvent « idle » entre deux écritures).
+  const live = !!view?.running && !rec.review;
+  out.push({id: 'state', tone: live ? 'warn' : st.tone, label: bucketLabel(live ? 'running' : threadBucket(rec)), title: live ? t('tm.liveTurn') : (st.label || t('tm.state'))});
   if (rec.updated_at && Number.isFinite(Date.parse(rec.updated_at))) out.push({id: 'activity', icon: 'history', label: ago(rec.updated_at), title: t('tm.activity', {at: new Date(rec.updated_at).toLocaleString()})});
   if (rec.session_id) out.push({id: 'session', icon: 'comment-discussion', label: String(rec.session_id).slice(0, 12), title: t('tm.session'), copy: String(rec.session_id)});
   if (project?.repo_url) out.push({id: 'repo', icon: 'github', label: shortRepo(project.repo_url) + (project.repo_branch ? ' · ' + project.repo_branch : ''), title: t('tm.repo', {repo: project.repo_url})});
   else if (project?.repo_branch) out.push({id: 'repo', icon: 'git-branch', label: project.repo_branch, title: t('tm.branch')});
-  const prs = (Array.isArray(rec.deliverables) ? rec.deliverables : []).filter(d => d?.kind === 'pr' && typeof d.ref === 'string');
-  for (const d of prs.slice(0, 3)) { const m = d.ref.match(/\/pull\/(\d+)/); out.push({id: 'pr', icon: 'git-pull-request', label: m ? 'PR #' + m[1] : t('deliv.pr'), title: d.ref, href: d.ref}); }
+  const work = threadWork(rec, view, project);
+  for (const pr of work.prs) out.push({id: 'pr', icon: 'git-pull-request', label: 'PR #' + pr.num, title: (pr.url || 'PR #' + pr.num) + ' — ' + t('tm.cited'), href: pr.url || undefined});
+  for (const b of work.branches) if (b !== project?.repo_branch) out.push({id: 'branch', icon: 'git-branch', label: b, title: t('tm.citedBranch'), copy: b});
+  for (const c of work.commits) out.push({id: 'commit', icon: 'git-commit', label: c.slice(0, 7), title: t('tm.citedCommit', {sha: c}), copy: c});
   const err = rec.status === 'error' || String(rec.status || '').startsWith('uncertain') ? (rec.error || statusLabel(rec.status)) : (view?.error || '');
   if (err) out.push({id: 'error', icon: 'warning', tone: 'bad', label: String(err).slice(0, 140), title: String(err)});
   if (rec.limit) out.push({id: 'limit', icon: 'watch', tone: 'warn', label: t('tm.limit'), title: t('tm.limit')});
@@ -5769,13 +5854,43 @@ function ThreadMeta({rec, view, project}) {
       const color = c.tone === 'bad' ? 'var(--ui-red, var(--ui-text-secondary))' : c.tone === 'warn' ? 'var(--ui-yellow, var(--ui-text-secondary))' : 'var(--ui-text-secondary)';
       const body = [c.tone && !c.icon ? jsx(Dot, {tone: c.tone}, 'd') : jsx(Icon, {name: c.icon, size: 12}, 'i'),
         jsx('span', {style: {overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 260}, children: c.label}, 'l')];
-      if (c.copy) body.push(jsx(Ghost, {icon: copied === c.copy ? 'check' : 'copy', label: copied === c.copy ? t('deliv.copied') : t('tm.copySession'), onClick: () => copy(c.copy)}, 'c'));
+      if (c.copy) body.push(jsx(Ghost, {icon: copied === c.copy ? 'check' : 'copy', label: copied === c.copy ? t('deliv.copied') : (c.id === 'session' ? t('tm.copySession') : t('deliv.copy')), onClick: () => copy(c.copy)}, 'c'));
       const style = {display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, fontSize: 11, padding: '1px 6px', borderRadius: 999, color,
-        border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', fontFamily: c.id === 'session' ? 'var(--portal-font-mono, var(--font-mono, ui-monospace, monospace))' : undefined};
+        border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', fontFamily: c.id === 'session' || c.id === 'commit' || c.id === 'branch' ? 'var(--portal-font-mono, var(--font-mono, ui-monospace, monospace))' : undefined};
       return c.href
         ? jsx('a', {role: 'listitem', 'data-chip': c.id, href: c.href, target: '_blank', rel: 'noreferrer', title: c.title, ...ND, style: {...style, ...NO_DRAG, textDecoration: 'none'}, children: body}, c.id + i)
         : jsx('span', {role: 'listitem', 'data-chip': c.id, title: c.title, style, children: body}, c.id + i);
     })});
+}
+
+// Cartes Kanban natives liées au fil (id exact cité dans le fil). Rien n'est affiché si le Kanban
+// n'est pas lisible ou si aucun id cité n'existe : jamais de carte inventée, jamais de copie du tableau.
+export function ThreadKanban({p, rec, view, project}) {
+  const ids = threadWork(rec, view, project).kanban;
+  const key = ids.join(',');
+  const [cards, setCards] = useState(null);
+  useEffect(() => {
+    let off = false;
+    if (!key || typeof p?.kanbanCards !== 'function') { setCards(null); return; }
+    Promise.resolve(p.kanbanCards(ids)).then(r => { if (!off) setCards(r?.available && Array.isArray(r.tasks) ? r.tasks : null); }).catch(() => { if (!off) setCards(null); });
+    return () => { off = true; };
+  }, [key, view?.running]);
+  if (!cards || !cards.length) return null;
+  const elsewhere = !view?.running && cards.some(c => KANBAN_ACTIVE.has(c.status));
+  return jsxs('div', {'data-testid': 'thread-kanban', 'data-selectable-text': 'true', style: {...SELECTABLE, ...S.col, gap: 4, padding: '4px 12px 6px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
+    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 6, ...S.small, ...S.muted}, children: [
+      jsx(Icon, {name: 'project', size: 12}), jsx('span', {style: {flex: 1}, children: t('kb.title')}),
+      typeof p?.openKanban === 'function' ? jsx(Ghost, {icon: 'link-external', label: t('kb.open'), title: t('kb.openTitle'), onClick: () => p.openKanban(), children: t('kb.open')}) : null
+    ]}),
+    elsewhere ? jsx('div', {'data-testid': 'thread-kanban-elsewhere', style: {...S.small, color: 'var(--ui-text-secondary)'}, children: t('kb.elsewhere')}) : null,
+    ...cards.map(c => jsxs('div', {'data-card': c.id, role: 'listitem', style: {display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, ...S.small}, children: [
+      jsx(Dot, {tone: kanbanTone(c.status), title: kanbanColumn(c.status)}),
+      jsx('span', {style: {...MONO, color: 'var(--ui-text-secondary)'}, children: c.id}),
+      jsx('span', {title: c.title || '', style: {flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: c.title || ''}),
+      c.assignee ? jsx('span', {style: S.muted, children: botLabel(c.assignee)}) : null,
+      jsx(Tag, {size: 'xs', children: kanbanColumn(c.status)})
+    ]}, c.id))
+  ]});
 }
 
 // « Produit par les fils » : les livrables cités dans la réponse finale de chaque fil.

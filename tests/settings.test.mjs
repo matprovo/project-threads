@@ -382,3 +382,60 @@ test('Harnesses: a missing engine says where it looked, gives the official insta
   await waitFor(()=>assert.ok(b.calls.some(c=>c[1]==='/harnesses/probe')));
   assert.deepEqual(checks.map(c=>c.harness),['codex','codex']);
 });
+
+test('thread work: PRs, branches, commits and Kanban ids are taken word for word from the thread, nothing guessed',()=>{
+  const msg=t=>({role:'assistant',content:t});
+  const view={messages:[
+    {role:'user',content:'please open PR #999 and use branch user-said'},   // the person's words are not the thread's output
+    msg('J’ai poussé la branche `fix/login-crash` (git push -u origin fix/login-crash) et ouvert la PR #481.'),
+    msg('Commit a1b2c3d4 pushed. See https://github.com/acme/app/pull/12 and the card t_8171f55e plus t_55c01c3c.'),
+    msg('Not ids: t_8171f55e9 or xt_55c01c3c or t_XYZ12345. Branch protection is on. gh pr create --head feat/kanban-meta'),
+  ]};
+  const w=mod.threadWork({summary:'done'},view,{repo_url:'https://github.com/acme/app.git'});
+  assert.deepEqual(w.prs,[{num:'12',url:'https://github.com/acme/app/pull/12'},{num:'481',url:'https://github.com/acme/app/pull/481'}]);
+  assert.deepEqual(w.branches,['fix/login-crash','feat/kanban-meta']);
+  assert.deepEqual(w.commits,['a1b2c3d4']);
+  assert.deepEqual(w.kanban,['t_8171f55e','t_55c01c3c']);
+  // no GitHub repo on the project → "PR #481" stays a label without a link
+  const plain=mod.threadWork({},{messages:[msg('ouvert la PR #481')]},{});
+  assert.deepEqual(plain.prs,[{num:'481',url:''}]);
+  const chips=mod.threadMeta({bot:'ops',status:'idle'},{messages:[msg('ouvert la PR #481 sur la branche fix/x')]},{});
+  const pr=chips.find(c=>c.id==='pr');
+  assert.equal(pr.label,'PR #481'); assert.equal(pr.href,undefined);
+  assert.equal(chips.find(c=>c.id==='branch').label,'fix/x');
+  // a live turn wins over the stored idle state
+  assert.equal(mod.threadMeta({bot:'ops',status:'idle'},{running:true},{}).find(c=>c.id==='state').label,mod.bucketLabel('running'));
+  assert.equal(mod.kanbanColumn('running'),'Running'); assert.equal(mod.kanbanColumn('custom-col'),'custom-col');
+});
+
+test('thread Kanban: linked native cards read-only by exact id; hidden when the Kanban is not readable',async()=>{
+  const msg=t=>({role:'assistant',content:t});
+  const view={messages:[msg('Created t_8171f55e and t_55c01c3c; t_00000000 was a typo.')]};
+  const asked=[];let opened=0;
+  const p={kanbanCards:async ids=>{asked.push(ids);return {available:true,tasks:[
+    {id:'t_8171f55e',title:'Fix CRM login',status:'running',assignee:'ops',board:'default'},
+    {id:'t_55c01c3c',title:'Review PR',status:'done',assignee:null,board:'default'}]};},openKanban:()=>{opened++;return true;}};
+  const v=render(React.createElement(mod.ThreadKanban,{p,rec:{bot:'ops',status:'idle'},view,project:{}}));
+  const box=await v.findByTestId('thread-kanban');
+  assert.deepEqual(asked[0],['t_8171f55e','t_55c01c3c','t_00000000']);
+  assert.ok(box.querySelector('[data-card="t_8171f55e"]')); assert.ok(box.querySelector('[data-card="t_55c01c3c"]'));
+  assert.equal(box.querySelector('[data-card="t_00000000"]'),null);   // unknown id → nothing shown
+  assert.match(box.textContent,/Fix CRM login/); assert.match(box.textContent,/Running/); assert.match(box.textContent,/Done/);
+  assert.ok(v.getByTestId('thread-kanban-elsewhere'));
+  fireEvent.click(within(box).getByText('Open Kanban')); assert.equal(opened,1);
+  cleanup();
+  // Kanban unavailable → nothing rendered
+  const off=render(React.createElement(mod.ThreadKanban,{p:{kanbanCards:async()=>({available:false,tasks:[]})},rec:{},view,project:{}}));
+  await new Promise(r=>setTimeout(r,20));
+  assert.equal(off.queryByTestId('thread-kanban'),null);
+  cleanup();
+  // no id cited → no lookup at all
+  const none=[];render(React.createElement(mod.ThreadKanban,{p:{kanbanCards:async ids=>{none.push(ids);return {available:true,tasks:[]};}},rec:{},view:{messages:[msg('nothing here')]},project:{}}));
+  await new Promise(r=>setTimeout(r,20));
+  assert.equal(none.length,0);
+});
+
+test('thread work: a plain word after "branche" is not a branch unless quoted or branch-shaped',()=>{
+  const w=mod.threadWork({},{messages:[{role:'assistant',content:'Sur la branche principale, puis branche `main` et branch: hotfix_2.'}]},{});
+  assert.deepEqual(w.branches,['main','hotfix_2']);
+});

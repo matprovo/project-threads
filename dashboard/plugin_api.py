@@ -394,6 +394,78 @@ class CheckBinary(BaseModel):
     path: str
 
 
+class KanbanLookup(BaseModel):
+    ids: list[str] = Field(default_factory=list, max_length=64)
+
+
+# Native Hermes Kanban, READ-ONLY. A thread links to a card only by the card's exact id (t_ + 8 hex,
+# as hermes_cli.kanban_db mints them) found in the thread's own messages; nothing is matched by title.
+# The board databases are opened `mode=ro` (no init, no migration, no write); boards come from the
+# native list_boards(). If the Kanban module or a database is not there, the card is simply not shown.
+KANBAN_ID = re.compile(r'^t_[0-9a-f]{8}$')
+KANBAN_MAX = 12
+KANBAN_FIELDS = ('id', 'title', 'status', 'assignee', 'branch_name')
+
+
+def _kanban_module():
+    try:
+        from hermes_cli import kanban_db  # type: ignore
+        return kanban_db
+    except Exception:
+        return None
+
+
+def kanban_lookup(ids, kb=None):
+    import sqlite3
+    from urllib.parse import quote
+    wanted = []
+    for i in ids or []:
+        if isinstance(i, str) and KANBAN_ID.match(i) and i not in wanted:
+            wanted.append(i)
+    wanted = wanted[:KANBAN_MAX]
+    kb = kb or _kanban_module()
+    if kb is None:
+        return {'available': False, 'reason': 'kanban.unavailable', 'tasks': []}
+    if not wanted:
+        return {'available': True, 'tasks': []}
+    try:
+        slugs = [b.get('slug') for b in kb.list_boards(include_archived=False) if isinstance(b, dict) and b.get('slug')]
+    except Exception:
+        slugs = []
+    default = getattr(kb, 'DEFAULT_BOARD', 'default')
+    if default not in slugs:
+        slugs.insert(0, default)
+    found, missing = {}, set(wanted)
+    for slug in slugs:
+        if not missing:
+            break
+        try:
+            path = Path(kb.kanban_db_path(slug))
+        except Exception:
+            continue
+        if not path.is_file():
+            continue
+        try:
+            con = sqlite3.connect('file:' + quote(str(path)) + '?mode=ro', uri=True, timeout=2)
+        except Exception:
+            continue
+        try:
+            con.row_factory = sqlite3.Row
+            marks = ','.join('?' * len(missing))
+            rows = con.execute('SELECT * FROM tasks WHERE id IN (' + marks + ')', tuple(missing)).fetchall()
+        except Exception:
+            rows = []
+        finally:
+            con.close()
+        for r in rows:
+            keys = r.keys()
+            task = {k: (r[k] if k in keys else None) for k in KANBAN_FIELDS}
+            task['board'] = slug
+            found[task['id']] = task
+            missing.discard(task['id'])
+    return {'available': True, 'tasks': [found[i] for i in wanted if i in found]}
+
+
 class SettingsPut(BaseModel):
     model_config = ConfigDict(extra='forbid')
     settings: dict
@@ -1290,6 +1362,11 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
         if body.harness not in HX.KNOWN or body.harness == HX.NATIVE:
             raise HTTPException(422, 'harness.unknown')
         return HX.check_binary(body.path)
+
+    @router.post('/kanban/lookup')
+    def kanban_cards(body: KanbanLookup):
+        # Read-only: the native Kanban cards whose exact ids the thread cited. Never writes.
+        return kanban_lookup(body.ids)
 
     @router.post('/workdir/check')
     def check_folder(body: CheckFolder):
