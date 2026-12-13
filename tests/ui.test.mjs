@@ -53,6 +53,30 @@ function fixture(settings){
 
 const until=async(fn,ms=3000)=>{const t=Date.now();for(;;){let r;try{r=await fn();}catch{r=false;}if(r)return r;if(Date.now()-t>ms)throw Error('timeout');await new Promise(z=>setTimeout(z,5));}};
 
+test('conflit de révision : relu et réappliqué, même sans statut HTTP (pont Desktop) et plusieurs fois de suite', async () => {
+  const bridge='Error invoking remote method \'hermes:api\': Error: 409: {"detail":"Revision conflict; reread before explicit retry"}';
+  assert.ok(mod.isConflict(Error(bridge)));
+  assert.ok(mod.isConflict({status:409}));
+  assert.ok(!mod.isConflict(Error('HTTP 409: {"detail":"project.running"}')),'another 409 is not a revision conflict');
+  assert.ok(!mod.isConflict(Error('boom')));
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const rest=f.ctx.rest;let clashes=3;
+  f.ctx.rest=async(path,o)=>{
+    if(o?.method==='PUT'&&path.endsWith('/project.json')&&clashes>0){
+      clashes--;   // another writer (Desktop-closed job) changed the file just before
+      const cur=JSON.parse(f.files['project.json'].text);cur.ext=(cur.ext||0)+1;
+      f.files['project.json']={name:'project.json',text:JSON.stringify(cur),sha256:'x'+clashes};
+    }
+    try{return await rest(path,o);}catch(e){if(e.status===409)throw Error(bridge);throw e;}
+  };
+  const p=mod.createProjects(sdk.host,f.ctx);await p.load();
+  await p.saveViews([{name:'Urgents',buckets:['waiting']}]);
+  const saved=JSON.parse(f.files['project.json'].text);
+  assert.equal(saved.ext,3,'the other writes are kept');
+  assert.equal(saved.views[0].name,'Urgents','our change is applied');
+  p.dispose();
+});
+
 test('parseDelegations / stripDelegations',()=>{
   const txt='Je confie ça à Alice.\n```hermes-delegate\n{"bot":"alice","chantier":"Export CSV","title":"Corriger l\\u2019export","task":"Analyse le bug."}\n```\nVoilà.';
   const d=mod.parseDelegations(txt);
@@ -146,7 +170,7 @@ test('Claude-like journey: cards → project, Agent principal centre, thread rig
   await until(()=>pc.state.views.main.running===false);
   // back to list
   fireEvent.click(v.getByRole('button',{name:'Retour aux fils'}));
-  await waitFor(()=>v.getByRole('region',{name:'Terminés'}));assert.ok(v.getByText('un deux trois'));
+  await waitFor(()=>v.getByRole('region',{name:'Terminés'}));assert.ok(within(v.getByRole('region',{name:'Terminés'})).getByText('un deux trois'));
   // context
   fireEvent.click(v.getByRole('tab',{name:'Context'}));
   fireEvent.change(v.getByRole('textbox',{name:'CONTEXT.md'}),{target:{value:'# demo\nCTX-NEW'}});
@@ -1839,18 +1863,39 @@ test('thread report row: the coordinator chat shows « Retour du fil » with a b
   fireEvent.click(v.getByRole('button',{name:'Ouvrir Projet d’origine'}));
   const row=await waitFor(()=>v.getByTestId('thread-report'));
   assert.equal(row.getAttribute('aria-label'),'Retour du fil « Export CSV » (Alice) · terminé');
-  assert.equal(within(row).getByTestId('report-title').textContent,'Export CSV');
-  assert.match(within(row).getByTestId('report-gist').textContent,/^Alice · terminé — Export corrigé\.$/);
-  assert.equal(within(row).queryByTestId('report-answer'),null,'answer folded by default');
+  const link=within(row).getByTestId('thread-link');
+  assert.match(link.textContent,/⌒\s*Export CSV/);
+  assert.match(within(row).getByTestId('report-answer').textContent,/Export corrigé\./,'the thread\'s answer is shown as text');
   assert.ok(!/THREAD REPORT|Réponse finale du fil/.test(row.textContent),'no raw envelope');
-  fireEvent.click(within(row).getByRole('button',{name:'Voir la réponse'}));
-  assert.match(within(row).getByTestId('report-answer').textContent,/Export corrigé\./);
-  fireEvent.click(within(row).getByRole('button',{name:'Masquer la réponse'}));
-  assert.equal(within(row).queryByTestId('report-answer'),null);
+  assert.equal(within(row).queryByTestId('thread-peek'),null);
+  fireEvent.mouseEnter(link);
+  const peek=within(row).getByTestId('thread-peek');
+  assert.match(within(peek).getByTestId('peek-status').textContent,/Terminé/);
+  assert.match(peek.textContent,/Export CSV/);assert.match(peek.textContent,/Alice/);
+  assert.match(within(peek).getByTestId('peek-gist').textContent,/Export corrigé\./);
   assert.ok(!/Dis à la personne/.test(v.getByRole('region',{name:'Agent principal'}).textContent),'the instruction to the coordinator is not shown as a user bubble');
-  fireEvent.click(within(row).getByRole('button',{name:'Ouvrir le fil'}));
+  // the coordinator's own message names the thread → a link to it, too
+  const mentions=await waitFor(()=>v.getByTestId('thread-mentions'));
+  assert.equal(within(mentions).getByTestId('thread-link').getAttribute('data-thread'),'thread-bbbb2222');
+  fireEvent.click(within(peek).getByRole('button',{name:'Ouvrir le fil'}));
   await waitFor(()=>v.getByRole('button',{name:'Retour aux fils'}));
   v.unmount();pc.dispose();
+});
+
+test('fil : liens de PR détectés (toute forge), fils cités, long retour replié, délégation = lien avec bulle', () => {
+  assert.deepEqual(mod.prLinks('voir https://github.com/o/r/pull/22, https://gitlab.example/g/p/-/merge_requests/7 et https://github.com/o/r/pull/22 ; pas https://github.com/o/r/issues/3'),
+    [{url:'https://github.com/o/r/pull/22',label:'#22'},{url:'https://gitlab.example/g/p/-/merge_requests/7',label:'#7'}]);
+  const threads={'thread-a':{title:'Export CSV'},'thread-b':{title:'Recette B'},'thread-c':{title:'ok'}};
+  assert.deepEqual(mod.mentionedThreads('Le fil export csv est fini, Recette B aussi. ok.',threads,['thread-b']).map(x=>x.key),['thread-a'],'title match, skip, 4 letters minimum');
+  const long='Début. '+'x'.repeat(900)+' FIN';
+  const v=render(React.createElement(mod.ReportCard,{report:{key:'thread-a',bot:'alice',status:'done',title:'Export CSV',answer:long+'\nPR : https://github.com/o/r/pull/9'},onOpenThread:()=>{}}));
+  assert.ok(!/FIN/.test(v.getByTestId('report-answer').textContent),'folded');
+  fireEvent.click(v.getByRole('button',{name:'Voir tout le retour'}));
+  assert.match(v.getByTestId('report-answer').textContent,/FIN/);
+  fireEvent.mouseEnter(v.getByTestId('thread-link'));
+  const pr=v.getByTestId('card-pr');assert.equal(pr.textContent,'#9');assert.equal(pr.getAttribute('href'),'https://github.com/o/r/pull/9');assert.equal(pr.getAttribute('target'),'_blank');
+  assert.ok(v.getByRole('button',{name:'Voir la PR'}));
+  v.unmount();
 });
 
 test('thread report: envelope from the Desktop-closed script (other language, leading blank, long answer) is recognized', () => {
@@ -1933,6 +1978,34 @@ test('back-and-forth: coordinator relaunches the same thread automatically, at m
   await until(()=>p.state.views.main.running===false&&!p.state.busy.main);
   await p.send('main','Continue encore un peu');
   await until(()=>p.record(key).auto_rounds===0);
+  p.dispose();
+});
+
+test('fil occupé : la consigne du coordinateur attend la fin du tour (pas de « tour déjà en cours »), puis part une seule fois',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  let n=0;const p=mod.createProjects(sdk.host,f.ctx,()=>'busykey-'+(++n));
+  await p.load();await p.openMain();
+  await p.send('main','Corrige l’export');
+  const mainRt=p.state.views.main.runtime;let seq=10;
+  const coord=async txt=>{f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:++seq,payload:{text:txt}});};
+  await coord('```hermes-delegate\n{"bot":"alice","chantier":"export","title":"Export","task":"Corrige."}\n```');
+  const key=await until(()=>{const t=Object.keys(p.state.project.threads);return t.length===1&&p.record(t[0]).session_id&&t[0];});
+  const th=f.sessions[p.record(key).session_id];const thRt=p.state.views[key].runtime;
+  await until(()=>!p.state.busy[key]&&!p.state.busy.new);
+  // the thread is still working (its first turn has not ended) and the coordinator relaunches it
+  th.running=true;p.state.views[key].running=true;
+  await until(()=>p.state.views.main.running===false&&!p.state.busy.main);
+  await p.send('main','Et ajoute un test');
+  await coord('```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Ajoute un test."}\n```');
+  await until(()=>p.state.delegations.some(d=>d.queued));
+  assert.ok(!p.state.delegations.some(d=>d.error),'no refusal');
+  assert.deepEqual(p.record(key).pending_followups.map(x=>x.task),['Ajoute un test.']);
+  assert.ok(!th.messages.some(m=>m.content.includes('Ajoute un test.')),'not sent during the turn');
+  // the turn ends → the waiting instruction goes out, once
+  th.running=false;f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:1,payload:{text:'Corrigé.'}});
+  await until(()=>th.messages.some(m=>m.content.includes('Ajoute un test.')));
+  await until(()=>!p.record(key).pending_followups);
+  assert.equal(th.messages.filter(m=>m.content.includes('Ajoute un test.')).length,1);
   p.dispose();
 });
 
