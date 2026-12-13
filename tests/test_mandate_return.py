@@ -103,6 +103,37 @@ class MandateReturn(Base):
         self.run_script()
         self.assertEqual(len(self.results()), 1, 'retry only after the retry delay')
 
+    def test_failure_after_admission_is_uncertain_and_never_resent(self):
+        from test_retour import mkdb
+        carol = mkdb(self.home / 'profiles' / 'carol' / 'state.db')
+        self.threads()
+        self.turn(self.alice, 'th-1', text='Fini.')
+        carol.execute('INSERT INTO messages (session_id, role, content) VALUES (?,?,?)',
+                      ('bc-1', 'user', '[MANDATE RESULT id=%s project=demo status=done source=bob]\n…' % self.mid))
+        carol.commit()
+        self.assertEqual(self.run_script(code=1), 0, 'already in the Bot Chat: recorded as sent, nothing sent')
+        self.assertEqual(self.results(), [])
+        self.assertEqual(self.record()['return']['state'], 'sent')
+
+    def test_nonzero_exit_once_admitted_is_uncertain(self):
+        from test_retour import mkdb
+        carol = mkdb(self.home / 'profiles' / 'carol' / 'state.db')
+        self.threads()
+        self.turn(self.alice, 'th-1', text='Fini.')
+        # the fake CLI "admits" the turn by writing it into carol's store, then exits 1
+        fake = self.tmp / 'fake_admit.py'
+        fake.write_text("import json,os,sys,sqlite3\nargs=sys.argv[1:]\nq=args[args.index('--query-file')+1]\n"
+                        "t=open(q,encoding='utf-8').read()\n"
+                        "open(os.environ['FAKE_LOG'],'a',encoding='utf-8').write(json.dumps({'argv':args,'text':t})+'\\n')\n"
+                        "d=sqlite3.connect(os.environ['CAROL_DB']);d.execute(\"INSERT INTO messages (session_id,role,content) VALUES ('bc-1','user',?)\",(t,));d.commit()\n"
+                        "sys.exit(1)\n")
+        self.env.update(HERMES_CLI='%s %s' % (sys.executable, fake), CAROL_DB=str(self.home / 'profiles' / 'carol' / 'state.db'))
+        self.run_script()
+        self.assertEqual(len(self.results()), 1)
+        self.assertEqual(self.record()['return']['state'], 'uncertain')
+        self.run_script()
+        self.assertEqual(len(self.results()), 1, 'never resent')
+
     def test_mandate_answered_by_the_coordinator_itself(self):
         self.project({})
         env = M.wrap_out_of_band('carol', 'Prépare l’export du mois.', self.mid)
