@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, {afterEach} from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {createRequire} from 'node:module';
@@ -9,7 +9,9 @@ for(const k of ['window','document','HTMLElement','Node','MutationObserver','Ele
 Object.defineProperty(globalThis,'navigator',{value:dom.window.navigator,configurable:true});
 globalThis.IS_REACT_ACT_ENVIRONMENT=true;
 const React=require('react');
-const {render,fireEvent,waitFor,within}=require('@testing-library/react');
+const {render,fireEvent,waitFor,within,cleanup}=require('@testing-library/react');
+// Isolation : un test qui échoue avant son unmount ne laisse pas son DOM aux suivants.
+afterEach(()=>cleanup());
 const reactPath=require.resolve('react'), jsxPath=require.resolve('react/jsx-runtime');
 // Par défaut : kit natif complet (Desktop récent). SDK_MOCK=min : build sans kit → replis du plugin.
 const SDK_MOCK=process.env.SDK_MOCK==='min'?'./sdk-mock.mjs':'./sdk-mock-native.mjs';
