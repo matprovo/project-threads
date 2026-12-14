@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.8.20';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.8.22';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -1057,6 +1057,9 @@ export const MESSAGES = {
     'pe.allowed': 'Allowed engines',
     'pe.restrict': 'Restrict this project to some engines',
     'pe.onlyNative': 'Only Hermes Native is enabled on this install. Enable other engines in Settings ▸ Plugins ▸ Project Threads ▸ Harnesses.',
+    'pe.detected': 'Installed on the machine that runs the sessions but not enabled yet: {list}. Enable them to choose them here, for a project, an agent or a thread. The default engine does not change and no existing thread is touched.',
+    'pe.enableAll': 'Enable them',
+    'pe.enableOne': 'Enable it',
     'pe.default': 'Project default engine',
     'pe.inheritGlobal': 'Install default ({engine})',
     'pe.defaultHint': 'For new threads when neither the thread nor the agent chooses.',
@@ -2010,6 +2013,9 @@ export const MESSAGES = {
     'pe.allowed': 'Moteurs autorisés',
     'pe.restrict': 'Limiter ce projet à certains moteurs',
     'pe.onlyNative': 'Seul Hermes Native est activé sur cette installation. Active d’autres moteurs dans Réglages ▸ Plugins ▸ Project Threads ▸ Moteurs.',
+    'pe.detected': 'Installés sur la machine des sessions mais pas encore activés : {list}. Active-les pour pouvoir les choisir ici, pour un projet, un agent ou un fil. Le moteur par défaut ne change pas et aucun fil existant n’est touché.',
+    'pe.enableAll': 'Les activer',
+    'pe.enableOne': 'L’activer',
     'pe.default': 'Moteur par défaut du projet',
     'pe.inheritGlobal': 'Défaut de l’installation ({engine})',
     'pe.defaultHint': 'Pour les nouveaux fils quand ni le fil ni l’agent ne choisit.',
@@ -5516,6 +5522,7 @@ function DeleteProjectDialog({ctx, p, name, onClose, onDeleted}) {
 // un moteur que le projet exclut. Changer ces réglages ne modifie aucun fil existant.
 export function SettingsEngines({ctx, p, setNotice}) {
   const project = p.state.project || {};
+  const [, repaint] = useState(0);
   const enabled = SETTINGS.harnesses?.enabled || [NATIVE_HARNESS];
   const [restrict, setRestrict] = useState(Array.isArray(project.access?.harnesses));
   const [allowed, setAllowed] = useState(() => Array.isArray(project.access?.harnesses) ? project.access.harnesses.slice() : enabled.slice());
@@ -5538,6 +5545,7 @@ export function SettingsEngines({ctx, p, setNotice}) {
   return jsx(ScrollPane, {gap: 16, label: t('settings.engines'), children: [
     jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [jsx('h2', {style: S.h2, children: t('settings.engines')}), saved ? jsx('span', {role: 'status', style: {...S.small, ...S.muted}, children: saved}) : null]}),
     jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.intro')}),
+    ctx ? jsx(DetectedEngines, {ctx, onEnabled: () => repaint(x => x + 1)}) : null,
     jsxs('section', {'aria-label': t('pe.allowed'), 'data-testid': 'pe-allowed', style: {...S.col, gap: 6}, children: [
       jsx(SectionLabel, {style: {padding: '4px 0'}, children: t('pe.allowed')}),
       jsxs('label', {style: {display: 'flex', alignItems: 'center', gap: 8, ...S.small}, children: [jsx(Check, {label: t('pe.restrict'), checked: restrict, onChange: () => { setSaved(''); setRestrict(v => !v); }}), t('pe.restrict')]}),
@@ -6935,6 +6943,33 @@ function PSGeneral({ctx}) {
   ]});
 }
 
+// Moteurs installés sur la machine des sessions mais pas encore activés : un clic les active pour
+// toute l'installation (settings.json, réversible ; le moteur par défaut ne change pas, aucun fil existant
+// n'est touché). Montré dans Réglages ▸ Moteurs et dans l'onglet Moteurs d'un projet.
+export function DetectedEngines({ctx, onEnabled}) {
+  const store = useSettingsStore(ctx), st = store.get(), conf = harnessConf(st.doc || {}), reg = st.registry;
+  const [busy, setBusy] = useState(false);
+  const probed = useRef(false);
+  useEffect(() => {
+    if (probed.current || st.loading || !st.meta || !reg || reg.missing) return;
+    if (reg.engines.some(e => !e.native && e.implemented && !e.probed)) { probed.current = true; store.probe(); }
+  }, [st.loading, !!st.meta, reg?.engines?.length]);
+  if (!reg || reg.missing || !st.meta) return null;
+  const ready = reg.engines.filter(e => !e.native && e.implemented && e.installed === true && !conf.enabled.includes(e.id));
+  if (!ready.length) return null;
+  const names = ready.map(e => e.label + (e.version ? ' ' + e.version : '')).join(', ');
+  const enable = async () => {
+    setBusy(true);
+    try { await store.save(d => ready.reduce((x, e) => toggleEngine(x, e.id, true), d)); onEnabled?.(); }
+    catch { /* the store shows the error */ }
+    setBusy(false);
+  };
+  return jsxs('div', {'data-testid': 'detected-engines', role: 'status', style: {display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: '8px 10px', borderRadius: 8,
+    border: '1px solid var(--ui-stroke-secondary)', background: 'var(--ui-bg-secondary, transparent)', ...S.small}, children: [
+    jsx('span', {style: {flex: 1, minWidth: 200}, children: t('pe.detected', {list: names})}),
+    jsx(Button, {size: 'sm', ...ND, style: NO_DRAG, 'data-testid': 'detected-engines-enable', disabled: busy, onClick: enable, children: t(ready.length > 1 ? 'pe.enableAll' : 'pe.enableOne')})]});
+}
+
 // Harnesses — moteurs, défaut global, détection, connexion, capacités, options propres.
 function EngineCard({e, conf, st, store}) {
   const enabled = conf.enabled.includes(e.id);
@@ -7044,6 +7079,7 @@ function PSHarnesses({ctx}) {
   if (!choices.some(e => e.id === conf.default)) choices.push({id: conf.default, label: harnessLabel(conf.default)});
   return jsx(PageFrame, {page: 'harnesses', store, intro: t('ps.harnesses.intro'), children: [
     jsx(NoContractBanner, {registry: reg}),
+    jsx(DetectedEngines, {ctx}),
     jsx(Row, {testid: 'ps-default-engine', title: t('ps.h.default'), description: t('ps.h.defaultHint'), action:
       jsx(Choice, {'aria-label': t('ps.h.default'), value: conf.default, disabled: !st.meta, onChange: e => store.save(d => setDefaultEngine(d, e.target.value)).catch(() => {}),
         children: choices.map(e => jsx('option', {value: e.id, children: e.label}, e.id))})}),
