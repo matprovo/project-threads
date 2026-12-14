@@ -41,8 +41,8 @@ export function applySettings(raw) {
   return SETTINGS;
 }
 // Harness contract (scripts/pt_harness.py is the authority; same vectors: tests/harness_cases.json).
-// The Desktop only needs the PREFERENCE (thread > agent in project > agent > project > global > Hermes
-// Native): an external engine runs on the service side (the supervisor), never in the Desktop.
+// The Desktop only needs the PREFERENCE (thread > agent in project > project > agent > global > Hermes
+// Native: the engine chosen for a project applies whatever agent the coordinator picks): an external engine runs on the service side (the supervisor), never in the Desktop.
 export const NATIVE_HARNESS = 'hermes-native';
 const HARNESS_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 export function preferredHarness(conf, project, bot, requested) {
@@ -53,8 +53,8 @@ export function preferredHarness(conf, project, bot, requested) {
   if (ok(requested)) return [requested, 'thread'];
   const inProject = p.agent_prefs && typeof p.agent_prefs === 'object' ? p.agent_prefs[bot] : null;
   if (inProject && ok(inProject.harness)) return [inProject.harness, 'agent'];
-  if (agents[bot] && ok(agents[bot].harness)) return [agents[bot].harness, 'agent'];
   if (p.defaults && ok(p.defaults.harness)) return [p.defaults.harness, 'project'];
+  if (agents[bot] && ok(agents[bot].harness)) return [agents[bot].harness, 'agent'];
   if (ok(hs.default) && hs.default !== NATIVE_HARNESS) return [hs.default, 'global'];
   return [NATIVE_HARNESS, 'default'];
 }
@@ -64,6 +64,15 @@ export const isExternal = rec => !!rec && typeof rec.harness === 'string' && rec
 const ENGINE_LABELS = {'hermes-native': 'Hermes', 'claude-code': 'Claude Code', codex: 'Codex', antigravity: 'Antigravity'};
 export const engineLabel = id => ENGINE_LABELS[id] || String(id || '');
 const externalEngines = () => (SETTINGS.harnesses?.enabled || []).filter(h => h !== NATIVE_HARNESS);
+// Ce que le coordinateur doit savoir des moteurs : celui d'un nouveau fil dans ce projet, les bots qui
+// font exception (préférence d'agent), et que le bot ne choisit pas le moteur.
+export function coordinatorEngines(project, bots, coord = '') {
+  const engine = preferredHarness(SETTINGS, project, '', null)[0];
+  const odd = (bots || []).filter(b => typeof b === 'string').map(b => [b, preferredHarness(SETTINGS, project, b, null)[0]]).filter(([, h]) => h !== engine);
+  return t('prompt.harnesses', {engine: engineLabel(engine), bot: project?.default_bot || t('prompt.botPlaceholder'),
+    exceptions: odd.length ? t('prompt.harnessExceptions', {list: odd.map(([b, h]) => botLabel(b) + ' → ' + engineLabel(h)).join(', ')}) : '',
+    list: [NATIVE_HARNESS, ...externalEngines()].join(', ')}) + (coord ? ' ' + t('prompt.harnessOwner', {coord: botLabel(coord)}) : '');
+}
 // Politique de moteurs d'un projet, validée avant écriture (mêmes valeurs que scripts/pt_harness.py
 // project_harness). allowed = null : tous les moteurs activés globalement ; Hermes Native y est toujours.
 export const PROJECT_SECURITY = Object.freeze({permission: ['read-only', 'workspace-write', 'full'], network: ['none', 'any'], data: ['local-only', 'any'],
@@ -432,8 +441,12 @@ export const MESSAGES = {
     'deleg.refused': 'Delegation refused ({bot}): {reason}',
     'deleg.followup': 'Follow-up handed to {bot}',
     'deleg.handed': 'Handed to {bot}',
-    'deleg.handoff': 'Handed to {bot} on {engine}: run by the Project Threads background task',
-    'prompt.harnesses': 'Execution engines: by default a thread runs on its bot in Hermes. To run one thread with another engine, add "harness":"<id>" to its hermes-delegate block (available: {list}). Only use it when the person asks for that engine.',
+    'deleg.handoff': 'Thread opened on {engine} (agent {bot}): the Project Threads background task starts it within 2 minutes',
+    'ext.waitingStart': 'Starting on {engine}: the Project Threads background task launches it within 2 minutes.',
+    'deleg.untitled': 'New thread',
+    'prompt.harnesses': 'Execution engine: each thread has a bot (the Hermes agent it is credited to) and an engine (what actually runs it). The engine is set in the project settings, NOT by you or by the bot: in this project, a new thread runs on {engine}{exceptions}. Never add a "harness" field and never pick a bot because its name evokes an engine; pick the bot for the work (by default {bot}). When you delegate, just say which thread you open and on which engine, e.g. “I am opening the thread “Title” on {engine}.”',
+    'prompt.harnessExceptions': ' (except {list})',
+    'prompt.harnessOwner': 'A thread on an engine other than Hermes runs in YOUR name ({coord}): it answers and signs as {coord}, whatever bot the block names.',
     'ext.noRun': 'No run for this thread yet.',
     'ext.state': '{engine}: {state}',
     'ext.session': 'Provider session: {id}',
@@ -1415,8 +1428,12 @@ export const MESSAGES = {
     'deleg.refused': 'Délégation refusée ({bot}) : {reason}',
     'deleg.followup': 'Suivi confié à {bot}',
     'deleg.handed': 'Confié à {bot}',
-    'deleg.handoff': 'Confié à {bot} sur {engine} : exécuté par la tâche de fond Project Threads',
-    'prompt.harnesses': 'Moteurs d’exécution : par défaut un fil tourne sur son bot dans Hermes. Pour faire tourner un fil sur un autre moteur, ajoute "harness":"<id>" à son bloc hermes-delegate (disponibles : {list}). Ne le fais que si la personne demande ce moteur.',
+    'deleg.handoff': 'Fil ouvert sur {engine} (agent {bot}) : la tâche de fond Project Threads le démarre d’ici 2 minutes',
+    'ext.waitingStart': 'Démarrage sur {engine} : la tâche de fond Project Threads le lance d’ici 2 minutes.',
+    'deleg.untitled': 'Nouveau fil',
+    'prompt.harnesses': 'Moteur d’exécution : chaque fil a un bot (l’agent Hermes à qui il est attribué) et un moteur (ce qui fait réellement le travail). Le moteur se règle dans les réglages du projet, PAS par toi ni par le bot : dans ce projet, un nouveau fil tourne sur {engine}{exceptions}. N’ajoute jamais de champ "harness" et ne choisis jamais un bot parce que son nom évoque un moteur ; choisis le bot selon le travail (par défaut {bot}). Quand tu délègues, dis simplement quel fil tu ouvres et sur quel moteur, par ex. « J’ouvre le fil « Titre » sur {engine}. »',
+    'prompt.harnessExceptions': ' (sauf {list})',
+    'prompt.harnessOwner': 'Un fil sur un autre moteur que Hermes tourne en TON nom ({coord}) : il répond et signe comme {coord}, quel que soit le bot nommé dans le bloc.',
     'ext.noRun': 'Pas encore d’exécution pour ce fil.',
     'ext.state': '{engine} : {state}',
     'ext.session': 'Session du fournisseur : {id}',
@@ -2820,7 +2837,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     if (forCoordinator) {
       const roster = (state.availableBots?.length ? state.availableBots : (state.project?.bots || [])).map(botLabel).join(', ');
       extra = '\n\n' + t('prompt.coordinator', {bot: state.project?.default_bot || t('prompt.botPlaceholder'), roster: roster || t('prompt.noneYet')});
-      if (externalEngines().length) extra += '\n' + t('prompt.harnesses', {list: [NATIVE_HARNESS, ...externalEngines()].join(', ')});
+      if (externalEngines().length) extra += '\n' + coordinatorEngines(state.project, state.availableBots?.length ? state.availableBots : (state.project?.bots || []), coordinatorBot());
       extra += '\n' + t('prompt.threadActions');
     } else extra = '\n\n' + t('prompt.threadStatus');
     extra += '\n\n' + autonomyPolicy(state.project);
@@ -3080,9 +3097,30 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     const engine = route || (isExternal(chantierRec) && chantierRec.review !== 'resolved' && chantierRec.status !== 'resolved' && (!d.harness || d.harness === chantierRec.harness)
       ? chantierRec.harness : preferredHarness(SETTINGS, state.project, d.bot, d.harness)[0]);
     if (engine !== NATIVE_HARNESS) {
-      if (!handedOff.has(ref)) { handedOff.add(ref); noteDelegation({bot: d.bot, title: d.title, handoff: engine}); }
+      if (!handedOff.has(ref)) {
+        handedOff.add(ref);
+        // Visible at once on the right: a placeholder the supervisor adopts (same ref) when it starts the
+        // engine. A follow-up on an existing chantier needs none (its thread is already listed).
+        let key = '';
+        const known = Object.entries(state.project.threads || {}).find(([, r]) => r && r.ref === ref);
+        if (known) key = known[0];
+        else if (!(chantierRec && isExternal(chantierRec)) && !doneRefs().includes(ref) && (state.project.bots || []).includes(d.bot)) {
+          key = 'thread-' + id();
+          const title = (d.title || summarize(d.task, 60) || t('deleg.untitled')).trim();
+          await update(p => {
+            if (Object.values(p.threads || {}).some(r => r && r.ref === ref)) return;
+            if (!p.threads || typeof p.threads !== 'object') p.threads = {};
+            p.threads[key] = {session_id: null, bot: coordinatorBot(), delegated_bot: d.bot, harness: engine, status: 'creating', title, summary: t('ext.waitingStart', {engine: engineLabel(engine)}),
+              created_at: now(), updated_at: now(), created_by: 'desktop', ref, chantier: projectSlug(d.chantier) || ''};
+          }).catch(() => { key = ''; });
+        }
+        noteDelegation({key: key || undefined, bot: coordinatorBot(), title: d.title, handoff: engine});
+      }
       return;
     }
+    // The supervisor routed it back to Hermes Native: the placeholder gives way to the real thread.
+    const ph = Object.entries(state.project.threads || {}).find(([, r]) => r && r.ref === ref && r.created_by === 'desktop' && !r.session_id && !r.run);
+    if (ph) await update(p => { if (p.threads?.[ph[0]] && !p.threads[ph[0]].run) delete p.threads[ph[0]]; }).catch(() => {});
     if (!(await claimDelegation(ref))) return;                // reserved (or just run) by the Desktop-closed job or another Desktop
     const slug = projectSlug(d.chantier);
     const existingKey = slug ? state.project.chantiers?.[slug] : '';

@@ -25,7 +25,7 @@ class External(TS.Supervisor):
         self.fake({})
 
     def settings(self, extra):
-        (self.root / 'settings.json').write_text(json.dumps({'labels': {'alice': 'Alice'}, 'language': 'fr', **extra}))
+        (self.root / 'settings.json').write_text(json.dumps({'labels': {'alice': 'Alice', 'default': 'Coordo'}, 'language': 'fr', **extra}))
 
     def fake(self, cfg):
         (self.tmp / 'fake-claude.json').write_text(json.dumps(cfg))
@@ -51,7 +51,8 @@ class External(TS.Supervisor):
         self.assertEqual(self.run_script(), 0)
         self.assertEqual(self.creates(), [], 'no Hermes Native thread for an external directive')
         (key, rec), = self.proj()['threads'].items()
-        self.assertEqual((rec['harness'], rec['bot'], rec['resolved_by'], rec['permission']), ('claude-code', 'alice', 'global', 'workspace-write'))
+        # Credited to the project's coordinator (the CLI answers in its name); the named bot is kept.
+        self.assertEqual((rec['harness'], rec['bot'], rec['delegated_bot'], rec['resolved_by'], rec['permission']), ('claude-code', 'default', 'alice', 'global', 'workspace-write'))
         self.assertIsNone(rec['session_id'], 'no fake Hermes session for an external thread')
         sid = rec['harness_session']['session_id']
         self.assertEqual(self.proj()['chantiers'], {'export-csv': key})
@@ -60,14 +61,18 @@ class External(TS.Supervisor):
         self.assertEqual(argv[argv.index('--session-id') + 1], sid)
         self.assertIn('--strict-mcp-config', argv)
         self.assertNotIn('ANTHROPIC_API_KEY', self.runs()[0]['env'])
+        # The thread knows whose it is: a persona from the person's own engine config never renames it.
+        first = json.loads((self.tmp / 'claude-prompts.log').read_text().splitlines()[0])
+        self.assertTrue(first.startswith('Tu es Coordo, l’agent de ce projet'), first[:120])
+        self.assertIn('le fil tourne sur Claude Code', first)
         self.run_script()                                   # settles the run, then reports it
         rec = self.proj()['threads'][key]
         self.assertEqual((rec['status'], rec['run_state']), ('idle', 'completed'))
         reports = [s for s in self.sent() if '[THREAD REPORT' in s['text']]
         self.assertEqual(len(reports), 1)
-        self.assertIn('thread=%s bot=alice status=done' % key, reports[0]['text'])
+        self.assertIn('thread=%s bot=default status=done' % key, reports[0]['text'])
         self.assertIn('Export corrigé', reports[0]['text'])
-        self.assertIn('Alice · claude-code', reports[0]['text'])
+        self.assertIn('Coordo · claude-code', reports[0]['text'])
         self.coord.execute('INSERT INTO messages (session_id, role, content) VALUES (?,?,?)', ('main-1', 'user', reports[0]['text']))
         self.coord.commit()
         self.run_script()
@@ -80,6 +85,31 @@ class External(TS.Supervisor):
         argv = self.runs()[-1]['argv']
         self.assertEqual(argv[argv.index('--resume') + 1], sid)
         self.assertEqual(len(self.proj()['threads']), 1)
+
+    def _ref(self):
+        from importlib import util
+        spec = util.spec_from_file_location('retour_x', TS.SCRIPT)
+        m = util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        return m.delegation_ref(m.parse_delegations(DIRECTIVE)[0])
+
+    def _placeholder(self, ref):
+        pj = self.root / 'projects' / 'demo' / 'project.json'
+        p = json.loads(pj.read_text())
+        p.setdefault('threads', {})['thread-desk0001'] = {'session_id': None, 'bot': 'alice', 'harness': 'claude-code', 'status': 'creating',
+                                                         'title': 'Export', 'summary': 'D\u00e9marrage', 'created_by': 'desktop', 'ref': ref, 'chantier': 'export-csv'}
+        pj.write_text(json.dumps(p))
+
+    def test_the_thread_the_desktop_already_shows_is_the_one_started(self):
+        self.directive()
+        self._placeholder(self._ref())
+        self.run_script()
+        (key, rec), = self.proj()['threads'].items()
+        self.assertEqual(key, 'thread-desk0001', 'the placeholder key is kept: no second thread on the right')
+        self.assertEqual((rec['harness'], rec['created_by'], rec['status']), ('claude-code', 'supervisor', 'active'))
+        self.assertTrue(rec.get('run'))
+        self.assertEqual(self.proj()['chantiers'], {'export-csv': 'thread-desk0001'})
+        self.wait_run()
 
     def test_logged_out_engine_is_stated_and_waits_for_the_person(self):
         self.fake({'auth': {'authMethod': 'none'}, 'auth_code': 1})
@@ -96,8 +126,10 @@ class External(TS.Supervisor):
         self.settings({'harnesses': {'enabled': ['claude-code'], 'default': 'claude-code', 'on_unavailable': 'next',
                                      'engines': {'claude-code': {'binary': str(self.tmp / 'absent')}}}})
         self.directive()
+        self._placeholder(self._ref())
         self.run_script()
         self.assertEqual(self.proj()['main']['harness_routes'].popitem()[1], 'hermes-native')
+        self.assertNotIn('thread-desk0001', self.proj().get('threads', {}), 'the placeholder gives way to the native thread')
         self.run_script()
         self.assertEqual(len(self.creates()), 1, 'the native path created the thread')
         (key, rec), = self.proj()['threads'].items()

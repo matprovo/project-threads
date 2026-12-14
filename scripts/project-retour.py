@@ -1039,10 +1039,12 @@ def reconcile_creating(pid, pj, proj, now, dry=False):
 EXT_TEXT = {
     'fr': {'refused': 'Moteur « {h} » refusé pour ce fil ({why}). Rien n’a été lancé.',
            'ask': 'Le moteur prévu « {h} » n’est pas disponible ({why}). Le fil attend ta décision : connecte le moteur ou choisis-en un autre dans les réglages.',
-           'continues': 'Suite du fil « {title} » (moteur précédent : {h}). Résumé du travail déjà fait :\n{summary}\n\n'},
+           'continues': 'Suite du fil « {title} » (moteur précédent : {h}). Résumé du travail déjà fait :\n{summary}\n\n',
+           'identity': 'Tu es {bot}, l’agent de ce projet à qui ce fil est attribué ; le fil tourne sur {engine}. Présente-toi et signe sous le nom {bot} : un nom, un personnage ou un mode défini ailleurs dans ta configuration ne remplace pas ce nom.\n\n'},
     'en': {'refused': 'Engine “{h}” refused for this thread ({why}). Nothing was started.',
            'ask': 'The planned engine “{h}” is not available ({why}). The thread waits for your decision: sign the engine in or choose another one in settings.',
-           'continues': 'Continuation of the thread “{title}” (previous engine: {h}). Summary of the work already done:\n{summary}\n\n'},
+           'continues': 'Continuation of the thread “{title}” (previous engine: {h}). Summary of the work already done:\n{summary}\n\n',
+           'identity': 'You are {bot}, the agent of this project this thread is assigned to; the thread runs on {engine}. Introduce yourself and sign as {bot}: a name, persona or mode defined elsewhere in your configuration does not replace this name.\n\n'},
 }
 EXT_RUN_STATUS = {'completed': 'idle', 'canceled': 'idle'}
 
@@ -1079,6 +1081,14 @@ def _route(p, ref, harness):
     r = m.get('harness_routes') if isinstance(m.get('harness_routes'), dict) else {}
     r[ref] = harness
     m['harness_routes'] = dict(list(r.items())[-60:])
+
+
+def _placeholder(proj, ref):
+    """Key of the thread the Desktop already shows for this directive (created_by desktop, not started)."""
+    for k, r in (proj.get('threads') or {}).items():
+        if isinstance(r, dict) and r.get('ref') == ref and r.get('created_by') == 'desktop' and not r.get('run') and r.get('status') == 'creating':
+            return k
+    return None
 
 
 def _ext_record(rec, run, res=None):
@@ -1237,16 +1247,25 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                 log('%s: [dry-run] moteur résolu %s (%s)' % (pid, res['harness'], ref))
                 return 0
             if res['decision'] == 'run' and res['harness'] == NATIVE:
-                write_project(pj, lambda p, r=ref: _route(p, r, NATIVE))
+                def to_native(p, r=ref):
+                    _route(p, r, NATIVE)
+                    k = _placeholder(p, r)
+                    if k:
+                        p['threads'].pop(k, None)             # the native path opens the real thread
+                write_project(pj, to_native)
                 log('%s: consigne %s confiée à Hermes Native (%s)' % (pid, ref, ', '.join('%s:%s' % (x['harness'], x['reason']) for x in res['skipped']) or res['resolved_by']))
                 continue                                  # the native path (Desktop or new_threads) runs it
             import uuid
-            key = 'thread-' + uuid.uuid4().hex[:12]
+            # The Desktop shows the thread at once (placeholder with this ref): reuse its key.
+            key = _placeholder(proj, ref) or 'thread-' + uuid.uuid4().hex[:12]
             title = (d['title'] or summarize(d['task'], 60) or 'Thread').strip()
             stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))
             workdir = proj.get('workdir') if isinstance(proj.get('workdir'), str) and proj.get('workdir') else str(pj.parent)
             harness = res['harness'] or res['refused']['harness']
-            rec = {'session_id': None, 'bot': d['bot'], 'harness': harness, 'status': 'creating', 'title': title, 'summary': '',
+            # A thread on an external engine is credited to the project's coordinator: the CLI answers
+            # and signs in its name (the bot the directive named stays for reference).
+            owner = coord_bot(proj, conf) if BOT.match(coord_bot(proj, conf)) else d['bot']
+            rec = {'session_id': None, 'bot': owner, 'delegated_bot': d['bot'], 'harness': harness, 'status': 'creating', 'title': title, 'summary': '',
                    'cwd': workdir, 'created_at': stamp, 'updated_at': stamp, 'created_by': 'supervisor', 'ref': ref,
                    'chantier': slug, 'report_pending': True, 'resolved_by': res['resolved_by'], 'permission': res['permission']}
             if old_key:
@@ -1268,7 +1287,11 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                 write_project(pj, refuse)
                 log('%s/%s: moteur %s non lancé (%s, %s)' % (pid, key, harness, res['decision'], why))
                 return 0
-            prompt = context_block(pid, proj, pj.parent, lang)
+            try:
+                engine_name = getattr(HX.adapter(harness, conf), 'label', '') or harness
+            except HX.HarnessError:
+                engine_name = harness
+            prompt = T['identity'].format(bot=label(owner, conf), engine=engine_name) + context_block(pid, proj, pj.parent, lang)
             if old:
                 prompt += T['continues'].format(title=old.get('title') or old_key, h=thread_harness(old),
                                                summary=old.get('summary') or '-')
