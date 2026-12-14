@@ -687,6 +687,10 @@ test('top controls are no-drag and the header reserves the native window-control
   const cv = render(React.createElement(mod.CoordinatorBotPicker, {p, setNotice: () => {}}));
   const sel = cv.getByRole('combobox', {name: 'Bot du coordinateur'});
   assert.equal(sel.getAttribute('data-app-region'), 'no-drag');
+  // Kit natif : le Select de Hermes (menu aux jetons natifs, lisible en thème sombre) ; sinon <select>
+  // avec color-scheme et des options aux couleurs explicites (« blanc sur blanc » sinon).
+  if (process.env.SDK_MOCK !== 'min') assert.equal(sel.getAttribute('data-slot'), 'select');
+  else { assert.equal(sel.style.colorScheme, 'light dark'); assert.ok(sel.querySelector('option').getAttribute('style').includes('--ui-text-primary')); }
   assert.equal(cv.getByRole('combobox', {name: 'Bot du coordinateur'}).value, 'alice');
   cv.unmount();
   // Le pilote reste verrouillé : pas de sélecteur de coordinateur.
