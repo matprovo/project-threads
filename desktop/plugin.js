@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.8.23';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.8.24';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -815,6 +815,8 @@ export const MESSAGES = {
     'ctx.attach': 'attach',
     // project page and gallery
     'page.allProjects': 'All projects',
+    'guard.title': 'This part of Project Threads failed to display.',
+    'guard.retry': 'Try again',
     'page.projects': 'Projects',
     'page.threadsContext': 'Threads · Context',
     'page.threads': 'Threads',
@@ -1790,6 +1792,8 @@ export const MESSAGES = {
     'ctx.attached': 'joint',
     'ctx.attach': 'joindre',
     'page.allProjects': 'Tous les projets',
+    'guard.title': 'Cette partie de Project Threads n\u2019a pas pu s\u2019afficher.',
+    'guard.retry': 'R\u00e9essayer',
     'page.projects': 'Projets',
     'page.threadsContext': 'Threads · Context',
     'page.threads': 'Threads',
@@ -4077,14 +4081,10 @@ function Field(props) {
   if (sdk.Input) return jsx(sdk.Input, {...ND, ...props, style: {...NO_DRAG, ...props.style}});
   return jsx('input', {...ND, ...props, style: {...S.input, ...props.style}});
 }
-// Liste déroulante : <select> natif du navigateur, habillé aux variables de thème. Le Select du kit
-// Hermes (Radix, rendu en portail) n'a pas d'API « value/onChange » compatible formulaire : limite
-// assumée, à migrer quand un usage le justifie.
-// Liste déroulante. Quand le kit Hermes expose son Select (Radix, menu en portail aux jetons natifs),
-// on l'utilise : les options se lisent en thème clair comme sombre. Sinon, <select> du navigateur avec
-// fond et texte explicites sur chaque option (Electron/Windows dessinait sinon un texte clair sur fond
-// blanc : « on ne voit rien »). Radix refuse la valeur '' : elle passe par une valeur sentinelle.
-const EMPTY_CHOICE = '__pt_none__';
+// Liste déroulante : <select> du navigateur, habillé aux variables de thème, avec fond et texte
+// explicites sur chaque option (Electron/Windows dessinait sinon un texte clair sur fond blanc).
+// Le Select du kit Hermes n'est PAS utilisé : dans Hermes Desktop 1.0.x ses items sont des MenuItem qui
+// exigent un Menu parent, et la page entière plantait (« `MenuItem` must be used within `Menu` », 0.8.23).
 const OPTION_STYLE = {background: 'var(--ui-bg-elevated, var(--ui-bg-secondary, Canvas))', color: 'var(--ui-text-primary, CanvasText)'};
 function choiceOptions(children) {
   const out = [];
@@ -4092,16 +4092,8 @@ function choiceOptions(children) {
   walk(children);
   return out;
 }
-const NATIVE_SELECT = () => !!(sdk.Select && sdk.SelectTrigger && sdk.SelectContent && sdk.SelectItem && sdk.SelectValue);
 function Choice({children, value, onChange, disabled, style, ...rest}) {
   const options = choiceOptions(children);
-  if (NATIVE_SELECT()) {
-    const enc = v => (v === '' ? EMPTY_CHOICE : String(v ?? ''));
-    return jsxs(sdk.Select, {value: enc(value), disabled, onValueChange: v => onChange?.({target: {value: v === EMPTY_CHOICE ? '' : v}}), children: [
-      jsx(sdk.SelectTrigger, {size: 'sm', ...ND, 'aria-label': rest['aria-label'], title: rest.title, style: {...NO_DRAG, minWidth: 0, ...style}, children: jsx(sdk.SelectValue, {})}, 't'),
-      jsx(sdk.SelectContent, {children: options.map(o => jsx(sdk.SelectItem, {value: enc(o.value), disabled: o.disabled, children: o.label}, enc(o.value)))}, 'c')
-    ]});
-  }
   return jsx('select', {...ND, ...rest, value, onChange, disabled, style: {...S.input, colorScheme: 'light dark', ...style},
     children: options.map(o => jsx('option', {value: o.value, disabled: o.disabled, style: OPTION_STYLE, children: o.label}, o.value))});
 }
@@ -4146,6 +4138,21 @@ class Safe extends Component {
   render() { return this.state.failed ? jsx('div', {style: {whiteSpace: 'pre-wrap'}, children: this.props.text}) : this.props.children; }
 }
 const Prose = ({text}) => jsx(Safe, {text, children: jsx(MessageTextContent, {text, media: false})});
+// Garde de rendu : une erreur dans un composant (kit natif qui change d'une version de Hermes à l'autre,
+// donnée inattendue) affiche un encart avec « Réessayer » au lieu de faire tomber toute la page.
+export class RenderGuard extends Component {
+  constructor(p) { super(p); this.state = {error: null}; }
+  static getDerivedStateFromError(error) { return {error}; }
+  componentDidCatch(error) { try { console.error('[hermes-projects] render error', error); } catch { /* console absente */ } }
+  render() {
+    const {error} = this.state;
+    if (!error) return this.props.children;
+    return jsxs('div', {role: 'alert', 'data-testid': 'render-guard', style: {margin: 16, padding: 12, border: '1px solid var(--ui-stroke-secondary)', borderRadius: 8, display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'flex-start'}, children: [
+      jsx('strong', {style: {fontSize: 13}, children: t('guard.title')}),
+      jsx('code', {style: {...S.small, ...S.muted, whiteSpace: 'pre-wrap', userSelect: 'text'}, children: String(error?.message || error)}),
+      jsx(Button, {variant: 'outline', size: 'sm', ...ND, style: NO_DRAG, onClick: () => this.setState({error: null}), children: t('guard.retry')})]});
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Images renvoyées par les bots. Le gateway Hermes livre un fichier par une ligne `MEDIA:<chemin>`
@@ -6658,7 +6665,8 @@ function OpenProject({ctx, entry, controller, onBack}) {
   ]});
 }
 
-export function ProjectsPage({ctx, controller}) {
+export function ProjectsPage(props) { return jsx(RenderGuard, {children: jsx(ProjectsPageBody, props)}); }
+function ProjectsPageBody({ctx, controller}) {
   // Language: applied before the first render, re-rendered on change (Settings → General).
   const [, setLang] = useState(() => applyLocalePref(ctx));
   useEffect(() => onLocaleChange(setLang), []);
@@ -7469,7 +7477,7 @@ export function PluginSettingsDialog({ctx, onClose}) {
 // Renvoie le mode retenu ('page' | 'area' | 'none') pour que la galerie propose le repli au besoin.
 export function registerPluginSettings(ctx, mod = sdk) {
   applyLocalePref(ctx);
-  const render = page => () => jsx(SettingsPage, {ctx, page});
+  const render = page => () => jsx(RenderGuard, {children: jsx(SettingsPage, {ctx, page})});
   const children = SETTINGS_PAGES.filter(p => p !== 'general').map(id => ({id, title: t('ps.page.' + id), render: render(id)}));
   const page = {id: 'settings', title: DISPLAY_NAME, icon: 'folder-library', order: 50, render: render('general'), children};
   if (typeof ctx.registerSettingsPage === 'function') { ctx.registerSettingsPage(page); return 'page'; }
