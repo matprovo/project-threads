@@ -21,6 +21,7 @@ if H is None:   # imported directly (tests, tools): load the contract next to th
     sys.modules['pt_harness'] = H
     _spec.loader.exec_module(H)
 Adapter, HarnessError, PERMISSION_LEVELS, MODEL_RE, UUID_RE = H.Adapter, H.HarnessError, H.PERMISSION_LEVELS, H.MODEL_RE, H.UUID_RE
+effort_choices = H.effort_choices
 VERSION_RE, LIMIT_TEXT, TEXT_MAX = H.VERSION_RE, H.LIMIT_TEXT, H.TEXT_MAX
 child_env, redact, version_tuple, _run = H.child_env, H.redact, H.version_tuple, H._run
 
@@ -51,7 +52,7 @@ class ClaudeCode(Adapter):
     AUTH_ERRORS = ('authentication_failed', 'oauth_org_not_allowed', 'account_on_hold', 'cloud_credential_error')
     FLAGS = ('--session-id', '--resume', '--fork-session', '--output-format', '--permission-mode', '--permission-prompts',
              '--setting-sources', '--strict-mcp-config', '--mcp-config', '--bare', '--json-schema', '--max-turns',
-             '--disable-slash-commands', '--model', '--verbose', '--input-format')
+             '--disable-slash-commands', '--model', '--verbose', '--input-format', '--effort')
 
     @property
     def auth_mode(self):
@@ -109,11 +110,26 @@ class ClaudeCode(Adapter):
             return {**res, 'state': 'blocked', 'reason': 'not_api', 'detail': 'auth_mode "api" needs ANTHROPIC_API_KEY in the service environment'}
         return {**res, 'state': 'ok'}
 
-    def help_flags(self):
+    def help_text(self):
         b = self.binary()
         code, out, err = _run([b, '--help'], self.env(), 15) if b else (None, '', '')
-        text = out + err
+        return out + err
+
+    def help_flags(self):
+        text = self.help_text()
         return {f for f in self.FLAGS if re.search(r'(?<![\w-])' + re.escape(f) + r'(?![\w-])', text)}
+
+    def list_models(self):
+        """Claude Code has no CLI command that lists models (aliases or full names go to --model): the
+        CLI's own default, or an id typed by the person. The effort levels are read from `claude --help`
+        when it lists them for --effort; they depend on the model, and the CLI refuses one it does not take."""
+        text = self.help_text() if self.binary() else ''
+        out = {'source': 'none', 'command': None, 'models': [], 'efforts': None, 'effort_flag': False}
+        levels = effort_choices(text, '--effort')
+        if levels is not None:
+            out['effort_flag'] = True
+            out['efforts'] = levels or None
+        return out
 
     def probe(self, detect=None):
         detect = detect or self.detect()
@@ -130,7 +146,7 @@ class ClaudeCode(Adapter):
             'approvals.delegated': False,                     # needs the session level (--permission-prompt-tool / SDK)
             'approvals.denials_reported': ok,                 # permission_denied events + result.permission_denials
             'permission.levels': [lv for lv in PERMISSION_LEVELS if ok],
-            'network.restrict': 'partial', 'model.local': False, 'models.list': False, 'models.select': '--model' in flags,
+            'network.restrict': 'partial', 'model.local': False, 'models.list': False, 'models.select': '--model' in flags, 'effort.select': '--effort' in flags,
             'usage.cost': ok, 'usage.quota': False, 'worktree.native': False, 'guard.project_config': guard,
             'permission.prompts_none': '--permission-prompts' in flags,
         }
@@ -145,7 +161,7 @@ class ClaudeCode(Adapter):
         return m
 
     # -- run ----------------------------------------------------------------------------------
-    def command(self, manifest, *, session_id, resume, permission, model=None):
+    def command(self, manifest, *, session_id, resume, permission, model=None, effort=None):
         """argv for one turn. The prompt goes on stdin (from a 0600 file), never on the command line."""
         caps = (manifest or {}).get('capabilities') or {}
         b = ((manifest or {}).get('detected') or {}).get('binary') or self.binary()
@@ -172,6 +188,10 @@ class ClaudeCode(Adapter):
         m = model or self.options.get('model')
         if m and MODEL_RE.match(m):
             argv += ['--model', m]
+        if effort and H.EFFORT_RE.match(effort):
+            if '--effort' not in ((manifest or {}).get('flags') or []):
+                raise HarnessError('invalid_request', 'this Claude Code has no --effort: choose no reasoning level for the project')
+            argv += ['--effort', effort]
         if self.options.get('max_turns'):
             argv += ['--max-turns', str(self.options['max_turns'])]
         return argv

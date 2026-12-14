@@ -13,6 +13,7 @@ default). `danger-full-access` and the approval bypass are never used: the 'full
 """
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import sys
@@ -29,6 +30,30 @@ if H is None:
 THREAD_ID = re.compile(r'^[0-9A-Za-z][0-9A-Za-z-]{7,63}$')
 
 
+def parse_codex_catalog(data) -> list:
+    """Models from Codex's JSON catalog, whatever the exact envelope ({models:[…]} or […]) and key case."""
+    items = data.get('models') if isinstance(data, dict) else data
+    out = []
+    for m in (items if isinstance(items, list) else [])[:200]:
+        if not isinstance(m, dict) or m.get('hidden') is True or m.get('visibility') in ('hide', 'hidden'):
+            continue
+        mid = next((m[k] for k in ('slug', 'id', 'model') if isinstance(m.get(k), str) and H.MODEL_RE.match(m[k])), None)
+        if not mid:
+            continue
+        levels = []
+        for k in ('supported_reasoning_levels', 'supportedReasoningEfforts', 'supported_reasoning_efforts'):
+            for e in (m.get(k) or []) if isinstance(m.get(k), list) else []:
+                v = e if isinstance(e, str) else (e.get('effort') or e.get('reasoningEffort')) if isinstance(e, dict) else None
+                if isinstance(v, str) and H.EFFORT_RE.match(v) and v not in levels:
+                    levels.append(v)
+        dflt = next((m[k] for k in ('default_reasoning_level', 'defaultReasoningEffort', 'default_reasoning_effort')
+                     if isinstance(m.get(k), str) and H.EFFORT_RE.match(m[k])), None)
+        label = next((m[k] for k in ('display_name', 'displayName') if isinstance(m.get(k), str)), mid)
+        out.append({'id': mid, 'label': label[:80], 'efforts': levels or None, 'default_effort': dflt,
+                    'default': bool(m.get('isDefault') or m.get('is_default'))})
+    return out
+
+
 class Codex(H.Adapter):
     id, label = 'codex', 'Codex'
     BINARY_NAMES = ('codex',)
@@ -36,7 +61,7 @@ class Codex(H.Adapter):
     LOGIN = 'codex login'
     MIN_VERSION = (0, 30, 0)
     SANDBOX = {'read-only': 'read-only', 'workspace-write': 'workspace-write'}
-    FLAGS = ('--json', '--sandbox', '--skip-git-repo-check', '--model', '--output-schema', '--cd', '--ignore-rules')
+    FLAGS = ('--json', '--sandbox', '--skip-git-repo-check', '--model', '--output-schema', '--cd', '--ignore-rules', '--config')
     AUTH_TEXT = re.compile(r'not logged in|unauthori[sz]ed|\b401\b|please (?:run )?.?codex login|login required|token (?:has )?expired', re.I)
 
     @property
@@ -117,7 +142,27 @@ class Codex(H.Adapter):
         m['flags'] = sorted(flags) + (['resume'] if resume else [])
         return m
 
-    def command(self, manifest, *, session_id, resume, permission, model=None):
+    def list_models(self):
+        """Codex's own catalog: `codex debug models` prints it as JSON (id, display name, the reasoning
+        levels each model supports and its default). Read as given, nothing kept in the plugin."""
+        out = {'source': 'none', 'command': 'codex debug models', 'models': [], 'efforts': None, 'effort_flag': True}
+        b = self.binary()
+        if not b:
+            return out
+        code, txt, err = H._run([b, 'debug', 'models'], self.env(), 20)
+        if code != 0:
+            out['error'] = H.redact((err or txt or 'exit %s' % code).strip(), 200)
+            return out
+        try:
+            data = json.loads(txt)
+        except ValueError:
+            out['error'] = 'unreadable catalog'
+            return out
+        out['models'] = parse_codex_catalog(data)
+        out['source'] = 'cli' if out['models'] else 'none'
+        return out
+
+    def command(self, manifest, *, session_id, resume, permission, model=None, effort=None):
         caps = (manifest or {}).get('capabilities') or {}
         b = ((manifest or {}).get('detected') or {}).get('binary') or self.binary()
         if not caps.get('run.headless'):
@@ -128,6 +173,8 @@ class Codex(H.Adapter):
         m = model or self.options.get('model')
         if m and H.MODEL_RE.match(m):
             argv += ['--model', m]
+        if effort and H.EFFORT_RE.match(effort):
+            argv += ['--config', 'model_reasoning_effort="%s"' % effort]    # TOML string, documented config key
         if resume:
             if not caps.get('session.resume') or not THREAD_ID.match(str(session_id or '')):
                 raise H.HarnessError('invalid_request', 'cannot resume this Codex thread')

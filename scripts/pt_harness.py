@@ -53,6 +53,7 @@ BOT = re.compile(r'^[a-z0-9][a-z0-9_-]{0,62}$')
 RUN_ID = re.compile(r'^r-[0-9a-f]{12}$')
 UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 MODEL_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}$')
+EFFORT_RE = re.compile(r'^[a-z][a-z0-9-]{1,23}$')     # a reasoning level as the engine names it
 
 # Normalized run states (feed the Threads buckets) and error categories.
 STATES = ('queued', 'starting', 'running', 'waiting_approval', 'waiting_input', 'completed', 'failed',
@@ -191,6 +192,23 @@ def project_engine(project):
     The install default only seeds NEW projects (see seed_engine); it is never read here."""
     p = project_harness(project)
     return (p['default'], 'project') if p['default'] else (NATIVE, 'default')
+
+
+def project_engine_options(project, harness) -> dict:
+    """Model and reasoning level chosen in the project for `harness` (project.json
+    defaults.harness_options.<harness> = {model, effort}); each engine keeps its own choice, so going
+    back to an engine finds it again. {} = the engine's own defaults. Independent of the model of the
+    coordinator's Hermes profile, which this never reads nor changes."""
+    p = project if isinstance(project, dict) else {}
+    d = p.get('defaults') if isinstance(p.get('defaults'), dict) else {}
+    o = (d.get('harness_options') or {}).get(harness) if isinstance(d.get('harness_options'), dict) else None
+    out = {}
+    if isinstance(o, dict):
+        if isinstance(o.get('model'), str) and MODEL_RE.match(o['model']):
+            out['model'] = o['model']
+        if isinstance(o.get('effort'), str) and EFFORT_RE.match(o['effort']):
+            out['effort'] = o['effort']
+    return out
 
 
 def seed_engine(conf) -> str:
@@ -414,6 +432,24 @@ def version_tuple(v):
 # Adapters
 # ---------------------------------------------------------------------------------------------------
 
+def effort_choices(help_text: str, flag: str):
+    """The levels a CLI's --help lists for `flag` (None when the flag is absent, [] when it lists none):
+    quoted choices (`(choices: "low", "high")`) or a short comma/pipe-separated run of words."""
+    m = re.search(r'(?<![\w-])' + re.escape(flag) + r'(?![\w-])', help_text or '')
+    if not m:
+        return None
+    rest = help_text[m.end():]
+    nxt = re.search(r'\n\s*-{1,2}[A-Za-z]', rest)
+    seg = rest[:nxt.start()] if nxt else rest[:400]
+    quoted = re.findall(r'"([a-z][a-z0-9-]{1,23})"', seg)
+    if len(quoted) >= 2:
+        return list(dict.fromkeys(quoted))
+    run = re.search(r'\b([a-z][a-z0-9-]{1,23}(?:\s*[,|]\s*(?:or\s+)?[a-z][a-z0-9-]{1,23}){1,11})\b', seg)
+    if run:
+        return [w for w in dict.fromkeys(re.findall(r'[a-z][a-z0-9-]{1,23}', run.group(1))) if w != 'or']
+    return []
+
+
 class Adapter:
     id = ''
     label = ''
@@ -464,8 +500,16 @@ class Adapter:
     def env(self) -> dict:                          # allow-listed child environment
         return child_env(base=self.base_env)
 
-    def command(self, manifest, *, session_id, resume, permission, model=None) -> list:
+    def command(self, manifest, *, session_id, resume, permission, model=None, effort=None) -> list:
         raise NotImplementedError
+
+    def list_models(self) -> dict:
+        """The engine's OWN catalog, read from its CLI when it offers one (never a list kept in the plugin):
+        {source: 'cli'|'none', command, models: [{id, label, efforts?, default_effort?, default?, orchestrator?}],
+        efforts: [..]|None (levels valid for any model), effort_flag: bool, error?}. 'none' = the CLI has no
+        catalog: its default model, or an id typed by the person (checked against MODEL_RE; the engine
+        itself refuses an unknown id at the first turn, and nothing falls back)."""
+        return {'source': 'none', 'command': None, 'models': [], 'efforts': None, 'effort_flag': False}
 
     def stdin_payload(self, prompt: str) -> str:    # what the tool reads on stdin (default: the prompt itself)
         return prompt
@@ -692,7 +736,8 @@ def _append_events(pdir: Path, run: dict, events) -> None:
 
 
 def start(pdir: Path, ad: Adapter, manifest: dict, *, thread: str, bot: str, prompt: str, cwd: str, permission: str,
-          session_id: str | None = None, model: str | None = None, mandate: str | None = None, wrapper=None) -> dict:
+          session_id: str | None = None, model: str | None = None, mandate: str | None = None, wrapper=None,
+          effort: str | None = None) -> dict:
     """Start one turn, detached. The run record (state 'starting', session id when the tool lets us
     choose it) is written BEFORE the process exists: a crash between the two is reconciled as
     'unknown' by poll() and never relaunched. Returns the run record."""
@@ -704,13 +749,15 @@ def start(pdir: Path, ad: Adapter, manifest: dict, *, thread: str, bot: str, pro
         raise HarnessError('invalid_request', 'working folder missing')
     resume = bool(session_id)
     sid = session_id or str(uuid.uuid4())
-    argv = ad.command(manifest, session_id=sid, resume=resume, permission=permission, model=model)
+    kw = {'effort': effort} if effort and EFFORT_RE.match(effort) else {}
+    argv = ad.command(manifest, session_id=sid, resume=resume, permission=permission, model=model, **kw)
     rid = 'r-' + uuid.uuid4().hex[:12]
     d = runs_dir(pdir)
     run = {'id': rid, 'contract': CONTRACT, 'thread': thread, 'bot': bot, 'harness': ad.id,
            'harness_version': ((manifest or {}).get('detected') or {}).get('version'),
            'session_id': sid if (resume or (manifest.get('capabilities') or {}).get('session.preassign_id')) else None,
            'resumed': resume, 'cwd': str(cwd), 'permission': permission, 'mandate': mandate,
+           'model': model if model and MODEL_RE.match(model) else None, 'effort': kw.get('effort'),
            'state': 'starting', 'started_at': now_iso(), 'pid': None, 'last_event_seq': 0, 'out_offset': 0,
            'result': None, 'error': None, 'argv': argv}
     save_run(pdir, run)

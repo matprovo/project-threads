@@ -1115,7 +1115,8 @@ def _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, session_id=
     rec = (proj.get('threads') or {}).get(key) or {}
     perm = (res or {}).get('permission') or rec.get('permission') or HX.effective_permission(conf, proj, rec.get('bot'))
     return HX.start(pj.parent, ad, st.get('manifest') or {}, thread=key, bot=rec.get('bot') or '', prompt=prompt,
-                    cwd=workdir, permission=perm, session_id=session_id, mandate=mandate)
+                    cwd=workdir, permission=perm, session_id=session_id, mandate=mandate,
+                    model=rec.get('harness_model'), effort=rec.get('harness_effort'))
 
 
 def external_threads(pid, pj, proj, conf, lang, now, dry):
@@ -1283,6 +1284,13 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                    'chantier': slug, 'report_pending': True, 'resolved_by': res['resolved_by'], 'permission': res['permission']}
             if old_key:
                 rec['continues_from'] = old_key
+            # Model and reasoning level of the project's engine, fixed for this thread's whole life: a later
+            # change in the project applies to NEW threads only.
+            opts = HX.project_engine_options(proj, harness)
+            if opts.get('model'):
+                rec['harness_model'] = opts['model']
+            if opts.get('effort'):
+                rec['harness_effort'] = opts['effort']
             if res['decision'] != 'run':
                 why = res['refused']['reason']
                 rec.update(status='error' if res['decision'] == 'fail' else 'idle',

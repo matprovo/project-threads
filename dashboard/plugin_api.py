@@ -1391,6 +1391,31 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
             HX.availability(raw if isinstance(raw, dict) else {}, base.parent, force=True, every=True)
         return HX.public_status(base.parent)
 
+    models_cache = {}
+
+    @router.get('/harnesses/{harness}/models')
+    def harness_models(harness: str, refresh: bool = False):
+        # The engine's OWN model catalog, read from its CLI when it has one (`codex debug models`,
+        # `agy models`), cached 10 min. No list is kept in the plugin; no task is run, no quota used.
+        if HX is None:
+            raise HTTPException(503, 'harness module missing')
+        if harness not in HX.KNOWN or harness == HX.NATIVE:
+            raise HTTPException(422, 'harness.unknown')
+        hit = models_cache.get(harness)
+        if hit and not refresh and time.time() - hit[0] < 600:
+            return hit[1]
+        try:
+            raw = json.loads((base.parent / SETTINGS_FILE).read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            raw = {}
+        try:
+            out = HX.adapter(harness, raw if isinstance(raw, dict) else {}).list_models()
+        except HX.HarnessError as e:
+            out = {'source': 'none', 'command': None, 'models': [], 'efforts': None, 'effort_flag': False, 'error': str(e)[:200]}
+        out['harness'] = harness
+        models_cache[harness] = (time.time(), out)
+        return out
+
     @router.post('/harnesses/check-binary')
     def harnesses_check_binary(body: CheckBinary):
         # A path the person typed for one engine: absolute, exists, executable; ONLY `<path> --version`

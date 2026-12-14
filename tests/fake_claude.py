@@ -19,7 +19,10 @@ if args[:1] == ['--help']:
     flags = ['--session-id', '--resume', '--fork-session', '--output-format', '--permission-mode', '--permission-prompts',
              '--setting-sources', '--strict-mcp-config', '--mcp-config', '--bare', '--json-schema', '--max-turns',
              '--disable-slash-commands', '--model', '--verbose', '--input-format']
-    print('Usage: claude [options]\n' + '\n'.join('  %s <x>  doc' % f for f in flags if f not in cfg.get('help_without', []))); sys.exit(0)
+    print('Usage: claude [options]\n' + '\n'.join('  %s <x>  doc' % f for f in flags if f not in cfg.get('help_without', [])))
+    if '--effort' not in cfg.get('help_without', []):
+        print('  --effort <level>  Effort level (choices: "%s")' % '", "'.join(cfg.get('efforts', ['alpha', 'beta', 'gamma'])))
+    sys.exit(0)
 if args[:2] == ['auth', 'status']:
     print(json.dumps(cfg.get('auth', {'loggedIn': True, 'authMethod': 'claude.ai'}))); sys.exit(cfg.get('auth_code', 0))
 if '-p' not in args:

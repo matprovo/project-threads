@@ -70,6 +70,9 @@ export function coordinatorEngines(project, bots, coord = '') {
 // project_harness). allowed = null : tous les moteurs activés globalement ; Hermes Native y est toujours.
 export const PROJECT_SECURITY = Object.freeze({permission: ['read-only', 'workspace-write', 'full'], network: ['none', 'any'], data: ['local-only', 'any'],
   approvals: ['human', 'policy'], on_unavailable: ['ask', 'next', 'fail']});
+// Same rules as MODEL_RE / EFFORT_RE in scripts/pt_harness.py.
+export const ENGINE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}$/;
+export const ENGINE_EFFORT_RE = /^[a-z][a-z0-9-]{1,23}$/;
 export function cleanHarnessPolicy(policy) {
   const p = policy && typeof policy === 'object' ? policy : {};
   const ok = v => typeof v === 'string' && HARNESS_ID.test(v);
@@ -87,13 +90,22 @@ export function cleanHarnessPolicy(policy) {
     if (h && allowed && !allowed.includes(h)) throw Error(t('pe.err.prefNotAllowed', {bot: botLabel(bot)}));
     agent_prefs[bot] = h || '';
   }
+  // Model and reasoning level of ONE engine for this project (each engine keeps its own choice).
+  let options = null;
+  if (p.options && typeof p.options === 'object') {
+    const h = String(p.options.harness || ''), model = String(p.options.model || '').trim(), effort = String(p.options.effort || '').trim();
+    if (!ok(h) || h === NATIVE_HARNESS) throw Error(t('pe.err.badEngine'));
+    if (model && !ENGINE_MODEL_RE.test(model)) throw Error(t('pe.err.badModel'));
+    if (effort && !ENGINE_EFFORT_RE.test(effort)) throw Error(t('pe.err.badEffort'));
+    options = {harness: h, model, effort};
+  }
   const security = {};
   for (const [k, values] of Object.entries(PROJECT_SECURITY)) {
     const v = p.security?.[k] || '';
     if (v && !values.includes(v)) throw Error(t('pe.err.badSecurity'));
     security[k] = v;
   }
-  return {allowed, default: def, agent_prefs, security};
+  return {allowed, default: def, agent_prefs, security, options};
 }
 // Le moteur du prochain fil du projet (un seul pour tout le projet) et s'il est activé sur cette
 // installation. Le superviseur reste l'autorité (détection, connexion, capacités) : ceci est un aperçu.
@@ -1124,7 +1136,28 @@ export const MESSAGES = {
     'pe.err.badEngine': 'Unknown engine id.',
     'pe.err.defaultNotAllowed': 'The project default must be one of its allowed engines.',
     'pe.err.prefNotAllowed': 'The engine chosen for {bot} is not allowed in this project.',
-    'pe.err.badSecurity': 'Unknown security value.'
+    'pe.err.badSecurity': 'Unknown security value.',
+    'pe.err.badModel': 'Model id not valid (letters, digits, . _ : / - only).',
+    'pe.err.badEffort': 'Reasoning level not valid.',
+    'pe.nativeModel': 'Hermes Native threads use the model of the agent’s Hermes profile, set in Hermes as usual.',
+    'pe.model.title': 'Model and reasoning',
+    'pe.model.refresh': 'Read the list again',
+    'pe.model.model': 'Model used by {engine}',
+    'pe.model.cliDefault': 'The engine’s default',
+    'pe.model.isDefault': '(default)',
+    'pe.model.other': 'Other model id…',
+    'pe.model.typed': 'Model id',
+    'pe.model.typedHint': 'Exact id accepted by the engine',
+    'pe.model.effort': 'Reasoning level',
+    'pe.model.effortDefault': 'The engine’s default',
+    'pe.model.effortDefaultOf': 'Model default ({level})',
+    'pe.model.loading': 'Reading the engine’s model list…',
+    'pe.model.fromCli': 'List read from the engine itself ({command}): {n} model(s) your account can use.',
+    'pe.model.noCatalog': '{engine} gives no model list: keep its default or type an exact id. An id the engine refuses stops the thread with the reason; nothing switches model on its own.',
+    'pe.model.orchestrator': 'Orchestrator model: it plans and hands work to its own sub-agents, and chooses their reasoning itself. No level to set here.',
+    'pe.model.noEffort': '{engine} sets no separate reasoning level here: it is part of the chosen model when the engine offers variants.',
+    'pe.model.catalogError': 'Could not read the list ({detail}). You can still keep the default or type an id.',
+    'pe.model.scope': 'Applies to new threads of this project only. Existing threads keep their model. The coordinator’s own Hermes model is not changed.'
   },
   fr: {
     'bot.main': 'Agent principal',
@@ -2109,7 +2142,28 @@ export const MESSAGES = {
     'pe.err.badEngine': 'Identifiant de moteur inconnu.',
     'pe.err.defaultNotAllowed': 'Le défaut du projet doit faire partie de ses moteurs autorisés.',
     'pe.err.prefNotAllowed': 'Le moteur choisi pour {bot} n’est pas autorisé dans ce projet.',
-    'pe.err.badSecurity': 'Valeur de sécurité inconnue.'
+    'pe.err.badSecurity': 'Valeur de sécurité inconnue.',
+    'pe.err.badModel': 'Identifiant de modèle invalide (lettres, chiffres, . _ : / - seulement).',
+    'pe.err.badEffort': 'Niveau de raisonnement invalide.',
+    'pe.nativeModel': 'Les fils Hermes Native utilisent le modèle du profil Hermes de l’agent, réglé dans Hermes comme d’habitude.',
+    'pe.model.title': 'Modèle et raisonnement',
+    'pe.model.refresh': 'Relire la liste',
+    'pe.model.model': 'Modèle utilisé par {engine}',
+    'pe.model.cliDefault': 'Défaut du moteur',
+    'pe.model.isDefault': '(défaut)',
+    'pe.model.other': 'Autre identifiant…',
+    'pe.model.typed': 'Identifiant du modèle',
+    'pe.model.typedHint': 'Identifiant exact accepté par le moteur',
+    'pe.model.effort': 'Niveau de raisonnement',
+    'pe.model.effortDefault': 'Défaut du moteur',
+    'pe.model.effortDefaultOf': 'Défaut du modèle ({level})',
+    'pe.model.loading': 'Lecture de la liste des modèles du moteur…',
+    'pe.model.fromCli': 'Liste lue auprès du moteur lui-même ({command}) : {n} modèle(s) disponibles pour ton compte.',
+    'pe.model.noCatalog': '{engine} ne donne pas de liste de modèles : garde son défaut ou saisis un identifiant exact. Un identifiant refusé par le moteur arrête le fil avec la raison ; rien ne change de modèle tout seul.',
+    'pe.model.orchestrator': 'Modèle Orchestrator : il planifie et confie le travail à ses propres sous-agents, et choisit lui-même leur raisonnement. Aucun niveau à régler ici.',
+    'pe.model.noEffort': '{engine} n’a pas de niveau de raisonnement séparé ici : il fait partie du modèle choisi quand le moteur propose des variantes.',
+    'pe.model.catalogError': 'Liste illisible ({detail}). Tu peux garder le défaut ou saisir un identifiant.',
+    'pe.model.scope': 'S’applique aux nouveaux fils de ce projet seulement. Les fils existants gardent leur modèle. Le modèle Hermes du coordinateur ne change pas.'
   }
 };
 // Language names are always shown in their own language.
@@ -3951,7 +4005,15 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         if (policy && 'allowed' in policy) { if (clean.allowed === null) delete access.harnesses; else access.harnesses = clean.allowed; }
         if (Object.keys(access).length) p.access = access; else delete p.access;
         const defaults = {...(p.defaults && typeof p.defaults === 'object' ? p.defaults : {})};
-        if (clean.default) defaults.harness = clean.default; else delete defaults.harness;
+        if (clean.default !== undefined && policy && 'default' in policy) { if (clean.default) defaults.harness = clean.default; else delete defaults.harness; }
+        if (clean.options) {
+          const all = {...(defaults.harness_options && typeof defaults.harness_options === 'object' ? defaults.harness_options : {})};
+          const o = {};
+          if (clean.options.model) o.model = clean.options.model;
+          if (clean.options.effort) o.effort = clean.options.effort;
+          if (Object.keys(o).length) all[clean.options.harness] = o; else delete all[clean.options.harness];
+          if (Object.keys(all).length) defaults.harness_options = all; else delete defaults.harness_options;
+        }
         if (Object.keys(defaults).length) p.defaults = defaults; else delete p.defaults;
         const prefs = {...(p.agent_prefs && typeof p.agent_prefs === 'object' ? p.agent_prefs : {})};
         for (const [bot, h] of Object.entries(clean.agent_prefs)) {
@@ -5714,6 +5776,54 @@ function DeleteProjectDialog({ctx, p, name, onClose, onDeleted}) {
 // Moteur du projet : UN SEUL pour tous ses nouveaux fils, choisi ici parmi les moteurs activés sur
 // l'installation. Changer de moteur ne touche aucun fil existant (chacun garde le moteur et la session
 // avec lesquels il est né), n'interrompt rien et ne bascule jamais en silence vers un autre moteur.
+// Modèle et niveau de raisonnement du moteur externe pour ce projet. Le catalogue vient du CLI lui-même
+// (GET /harnesses/<id>/models : `codex debug models`, `agy models`) ; sans catalogue (Claude Code), le
+// défaut du CLI ou un identifiant saisi et vérifié. Rien n'est codé en dur ; le modèle du profil Hermes
+// du coordinateur n'est ni lu ni modifié. S'applique aux nouveaux fils seulement.
+export function EngineModel({ctx, harness, value, onChange}) {
+  const [cat, setCat] = useState(null), [err, setErr] = useState('');
+  const [custom, setCustom] = useState(false);
+  const load = refresh => {
+    setErr('');
+    Promise.resolve(ctx?.rest ? ctx.rest('/harnesses/' + harness + '/models' + (refresh ? '?refresh=true' : '')) : null)
+      .then(r => setCat(r && typeof r === 'object' ? r : {source: 'none', models: []}))
+      .catch(e => { setCat({source: 'none', models: []}); setErr(e?.message || String(e)); });
+  };
+  useEffect(() => { setCat(null); setCustom(false); load(false); }, [harness]);
+  const models = Array.isArray(cat?.models) ? cat.models.filter(m => m && ENGINE_MODEL_RE.test(String(m.id))) : [];
+  const known = models.find(m => m.id === value.model);
+  const typed = custom || (value.model && !known && cat);
+  const efforts = (known && Array.isArray(known.efforts) ? known.efforts : Array.isArray(cat?.efforts) ? cat.efforts : []).filter(e => ENGINE_EFFORT_RE.test(e));
+  const badModel = value.model && !ENGINE_MODEL_RE.test(value.model);
+  const orchestrator = !!known?.orchestrator;
+  const effortFree = !efforts.length && cat?.effort_flag;
+  const label = harnessLabel(harness);
+  return jsxs('section', {'aria-label': t('pe.model.title'), 'data-testid': 'pe-model', style: {...S.col, gap: 8}, children: [
+    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [jsx(SectionLabel, {style: {padding: '4px 0', flex: 1}, children: t('pe.model.title')}),
+      jsx(Ghost, {icon: 'refresh', label: t('pe.model.refresh'), 'data-testid': 'pe-model-refresh', onClick: () => load(true)})]}),
+    jsxs('label', {style: S.field, children: [t('pe.model.model', {engine: label}),
+      jsx(Choice, {'aria-label': t('pe.model.model', {engine: label}), 'data-testid': 'pe-model-select', value: typed ? '__custom__' : (value.model || ''), style: {maxWidth: 360},
+        onChange: e => { const v = e.target.value; if (v === '__custom__') { setCustom(true); onChange({model: '', effort: ''}); } else { setCustom(false); onChange({model: v, effort: ''}); } },
+        children: [jsx('option', {value: '', children: t('pe.model.cliDefault')}, ''),
+          ...models.map(m => jsx('option', {value: m.id, children: (m.label && m.label !== m.id ? m.label + ' · ' + m.id : m.id) + (m.default ? ' ' + t('pe.model.isDefault') : '')}, m.id)),
+          jsx('option', {value: '__custom__', children: t('pe.model.other')}, '__custom__')]})]}),
+    typed ? jsx(Field, {'aria-label': t('pe.model.typed'), 'data-testid': 'pe-model-typed', placeholder: t('pe.model.typedHint'), value: value.model, onChange: e => onChange({model: e.target.value.trim(), effort: value.effort}), style: {maxWidth: 360}}) : null,
+    badModel ? jsx('p', {role: 'alert', style: {margin: 0, color: 'var(--ui-red)', ...S.small}, children: t('pe.err.badModel')}) : null,
+    efforts.length ? jsxs('label', {style: S.field, children: [t('pe.model.effort'),
+      jsx(Choice, {'aria-label': t('pe.model.effort'), 'data-testid': 'pe-effort-select', value: value.effort || '', style: {maxWidth: 240}, onChange: e => onChange({model: value.model, effort: e.target.value}),
+        children: [jsx('option', {value: '', children: known?.default_effort ? t('pe.model.effortDefaultOf', {level: known.default_effort}) : t('pe.model.effortDefault')}, ''),
+          ...efforts.map(e => jsx('option', {value: e, children: e}, e))]})]})
+      : effortFree ? jsxs('label', {style: S.field, children: [t('pe.model.effort'),
+        jsx(Field, {'aria-label': t('pe.model.effort'), 'data-testid': 'pe-effort-typed', placeholder: t('pe.model.effortDefault'), value: value.effort || '', onChange: e => onChange({model: value.model, effort: e.target.value.trim()}), style: {maxWidth: 240}})]}) : null,
+    jsx('p', {'data-testid': 'pe-model-source', style: {...S.small, ...S.muted, margin: 0}, children: !cat ? t('pe.model.loading')
+      : cat.source === 'cli' ? t('pe.model.fromCli', {command: cat.command || '', n: models.length})
+      : t('pe.model.noCatalog', {engine: label})}),
+    orchestrator ? jsx('p', {'data-testid': 'pe-orchestrator', style: {...S.small, margin: 0, color: 'var(--ui-text-secondary)'}, children: t('pe.model.orchestrator')}) : null,
+    !efforts.length && !effortFree && cat ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.model.noEffort', {engine: label})}) : null,
+    err || cat?.error ? jsx('p', {style: {...S.small, margin: 0, color: 'var(--ui-yellow)'}, children: t('pe.model.catalogError', {detail: err || cat.error})}) : null,
+    jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.model.scope')})
+  ]});
+}
 export function SettingsEngines({ctx, p, setNotice}) {
   const project = p.state.project || {};
   const [, repaint] = useState(0);
@@ -5727,15 +5837,22 @@ export function SettingsEngines({ctx, p, setNotice}) {
   const byEngine = {};
   for (const r of threads) { const h = isExternal(r) ? r.harness : NATIVE_HARNESS; byEngine[h] = (byEngine[h] || 0) + 1; }
   const running = threads.filter(r => r.status === 'active' || r.status === 'creating').length;
-  const save = async () => {
-    setError('');
-    try { await p.saveHarnessPolicy({default: def === NATIVE_HARNESS ? '' : def, security: sec}); setSaved(t('saved')); }
-    catch (e) { setError(e.message || String(e)); }
-  };
   const seg = (k, label) => jsxs('label', {style: {...S.field, flexDirection: 'row', alignItems: 'center', gap: 8}, children: [jsx('span', {style: {flex: 1}, children: label}),
     jsx(Choice, {'aria-label': label, value: sec[k], style: {width: 'auto'}, onChange: e => { setSaved(''); setSec(x => ({...x, [k]: e.target.value})); }, children: [
       jsx('option', {value: '', children: t('pe.inherit')}, ''), ...PROJECT_SECURITY[k].map(v => jsx('option', {value: v, children: t('pe.' + k + '.' + v)}, v))]})]});
   const changed = def !== current;
+  const saved0 = (project.defaults?.harness_options || {})[def] || {};
+  const [opt, setOpt] = useState({});
+  const cur = {model: opt[def]?.model ?? saved0.model ?? '', effort: opt[def]?.effort ?? saved0.effort ?? ''};
+  const setCur = patch => { setSaved(''); setOpt(o => ({...o, [def]: {...cur, ...patch}})); };
+  const save = async () => {
+    setError('');
+    try {
+      await p.saveHarnessPolicy({default: def === NATIVE_HARNESS ? '' : def, security: sec,
+        ...(def !== NATIVE_HARNESS ? {options: {harness: def, model: cur.model, effort: cur.effort}} : {})});
+      setSaved(t('saved'));
+    } catch (e) { setError(e.message || String(e)); }
+  };
   return jsx(ScrollPane, {gap: 16, label: t('settings.engines'), children: [
     jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [jsx('h2', {style: S.h2, children: t('settings.engines')}), saved ? jsx('span', {role: 'status', style: {...S.small, ...S.muted}, children: saved}) : null]}),
     jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.intro')}),
@@ -5753,6 +5870,7 @@ export function SettingsEngines({ctx, p, setNotice}) {
       enabled.length <= 1 ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.onlyNative')}) : null,
       changed ? jsx('p', {'data-testid': 'pe-change-note', role: 'note', style: {...S.small, margin: 0, color: 'var(--ui-text-secondary)'}, children:
         t('pe.changeNote', {from: harnessLabel(current), to: harnessLabel(def), n: threads.length, running})}) : null]}),
+    def !== NATIVE_HARNESS ? jsx(EngineModel, {ctx, harness: def, value: cur, onChange: setCur}) : jsx('p', {'data-testid': 'pe-native-model', style: {...S.small, ...S.muted, margin: 0}, children: t('pe.nativeModel')}),
     jsxs('section', {'aria-label': t('pe.security'), style: {...S.col, gap: 8}, children: [
       jsx(SectionLabel, {style: {padding: '4px 0'}, children: t('pe.security')}),
       seg('permission', t('pe.permission')), seg('network', t('pe.network')), seg('data', t('pe.data')), seg('approvals', t('pe.approvals')),
@@ -6278,7 +6396,8 @@ export function threadMeta(rec, view, project, liveWhy = '') {
   const out = [];
   if (rec.bot) out.push({id: 'agent', icon: 'hubot', label: botLabel(rec.bot), title: t('tm.agent')});
   out.push({id: 'engine', icon: 'server-process', label: harnessLabel(rec.harness || NATIVE_ENGINE), title: t('tm.engine')});
-  if (view?.model) out.push({id: 'model', icon: 'sparkle', label: view.model, title: t('tm.model')});
+  const model = view?.model || rec.harness_model;
+  if (model) out.push({id: 'model', icon: 'sparkle', label: model + (rec.harness_effort ? ' · ' + rec.harness_effort : ''), title: t('tm.model')});
   const st = statusOf(rec.review || rec.status);
   // Un tour visible en cours dans la session du fil prime sur l'état enregistré (souvent « idle » entre deux écritures).
   const live = (!!view?.running || !!liveWhy) && !rec.review && threadBucket(rec) === 'done' || (!!view?.running && !rec.review);

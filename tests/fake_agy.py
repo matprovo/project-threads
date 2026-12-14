@@ -23,6 +23,8 @@ if args[:1] == ['--help']:
     if not cfg.get('no_sandbox'):
         print('  --sandbox')
     sys.exit(0)
+if args[:1] == ['models']:
+    print('ID                         NAME\nsynthetic-neon-high        Synthetic Neon (High)\nsynthetic-orchestrator     Orchestrator (Synthetic)'); sys.exit(0)
 if args[:1] == ['usage']:
     if not cfg.get('signed_in', True):
         print('Error: authentication required', file=sys.stderr); sys.exit(1)

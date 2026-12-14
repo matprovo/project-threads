@@ -38,6 +38,19 @@ CONV_ID = re.compile(r'^[0-9A-Za-z][0-9A-Za-z_-]{7,63}$')
 API_PROVIDERS = {'gemini', 'gemini-api-key', 'agent-platform', 'vertex', 'vertex-ai', 'google-cloud'}
 
 
+def parse_agy_models(text) -> list:
+    """`agy models` plain text: `<id>   <display name>` per line (headers and blank lines skipped)."""
+    out = []
+    for line in (text or '').splitlines()[:300]:
+        m = re.match(r'^\s*([A-Za-z0-9][A-Za-z0-9._:/-]{1,99})(?:\s{2,}|\t+)(\S.*?)\s*$', line) or re.match(r'^\s*([a-z0-9][a-z0-9._:/-]{1,99})\s*$', line)
+        if not m or not H.MODEL_RE.match(m.group(1)) or m.group(1).lower() in ('id', 'model', 'models', 'name'):
+            continue
+        mid = m.group(1)
+        label = (m.group(2) if m.lastindex and m.lastindex >= 2 else mid)[:80]
+        out.append({'id': mid, 'label': label, 'efforts': None, 'orchestrator': 'orchestrator' in (mid + ' ' + label).lower()})
+    return out
+
+
 class Antigravity(H.Adapter):
     id, label = 'antigravity', 'Antigravity'
     BINARY_NAMES = ('agy',)
@@ -146,7 +159,23 @@ class Antigravity(H.Adapter):
         m['flags'] = sorted(flags)
         return m
 
-    def command(self, manifest, *, session_id, resume, permission, model=None):
+    def list_models(self):
+        """`agy models` lists the ids the signed-in account may use (one per line: id, then display name).
+        A reasoning level is part of the id (separate variants), and an Orchestrator model plans and
+        delegates by itself and exposes no level to the CLI: no separate effort setting here."""
+        out = {'source': 'none', 'command': 'agy models', 'models': [], 'efforts': None, 'effort_flag': False}
+        b = self.binary()
+        if not b:
+            return out
+        code, txt, err = H._run([b, 'models'], self.env(), 20)
+        if code != 0:
+            out['error'] = H.redact((err or txt or 'exit %s' % code).strip(), 200)
+            return out
+        out['models'] = parse_agy_models(txt)
+        out['source'] = 'cli' if out['models'] else 'none'
+        return out
+
+    def command(self, manifest, *, session_id, resume, permission, model=None, effort=None):
         caps = (manifest or {}).get('capabilities') or {}
         b = ((manifest or {}).get('detected') or {}).get('binary') or self.binary()
         if not caps.get('run.headless'):

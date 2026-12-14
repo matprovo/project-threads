@@ -570,3 +570,51 @@ test('project Kanban cache: more than 12 linked cards are all read, in batches, 
   assert.equal(cache.length,15);
   assert.equal(mod.liveBucket(p,'th1',project.threads.th1),'running');
 });
+
+test('engine model and reasoning: catalog from the engine, typed id validated, saved per engine, new threads only',async()=>{
+  const CAT={'codex':{source:'cli',command:'codex debug models',effort_flag:true,efforts:null,models:[{id:'synthetic-a',label:'Synthetic A',efforts:['low','high'],default_effort:'low'}]},
+    'claude-code':{source:'none',command:null,effort_flag:true,efforts:['alpha','beta'],models:[]},
+    'antigravity':{source:'cli',command:'agy models',effort_flag:false,efforts:null,models:[{id:'synthetic-orchestrator',label:'Orchestrator (Synthetic)',orchestrator:true}]}};
+  const f=projectFixture();
+  const rest=f.ctx.rest;
+  f.ctx.rest=async(path,o)=>{const m=path.match(/^\/harnesses\/([a-z-]+)\/models/);if(m)return JSON.parse(JSON.stringify(CAT[m[1]]));return rest(path,o);};
+  const p=mod.createProjects(sdk.host,f.ctx);await p.load();
+  mod.applySettings({harnesses:{enabled:['hermes-native','claude-code','codex','antigravity']}});
+  const before=JSON.stringify(f.project().threads);
+  const v=render(React.createElement(mod.SettingsEngines,{ctx:f.ctx,p,setNotice(){}}));
+  assert.ok(v.getByTestId('pe-native-model'),'native: the Hermes profile model, nothing to set here');
+  fireEvent.click(v.getAllByRole('radio').find(r=>r.value==='codex'));
+  await waitFor(()=>assert.match(v.getByTestId('pe-model-source').textContent,/codex debug models/));
+  fireEvent.change(v.getByTestId('pe-model-select'),{target:{value:'synthetic-a'}});
+  await waitFor(()=>assert.deepEqual(optVals(v.getByTestId('pe-effort-select')),['','low','high']));
+  fireEvent.change(v.getByTestId('pe-effort-select'),{target:{value:'high'}});
+  fireEvent.click(v.getByTestId('pe-save'));
+  await waitFor(()=>assert.deepEqual(f.project().defaults,{harness:'codex',harness_options:{codex:{model:'synthetic-a',effort:'high'}}}));
+  assert.equal(JSON.stringify(f.project().threads),before,'no existing thread changed');
+  // Claude Code: no catalog, typed id checked, levels from its help
+  fireEvent.click(v.getAllByRole('radio').find(r=>r.value==='claude-code'));
+  await waitFor(()=>assert.match(v.getByTestId('pe-model-source').textContent,/no model list/));
+  fireEvent.change(v.getByTestId('pe-model-select'),{target:{value:'__custom__'}});
+  fireEvent.change(v.getByTestId('pe-model-typed'),{target:{value:'bad id!'}});
+  assert.ok(v.getByText(/Model id not valid/));
+  fireEvent.click(v.getByTestId('pe-save'));
+  await waitFor(()=>assert.ok(v.getAllByRole('alert').some(a=>/Model id not valid/.test(a.textContent))));
+  fireEvent.change(v.getByTestId('pe-model-typed'),{target:{value:'synthetic-typed'}});
+  fireEvent.change(v.getByTestId('pe-effort-select'),{target:{value:'beta'}});
+  fireEvent.click(v.getByTestId('pe-save'));
+  await waitFor(()=>assert.deepEqual(f.project().defaults.harness_options['claude-code'],{model:'synthetic-typed',effort:'beta'}));
+  assert.deepEqual(f.project().defaults.harness_options.codex,{model:'synthetic-a',effort:'high'},'each engine keeps its own choice');
+  // Antigravity Orchestrator: no level to set (the save reloaded the install settings: enable it again)
+  mod.applySettings({harnesses:{enabled:['hermes-native','claude-code','codex','antigravity']}});
+  v.rerender(React.createElement(mod.SettingsEngines,{ctx:f.ctx,p,setNotice(){}}));
+  fireEvent.click(v.getAllByRole('radio').find(r=>r.value==='antigravity'));
+  await waitFor(()=>assert.match(v.getByTestId('pe-model-source').textContent,/agy models/));
+  fireEvent.change(v.getByTestId('pe-model-select'),{target:{value:'synthetic-orchestrator'}});
+  await waitFor(()=>assert.ok(v.getByTestId('pe-orchestrator')));
+  assert.equal(v.queryByTestId('pe-effort-select'),null);
+  // the chosen model shows on a thread created with it
+  const meta=mod.threadMeta({bot:'x',harness:'codex',status:'active',harness_model:'synthetic-a',harness_effort:'high'},null,{});
+  assert.equal(meta.find(c=>c.id==='model').label,'synthetic-a · high');
+  mod.applySettings({});
+  p.dispose();
+});

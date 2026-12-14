@@ -10,10 +10,12 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
-spec = importlib.util.spec_from_file_location('pt_harness', ROOT / 'scripts' / 'pt_harness.py')
-H = importlib.util.module_from_spec(spec)
-sys.modules['pt_harness'] = H
-spec.loader.exec_module(H)
+if 'pt_harness' not in sys.modules:          # one module instance for every harness test (engines register on it)
+    spec = importlib.util.spec_from_file_location('pt_harness', ROOT / 'scripts' / 'pt_harness.py')
+    _m = importlib.util.module_from_spec(spec)
+    sys.modules['pt_harness'] = _m
+    spec.loader.exec_module(_m)
+H = sys.modules['pt_harness']
 CASES = json.loads((Path(__file__).parent / 'harness_cases.json').read_text(encoding='utf-8'))
 FAKE = str(Path(__file__).parent / 'fake_engine.py')
 
