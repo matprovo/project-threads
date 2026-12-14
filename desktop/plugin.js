@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.8.21';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.8.23';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -740,6 +740,16 @@ export const MESSAGES = {
     'tm.liveTurn': 'A turn is running in this thread right now',
     'kb.title': 'Linked Kanban cards',
     'kb.open': 'Open Kanban',
+    'sum.details': 'Details',
+    'sum.cards': '{n} linked cards',
+    'sum.branches': 'Branches cited',
+    'sum.commits': 'Commits cited',
+    'next.running': 'Nothing to do: {bot} is working. You can add an instruction below.',
+    'next.waiting': 'Your turn: answer {bot} below.',
+    'next.blocked': 'Your turn: clear the blocker or answer {bot} below.',
+    'next.review': 'Your turn: read the result, then mark it resolved or ask for a change.',
+    'next.done': 'Nothing running. Write an instruction below to restart it, or mark it resolved.',
+    'next.closed': 'This thread is resolved.',
     'deleg.pendingShort': 'instruction waiting for the end of its turn',
     'deleg.handedShort': 'handed off',
     'deleg.followups': '{n} follow-ups',
@@ -1704,6 +1714,16 @@ export const MESSAGES = {
     'tm.liveTurn': 'Un tour est en cours dans ce fil',
     'kb.title': 'Cartes Kanban liées',
     'kb.open': 'Ouvrir le Kanban',
+    'sum.details': 'Détails',
+    'sum.cards': '{n} cartes liées',
+    'sum.branches': 'Branches citées',
+    'sum.commits': 'Commits cités',
+    'next.running': 'Rien à faire : {bot} travaille. Tu peux ajouter une consigne en bas.',
+    'next.waiting': 'À toi : réponds à {bot} en bas.',
+    'next.blocked': 'À toi : lève le blocage ou réponds à {bot} en bas.',
+    'next.review': 'À toi : relis le résultat, puis marque-le résolu ou demande une correction.',
+    'next.done': 'Rien en cours. Écris une consigne en bas pour le relancer, ou marque-le résolu.',
+    'next.closed': 'Ce fil est résolu.',
     'deleg.pendingShort': 'consigne en attente de la fin du tour',
     'deleg.handedShort': 'confié',
     'deleg.followups': '{n} relances',
@@ -4054,8 +4074,30 @@ function Field(props) {
 // Liste déroulante : <select> natif du navigateur, habillé aux variables de thème. Le Select du kit
 // Hermes (Radix, rendu en portail) n'a pas d'API « value/onChange » compatible formulaire : limite
 // assumée, à migrer quand un usage le justifie.
-function Choice(props) {
-  return jsx('select', {...ND, ...props, style: {...S.input, ...props.style}});
+// Liste déroulante. Quand le kit Hermes expose son Select (Radix, menu en portail aux jetons natifs),
+// on l'utilise : les options se lisent en thème clair comme sombre. Sinon, <select> du navigateur avec
+// fond et texte explicites sur chaque option (Electron/Windows dessinait sinon un texte clair sur fond
+// blanc : « on ne voit rien »). Radix refuse la valeur '' : elle passe par une valeur sentinelle.
+const EMPTY_CHOICE = '__pt_none__';
+const OPTION_STYLE = {background: 'var(--ui-bg-elevated, var(--ui-bg-secondary, Canvas))', color: 'var(--ui-text-primary, CanvasText)'};
+function choiceOptions(children) {
+  const out = [];
+  const walk = c => { if (Array.isArray(c)) c.forEach(walk); else if (c && c.type === 'option') out.push({value: String(c.props.value ?? ''), label: c.props.children, disabled: !!c.props.disabled}); };
+  walk(children);
+  return out;
+}
+const NATIVE_SELECT = () => !!(sdk.Select && sdk.SelectTrigger && sdk.SelectContent && sdk.SelectItem && sdk.SelectValue);
+function Choice({children, value, onChange, disabled, style, ...rest}) {
+  const options = choiceOptions(children);
+  if (NATIVE_SELECT()) {
+    const enc = v => (v === '' ? EMPTY_CHOICE : String(v ?? ''));
+    return jsxs(sdk.Select, {value: enc(value), disabled, onValueChange: v => onChange?.({target: {value: v === EMPTY_CHOICE ? '' : v}}), children: [
+      jsx(sdk.SelectTrigger, {size: 'sm', ...ND, 'aria-label': rest['aria-label'], title: rest.title, style: {...NO_DRAG, minWidth: 0, ...style}, children: jsx(sdk.SelectValue, {})}, 't'),
+      jsx(sdk.SelectContent, {children: options.map(o => jsx(sdk.SelectItem, {value: enc(o.value), disabled: o.disabled, children: o.label}, enc(o.value)))}, 'c')
+    ]});
+  }
+  return jsx('select', {...ND, ...rest, value, onChange, disabled, style: {...S.input, colorScheme: 'light dark', ...style},
+    children: options.map(o => jsx('option', {value: o.value, disabled: o.disabled, style: OPTION_STYLE, children: o.label}, o.value))});
 }
 function Check({label, checked, onChange, disabled}) {
   if (sdk.Checkbox) return jsx(sdk.Checkbox, {'aria-label': label, checked: !!checked, disabled, onCheckedChange: () => onChange()});
@@ -6063,8 +6105,7 @@ function ThreadView({p, k, onBack, attachments, onDrop, setNotice}) {
       ]}),
       jsx(Ghost, {icon: 'link-external', title: t('thread.openInHermesTitle'), label: t('thread.openInHermes'), onClick: () => p.openInHermes(k).catch(e => setNotice(e.message))})
     ]}),
-    rec ? jsx(ThreadMeta, {rec, view, project: p.state.project, live: liveReason(p, k)}) : null,
-    rec ? jsx(ThreadKanban, {p, rec, view, project: p.state.project, extra: Object.entries(coordinatorCardLinks(p.state.views.main, p.state.project).links).filter(([, key]) => key === k).map(([id]) => id)}) : null,
+    rec ? jsx(ThreadSummary, {p, k, rec, view}) : null,
     jsxs('div', {style:{...S.bar, padding:'4px 8px', minHeight: 36}, children:[
       jsxs('label', {style:{...S.small, ...S.muted, display: 'inline-flex', alignItems: 'center', gap: 6}, children:[t('thread.followUp') + ' ', jsx(Choice, {'aria-label':t('thread.followUpAria'), value:rec?.review || '', disabled:!rec?.session_id || !!p.state.busy[k], onChange:e=>p.setReview(k,e.target.value).catch(err=>setNotice(err.message)), children:[
         jsx('option',{value:'',children:t('thread.auto')}), jsx('option',{value:'awaiting_input',children:bucketLabel('waiting')}), jsx('option',{value:'blocked',children:bucketLabel('blocked')}),
@@ -6141,7 +6182,10 @@ export function threadWork(rec, view, project, extraKanban = []) {
   for (const m of src.matchAll(COMMIT_RE)) { const c = m[1].toLowerCase(); if (!commits.some(x => x.startsWith(c) || c.startsWith(x))) commits.push(c); }
   // Cartes : aussi celles que la consigne du fil cite (tâche déléguée par le coordinateur) et celles que
   // le coordinateur a citées DANS le message qui délègue à ce fil (extraKanban) — toujours par id exact.
-  for (const m of [src, ...asks].join('\n').matchAll(KANBAN_ID_RE)) if (!kanban.includes(m[0])) kanban.push(m[0]);
+  // Cartes « rattachées » seulement : celles de la tâche confiée au fil (son premier message) et celles
+  // que le coordinateur a mises dans le bloc qui délègue à ce fil. Une carte simplement mentionnée en
+  // passant dans la conversation n'est PAS rattachée (sinon la session partagée en cite des dizaines).
+  for (const m of String(asks[0] || '').matchAll(KANBAN_ID_RE)) if (!kanban.includes(m[0])) kanban.push(m[0]);
   for (const id of extraKanban || []) if (/^t_[0-9a-f]{8}$/.test(id) && !kanban.includes(id)) kanban.push(id);
   return {prs: prs.slice(0, WORK_MAX), branches: branches.slice(0, WORK_MAX), commits: commits.slice(0, WORK_MAX), kanban: kanban.slice(0, 12)};
 }
@@ -6161,7 +6205,7 @@ export function coordinatorCardLinks(mainView, project) {
       const key = slug ? project?.chantiers?.[slug] : '';
       if (!key || !project?.threads?.[key]) continue;
       const own = [...String(d.task || '').matchAll(KANBAN_ID_RE)].map(x => x[0]);
-      for (const id of (own.length ? own : ids)) links[id] = links[id] || key;
+      for (const id of own) links[id] = links[id] || key;
     }
   }
   return {cards: cards.slice(-60), links};
@@ -6200,22 +6244,53 @@ export function threadMeta(rec, view, project, liveWhy = '') {
   if (rec.limit) out.push({id: 'limit', icon: 'watch', tone: 'warn', label: t('tm.limit'), title: t('tm.limit')});
   return out;
 }
-function ThreadMeta({rec, view, project, live}) {
-  const [copied, setCopied] = useState('');
-  const chips = threadMeta(rec, view, project, live);
-  const copy = v => Promise.resolve(navigator.clipboard?.writeText?.(v)).then(() => { setCopied(v); setTimeout(() => setCopied(''), 1200); }).catch(() => {});
-  return jsx('div', {'data-testid': 'thread-meta', 'data-selectable-text': 'true', role: 'list', 'aria-label': t('tm.title'), style: {...SELECTABLE, display: 'flex', flexWrap: 'wrap', gap: 6, padding: '4px 12px 6px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'},
-    children: chips.map((c, i) => {
-      const color = c.tone === 'bad' ? 'var(--ui-red, var(--ui-text-secondary))' : c.tone === 'warn' ? 'var(--ui-yellow, var(--ui-text-secondary))' : 'var(--ui-text-secondary)';
-      const body = [c.tone && !c.icon ? jsx(Dot, {tone: c.tone}, 'd') : jsx(Icon, {name: c.icon, size: 12}, 'i'),
-        jsx('span', {style: {overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 260}, children: c.label}, 'l')];
-      if (c.copy) body.push(jsx(Ghost, {icon: copied === c.copy ? 'check' : 'copy', label: copied === c.copy ? t('deliv.copied') : (c.id === 'session' ? t('tm.copySession') : t('deliv.copy')), onClick: () => copy(c.copy)}, 'c'));
-      const style = {display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, fontSize: 11, padding: '1px 6px', borderRadius: 999, color,
-        border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', fontFamily: c.id === 'session' || c.id === 'commit' || c.id === 'branch' ? 'var(--portal-font-mono, var(--font-mono, ui-monospace, monospace))' : undefined};
-      return c.href
-        ? jsx('a', {role: 'listitem', 'data-chip': c.id, href: c.href, target: '_blank', rel: 'noreferrer', title: c.title, ...ND, style: {...style, ...NO_DRAG, textDecoration: 'none'}, children: body}, c.id + i)
-        : jsx('span', {role: 'listitem', 'data-chip': c.id, title: c.title, style, children: body}, c.id + i);
-    })});
+
+// Résumé d'un fil, façon Claude Projects : UNE ligne d'état lisible avec une phrase, ce qu'il faut faire
+// ensuite, les PR de ce fil ; le reste (session, dépôt, branches, commits) replié derrière « Détails » et
+// les cartes Kanban rattachées repliées derrière « N cartes liées ». Rien d'inventé : chaque élément
+// n'apparaît que si la donnée existe.
+const lastAssistant = view => [...(view?.messages || [])].reverse().find(m => m.role === 'assistant' && textOf(m).trim());
+export function threadSummary(p, k, rec, view) {
+  const project = p?.state?.project;
+  const live = liveReason(p, k);
+  const bucket = live && threadBucket(rec) === 'done' ? 'running' : (view?.running && !rec.review ? 'running' : threadBucket(rec));
+  const declared = parseThreadStatus(textOf(lastAssistant(view) || {}));
+  const err = rec.status === 'error' || String(rec.status || '').startsWith('uncertain') ? (rec.error || statusLabel(rec.status)) : (view?.error || '');
+  const sentence = err || (bucket === 'running' ? live || t('tm.liveTurn') : declared?.note || rec.summary || '');
+  const work = threadWork(rec, view, project, Object.entries(coordinatorCardLinks(p?.state?.views?.main, project).links).filter(([, key]) => key === k).map(([id]) => id));
+  return {bucket, tone: bucket === 'running' ? 'warn' : bucket === 'waiting' || bucket === 'blocked' ? 'bad' : bucket === 'review' ? 'good' : 'muted',
+    sentence: String(sentence).replace(/\s+/g, ' ').trim().slice(0, 240), next: t('next.' + bucket, {bot: botLabel(rec.bot)}), work};
+}
+function ThreadSummary({p, k, rec, view}) {
+  const [open, setOpen] = useState('');
+  const project = p.state.project;
+  const sum = threadSummary(p, k, rec, view);
+  const meta = threadMeta(rec, view, project, liveReason(p, k)).filter(c => !['state', 'pr', 'error'].includes(c.id));
+  const toggle = id => setOpen(o => (o === id ? '' : id));
+  const cards = sum.work.kanban;
+  const pill = {display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, padding: '1px 6px', borderRadius: 999, border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', color: 'var(--ui-text-secondary)', textDecoration: 'none'};
+  return jsxs('div', {'data-testid': 'thread-summary', 'data-selectable-text': 'true', style: {...SELECTABLE, ...S.col, gap: 4, padding: '6px 12px 8px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
+    jsxs('div', {'data-testid': 'thread-state', 'data-bucket': sum.bucket, style: {display: 'flex', alignItems: 'baseline', gap: 6, minWidth: 0}, children: [
+      jsx(Dot, {tone: sum.tone}),
+      jsx('strong', {style: {fontSize: 13, fontWeight: 600, whiteSpace: 'nowrap'}, children: bucketLabel(sum.bucket)}),
+      sum.sentence ? jsx('span', {title: sum.sentence, style: {...S.small, color: 'var(--ui-text-secondary)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: sum.sentence}) : null
+    ]}),
+    jsx('span', {'data-testid': 'thread-next', style: {...S.caption, ...S.muted}, children: sum.next}),
+    jsxs('div', {style: {display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6}, children: [
+      ...sum.work.prs.slice(0, 3).map(pr => pr.url
+        ? jsxs('a', {'data-chip': 'pr', href: pr.url, target: '_blank', rel: 'noreferrer', title: pr.url + ' — ' + t('tm.cited'), ...ND, style: {...pill, ...NO_DRAG, color: 'var(--ui-accent)'}, children: [jsx(Icon, {name: 'git-pull-request', size: 12}), 'PR #' + pr.num]}, pr.num)
+        : jsxs('span', {'data-chip': 'pr', title: t('tm.cited'), style: pill, children: [jsx(Icon, {name: 'git-pull-request', size: 12}), 'PR #' + pr.num]}, pr.num)),
+      cards.length ? jsx(Button, {variant: 'ghost', size: 'xs', 'data-testid': 'toggle-cards', 'aria-expanded': open === 'cards', ...ND, style: NO_DRAG, onClick: () => toggle('cards'), children: [jsx(Icon, {name: open === 'cards' ? 'chevron-down' : 'chevron-right', size: 12}, 'i'), t('sum.cards', {n: cards.length})]}) : null,
+      jsx(Button, {variant: 'ghost', size: 'xs', 'data-testid': 'toggle-details', 'aria-expanded': open === 'details', ...ND, style: NO_DRAG, onClick: () => toggle('details'), children: [jsx(Icon, {name: open === 'details' ? 'chevron-down' : 'chevron-right', size: 12}, 'i'), t('sum.details')]})
+    ]}),
+    open === 'details' ? jsxs('div', {'data-testid': 'thread-details', style: {...S.col, gap: 2, ...S.caption, color: 'var(--ui-text-secondary)'}, children: [
+      jsx('span', {children: meta.filter(c => !['session', 'repo'].includes(c.id)).map(c => c.label).join(' · ')}),
+      ...meta.filter(c => ['session', 'repo'].includes(c.id)).map(c => jsx('span', {title: c.title, style: c.id === 'session' ? MONO : undefined, children: c.title + ' : ' + (c.copy || c.label)}, c.id)),
+      sum.work.branches.length ? jsx('span', {title: t('tm.citedBranch'), children: t('sum.branches') + ' : ' + sum.work.branches.join(', ')}) : null,
+      sum.work.commits.length ? jsx('span', {title: t('tm.cited'), style: MONO, children: t('sum.commits') + ' : ' + sum.work.commits.map(c => c.slice(0, 7)).join(', ')}) : null
+    ]}) : null,
+    open === 'cards' ? jsx(ThreadKanban, {p, rec, view, project, ids: cards, testid: 'thread-kanban'}) : null
+  ]});
 }
 
 // Cartes Kanban natives liées au fil (id exact cité dans le fil). Rien n'est affiché si le Kanban

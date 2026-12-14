@@ -42,3 +42,16 @@ export const Switch = ({checked, onCheckedChange, ...p}) => h('button', {type: '
 export const ListRow = ({title, description, action, below}) => h('div', {'data-slot': 'list-row'}, h('div', null, h('span', null, title), description ? h('span', null, description) : null), action, below);
 export const ToggleRow = ({label, description, checked, onChange, disabled}) => h(ListRow, {title: label, description, action: h(Switch, {'aria-label': label, checked, disabled, onCheckedChange: onChange})});
 export const SegmentedControl = ({options, value, onChange, disabled}) => h('div', {'data-slot': 'segmented'}, options.map(o => h('button', {key: o.id, type: 'button', 'aria-pressed': value === o.id, disabled, onClick: () => onChange(o.id)}, o.label)));
+// Radix Select (value / onValueChange, items en portail). Doublure : un <select> natif avec les items,
+// l'aria-label du déclencheur, pour que les tests manipulent la même API que l'app.
+export const SelectValue = () => null;
+export const SelectTrigger = () => null;
+export const SelectItem = () => null;
+export const SelectContent = () => null;
+export const Select = ({value, onValueChange, disabled, children}) => {
+  const list = React.Children.toArray(children);
+  const trig = list.find(c => c.type === SelectTrigger), content = list.find(c => c.type === SelectContent);
+  const items = React.Children.toArray(content?.props.children).filter(c => c.type === SelectItem);
+  return h('select', {'data-slot': 'select', 'aria-label': trig?.props['aria-label'], title: trig?.props.title, 'data-app-region': trig?.props['data-app-region'], style: trig?.props.style, value, disabled, onChange: e => onValueChange(e.target.value)},
+    items.map(i => h('option', {key: i.props.value, value: i.props.value, disabled: i.props.disabled}, i.props.children)));
+};
