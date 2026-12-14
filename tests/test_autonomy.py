@@ -140,5 +140,21 @@ class ExternalEngineGetsOnlyTheProject(TE.External):
         self.assertFalse(any(a in ('--model', '-m', '--provider') for s in to_coord for a in s['argv']), 'coordinator model never switched')
 
 
+class ExternalIgnoresAllowedAgents(TE.External):
+    locals().update({n: None for n in dir(TE.External) if n.startswith('test')})
+
+    def test_allowed_agents_do_not_gate_an_external_engine(self):
+        pj = self.root / 'projects' / 'demo' / 'project.json'
+        p = json.loads(pj.read_text())
+        p['bots'] = ['bob']                                  # alice not allowed: only matters for Hermes Native
+        pj.write_text(json.dumps(p))
+        self.directive()
+        self.run_script()
+        (key, rec), = self.proj()['threads'].items()
+        self.assertEqual((rec['harness'], rec['bot'], rec['delegated_bot']), ('claude-code', 'default', 'alice'))
+        self.wait_run()
+        self.assertEqual(len(self.runs()), 1)
+
+
 if __name__ == '__main__':
     unittest.main()

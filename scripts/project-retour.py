@@ -1194,8 +1194,10 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
             ref = delegation_ref(d)
             if ref in done or not wants_external(proj, conf, d):
                 continue
-            if d['bot'] not in allowed or not BOT.match(d['bot']):
-                log('%s: consigne pour %s ignorée (bot non autorisé dans ce projet)' % (pid, d['bot']))
+            # External engine: the thread answers in the coordinator's name; the allowed agents only
+            # apply to Hermes Native threads (the bot named in the block is kept as delegated_bot).
+            if not BOT.match(d['bot']):
+                log('%s: consigne pour %s ignorée (nom de bot invalide)' % (pid, d['bot']))
                 if not dry:
                     write_project(pj, lambda p, r=ref: _finish_delegation(p, r))
                 continue

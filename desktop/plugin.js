@@ -597,6 +597,7 @@ export const MESSAGES = {
     'agents.default': 'Default agent (new threads)',
     'agents.defaultAria': 'Default bot',
     'agents.save': 'Save agents',
+    'agents.external': 'This project runs its new threads on {engine}: each one answers in the name of {coord}, with the model chosen in Engines. Allowed agents and the Hermes thread model only apply to Hermes Native; they are kept as they are if you switch back.',
     'coord.bot': 'Coordinator bot ({name})',
     'coord.botAria': 'Coordinator bot',
     'coord.updated': 'Coordinator updated',
@@ -1173,6 +1174,7 @@ export const MESSAGES = {
     'pe.model.orchestrator': 'Orchestrator model: it plans and hands work to its own sub-agents, and chooses their reasoning itself. No level to set here.',
     'pe.model.noEffort': '{engine} sets no separate reasoning level here: it is part of the chosen model when the engine offers variants.',
     'pe.model.catalogError': 'Could not read the list ({detail}). You can still keep the default or type an id.',
+    'pe.model.oldBackend': 'The plugin backend answering this window is older than this page (no model list yet). Reload it, then press ↻. Meanwhile you can keep the default or type an id.',
     'pe.model.scope': 'Applies to new threads of this project only. Existing threads keep their model. The coordinator’s own Hermes model is not changed.'
   },
   fr: {
@@ -1623,6 +1625,7 @@ export const MESSAGES = {
     'agents.default': 'Agent par défaut (nouveaux fils)',
     'agents.defaultAria': 'Bot par défaut',
     'agents.save': 'Enregistrer les agents',
+    'agents.external': 'Ce projet exécute ses nouveaux fils sur {engine} : chacun répond au nom de {coord}, avec le modèle choisi dans Moteurs. Les agents autorisés et le modèle des fils Hermes ne servent qu’avec Hermes Native ; ils sont gardés tels quels si tu y reviens.',
     'coord.bot': 'Bot du coordinateur ({name})',
     'coord.botAria': 'Bot du coordinateur',
     'coord.updated': 'Coordinateur mis à jour',
@@ -2195,6 +2198,7 @@ export const MESSAGES = {
     'pe.model.orchestrator': 'Modèle Orchestrator : il planifie et confie le travail à ses propres sous-agents, et choisit lui-même leur raisonnement. Aucun niveau à régler ici.',
     'pe.model.noEffort': '{engine} n’a pas de niveau de raisonnement séparé ici : il fait partie du modèle choisi quand le moteur propose des variantes.',
     'pe.model.catalogError': 'Liste illisible ({detail}). Tu peux garder le défaut ou saisir un identifiant.',
+    'pe.model.oldBackend': 'Le backend du plugin qui répond à cette fenêtre est plus ancien que cette page (pas encore de liste de modèles). Recharge-le, puis appuie sur ↻. En attendant, tu peux garder le défaut ou saisir un identifiant.',
     'pe.model.scope': 'S’applique aux nouveaux fils de ce projet seulement. Les fils existants gardent leur modèle. Le modèle Hermes du coordinateur ne change pas.'
   }
 };
@@ -3194,7 +3198,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         const known = Object.entries(state.project.threads || {}).find(([, r]) => r && r.ref === ref);
         if (known) key = known[0];
         else if (pendingChantier) key = pendingChantier[0];   // same chantier, not started yet: one thread, not two
-        else if (!(chantierRec && isExternal(chantierRec)) && !doneRefs().includes(ref) && (state.project.bots || []).includes(d.bot)) {
+        else if (!(chantierRec && isExternal(chantierRec)) && !doneRefs().includes(ref)) {   // external engine: answers as the coordinator, the allowed agents do not apply
           key = 'thread-' + id();
           const title = (d.title || summarize(d.task, 60) || t('deleg.untitled')).trim();
           await update(p => {
@@ -5842,6 +5846,9 @@ function DeleteProjectDialog({ctx, p, name, onClose, onDeleted}) {
 // (GET /harnesses/<id>/models : `codex debug models`, `agy models`) ; sans catalogue (Claude Code), le
 // défaut du CLI ou un identifiant saisi et vérifié. Rien n'est codé en dur ; le modèle du profil Hermes
 // du coordinateur n'est ni lu ni modifié. S'applique aux nouveaux fils seulement.
+// Route inconnue (404 « Not Found » générique de FastAPI) = le backend qui répond est antérieur à 0.9.0 :
+// Desktop peut parler à une copie du backend chargée au démarrage du gateway.
+export const isOldBackend404 = e => (e?.status === 404 || /\b404\b/.test(String(e?.message || e))) && /Not Found/i.test(String(e?.message || e)) && !/harness/i.test(String(e?.message || e));
 export function EngineModel({ctx, harness, value, onChange}) {
   const [cat, setCat] = useState(null), [err, setErr] = useState('');
   const [custom, setCustom] = useState(false);
@@ -5849,7 +5856,7 @@ export function EngineModel({ctx, harness, value, onChange}) {
     setErr('');
     Promise.resolve(ctx?.rest ? ctx.rest('/harnesses/' + harness + '/models' + (refresh ? '?refresh=true' : '')) : null)
       .then(r => setCat(r && typeof r === 'object' ? r : {source: 'none', models: []}))
-      .catch(e => { setCat({source: 'none', models: []}); setErr(e?.message || String(e)); });
+      .catch(e => { setCat({source: 'none', models: []}); setErr(isOldBackend404(e) ? 'old' : (e?.message || String(e))); });
   };
   useEffect(() => { setCat(null); setCustom(false); load(false); }, [harness]);
   const models = Array.isArray(cat?.models) ? cat.models.filter(m => m && ENGINE_MODEL_RE.test(String(m.id))) : [];
@@ -5881,8 +5888,8 @@ export function EngineModel({ctx, harness, value, onChange}) {
       : cat.source === 'cli' ? t('pe.model.fromCli', {command: cat.command || '', n: models.length})
       : t('pe.model.noCatalog', {engine: label})}),
     orchestrator ? jsx('p', {'data-testid': 'pe-orchestrator', style: {...S.small, margin: 0, color: 'var(--ui-text-secondary)'}, children: t('pe.model.orchestrator')}) : null,
-    !efforts.length && !effortFree && cat ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.model.noEffort', {engine: label})}) : null,
-    err || cat?.error ? jsx('p', {style: {...S.small, margin: 0, color: 'var(--ui-yellow)'}, children: t('pe.model.catalogError', {detail: err || cat.error})}) : null,
+    !efforts.length && !effortFree && cat && !err ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.model.noEffort', {engine: label})}) : null,
+    err || cat?.error ? jsx('p', {'data-testid': 'pe-model-error', style: {...S.small, margin: 0, color: 'var(--ui-yellow)'}, children: err === 'old' ? t('pe.model.oldBackend') : t('pe.model.catalogError', {detail: err || cat.error})}) : null,
     jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.model.scope')})
   ]});
 }
@@ -5959,9 +5966,16 @@ function SettingsAgents({p, setNotice}) {
   const cchoices = [...new Set([...(p.state.coordinatorChoices || []), cbot])].sort();
   const mdirty = coord !== (project.coordinator_model || '') || tmodel !== (project.thread_model || '')
     || coordP !== (project.coordinator_provider || '') || tmodelP !== (project.thread_provider || '');
+  // Moteur externe : chaque nouveau fil répond au nom du coordinateur, avec le modèle de l'onglet Moteurs.
+  // Les agents autorisés et le modèle des fils Hermes ne servent alors à rien : ils sont masqués (et
+  // gardés tels quels pour un retour à Hermes Native), pour ne pas montrer un réglage sans effet.
+  const [engine] = projectEngine(project), external = engine !== NATIVE_HARNESS;
+  const externalNote = external ? jsx('p', {'data-testid': 'agents-external', style: {...S.small, margin: 0, color: 'var(--ui-text-secondary)'}, children: t('agents.external', {engine: harnessLabel(engine), coord: p.coordinatorLabel})}) : null;
   return jsx(ScrollPane, {gap: 16, children: [
     jsxs('section', {'aria-label': t('agents.title'), style: {...S.col, gap: 8}, children: [
       jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [jsx('h2', {style: S.h2, children: t('agents.title')}), saved ? jsx('span', {style: {...S.small, ...S.muted}, children: saved}) : null]}),
+      externalNote,
+      ...(external ? [] : [
       jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('agents.hint', {coord: p.coordinatorLabel, hidden: SETTINGS.hidden_bots.length ? t('agents.hidden', {list: SETTINGS.hidden_bots.map(botLabel).join(', ')}) : ''})}),
       ...candidates.map(b => {
         const routable = (p.state.routableBots || []).includes(b);
@@ -5974,6 +5988,7 @@ function SettingsAgents({p, setNotice}) {
       candidates.length ? null : jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('agents.none')}),
       jsxs('label', {style: {...S.col, gap: 4, ...S.small, marginTop: 4}, children: [t('agents.default'), jsx(Choice, {'aria-label': t('agents.defaultAria'), value: def, disabled: !bots.length, onChange: e => { setDef(e.target.value); setSaved(''); }, children: bots.map(b => jsx('option', {value: b, children: botLabel(b)}, b))})]}),
       jsx('div', {children: jsx(Button, {size: 'sm', disabled: !dirty || !bots.length, onClick: async () => { try { await p.saveSettings(bots, def); setSaved(t('saved')); } catch (e) { setNotice(isConflict(e) ? t('conflict') : (e.message || String(e))); } }, children: t('agents.save')})}),
+      ]),
       jsxs('label', {style: {...S.col, gap: 4, ...S.small, marginTop: 8, borderTop: '1px solid var(--ui-stroke-secondary)', paddingTop: 8}, children: [
         t('coord.bot', {name: p.coordinatorLabel}),
         jsx(Choice, {'aria-label': t('coord.botAria'), value: cbot, disabled: p.isPilot,
@@ -5990,8 +6005,10 @@ function SettingsAgents({p, setNotice}) {
       jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('models.providerHint')}),
       jsxs('label', {style: S.field, children: [t('models.coord', {name: p.coordinatorLabel}), jsx(Field, {'aria-label': t('models.coordAria'), value: coord, placeholder: t('models.profileDefault'), onChange: e => { setCoord(e.target.value); setMSaved(''); }})]}),
       jsxs('label', {style: S.field, children: [t('models.coordProvider'), jsx(Field, {'aria-label': t('models.coordProvider'), value: coordP, placeholder: 'auto', onChange: e => { setCoordP(e.target.value); setMSaved(''); }})]}),
+      ...(external ? [] : [
       jsxs('label', {style: S.field, children: [t('models.thread'), jsx(Field, {'aria-label': t('models.threadAria'), value: tmodel, placeholder: t('models.profileDefault'), onChange: e => { setTModel(e.target.value); setMSaved(''); }})]}),
       jsxs('label', {style: S.field, children: [t('models.threadProvider'), jsx(Field, {'aria-label': t('models.threadProvider'), value: tmodelP, placeholder: 'auto', onChange: e => { setTModelP(e.target.value); setMSaved(''); }})]}),
+      ]),
       jsx('div', {children: jsx(Button, {size: 'sm', disabled: !mdirty, onClick: async () => { try { await p.saveModels({coordinator_model: coord, thread_model: tmodel, coordinator_provider: coordP, thread_provider: tmodelP}); setMSaved(t('saved')); } catch (e) { setNotice(isConflict(e) ? t('conflict') : (e.message || String(e))); } }, children: t('models.save')})})
     ]})
   ]});

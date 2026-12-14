@@ -293,6 +293,24 @@ test('Réglages tab renders and saves the roster',async()=>{
   v.unmount();
 });
 
+test('external engine: allowed agents and the Hermes thread model are hidden (no effect), the coordinator stays settable',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const pj=JSON.parse(f.files['project.json'].text);pj.defaults={harness:'claude-code'};pj.bots=['alice','bob'];
+  f.files['project.json'].text=JSON.stringify(pj);
+  const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx}));
+  fireEvent.click(await waitFor(()=>v.getByRole('button',{name:'Ouvrir Projet d’origine'})));
+  fireEvent.click(await waitFor(()=>v.getByRole('button',{name:'Réglages du projet'})));
+  const dialog=await waitFor(()=>v.getByRole('dialog',{name:'Réglages du projet'}));
+  fireEvent.click(within(dialog).getByRole('tab',{name:'Agents & modèles'}));
+  const note=await waitFor(()=>within(dialog).getByTestId('agents-external'));
+  assert.match(note.textContent,/Claude Code/);
+  assert.equal(within(dialog).queryByRole('checkbox',{name:'Alice'}),null);
+  assert.equal(within(dialog).queryByRole('combobox',{name:'Bot par défaut'}),null);
+  assert.ok(within(dialog).getByRole('combobox',{name:mod.t('coord.botAria')}),'coordinator still chosen');
+  assert.deepEqual(JSON.parse(f.files['project.json'].text).bots,['alice','bob'],'kept for a switch back');
+  v.unmount();
+});
+
 test('Context: drag-and-drop de fichiers ajoute leur texte aux instructions',async()=>{
   const f=fixture();Object.assign(sdk.host,f.h);
   const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx}));

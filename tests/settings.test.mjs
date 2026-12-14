@@ -637,3 +637,14 @@ test('dropdowns follow the APP theme, not the system one (dark Hermes on a light
   assert.equal(mod.appScheme(mk('<html><body></body></html>')),'light dark','unknown: browser default');
   assert.equal(mod.appScheme(null),'light dark');
 });
+
+test('engine model: a backend older than the page (404 Not Found on the catalog route) is said plainly, the default stays usable',async()=>{
+  const ctx={rest:async()=>{throw Error('404: {"detail":"Not Found"}');}};
+  const v=render(React.createElement(mod.EngineModel,{ctx,harness:'claude-code',value:{model:'',effort:''},onChange(){}}));
+  await waitFor(()=>v.getByTestId('pe-model-error'));
+  assert.match(v.getByTestId('pe-model-error').textContent,/older than this page/);
+  assert.ok(v.getByTestId('pe-model-select'));
+  assert.equal(mod.isOldBackend404(Error('404: {"detail":"Not Found"}')),true);
+  assert.equal(mod.isOldBackend404(Error('422: harness.unknown')),false);
+  assert.equal(mod.isOldBackend404(Error('500: boom')),false);
+});
