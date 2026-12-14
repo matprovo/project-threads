@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.8.24';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.8.26';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -7504,11 +7504,34 @@ export function ProjectRowBadge({ctx, sessionId}) {
   return jsx(Ghost, {icon: 'folder-library', label: t('pin.openProject', {name: hit.name}), onClick: go, onMouseDown: e => e.stopPropagation(), style: {width: 16, height: 16, color: 'var(--ui-text-tertiary)'}});
 }
 
+// ctx.rest follows the ACTIVE agent's profile. Hermes serves this plugin's routes only in the profiles
+// where it is enabled: with another agent active (seen on the GX10), every call answered
+// 404 {"detail":"Plugin not found"} and the settings page and the projects showed nothing. Then the
+// same request goes, through the native bridge, to Hermes' root profile on the same connection.
+export const PLUGIN_NOT_FOUND = /\b404\b[^]*Plugin not found|Plugin not found[^]*\b404\b/i;
+export function withRootProfileFallback(ctx, h = host, bridge = desktopBridge) {
+  if (!ctx || typeof ctx.rest !== 'function' || ctx.__ptRootFallback) return ctx;
+  const own = ctx.rest.bind(ctx);
+  ctx.rest = async (path, opts = {}) => {
+    try { return await own(path, opts); }
+    catch (e) {
+      const b = bridge();
+      if (!PLUGIN_NOT_FOUND.test(String(e?.message || e || '')) || !b || typeof b.api !== 'function') throw e;
+      const connectionId = h?.state?.connectionId?.get?.() ?? undefined;
+      return b.api({connectionId, profile: COORDINATOR, priority: 'foreground', path: '/api/plugins/hermes-projects' + path,
+        method: opts.method || 'GET', ...(opts.body !== undefined ? {body: opts.body} : {})});
+    }
+  };
+  ctx.__ptRootFallback = true;
+  return ctx;
+}
+
 export default {
   id: 'hermes-projects',
   name: DISPLAY_NAME,
   defaultEnabled: false,
   register(ctx) {
+    withRootProfileFallback(ctx);
     ctx.register({id: 'projects-page', area: ROUTES_AREA, data: {path: PATH}, render: () => jsx(ProjectsPage, {ctx})});
     ctx.register({id: 'projects-nav', area: SIDEBAR_NAV_AREA, data: {path: PATH, label: DISPLAY_NAME, codicon: 'folder-library'}});
     // Badge on a project's coordinator row in Chats (Pinned and Recents): one click opens the project.
