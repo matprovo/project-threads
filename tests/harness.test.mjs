@@ -130,3 +130,23 @@ test('external thread view: engine, state, provider session, result, stop reques
   assert.equal(v2.queryByText('Arrêter ce fil'),null);
   cleanup();
 });
+
+test('external thread: the person writes directly; queued for the SAME engine session, shown as waiting, never sent twice', async () => {
+  const f=fixture({labels:{},default_bots:['alice']},{bots:['alice'],defaults:{harness:'claude-code'},threads:{'thread-x':{bot:'default',harness:'claude-code',status:'idle',title:'Export',auto_rounds:4,
+    harness_session:{session_id:'11111111-2222-4333-8444-555555555555'}}}});
+  Object.assign(sdk.host,f.h);
+  const p=mod.createProjects(sdk.host,f.ctx);await p.load();
+  const pp={...p,record:k=>p.record(k),state:p.state,queueExternal:(k,t)=>p.queueExternal(k,t),runInfo:async()=>({state:'completed',result:'ok',cancelable:false})};
+  const v=render(React.createElement(mod.ExternalThreadView,{p:pp,k:'thread-x',onBack(){},setNotice(){}}));
+  const box=await waitFor(()=>v.getByRole('textbox',{name:'Écrire dans ce fil (Claude Code)'}));
+  fireEvent.change(box,{target:{value:'Ajoute aussi un test.'}});
+  fireEvent.click(v.getByText('Envoyer'));
+  await waitFor(()=>{const r=JSON.parse(f.files['project.json'].text).threads['thread-x'];assert.equal(r.pending_followups.length,1);});
+  const r=JSON.parse(f.files['project.json'].text).threads['thread-x'];
+  assert.equal(r.pending_followups[0].task,'Ajoute aussi un test.');assert.equal(r.pending_followups[0].from,'person');
+  assert.equal(r.auto_rounds,0,'a person writing resets the automatic rounds');
+  assert.equal(r.harness_session.session_id,'11111111-2222-4333-8444-555555555555','same engine session');
+  // no session yet: refused with the reason, nothing queued
+  await assert.rejects(p.queueExternal('thread-y','x'));
+  p.dispose();cleanup();
+});

@@ -648,3 +648,23 @@ test('engine model: a backend older than the page (404 Not Found on the catalog 
   assert.equal(mod.isOldBackend404(Error('422: harness.unknown')),false);
   assert.equal(mod.isOldBackend404(Error('500: boom')),false);
 });
+
+test('coordinator composer, external engine: a « Threads: engine · model » pill sets the CLI model of NEW threads, the coordinator model pill is untouched',async()=>{
+  let doc={defaults:{harness:'codex',harness_options:{codex:{model:'gpt-a'}}},threads:{}};const puts=[];
+  const p={state:{project:doc,views:{main:{model:'hermes-coord',runtime:'rt'}},busy:{}},record:()=>({session_id:'s'}),
+    saveHarnessPolicy:async pol=>{puts.push(pol);}};
+  const ctx={rest:async path=>{assert.equal(path,'/harnesses/codex/models');return {source:'cli',command:'codex debug models',models:[{id:'gpt-a',efforts:['low','high']},{id:'gpt-b',efforts:['low','high']}]};}};
+  const v=render(React.createElement(mod.ComposerModelBar,{p,k:'main',setNotice(){},ctx}));
+  const pill=v.getByTestId('engine-pill');assert.match(pill.textContent,/Codex.*gpt-a/);
+  assert.equal(v.getByTestId('model-pill').textContent,'hermes-coord','coordinator keeps its own Hermes model');
+  fireEvent.click(pill);
+  const sel=await waitFor(()=>v.getByTestId('pe-model-select'));
+  await waitFor(()=>assert.ok([...sel.querySelectorAll('option')].some(o=>o.value==='gpt-b')));
+  fireEvent.change(sel,{target:{value:'gpt-b'}});
+  fireEvent.click(v.getByTestId('engine-save'));
+  await waitFor(()=>assert.deepEqual(puts,[{options:{harness:'codex',model:'gpt-b',effort:''}}]));
+  cleanup();
+  // Hermes Native project: no engine pill
+  const v2=render(React.createElement(mod.ComposerModelBar,{p:{...p,state:{...p.state,project:{threads:{}}}},k:'main',setNotice(){},ctx}));
+  assert.equal(v2.queryByTestId('engine-pill'),null);
+});

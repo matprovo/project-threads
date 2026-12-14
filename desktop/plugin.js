@@ -453,6 +453,15 @@ export const MESSAGES = {
     'ext.session': 'Provider session: {id}',
     'ext.continues': 'Continues the thread “{title}” (other engine, its sessions are kept).',
     'ext.cancelAsked': 'Stop requested: applied by the background task within a minute or two.',
+    'ext.queuedYou': 'Your message, waiting to be sent',
+    'ext.queuedCoord': 'From the coordinator, waiting to be sent',
+    'ext.inputAria': 'Write to this thread ({engine})',
+    'ext.inputPlaceholder': 'Write to this thread…',
+    'ext.inputHint': 'Sent to {engine} in this same session, within about 2 minutes (background task).',
+    'ext.inputBusy': '{engine} is working: your message is sent when this turn ends, in the same session.',
+    'ext.send': 'Send',
+    'ext.notExternal': 'This thread does not run on an external engine.',
+    'ext.noSessionYet': 'The engine has not started this thread yet: write to the coordinator for now.',
     'ext.followUp': 'To continue, write to the coordinator: the same workstream resumes this same session.',
     'ext.st.queued': 'queued', 'ext.st.starting': 'starting', 'ext.st.running': 'running', 'ext.st.completed': 'finished',
     'ext.st.failed': 'failed', 'ext.st.canceled': 'stopped', 'ext.st.interrupted': 'interrupted', 'ext.st.blocked_auth': 'sign-in required',
@@ -729,6 +738,10 @@ export const MESSAGES = {
     'env.repoHint': 'The URL and branch are saved with the project and attached to the coordinator’s context ({name} sees them). Leaving the URL empty detaches the repository.',
     'env.limit': 'Current limit: Hermes does not clone the repository per thread like Claude cloud. A thread works in the project folder above — point it at the folder where you already cloned the repository. (Native per-project worktree: coming later.)',
     // thread view
+    'eng.pill': 'Threads: {engine} · {model}',
+    'eng.default': 'default',
+    'eng.aria': 'Model of new threads on {engine}',
+    'eng.what': 'Model and level used by {engine} for the NEW threads of this project. Open threads keep theirs; the coordinator keeps its own Hermes model (the next pill).',
     'model.menuFailed': 'The model menu could not open in this version of Hermes Desktop.',
     'model.refused': 'Model switch refused by Hermes.',
     'model.aria': 'Model: {model} (change it without leaving this conversation)',
@@ -1484,6 +1497,15 @@ export const MESSAGES = {
     'ext.session': 'Session du fournisseur : {id}',
     'ext.continues': 'Suite du fil « {title} » (autre moteur, ses sessions sont conservées).',
     'ext.cancelAsked': 'Arrêt demandé : appliqué par la tâche de fond d’ici une à deux minutes.',
+    'ext.queuedYou': 'Ton message, en attente d’envoi',
+    'ext.queuedCoord': 'Du coordinateur, en attente d’envoi',
+    'ext.inputAria': 'Écrire dans ce fil ({engine})',
+    'ext.inputPlaceholder': 'Écrire dans ce fil…',
+    'ext.inputHint': 'Envoyé à {engine} dans cette même session, d’ici 2 minutes environ (tâche de fond).',
+    'ext.inputBusy': '{engine} travaille : ton message part à la fin de ce tour, dans la même session.',
+    'ext.send': 'Envoyer',
+    'ext.notExternal': 'Ce fil ne tourne pas sur un moteur externe.',
+    'ext.noSessionYet': 'Le moteur n’a pas encore démarré ce fil : écris au coordinateur pour l’instant.',
     'ext.followUp': 'Pour continuer, écris au coordinateur : le même chantier reprend cette même session.',
     'ext.st.queued': 'en file', 'ext.st.starting': 'démarrage', 'ext.st.running': 'en cours', 'ext.st.completed': 'terminé',
     'ext.st.failed': 'échec', 'ext.st.canceled': 'arrêté', 'ext.st.interrupted': 'interrompu', 'ext.st.blocked_auth': 'connexion requise',
@@ -1756,6 +1778,10 @@ export const MESSAGES = {
     'env.detach': 'Détacher le dépôt',
     'env.repoHint': 'L’URL et la branche sont enregistrées avec le projet et jointes au contexte du coordonnateur ({name} les voit). Laisser l’URL vide détache le dépôt.',
     'env.limit': 'Limite actuelle : Hermes ne clone pas le dépôt par fil comme Claude cloud. Un fil travaille dans le dossier du projet ci-dessus — fais-le pointer vers le dossier où tu as déjà cloné le dépôt. (Worktree natif par projet : câblage à venir.)',
+    'eng.pill': 'Fils : {engine} · {model}',
+    'eng.default': 'défaut',
+    'eng.aria': 'Modèle des nouveaux fils sur {engine}',
+    'eng.what': 'Modèle et niveau utilisés par {engine} pour les NOUVEAUX fils de ce projet. Les fils ouverts gardent les leurs ; le coordinateur garde son propre modèle Hermes (la pastille suivante).',
     'model.menuFailed': 'Le menu des modèles n’a pas pu s’ouvrir dans cette version de Hermes Desktop.',
     'model.refused': 'Changement de modèle refusé par Hermes.',
     'model.aria': 'Modèle : {model} (le changer sans quitter cette conversation)',
@@ -3551,6 +3577,27 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     openKanban: () => { if (typeof h?.navigate !== 'function') return false; h.navigate('/kanban'); return true; },
     // External engine run of a thread: read-only state, and a stop request the supervisor applies.
     runInfo: async key => { const r = record(key); return r?.run ? rest('/projects/' + projectId + '/runs/' + r.run) : null; },
+    // Écrire directement dans un fil sur moteur externe : la consigne est mise en file dans le fil
+    // (pending_followups, même file que le coordinateur) ; la tâche de fond la lance en REPRENANT la
+    // même session du moteur (--resume), une exécution à la fois, jamais deux fois (retirée de la file
+    // au lancement). Écrire remet à zéro le compteur de relances automatiques.
+    queueExternal: async (key, text) => {
+      const task = String(text || '').trim().slice(0, 8000);
+      if (!task) return false;
+      const rec0 = record(key);
+      if (!rec0 || !isExternal(rec0)) throw Error(t('ext.notExternal'));
+      if (!rec0.harness_session?.session_id) throw Error(t('ext.noSessionYet'));
+      const ref = 'person-' + id();
+      await update(p => {
+        const r = p.threads?.[key];
+        if (!r) return;
+        const q = Array.isArray(r.pending_followups) ? r.pending_followups : [];
+        r.pending_followups = [...q, {ref, task, from: 'person', at: now()}].slice(-5);
+        r.auto_rounds = 0;
+        r.updated_at = now();
+      });
+      return ref;
+    },
     cancelRun: async key => {
       const r = record(key);
       if (!r?.run) throw Error(t('ext.noRun'));
@@ -6254,7 +6301,7 @@ function composerSlash(p, k, setNotice) {
   };
 }
 
-export function ComposerModelBar({p, k, setNotice}) {
+export function ComposerModelBar({p, k, setNotice, ctx}) {
   const [open, setOpen] = useState('');
   const rec = p.record(k), view = p.state.views[k];
   const disabled = !rec?.session_id || !view?.runtime || !!view?.running || !!p.state.busy[k];
@@ -6265,7 +6312,12 @@ export function ComposerModelBar({p, k, setNotice}) {
   // Desktop 1.0 : le ModelCatalogMenu natif rend des MenuItem qui exigent leur Menu parent ; on l'ouvre
   // donc dans le DropdownMenu du kit, comme le fait le Kanban natif. Builds sans DropdownMenu : repli.
   const nativeMenu = !!(sdk.DropdownMenu && sdk.DropdownMenuTrigger && sdk.DropdownMenuContent);
+  // Coordinateur d'un projet sur moteur externe : une pastille de plus, « Fils : moteur · modèle », qui
+  // règle le modèle et le niveau du CLI pour les NOUVEAUX fils (réglage du projet). La pastille du
+  // modèle reste celle du coordinateur lui-même (son modèle Hermes), jamais changé par ce choix.
+  const [engine] = projectEngine(p.state.project), engineExt = k === 'main' && engine !== NATIVE_HARNESS && !!ctx?.rest;
   return jsxs('div', {'data-testid': 'composer-model-bar', style: {position: 'relative', display: 'inline-flex', alignItems: 'center', gap: 2, minWidth: 0}, children: [
+    engineExt ? jsx(EnginePill, {ctx, p, engine, open: open === 'engine', onToggle: () => setOpen(o => o === 'engine' ? '' : 'engine'), onClose: close, setNotice}) : null,
     nativeMenu
       ? jsx(LocalGuard, {fallback: jsx('span', {'data-testid': 'model-menu-failed', style: {...S.caption, ...S.muted}, children: t('model.menuFailed')}), children:
           jsxs(sdk.DropdownMenu, {open: open === 'model', onOpenChange: v => setOpen(v ? 'model' : ''), children: [
@@ -6293,6 +6345,26 @@ export function ComposerModelBar({p, k, setNotice}) {
       })
     ]})})
   ]});
+}
+
+function EnginePill({ctx, p, engine, open, onToggle, onClose, setNotice}) {
+  const saved = (p.state.project?.defaults?.harness_options || {})[engine] || {};
+  const [cur, setCur] = useState({model: saved.model || '', effort: saved.effort || ''});
+  const [ok, setOk] = useState('');
+  useEffect(() => { if (open) { setCur({model: saved.model || '', effort: saved.effort || ''}); setOk(''); } }, [open]);
+  const label = t('eng.pill', {engine: harnessLabel(engine), model: saved.model ? saved.model + (saved.effort ? ' · ' + saved.effort : '') : t('eng.default')});
+  const save = async () => {
+    try { await p.saveHarnessPolicy({options: {harness: engine, model: cur.model, effort: cur.effort}}); setOk(t('saved')); }
+    catch (e) { setNotice(e.message || String(e)); }
+  };
+  return jsxs('span', {style: {position: 'relative', display: 'inline-flex'}, children: [
+    jsx(Pill, {testid: 'engine-pill', label, aria: t('eng.aria', {engine: harnessLabel(engine)}), expanded: open, onClick: onToggle}),
+    jsx(Popover, {open, onClose, width: 340, children: jsxs('div', {'data-testid': 'engine-pop', style: {padding: 12, ...S.col, gap: 8}, children: [
+      jsx('p', {style: {...S.small, margin: 0, color: 'var(--ui-text-secondary)'}, children: t('eng.what', {engine: harnessLabel(engine)})}),
+      jsx(EngineModel, {ctx, harness: engine, value: cur, onChange: v => { setOk(''); setCur(c => ({...c, ...v})); }}),
+      jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [
+        jsx(Button, {size: 'sm', ...ND, style: NO_DRAG, 'data-testid': 'engine-save', disabled: cur.model === (saved.model || '') && cur.effort === (saved.effort || ''), onClick: save, children: t('save')}),
+        ok ? jsx('span', {role: 'status', style: {...S.small, ...S.muted}, children: ok}) : null]})]})})]});
 }
 
 // Poignée de redimensionnement : on glisse DIRECTEMENT la ligne de séparation du panneau (retour de
@@ -6372,9 +6444,29 @@ export function ExternalThreadView({p, k, onBack, setNotice}) {
       rec?.continues_from ? jsx('div', {style: S.muted, children: t('ext.continues', {title: p.record(rec.continues_from)?.title || rec.continues_from})}) : null,
       run?.cancel_marked && !['completed', 'failed', 'canceled', 'interrupted'].includes(state) ? jsx('div', {style: S.muted, children: t('ext.cancelAsked')}) : null,
       run?.result || run?.error?.message || rec?.summary ? jsx('div', {'data-testid': 'run-result', style: {whiteSpace: 'pre-wrap'}, children: run?.result || run?.error?.message || rec?.summary}) : null,
-      jsx('div', {style: S.muted, children: t('ext.followUp')})
-    ]})
+      ...(rec?.pending_followups || []).filter(x => x && typeof x.task === 'string').map((x, i) =>
+        jsxs('div', {'data-testid': 'ext-queued', style: {...S.muted, whiteSpace: 'pre-wrap', borderLeft: '2px solid var(--ui-stroke-secondary)', paddingLeft: 8}, children: [
+          jsx('div', {style: S.caption, children: x.from === 'person' ? t('ext.queuedYou') : t('ext.queuedCoord')}), x.task]}, x.ref || i)),
+      rec?.harness_session?.session_id ? null : jsx('div', {style: S.muted, children: t('ext.followUp')})
+    ]}),
+    rec?.harness_session?.session_id ? jsx(ExternalInput, {p, k, engine: engineLabel(rec?.harness), busy: rec?.status === 'active', setNotice}) : null
   ]});
+}
+// Saisie directe d'un fil externe : honnête sur le délai (la tâche de fond prend la consigne à son
+// prochain passage) et sur la reprise (même session du moteur).
+function ExternalInput({p, k, engine, busy, setNotice}) {
+  const [text, setText] = useState(''), [sending, setSending] = useState(false);
+  const send = async () => {
+    if (!text.trim() || sending) return;
+    setSending(true);
+    try { await p.queueExternal(k, text); setText(''); } catch (e) { setNotice(e.message || String(e)); } finally { setSending(false); }
+  };
+  return jsxs('div', {'data-testid': 'ext-input', style: {...S.col, gap: 6, padding: '8px 16px 12px', borderTop: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
+    jsx(Textarea, {'aria-label': t('ext.inputAria', {engine}), rows: 3, value: text, placeholder: t('ext.inputPlaceholder', {engine}), onChange: e => setText(e.target.value),
+      onKeyDown: e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }, style: {...S.input, width: '100%'}}),
+    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [
+      jsx('span', {style: {...S.caption, ...S.muted, flex: 1}, children: busy ? t('ext.inputBusy', {engine}) : t('ext.inputHint', {engine})}),
+      jsx(Button, {size: 'sm', disabled: !text.trim() || sending, ...ND, style: NO_DRAG, onClick: send, children: t('ext.send')})]})]});
 }
 
 function ThreadView({p, k, onBack, attachments, onDrop, setNotice}) {
@@ -6833,7 +6925,7 @@ function ProjectView({ctx, p, onBack}) {
         jsx(DelegationNotices, {items: st.delegations, p, onOpen: openThread, onDismiss: i => p.dismissDelegation(i)}),
         st.project?.paused ? jsx(PausedBanner, {p, setNotice}) : jsx(Composer, {placeholder: t('page.writeTo', {name: master}), disabled: !main || main.running || main.uncertain, attachments: open ? [] : attachments, onDrop: drop,
           hint: main?.running ? t('page.replying', {name: master}) : t('page.coordinatorHint', {name: master}),
-          controls: main ? jsx(ComposerModelBar, {p, k: 'main', setNotice}) : null,
+          controls: main ? jsx(ComposerModelBar, {p, k: 'main', setNotice, ctx}) : null,
           voice: main ? composerVoice(p, 'main', setNotice) : null,
           slash: main ? composerSlash(p, 'main', setNotice) : null,
           capturePaste: !open, reply, onReplyMode: mode => setReply(r => r && {...r, mode}), onCancelReply: () => setReply(null),

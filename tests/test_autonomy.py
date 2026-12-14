@@ -156,5 +156,28 @@ class ExternalIgnoresAllowedAgents(TE.External):
         self.assertEqual(len(self.runs()), 1)
 
 
+class PersonWritesToExternalThread(TE.External):
+    locals().update({n: None for n in dir(TE.External) if n.startswith('test')})
+
+    def test_message_queued_by_the_desktop_resumes_the_same_session_once(self):
+        self.directive()
+        self.run_script()
+        self.wait_run()
+        self.run_script()                                   # settle the first run
+        (key, rec), = self.proj()['threads'].items()
+        sid = rec['harness_session']['session_id']
+        pj = self.root / 'projects' / 'demo' / 'project.json'
+        p = json.loads(pj.read_text())
+        p['threads'][key]['pending_followups'] = [{'ref': 'person-1', 'task': 'Ajoute aussi un test.', 'from': 'person'}]
+        pj.write_text(json.dumps(p))
+        self.run_script()
+        self.wait_run(2)
+        argv = self.runs()[-1]['argv']
+        self.assertEqual(argv[argv.index('--resume') + 1], sid, 'same engine session')
+        self.assertNotIn('pending_followups', self.proj()['threads'][key], 'taken off the queue when launched')
+        self.run_script()
+        self.assertEqual(len(self.runs()), 2, 'never sent twice')
+
+
 if __name__ == '__main__':
     unittest.main()
