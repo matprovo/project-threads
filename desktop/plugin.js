@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.9.0';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.9.1';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -352,6 +352,8 @@ export const MESSAGES = {
     'err.reportSend': 'Thread update to the coordinator not confirmed; it will be retried. {reason}',
     'err.inboxSend': 'Bot inbox: send not confirmed, the task stays queued. {reason}',
     'err.inboxAck': 'Bot inbox: task delivered but not acknowledged ({reason}).',
+    'err.inboxRetry': 'Bot inbox: Hermes did not process the coordinator turn; the task is back in the queue and will be sent again.',
+    'err.inboxFailed': 'Bot inbox: Hermes did not process this task {n} times; it was set aside. Ask the bot to send it again.',
     'deleg.card': 'Delegated to {bot}: {title}',
     'deleg.to': 'Delegated to {bot}',
     'deleg.starting': 'Starting…',
@@ -1403,6 +1405,8 @@ export const MESSAGES = {
     'err.reportSend': 'Retour du fil au coordinateur non confirmé ; nouvel essai plus tard. {reason}',
     'err.inboxSend': 'Boîte d’entrée : envoi non confirmé, la tâche reste en file. {reason}',
     'err.inboxAck': 'Boîte d’entrée : tâche livrée mais non acquittée ({reason}).',
+    'err.inboxRetry': 'Boîte d’entrée : Hermes n’a pas traité le tour du coordinateur ; la tâche est remise en file et sera renvoyée.',
+    'err.inboxFailed': 'Boîte d’entrée : Hermes n’a pas traité cette tâche {n} fois ; elle est mise de côté. Demande au bot de la renvoyer.',
     'deleg.card': 'Délégué à {bot} : {title}',
     'deleg.to': 'Délégué à {bot}',
     'deleg.starting': 'Démarrage…',
@@ -2425,6 +2429,38 @@ export const defangEnvelopes = text => String(text).replace(ENVELOPE_TAG, (_, se
 export function wrapOutOfBand(sender, text, mandate = '') {
   const attrs = (OOB_FROM.test(String(sender || '')) ? ' from=' + sender : '') + (MANDATE_ID.test(String(mandate || '')) ? ' mandate=' + mandate : '');
   return '[OUT-OF-BAND USER MESSAGE' + attrs + ']\n' + defangEnvelopes(text) + '\n[/OUT-OF-BAND USER MESSAGE]';
+}
+// Hermes closes a coordinator turn that ended without an answer (provider error, interruption, gateway
+// restart) with a boundary row (hermes-agent agent/turn_failure_copy.py). FAILED = nothing ran: the mandate
+// can be sent again with no double execution. PARTIAL = a tool may have run: never resend. Same strings in
+// scripts/project-retour.py.
+const FAILED_TURN_NOTICE = 'Your request was not processed. Send it again if you still want me to carry it out.';
+const PARTIAL_TURN_NOTICES = [
+  'This turn did not complete. Some actions may already have run; verify their effects before resending.',
+  'An automated delivery was interrupted and was not run again. Some actions may already have run; verify their effects.',
+];
+export const MANDATE_MAX_FAILED = 3;
+const INBOX_SETTLE_MS = 5 * 60 * 1000;
+const turnNotice = text => { const x = String(text || '').split(/\s+/).filter(Boolean).join(' '); return x === FAILED_TURN_NOTICE ? 'failed' : PARTIAL_TURN_NOTICES.includes(x) ? 'partial' : null; };
+// What the coordinator conversation says about mandate `id`: {state, failed}. state: none | pending |
+// failed (last send closed as not processed) | partial | answered. failed = sends closed as not processed.
+export function deliveryOutcome(messages, id) {
+  if (!MANDATE_ID.test(String(id || ''))) return {state: 'none', failed: 0};
+  const re = new RegExp('\\[OUT-OF-BAND USER MESSAGE[^\\]\\n]*\\bmandate=' + id + '\\]');
+  let state = 'none', open = false, failed = 0;
+  for (const m of messages || []) {
+    const text = textOf(m);
+    if (m?.role === 'user') {
+      if (re.test(text)) { state = 'pending'; open = true; }
+      else if (open) { state = 'answered'; open = false; }   // the person wrote first: never resend
+      continue;
+    }
+    if (m?.role !== 'assistant' || !open || !String(text || '').trim()) continue;
+    const n = turnNotice(text);
+    if (n === 'failed') failed++;
+    state = n || 'answered'; open = false;
+  }
+  return {state, failed};
 }
 // True when one of these messages already carries the envelope of mandate `id`.
 export function mandateDelivered(messages, id) {
@@ -3931,6 +3967,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     },
     async drainInbox() {
       if (disposed || !state.project || state.project.paused || !state.backend?.inbox_enabled) return 0;
+      if (await api.settleInbox()) return 0;
       const main = state.views.main;
       if (!state.project.main?.session_id || !main || main.running || state.busy.main) return 0;
       // Exactly once: with a backend that supports it, the mandate is CLAIMED (lease) before it is sent,
@@ -3952,19 +3989,51 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       if (!item) { emit(); return 0; }
       const ack = ref => rest('/projects/' + projectId + '/inbox/ack', {method: 'POST', body: claimMode ? {ids: [item.id], holder: inboxHolder, ref} : {ids: [item.id]}});
       const release = reason => claimMode ? rest('/projects/' + projectId + '/inbox/release', {method: 'POST', body: {id: item.id, holder: inboxHolder, error: String(reason || '').slice(0, 300)}}).catch(() => {}) : Promise.resolve();
-      // A previous claim expired (crash, timeout): it may already be in the conversation.
-      if (attempt > 1 && mandateDelivered(main.messages, item.id)) { await ack('found-in-session').catch(() => {}); emit(); return 0; }
+      // A previous claim expired (crash, timeout) or a send was closed by Hermes as not processed: the
+      // conversation decides. Answered → acknowledge only; still running → leave it; not processed → resend.
+      if (attempt > 1) {
+        const o = deliveryOutcome(main.messages, item.id);
+        // pending = envelope there, coordinator idle, no answer row: cannot tell, never resend (same as the supervisor).
+        if (o.state === 'answered' || o.state === 'partial' || o.state === 'pending') { await ack(o.state === 'partial' ? 'partial-turn' : 'found-in-session').catch(() => {}); emit(); return 0; }
+        if (o.state === 'failed' && o.failed >= MANDATE_MAX_FAILED) { await ack('failed-turn').catch(() => {}); state.error = t('err.inboxFailed', {n: o.failed}); emit(); return 0; }
+      }
       const sender = OOB_FROM.test(String(item.from || '')) ? item.from : '';
       let text = String(item.text || '').slice(0, 8192);
       if (!text.trim()) { await ack('empty').catch(() => {}); return 0; }
       if (item.chantier && OOB_FROM.test(item.chantier)) text += '\n\n' + t('inbox.chantier', {slug: item.chantier});
       try { await api.send('main', wrapOutOfBand(sender, text, item.id), [], [], {auto: true}); }
       catch (e) { await release(e.message || e); state.error = t('err.inboxSend', {reason: e.message || e}); emit(); return 0; }
-      try { const r = await ack('desktop'); state.inbox = {pending: Number(r?.pending) || 0}; }
-      catch (e) { state.error = t('err.inboxAck', {reason: e.message || e}); }
+      if (!claimMode) {
+        // Older backend (no claim): acknowledge on send, as before.
+        try { const r = await ack('desktop'); state.inbox = {pending: Number(r?.pending) || 0}; }
+        catch (e) { state.error = t('err.inboxAck', {reason: e.message || e}); }
+      } else {
+        // Not acknowledged yet: the claim is kept until the coordinator's turn ends (settleInbox).
+        state.inboxInflight = {id: item.id, ack, release, at: Date.now()};
+      }
       state.lastInbox = {from: sender, at: now(), mandate: item.id};
       emit();
       return 1;
+    },
+    // After a coordinator turn: acknowledge the mandate it answered, or put it back in the queue when Hermes
+    // closed that turn as not processed (nothing ran). Returns true while the turn is still open.
+    async settleInbox() {
+      const f = state.inboxInflight;
+      if (!f) return false;
+      const main = state.views.main;
+      if (!main || main.running || state.busy.main) return true;
+      const o = deliveryOutcome(main.messages, f.id);
+      if (o.state === 'pending') return true;
+      // Envelope never seen in this view: wait a few minutes, then let the claim expire (the next claimer
+      // finds out from the conversation) instead of blocking this Desktop's inbox.
+      if (o.state === 'none') { if (Date.now() - f.at < INBOX_SETTLE_MS) return true; state.inboxInflight = null; return false; }
+      state.inboxInflight = null;
+      if (o.state === 'failed' && o.failed < MANDATE_MAX_FAILED) { await f.release('failed-turn'); state.error = t('err.inboxRetry'); emit(); return false; }
+      if (o.state === 'failed') state.error = t('err.inboxFailed', {n: o.failed});
+      try { const r = await f.ack(o.state === 'failed' ? 'failed-turn' : o.state === 'partial' ? 'partial-turn' : 'desktop'); state.inbox = {pending: Number(r?.pending) || 0}; }
+      catch (e) { state.error = t('err.inboxAck', {reason: e.message || e}); }
+      emit();
+      return false;
     },
     // Suggestions still open: from the coordinator's last 3 answers, not started (ledger) nor dismissed.
     suggestions() {

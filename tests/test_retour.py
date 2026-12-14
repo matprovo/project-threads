@@ -18,6 +18,14 @@ q = args[args.index('--query-file') + 1]
 text = open(q, encoding='utf-8').read()
 with open(os.environ['FAKE_LOG'], 'a', encoding='utf-8') as f:
     f.write(json.dumps({'argv': args, 'text': text}) + '\n')
+if os.environ.get('FAKE_REPLY') is not None and '--resume' in args:
+    # The coordinator turn as Hermes stores it: the envelope, then the answer (or Hermes' boundary notice).
+    import sqlite3
+    db = sqlite3.connect(os.path.join(os.environ['HERMES_HOME'], 'state.db'))
+    sid = args[args.index('--resume') + 1]
+    db.execute('INSERT INTO messages (session_id, role, content) VALUES (?,?,?)', (sid, 'user', text))
+    db.execute('INSERT INTO messages (session_id, role, content, finish_reason) VALUES (?,?,?,?)', (sid, 'assistant', os.environ['FAKE_REPLY'], 'stop'))
+    db.commit()
 sys.exit(int(os.environ.get('FAKE_CODE', '0')))
 '''
 

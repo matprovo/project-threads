@@ -241,6 +241,63 @@ class SupervisorInbox(Base):
         rec = json.loads((self.root / 'projects' / 'demo' / 'mandates' / (mid + '.json')).read_text())
         self.assertEqual((rec['status'], rec['coordinator_ref']), ('delivered', 'found-in-session'))
 
+    NOT_PROCESSED = 'Your request was not processed. Send it again if you still want me to carry it out.'
+    PARTIAL = 'This turn did not complete. Some actions may already have run; verify their effects before resending.'
+
+    def record(self, mid):
+        return json.loads((self.root / 'projects' / 'demo' / 'mandates' / (mid + '.json')).read_text())
+
+    def test_turn_not_processed_by_hermes_is_requeued_then_resent_then_given_up(self):
+        # GX10 2026-12-14: Hermes closed the coordinator turn with « not processed »; the mandate was lost.
+        mid = self.drop()
+        self.env['FAKE_REPLY'] = self.NOT_PROCESSED
+        self.assertEqual(self.run_script(), 4)
+        self.assertEqual(len(self.queue()), 1, 'back in the queue, not acknowledged')
+        self.assertNotIn('claim', self.queue()[0])
+        self.assertEqual(self.record(mid)['status'], 'queued')
+        self.run_script()          # second send, still not processed
+        self.assertEqual(len(self.queue()), 1)
+        self.run_script()          # third: given up, recorded as such, never reported as a result
+        self.assertEqual(self.queue(), [])
+        self.assertEqual(len([x for x in self.sent() if 'OUT-OF-BAND' in x['text']]), 3)
+        rec = self.record(mid)
+        self.assertEqual((rec['status'], rec['coordinator_ref']), ('delivered', 'failed-turn'))
+        self.run_script()
+        self.assertEqual(len([x for x in self.sent() if 'OUT-OF-BAND' in x['text']]), 3, 'never more than 3 sends')
+
+    def test_requeued_mandate_answered_on_the_second_send(self):
+        mid = self.drop()
+        self.env['FAKE_REPLY'] = self.NOT_PROCESSED
+        self.run_script()
+        self.env['FAKE_REPLY'] = 'Je délègue au fil export.'
+        self.run_script()
+        self.assertEqual(self.queue(), [])
+        self.assertEqual(self.record(mid)['coordinator_ref'], 'supervisor')
+        self.assertEqual(len([x for x in self.sent() if 'OUT-OF-BAND' in x['text']]), 2)
+
+    def test_partial_turn_is_never_resent(self):
+        mid = self.drop()
+        self.env['FAKE_REPLY'] = self.PARTIAL
+        self.run_script()
+        self.assertEqual(self.queue(), [])
+        self.assertEqual(self.record(mid)['coordinator_ref'], 'partial-turn')
+        self.run_script()
+        self.assertEqual(len([x for x in self.sent() if 'OUT-OF-BAND' in x['text']]), 1)
+
+    def test_not_processed_notice_is_never_the_mandate_result(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('retour_mod', str(Path(__file__).resolve().parent.parent / 'scripts' / 'project-retour.py'))
+        R = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(R)
+        self.coord.execute('INSERT INTO messages (session_id, role, content) VALUES (?,?,?)',
+                           ('main-1', 'user', '[OUT-OF-BAND USER MESSAGE from=bravo mandate=m-0123456789ab]\nX\n[/OUT-OF-BAND USER MESSAGE]'))
+        self.coord.execute('INSERT INTO messages (session_id, role, content, finish_reason) VALUES (?,?,?,?)',
+                           ('main-1', 'assistant', self.NOT_PROCESSED, 'stop'))
+        self.coord.commit()
+        self.assertEqual(R.coordinator_reply_after(self.coord, 'main-1', 'm-0123456789ab'), '')
+        self.assertEqual(R.delivery_outcome(self.coord, 'main-1', 'm-0123456789ab'), ('failed', 1))
+        self.assertFalse(R.already_delivered(self.coord, 'main-1', 'm-0123456789ab'))
+
     def test_a_claim_held_by_an_open_desktop_is_left_alone(self):
         self.drop()
         d = M.open_dir(self.root / 'projects' / 'demo')

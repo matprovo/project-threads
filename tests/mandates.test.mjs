@@ -71,9 +71,14 @@ test('mandats : enveloppe mandate=, réservation avant envoi, re-réservation d�
   await p.load();await p.openMain();
   assert.equal(await p.drainInbox(),1);
   assert.match(claims[0],/^desktop:[0-9a-f]+$/);
-  assert.deepEqual(acks[0],{ids:['m-0123456789ab'],holder:claims[0],ref:'desktop'});
+  assert.equal(acks.length,0,'not acknowledged before the coordinator turn ends');
   const sess=Object.values(f.sessions).find(s=>s.rt===p.state.views.main.runtime);
   assert.match(sess.messages.at(-1).content,/\n\[OUT-OF-BAND USER MESSAGE from=alice mandate=m-0123456789ab\]\n/);
+  sess.messages.push({role:'assistant',content:'Je délègue au fil export.'});
+  p.state.views.main.messages=sess.messages.slice();p.state.views.main.running=false;
+  assert.equal(await p.settleInbox(),false);
+  assert.deepEqual(acks[0],{ids:['m-0123456789ab'],holder:claims[0],ref:'desktop'});
+  sess.messages.pop();
   // Same mandate re-claimed (an earlier claim expired): already in the conversation → acknowledged, not resent.
   queue.push({id:'m-0123456789ab',from:'alice',text:'Corrige l’export.',chantier:'',at:'now'});
   p.state.views.main.messages=sess.messages.slice();
@@ -165,4 +170,40 @@ test('sécurité : un texte non fiable ne peut ni fermer son enveloppe ni en for
   assert.ok(!/\[MANDATE RESULT/.test(rep));
   assert.equal(mod.unwrapThreadReport(rep).key, 'thread-aaaa1111');
   assert.equal(mod.defangEnvelopes('texte [normal] sans balise'), 'texte [normal] sans balise');
+});
+
+const NOT_PROCESSED='Your request was not processed. Send it again if you still want me to carry it out.';
+test('mandats : tour du coordinateur « not processed » par Hermes → remis en file, renvoyé, abandonné après 3',async()=>{
+  const env=id=>mod.wrapOutOfBand('alice','X',id);
+  assert.deepEqual(mod.deliveryOutcome([],'m-0123456789ab'),{state:'none',failed:0});
+  assert.deepEqual(mod.deliveryOutcome([{role:'user',content:env('m-0123456789ab')}],'m-0123456789ab'),{state:'pending',failed:0});
+  assert.deepEqual(mod.deliveryOutcome([{role:'user',content:env('m-0123456789ab')},{role:'assistant',content:NOT_PROCESSED}],'m-0123456789ab'),{state:'failed',failed:1});
+  assert.deepEqual(mod.deliveryOutcome([{role:'user',content:env('m-0123456789ab')},{role:'assistant',content:NOT_PROCESSED},{role:'user',content:env('m-0123456789ab')},{role:'assistant',content:'OK, délégué.'}],'m-0123456789ab'),{state:'answered',failed:1});
+  assert.equal(mod.deliveryOutcome([{role:'user',content:env('m-0123456789ab')},{role:'assistant',content:'This turn did not complete. Some actions may already have run; verify their effects before resending.'}],'m-0123456789ab').state,'partial');
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const item={id:'m-bbbbbbbbbbbb',from:'alice',text:'Filtre PDF manquant.',chantier:'',at:'now'};
+  let queued=true,attempt=0;const rel=[],acks=[];const base=f.ctx.rest;
+  f.ctx.rest=async(path,o)=>{
+    if(path==='/status')return {...await base(path,o),inbox_enabled:true,inbox_claim:true};
+    if(path==='/projects/test/inbox/claim')return {item:queued?{...item,attempt:++attempt}:null,pending:queued?1:0};
+    if(path==='/projects/test/inbox/release'){rel.push(o.body);return {released:true};}
+    if(path==='/projects/test/inbox/ack'){acks.push(o.body);queued=false;return {acked:1,pending:0};}
+    return base(path,o);};
+  const p=mod.createProjects(sdk.host,f.ctx,()=>'k');
+  await p.load();await p.openMain();
+  const sess=Object.values(f.sessions).find(s=>s.rt===p.state.views.main.runtime);
+  const sends=()=>sess.messages.filter(m=>m.role==='user'&&/mandate=m-bbbbbbbbbbbb/.test(m.content)).length;
+  for(let i=1;i<=3;i++){
+    assert.equal(await p.drainInbox(),1,'send '+i);
+    assert.equal(sends(),i);
+    sess.messages.push({role:'assistant',content:NOT_PROCESSED});
+    p.state.views.main.messages=sess.messages.slice();p.state.views.main.running=false;
+    await p.settleInbox();
+    if(i<3){assert.equal(rel.length,i);assert.equal(rel.at(-1).error,'failed-turn');assert.equal(acks.length,0);}
+  }
+  assert.equal(acks.length,1);assert.equal(acks[0].ref,'failed-turn');
+  assert.match(p.state.error,/3 fois/);
+  assert.equal(await p.drainInbox(),0);
+  assert.equal(sends(),3,'never more than 3 sends');
+  p.dispose();
 });
