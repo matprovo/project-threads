@@ -298,9 +298,11 @@ def parse_delegations(text):
             d = json.loads(m.group(1))
         except ValueError:
             continue
-        if not isinstance(d, dict) or not isinstance(d.get('bot'), str) or not isinstance(d.get('task'), str) or not d['task'].strip():
+        # "bot" may be left out: with an external engine the thread runs in the coordinator's name, and on
+        # Hermes Native the project's default agent takes it (resolved where the thread is created).
+        if not isinstance(d, dict) or not isinstance(d.get('bot', ''), str) or not isinstance(d.get('task'), str) or not d['task'].strip():
             continue
-        item = {'bot': d['bot'], 'task': d['task'], 'title': (d.get('title') or '').strip() if isinstance(d.get('title'), str) else '',
+        item = {'bot': d.get('bot', '').strip(), 'task': d['task'], 'title': (d.get('title') or '').strip() if isinstance(d.get('title'), str) else '',
                 'chantier': d['chantier'].strip() if isinstance(d.get('chantier'), str) else ''}
         if isinstance(d.get('mandate'), str) and MANDATE_RE.fullmatch(d['mandate'].strip()):
             item['mandate'] = d['mandate'].strip()        # not part of delegation_ref (same as plugin.js)
@@ -1116,7 +1118,7 @@ def _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, session_id=
     perm = (res or {}).get('permission') or rec.get('permission') or HX.effective_permission(conf, proj, rec.get('bot'))
     return HX.start(pj.parent, ad, st.get('manifest') or {}, thread=key, bot=rec.get('bot') or '', prompt=prompt,
                     cwd=workdir, permission=perm, session_id=session_id, mandate=mandate,
-                    model=rec.get('harness_model'), effort=rec.get('harness_effort'))
+                    model=rec.get('harness_model'), effort=rec.get('harness_effort'), git=HX.project_git(proj))
 
 
 def external_threads(pid, pj, proj, conf, lang, now, dry):
@@ -1196,7 +1198,7 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                 continue
             # External engine: the thread answers in the coordinator's name; the allowed agents only
             # apply to Hermes Native threads (the bot named in the block is kept as delegated_bot).
-            if not BOT.match(d['bot']):
+            if d['bot'] and not BOT.match(d['bot']):
                 log('%s: consigne pour %s ignorée (nom de bot invalide)' % (pid, d['bot']))
                 if not dry:
                     write_project(pj, lambda p, r=ref: _finish_delegation(p, r))
@@ -1281,7 +1283,9 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
             # A thread on an external engine is credited to the project's coordinator: the CLI answers
             # and signs in its name (the bot the directive named stays for reference).
             owner = coord_bot(proj, conf) if BOT.match(coord_bot(proj, conf)) else d['bot']
-            rec = {'session_id': None, 'bot': owner, 'delegated_bot': d['bot'], 'harness': harness, 'status': 'creating', 'title': title, 'summary': '',
+            if not BOT.match(owner or ''):
+                continue
+            rec = {'session_id': None, 'bot': owner, 'delegated_bot': d['bot'] or owner, 'harness': harness, 'status': 'creating', 'title': title, 'summary': '',
                    'cwd': workdir, 'created_at': stamp, 'updated_at': stamp, 'created_by': 'supervisor', 'ref': ref,
                    'chantier': slug, 'report_pending': True, 'resolved_by': res['resolved_by'], 'permission': res['permission']}
             if old_key:
@@ -1382,6 +1386,9 @@ def new_threads(pid, pj, proj, conf, lang, settle, now, dry, wait=20.0):
             if slug and (proj.get('chantiers') or {}).get(slug) and not (
                     harness_route(proj, ref) == NATIVE and thread_harness((proj.get('threads') or {}).get(proj['chantiers'][slug])) != NATIVE):
                 continue                                  # existing chantier: follow_ups() relaunches it
+            if not d['bot']:
+                dflt = proj.get('default_bot') if isinstance(proj.get('default_bot'), str) else ''
+                d = {**d, 'bot': dflt if dflt in allowed else (allowed[0] if allowed else '')}   # same ref: computed above
             title0 = (d['title'] or summarize(d['task'], 60) or 'Thread').strip()
             if any(isinstance(r, dict) and r.get('bot') == d['bot'] and (r.get('ref') == ref or (
                     r.get('title') == title0 and str(r.get('status') or '') in ('creating', 'uncertain_create')))

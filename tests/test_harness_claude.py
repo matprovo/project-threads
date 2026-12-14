@@ -120,6 +120,46 @@ class Command(ClaudeBase):
         self.assertNotIn('--session-id', argv)
         self.assertEqual(argv[argv.index('--permission-mode') + 1], 'auto')
 
+    def test_local_git_rules_by_project_never_push(self):
+        ad = self.ad()
+        m, sid = ad.probe(), '11111111-2222-4333-8444-555555555555'
+        def rules(argv, flag):
+            if flag not in argv:
+                return []
+            out = []
+            for a in argv[argv.index(flag) + 1:]:
+                if a.startswith('--'):
+                    break
+                out.append(a)
+            return out
+        ww = ad.command(m, session_id=sid, resume=False, permission='workspace-write', git='local')
+        self.assertIn('Bash(git commit *)', rules(ww, '--allowedTools'))
+        self.assertIn('Bash(git switch *)', rules(ww, '--allowedTools'))
+        self.assertFalse([r for r in rules(ww, '--allowedTools') if 'push' in r or 'remote' in r])
+        self.assertIn('Bash(git push *)', rules(ww, '--disallowedTools'))
+        self.assertEqual(ww[ww.index('--permission-mode') + 1], 'acceptEdits')
+        self.assertNotIn('bypassPermissions', ' '.join(ww))
+        # read-only project, or git off for the project: nothing pre-approved, push still refused
+        ro = ad.command(m, session_id=sid, resume=False, permission='read-only', git='local')
+        self.assertNotIn('--allowedTools', ro)
+        off = ad.command(m, session_id=sid, resume=False, permission='workspace-write', git='none')
+        self.assertNotIn('--allowedTools', off)
+        self.assertIn('Bash(git push *)', rules(off, '--disallowedTools'))
+        self.assertEqual(H.project_git({}), 'local')
+        self.assertEqual(H.project_git({'security': {'git': 'none'}}), 'none')
+
+    def test_denials_become_a_blocked_status_with_the_setting(self):
+        run = {'state': 'completed', 'result': {'result': 'Analyse faite.'}, 'denials': 2, 'permission': 'workspace-write',
+               'git': 'local', 'denied_tools': ['Bash(git push origin x)']}
+        t = H.result_text(run, 'fr')
+        self.assertIn('```hermes-status', t)
+        self.assertIn('"state": "blocked"', t)
+        self.assertIn('push/PR/fusion', t)
+        run2 = {**run, 'git': 'none', 'denied_tools': ['Bash(git commit -m x)']}
+        self.assertIn('Git local', H.result_text(run2, 'fr'))
+        declared = {**run, 'result': {'result': 'x\n```hermes-status\n{"state":"waiting","note":"q"}\n```'}}
+        self.assertEqual(H.result_text(declared, 'fr').count('```hermes-status'), 1, 'the thread\'s own status wins')
+
     def test_refuses_bad_session_id(self):
         ad = self.ad()
         with self.assertRaises(H.HarnessError):
@@ -140,6 +180,15 @@ class Runs(ClaudeBase):
                 return run, r
             time.sleep(0.1)
         return run, H.poll(self.pdir, run['id'], ad)
+
+    def test_refused_push_is_reported_blocked_with_the_command(self):
+        run, end = self.run_once('git_denied', git='local')
+        self.assertEqual(end['state'], 'completed')
+        self.assertIn('--allowedTools', run['argv'])
+        t = H.result_text(H.load_run(self.pdir, run['id']), 'fr')
+        self.assertIn('Bash(git push origin fix/x)', t)
+        self.assertIn('"state": "blocked"', t)
+        self.assertIn('push/PR/fusion', t)
 
     def test_completed_with_same_session_and_denials(self):
         run, end = self.run_once('ok')

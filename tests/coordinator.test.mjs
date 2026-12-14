@@ -120,3 +120,14 @@ test('live: a thread that asks a question is marked « waiting », the coordinat
   assert.equal(f.calls.filter(c=>c[1]==='session.interrupt').length,1);
   p.dispose();
 });
+
+test('moteur externe : consigne sans agent (pas de "bot", pas de liste d’agents), bloc sans bot accepté', () => {
+  const p = mod.externalCoordinatorPrompt('claude-code', 'julien');
+  assert.ok(!/"bot"\s*:/.test(p), 'no bot field in the block template');
+  assert.ok(!/Allowed bots|Bots autorisés/.test(p), 'no agent roster');
+  assert.match(p, /```hermes-delegate\n\{"chantier"/);
+  assert.match(p, /Claude Code/);
+  const d = mod.parseDelegations('```hermes-delegate\n{"chantier":"spiff","title":"T","task":"Faire X"}\n```');
+  assert.equal(d.length, 1); assert.equal(d[0].bot, '');
+  assert.equal(mod.parseDelegations('```hermes-delegate\n{"bot":3,"task":"X"}\n```').length, 0, 'a non-string bot is still refused');
+});

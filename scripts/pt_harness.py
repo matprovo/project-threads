@@ -194,6 +194,22 @@ def project_engine(project):
     return (p['default'], 'project') if p['default'] else (NATIVE, 'default')
 
 
+# Local git for external engines at workspace-write (project.json security.git: 'local' default | 'none').
+# 'local' = the engine may inspect and record its work in the project's working folder: status, diff, log,
+# branch, switch/checkout, add, commit, stash, restore, worktree. Never push, never a remote, never a merge
+# of the main branch by itself: those go back to the person (or the coordinator) as a permission block.
+GIT_LOCAL_RULES = tuple('Bash(git %s *)' % c for c in (
+    'status', 'diff', 'log', 'show', 'rev-parse', 'branch', 'switch', 'checkout', 'add', 'commit',
+    'stash', 'restore', 'worktree', 'ls-files', 'blame'))
+GIT_NEVER_RULES = ('Bash(git push *)', 'Bash(git remote *)', 'Bash(gh pr merge *)')
+
+
+def project_git(project) -> str:
+    p = project if isinstance(project, dict) else {}
+    sec = p.get('security') if isinstance(p.get('security'), dict) else {}
+    return 'none' if sec.get('git') == 'none' else 'local'
+
+
 def project_engine_options(project, harness) -> dict:
     """Model and reasoning level chosen in the project for `harness` (project.json
     defaults.harness_options.<harness> = {model, effort}); each engine keeps its own choice, so going
@@ -737,7 +753,7 @@ def _append_events(pdir: Path, run: dict, events) -> None:
 
 def start(pdir: Path, ad: Adapter, manifest: dict, *, thread: str, bot: str, prompt: str, cwd: str, permission: str,
           session_id: str | None = None, model: str | None = None, mandate: str | None = None, wrapper=None,
-          effort: str | None = None) -> dict:
+          effort: str | None = None, git: str = 'none') -> dict:
     """Start one turn, detached. The run record (state 'starting', session id when the tool lets us
     choose it) is written BEFORE the process exists: a crash between the two is reconciled as
     'unknown' by poll() and never relaunched. Returns the run record."""
@@ -750,13 +766,15 @@ def start(pdir: Path, ad: Adapter, manifest: dict, *, thread: str, bot: str, pro
     resume = bool(session_id)
     sid = session_id or str(uuid.uuid4())
     kw = {'effort': effort} if effort and EFFORT_RE.match(effort) else {}
+    if git == 'local' and getattr(ad, 'GIT_AWARE', False):
+        kw['git'] = 'local'
     argv = ad.command(manifest, session_id=sid, resume=resume, permission=permission, model=model, **kw)
     rid = 'r-' + uuid.uuid4().hex[:12]
     d = runs_dir(pdir)
     run = {'id': rid, 'contract': CONTRACT, 'thread': thread, 'bot': bot, 'harness': ad.id,
            'harness_version': ((manifest or {}).get('detected') or {}).get('version'),
            'session_id': sid if (resume or (manifest.get('capabilities') or {}).get('session.preassign_id')) else None,
-           'resumed': resume, 'cwd': str(cwd), 'permission': permission, 'mandate': mandate,
+           'resumed': resume, 'cwd': str(cwd), 'permission': permission, 'mandate': mandate, 'git': kw.get('git', 'none'),
            'model': model if model and MODEL_RE.match(model) else None, 'effort': kw.get('effort'),
            'state': 'starting', 'started_at': now_iso(), 'pid': None, 'last_event_seq': 0, 'out_offset': 0,
            'result': None, 'error': None, 'argv': argv}
@@ -884,6 +902,9 @@ def poll(pdir: Path, rid: str, ad: Adapter) -> dict | None:
                 run['session_id'] = data['session_id']
         elif kind == 'approval.denied':
             run['denials'] = int(run.get('denials') or 0) + 1
+            tool = str(data.get('tool') or '')[:120]
+            if tool and tool not in (run.get('denied_tools') or []):
+                run['denied_tools'] = ((run.get('denied_tools') or []) + [tool])[:10]
     _append_events(pdir, run, events)
     exitf = d / ('%s.exit' % rid)
     ended = None
@@ -935,7 +956,7 @@ def cancel(pdir: Path, rid: str) -> str:
 def public_run(run: dict, events: list | None = None) -> dict:
     """What the Desktop may show of a run: state, provider session id, result or error, usage. Never argv/env."""
     keys = ('id', 'thread', 'bot', 'harness', 'harness_version', 'session_id', 'resumed', 'permission', 'state', 'model',
-            'started_at', 'ended_at', 'updated_at', 'usage', 'denials', 'error', 'cancel_requested', 'exit_code')
+            'started_at', 'ended_at', 'updated_at', 'usage', 'denials', 'denied_tools', 'error', 'cancel_requested', 'exit_code')
     out = {k: run.get(k) for k in keys if run.get(k) is not None}
     res = run.get('result') or {}
     if res.get('result'):
@@ -946,6 +967,24 @@ def public_run(run: dict, events: list | None = None) -> dict:
     return out
 
 
+def permission_note(run: dict, fr=True) -> str:
+    """What blocked an external turn, and which project setting decides it (never a bypass)."""
+    tools = ' '.join(run.get('denied_tools') or [])
+    git = 'git' in tools.lower()
+    remote = any(w in tools for w in ('git push', 'git remote', 'gh '))
+    if remote:
+        return ('permission : push/PR/fusion refusés au moteur ; à faire par toi ou le coordinateur après accord'
+                if fr else 'permission: push/PR/merge are refused to the engine; done by you or the coordinator after approval')
+    if git and run.get('permission') == 'read-only':
+        return ('permission : le projet est en lecture seule ; passer « Permission » à « workspace-write » dans les réglages du projet'
+                if fr else 'permission: the project is read-only; set Permission to workspace-write in the project settings')
+    if git and run.get('git') != 'local':
+        return ('permission : git local désactivé pour ce projet (Réglages du projet ▸ Git local)'
+                if fr else 'permission: local git is off for this project (Project settings ▸ Local git)')
+    return ('permission : actions refusées par le moteur (%s) ; vérifier le dossier de travail du projet et sa permission'
+            if fr else 'permission: actions denied by the engine (%s); check the project working folder and permission') % (tools or '?')
+
+
 def result_text(run: dict, lang='fr') -> str:
     """Text of the report for the coordinator: the tool's own result, or an honest failure line."""
     fr = lang == 'fr'
@@ -954,7 +993,16 @@ def result_text(run: dict, lang='fr') -> str:
     if st == 'completed':
         tail = ''
         if run.get('denials'):
-            tail = ('\n\n(%d action(s) refusée(s) par les permissions du moteur.)' if fr else '\n\n(%d action(s) denied by the engine permissions.)') % run['denials']
+            tools = ', '.join(run.get('denied_tools') or [])
+            tail = ('\n\n(%d action(s) refusée(s) par les permissions du moteur%s.)' if fr else '\n\n(%d action(s) denied by the engine permissions%s.)') % (
+                run['denials'], (' : ' + tools) if (tools and fr) else (': ' + tools) if tools else '')
+            note = permission_note(run, fr)
+            vcs = any(re.search(r'\b(git|gh)\b', x) for x in (run.get('denied_tools') or []))
+            if vcs and '```hermes-status' not in res:
+                # Never a silent refusal: a refused git/PR action is reported as blocked, with the setting.
+                tail += '\n\n```hermes-status\n' + json.dumps({'state': 'blocked', 'note': note}, ensure_ascii=False) + '\n```'
+            elif not vcs:
+                tail += '\n' + note
         return (res or ('Terminé sans texte de résultat.' if fr else 'Finished without a result text.')) + tail
     err = run.get('error') or {}
     label = {'blocked_auth': 'connexion requise' if fr else 'sign-in required',

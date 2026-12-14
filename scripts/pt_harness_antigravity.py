@@ -175,7 +175,7 @@ class Antigravity(H.Adapter):
         out['source'] = 'cli' if out['models'] else 'none'
         return out
 
-    def command(self, manifest, *, session_id, resume, permission, model=None, effort=None):
+    def command(self, manifest, *, session_id, resume, permission, model=None, effort=None, **_):
         caps = (manifest or {}).get('capabilities') or {}
         b = ((manifest or {}).get('detected') or {}).get('binary') or self.binary()
         if not caps.get('run.headless'):

@@ -46,13 +46,15 @@ class ClaudeCode(Adapter):
     INSTALL = ('npm install -g @anthropic-ai/claude-code@latest', 'https://docs.anthropic.com/en/docs/claude-code/setup')
     LOGIN = 'claude auth login'
     MIN_VERSION = (2, 0, 0)
+    GIT_AWARE = True
     PERMISSION_MODE = {'read-only': 'plan', 'workspace-write': 'acceptEdits', 'full': 'auto'}
     SUBSCRIPTION_METHODS = ('claude.ai', 'oauth_token')
     API_METHODS = ('api_key', 'api_key_helper', 'third_party')
     AUTH_ERRORS = ('authentication_failed', 'oauth_org_not_allowed', 'account_on_hold', 'cloud_credential_error')
     FLAGS = ('--session-id', '--resume', '--fork-session', '--output-format', '--permission-mode', '--permission-prompts',
              '--setting-sources', '--strict-mcp-config', '--mcp-config', '--bare', '--json-schema', '--max-turns',
-             '--disable-slash-commands', '--model', '--verbose', '--input-format', '--effort')
+             '--disable-slash-commands', '--model', '--verbose', '--input-format', '--effort',
+             '--allowedTools', '--disallowedTools')
 
     @property
     def auth_mode(self):
@@ -161,7 +163,7 @@ class ClaudeCode(Adapter):
         return m
 
     # -- run ----------------------------------------------------------------------------------
-    def command(self, manifest, *, session_id, resume, permission, model=None, effort=None):
+    def command(self, manifest, *, session_id, resume, permission, model=None, effort=None, git='none'):
         """argv for one turn. The prompt goes on stdin (from a 0600 file), never on the command line."""
         caps = (manifest or {}).get('capabilities') or {}
         b = ((manifest or {}).get('detected') or {}).get('binary') or self.binary()
@@ -178,6 +180,13 @@ class ClaudeCode(Adapter):
         argv += ['--permission-mode', mode]
         if caps.get('permission.prompts_none'):
             argv += ['--permission-prompts', 'none']
+        flags = (manifest or {}).get('flags') or []
+        # Local git in the working folder, pre-approved by rule (the documented allow-list, not a bypass):
+        # only from workspace-write, only when the project allows it. Push/remote/merge always refused.
+        if git == 'local' and permission != 'read-only' and '--allowedTools' in flags:
+            argv += ['--allowedTools', *H.GIT_LOCAL_RULES]    # one rule per argument (documented form)
+        if '--disallowedTools' in flags:
+            argv += ['--disallowedTools', *H.GIT_NEVER_RULES]
         mcp = json.dumps({'mcpServers': self.options.get('mcp_servers') or {}}, separators=(',', ':'))
         if self.auth_mode == 'api':
             argv += ['--bare', '--mcp-config', mcp]
@@ -209,7 +218,12 @@ class ClaudeCode(Adapter):
             out.append(('retry', {'category': str(line.get('error') or 'unknown'), 'attempt': line.get('attempt'),
                                   'status': line.get('error_status')}))
         elif t == 'system' and st == 'permission_denied':
-            out.append(('approval.denied', {'tool': str(line.get('tool_name') or line.get('tool') or '')[:80]}))
+            # tool_input.command (Bash) says WHICH action was refused (git commit, git push…): the report
+            # needs it to name the setting; redacted and cut like every other event text.
+            name = str(line.get('tool_name') or line.get('tool') or '')[:40]
+            inp = line.get('tool_input') if isinstance(line.get('tool_input'), dict) else {}
+            cmd = inp.get('command') if isinstance(inp.get('command'), str) else ''
+            out.append(('approval.denied', {'tool': (name + ('(' + redact(' '.join(cmd.split())[:80], 80) + ')' if cmd else ''))[:120]}))
         elif t == 'assistant':
             msg = line.get('message') or {}
             text = ''.join(b.get('text', '') for b in (msg.get('content') or []) if isinstance(b, dict) and b.get('type') == 'text')

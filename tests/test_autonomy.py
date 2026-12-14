@@ -156,6 +156,18 @@ class ExternalIgnoresAllowedAgents(TE.External):
         self.assertEqual(len(self.runs()), 1)
 
 
+class ExternalDirectiveWithoutAgent(TE.External):
+    locals().update({n: None for n in dir(TE.External) if n.startswith('test')})
+
+    def test_block_without_bot_runs_in_the_coordinator_name(self):
+        self.directive(text='Je lance.\n```hermes-delegate\n{"chantier":"Export CSV","title":"Export","task":"Corrige l’export."}\n```')
+        self.run_script()
+        (key, rec), = self.proj()['threads'].items()
+        self.assertEqual((rec['harness'], rec['bot'], rec['delegated_bot']), ('claude-code', 'default', 'default'))
+        self.wait_run()
+        self.assertEqual(len(self.runs()), 1)
+
+
 class PersonWritesToExternalThread(TE.External):
     locals().update({n: None for n in dir(TE.External) if n.startswith('test')})
 

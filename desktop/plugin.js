@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.9.1';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.9.2';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -61,6 +61,13 @@ const ENGINE_LABELS = {'hermes-native': 'Hermes', 'claude-code': 'Claude Code', 
 export const engineLabel = id => ENGINE_LABELS[id] || String(id || '');
 const externalEngines = () => (SETTINGS.harnesses?.enabled || []).filter(h => h !== NATIVE_HARNESS);
 // Ce que le coordinateur doit savoir des moteurs : un seul, celui du projet, qu'il ne choisit pas.
+// Coordinator rules when the project runs on an external engine: the same protocol without any agent.
+export function externalCoordinatorPrompt(engine, coord) {
+  const base = t('prompt.coordinator', {bot: '', roster: ''})
+    .replace('{"bot":"",', '{')
+    .replace(/\s*(Allowed bots|Bots autorisés)\s*:\s*\.?\s*$/, '');
+  return base + '\n' + t('prompt.externalThreads', {engine: engineLabel(engine), coord: botLabel(coord)});
+}
 export function coordinatorEngines(project, bots, coord = '') {
   const engine = projectEngine(project)[0];
   return t('prompt.harnesses', {engine: engineLabel(engine), bot: project?.default_bot || t('prompt.botPlaceholder'), exceptions: '',
@@ -69,7 +76,7 @@ export function coordinatorEngines(project, bots, coord = '') {
 // Politique de moteurs d'un projet, validée avant écriture (mêmes valeurs que scripts/pt_harness.py
 // project_harness). allowed = null : tous les moteurs activés globalement ; Hermes Native y est toujours.
 export const PROJECT_SECURITY = Object.freeze({permission: ['read-only', 'workspace-write', 'full'], network: ['none', 'any'], data: ['local-only', 'any'],
-  approvals: ['human', 'policy'], on_unavailable: ['ask', 'next', 'fail']});
+  approvals: ['human', 'policy'], git: ['local', 'none'], on_unavailable: ['ask', 'next', 'fail']});
 // Same rules as MODEL_RE / EFFORT_RE in scripts/pt_harness.py.
 export const ENGINE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}$/;
 export const ENGINE_EFFORT_RE = /^[a-z][a-z0-9-]{1,23}$/;
@@ -450,6 +457,7 @@ export const MESSAGES = {
     'prompt.harnesses': 'Execution engine: each thread has a bot (the Hermes agent it is credited to) and an engine (what actually runs it). The engine is set in the project settings, NOT by you or by the bot: in this project, every new thread runs on {engine}, whatever bot you pick; threads already open keep their engine. Never add a "harness" field and never pick a bot because its name evokes an engine; pick the bot for the work (by default {bot}). When you delegate, just say which thread you open and on which engine, e.g. “I am opening the thread “Title” on {engine}.”',
     'prompt.harnessExceptions': ' (except {list})',
     'prompt.harnessOwner': 'A thread on an engine other than Hermes runs in YOUR name ({coord}): it answers and signs as {coord}, whatever bot the block names.',
+    'prompt.externalThreads': 'In this project every thread runs on {engine}, in your name ({coord}): there is no agent to choose, so never put a "bot" or "harness" field in the block and never hand work to an agent by name. The thread reports back to you here when its turn ends. When you delegate, say which thread you open, e.g. “I am opening the thread “Title” on {engine}.”',
     'ext.noRun': 'No run for this thread yet.',
     'ext.state': '{engine}: {state}',
     'ext.session': 'Provider session: {id}',
@@ -1126,7 +1134,7 @@ export const MESSAGES = {
     'ps.diag.exportHint': 'settings.json with credential-like values redacted, versions and supervisor state. Never the inbox token.',
     'ps.diag.exportBtn': 'Export',
     'ps.diag.download': 'Download',
-    'settings.engines': 'Engines',
+    'settings.engines': 'Engine & agents',
     'pe.intro': 'One engine runs every new thread of this project, whatever agent the coordinator picks. Another project can use another engine. An existing thread keeps the engine and session it started with.',
     'pe.engine': 'Engine for new threads',
     'pe.threadsOn': '{n} thread(s)',
@@ -1166,6 +1174,10 @@ export const MESSAGES = {
     'pe.data.any': 'Local or cloud',
     'pe.approvals.human': 'Always a person',
     'pe.approvals.policy': 'Engine policy',
+    'pe.git': 'Local git (branch, commit) in the working folder',
+    'pe.git.local': 'Allowed',
+    'pe.git.none': 'Refused',
+    'pe.gitHint': 'Allowed by default from the “workspace-write” permission: the engine can create a branch and commit in the project working folder. Push, PR and merge are always refused to the engine: they come back to you as “blocked: permission”.',
     'pe.on_unavailable.ask': 'Ask me',
     'pe.on_unavailable.next': 'Next level',
     'pe.on_unavailable.fail': 'Fail',
@@ -1502,6 +1514,7 @@ export const MESSAGES = {
     'prompt.harnesses': 'Moteur d’exécution : chaque fil a un bot (l’agent Hermes à qui il est attribué) et un moteur (ce qui fait réellement le travail). Le moteur se règle dans les réglages du projet, PAS par toi ni par le bot : dans ce projet, chaque nouveau fil tourne sur {engine}, quel que soit le bot choisi ; les fils déjà ouverts gardent le leur. N’ajoute jamais de champ "harness" et ne choisis jamais un bot parce que son nom évoque un moteur ; choisis le bot selon le travail (par défaut {bot}). Quand tu délègues, dis simplement quel fil tu ouvres et sur quel moteur, par ex. « J’ouvre le fil « Titre » sur {engine}. »',
     'prompt.harnessExceptions': ' (sauf {list})',
     'prompt.harnessOwner': 'Un fil sur un autre moteur que Hermes tourne en TON nom ({coord}) : il répond et signe comme {coord}, quel que soit le bot nommé dans le bloc.',
+    'prompt.externalThreads': 'Dans ce projet, chaque fil tourne sur {engine}, en ton nom ({coord}) : il n’y a aucun agent à choisir, donc ne mets jamais de champ "bot" ni "harness" dans le bloc et ne confie jamais un travail à un agent par son nom. Le fil te fait son rapport ici à la fin de son tour. Quand tu délègues, dis quel fil tu ouvres, par ex. « J’ouvre le fil « Titre » sur {engine}. »',
     'ext.noRun': 'Pas encore d’exécution pour ce fil.',
     'ext.state': '{engine} : {state}',
     'ext.session': 'Session du fournisseur : {id}',
@@ -2172,7 +2185,7 @@ export const MESSAGES = {
     'ps.diag.exportHint': 'settings.json avec les valeurs ressemblant à des identifiants masquées, versions et état du superviseur. Jamais le jeton de la boîte d’entrée.',
     'ps.diag.exportBtn': 'Exporter',
     'ps.diag.download': 'Télécharger',
-    'settings.engines': 'Moteurs',
+    'settings.engines': 'Moteur et agents',
     'pe.intro': 'Un seul moteur exécute tous les nouveaux fils de ce projet, quel que soit l’agent choisi par le coordinateur. Un autre projet peut utiliser un autre moteur. Un fil existant garde le moteur et la session avec lesquels il a commencé.',
     'pe.engine': 'Moteur des nouveaux fils',
     'pe.threadsOn': '{n} fil(s)',
@@ -2212,6 +2225,10 @@ export const MESSAGES = {
     'pe.data.any': 'Local ou cloud',
     'pe.approvals.human': 'Toujours une personne',
     'pe.approvals.policy': 'Politique du moteur',
+    'pe.git': 'Git local (branche, commit) dans le dossier de travail',
+    'pe.git.local': 'Autorisé',
+    'pe.git.none': 'Refusé',
+    'pe.gitHint': 'Autorisé par défaut à partir de la permission « workspace-write » : le moteur peut créer une branche et committer dans le dossier de travail du projet. Push, PR et fusion sont toujours refusés au moteur : ils te reviennent comme « bloqué : permission ».',
     'pe.on_unavailable.ask': 'Me demander',
     'pe.on_unavailable.next': 'Niveau suivant',
     'pe.on_unavailable.fail': 'Échouer',
@@ -2637,8 +2654,10 @@ export function parseDelegations(text, re = DELEGATE_RE) {
   for (const m of src.matchAll(re)) {
     let d;
     try { d = JSON.parse(m[1]); } catch { continue; }
-    if (!d || typeof d !== 'object' || typeof d.bot !== 'string' || typeof d.task !== 'string' || !d.task.trim()) continue;
-    const item = {bot: d.bot, task: String(d.task), title: typeof d.title === 'string' ? d.title.trim() : '', chantier: typeof d.chantier === 'string' ? d.chantier.trim() : ''};
+    // "bot" may be left out: with an external engine the thread runs in the coordinator's name; on Hermes
+    // Native the project's default agent takes it (same rule in scripts/project-retour.py).
+    if (!d || typeof d !== 'object' || typeof (d.bot ?? '') !== 'string' || typeof d.task !== 'string' || !d.task.trim()) continue;
+    const item = {bot: String(d.bot ?? '').trim(), task: String(d.task), title: typeof d.title === 'string' ? d.title.trim() : '', chantier: typeof d.chantier === 'string' ? d.chantier.trim() : ''};
     if (typeof d.mandate === 'string' && MANDATE_ID.test(d.mandate.trim())) item.mandate = d.mandate.trim();  // not part of delegationRef
     // A "harness" field in a block is ignored: the project's settings choose the engine, never the coordinator.
     out.push(item);
@@ -2998,9 +3017,16 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     const role = t('prompt.role', {name: projectName, app: DISPLAY_NAME, root: workRoot(), repo: repoLine, goal: state.project?.goal ? t('prompt.goal', {goal: state.project.goal}) : ''});
     let extra = '';
     if (forCoordinator) {
-      const roster = (state.availableBots?.length ? state.availableBots : (state.project?.bots || [])).map(botLabel).join(', ');
-      extra = '\n\n' + t('prompt.coordinator', {bot: state.project?.default_bot || t('prompt.botPlaceholder'), roster: roster || t('prompt.noneYet')});
-      if (externalEngines().length) extra += '\n' + coordinatorEngines(state.project, state.availableBots?.length ? state.availableBots : (state.project?.bots || []), coordinatorBot());
+      const engine = projectEngine(state.project)[0];
+      if (engine !== NATIVE_HARNESS) {
+        // One external engine for the project: no agent to pick. The block carries no "bot", the agent
+        // roster is not shown, and every thread runs on the engine in the coordinator's name.
+        extra = '\n\n' + externalCoordinatorPrompt(engine, coordinatorBot());
+      } else {
+        const roster = (state.availableBots?.length ? state.availableBots : (state.project?.bots || [])).map(botLabel).join(', ');
+        extra = '\n\n' + t('prompt.coordinator', {bot: state.project?.default_bot || t('prompt.botPlaceholder'), roster: roster || t('prompt.noneYet')});
+        if (externalEngines().length) extra += '\n' + coordinatorEngines(state.project, state.availableBots?.length ? state.availableBots : (state.project?.bots || []), coordinatorBot());
+      }
       extra += '\n' + t('prompt.threadActions');
     } else extra = '\n\n' + t('prompt.threadStatus');
     extra += '\n\n' + autonomyPolicy(state.project);
@@ -3280,7 +3306,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
           await update(p => {
             if (Object.values(p.threads || {}).some(r => r && r.ref === ref)) return;
             if (!p.threads || typeof p.threads !== 'object') p.threads = {};
-            p.threads[key] = {session_id: null, bot: coordinatorBot(), delegated_bot: d.bot, harness: engine, status: 'creating', title, summary: t('ext.waitingStart', {engine: engineLabel(engine)}),
+            p.threads[key] = {session_id: null, bot: coordinatorBot(), delegated_bot: d.bot || coordinatorBot(), harness: engine, status: 'creating', title, summary: t('ext.waitingStart', {engine: engineLabel(engine)}),
               created_at: now(), updated_at: now(), created_by: 'desktop', ref, chantier: projectSlug(d.chantier) || ''};
           }).catch(() => { key = ''; });
         }
@@ -3329,6 +3355,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       noteDelegation({key: existingKey, bot: existing.bot, title: existing.title, chantier: slug, reused: true});
       return;
     }
+    if (!d.bot) { const bots = state.project.bots || []; d = {...d, bot: bots.includes(state.project.default_bot) ? state.project.default_bot : (bots[0] || '')}; }
     if (!(state.project.bots || []).includes(d.bot)) throw Error(t('err.botNotAllowed', {bot: botLabel(d.bot)}));
     const key = await api.newThread(d.bot, d.title, d.task, [], {fromCoordinator: true}); // real session.create via host.requestProfile
     if (slug) await update(p => { if (!p.chantiers || typeof p.chantiers !== 'object') p.chantiers = {}; p.chantiers[slug] = key; });
@@ -5733,11 +5760,11 @@ function Settings({ctx, p, setNotice, attachments, onAttach, onLeave}) {
   const subBtn = (id, label) => jsx(Tab, {value: id, current: sub, onChange: setSub, children: label}, id);
   return jsxs('div', {style: {...S.col, flex: 1, minHeight: 0}, children: [
     jsx('div', {style: {padding: '0 12px 8px', flexShrink: 0, borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: jsx(TabBar, {value: sub, onChange: setSub, label: t('settings.sections'), children: [
-      subBtn('general', t('settings.general')), subBtn('agents', t('settings.agents')), subBtn('engines', t('settings.engines')), subBtn('context', t('settings.context')), subBtn('env', t('settings.env'))
+      subBtn('general', t('settings.general')), subBtn('engines', t('settings.engines')), subBtn('context', t('settings.context')), subBtn('env', t('settings.env'))
     ]})}),
     sub === 'general' ? jsx(SettingsGeneral, {ctx, p, setNotice, isPilot, onLeave}) :
-      sub === 'agents' ? jsx(SettingsAgents, {p, setNotice}) :
-      sub === 'engines' ? jsx(SettingsEngines, {ctx, p, setNotice}) :
+      // One section for the engine: its choice, its model and, on Hermes Native only, the agents.
+      (sub === 'engines' || sub === 'agents') ? jsx(SettingsEngines, {ctx, p, setNotice}) :
       sub === 'context' ? jsx(ContextPanel, {ctx, p, attachments, onAttach, setNotice}) :
       jsx(SettingsEnv, {ctx, p, setNotice})
   ]});
@@ -6092,16 +6119,21 @@ export function SettingsEngines({ctx, p, setNotice}) {
       changed ? jsx('p', {'data-testid': 'pe-change-note', role: 'note', style: {...S.small, margin: 0, color: 'var(--ui-text-secondary)'}, children:
         t('pe.changeNote', {from: harnessLabel(current), to: harnessLabel(def), n: threads.length, running})}) : null]}),
     def !== NATIVE_HARNESS ? jsx(EngineModel, {ctx, harness: def, value: cur, onChange: setCur}) : jsx('p', {'data-testid': 'pe-native-model', style: {...S.small, ...S.muted, margin: 0}, children: t('pe.nativeModel')}),
+    // Agents exist only for Hermes Native: with an external engine every thread runs in the
+    // coordinator's name, so there is nothing to choose (the list is kept for a return to Native).
+    jsx(SettingsAgents, {p, setNotice, embedded: true, engine: def}),
     jsxs('section', {'aria-label': t('pe.security'), style: {...S.col, gap: 8}, children: [
       jsx(SectionLabel, {style: {padding: '4px 0'}, children: t('pe.security')}),
       seg('permission', t('pe.permission')), seg('network', t('pe.network')), seg('data', t('pe.data')), seg('approvals', t('pe.approvals')),
+      def !== NATIVE_HARNESS ? seg('git', t('pe.git')) : null,
+      def !== NATIVE_HARNESS ? jsx('p', {'data-testid': 'pe-git-hint', style: {...S.small, ...S.muted, margin: 0}, children: t('pe.gitHint')}) : null,
       jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.securityHint')})]}),
     error ? jsx('p', {role: 'alert', style: {margin: 0, color: 'var(--ui-red)', ...S.small}, children: error}) : null,
     jsx('div', {children: jsx(Button, {size: 'sm', ...ND, style: NO_DRAG, 'data-testid': 'pe-save', onClick: save, children: t('pe.save')})}),
     jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.noRetro')})
   ]});
 }
-function SettingsAgents({p, setNotice}) {
+function SettingsAgents({p, setNotice, embedded = false, engine: chosen}) {
   const project = p.state.project || {};
   const candidates = [...new Set([...(p.state.routableBots || []), ...(project.bots || [])])].sort();
   const [bots, setBots] = useState((project.bots || []).slice());
@@ -6121,9 +6153,10 @@ function SettingsAgents({p, setNotice}) {
   // Moteur externe : chaque nouveau fil répond au nom du coordinateur, avec le modèle de l'onglet Moteurs.
   // Les agents autorisés et le modèle des fils Hermes ne servent alors à rien : ils sont masqués (et
   // gardés tels quels pour un retour à Hermes Native), pour ne pas montrer un réglage sans effet.
-  const [engine] = projectEngine(project), external = engine !== NATIVE_HARNESS;
+  const engine = chosen || projectEngine(project)[0], external = engine !== NATIVE_HARNESS;
   const externalNote = external ? jsx('p', {'data-testid': 'agents-external', style: {...S.small, margin: 0, color: 'var(--ui-text-secondary)'}, children: t('agents.external', {engine: harnessLabel(engine), coord: p.coordinatorLabel})}) : null;
-  return jsx(ScrollPane, {gap: 16, children: [
+  const wrap = children => embedded ? jsxs('div', {'data-testid': 'pe-agents', style: {...S.col, gap: 16}, children}) : jsx(ScrollPane, {gap: 16, children});
+  return wrap([
     jsxs('section', {'aria-label': t('agents.title'), style: {...S.col, gap: 8}, children: [
       jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [jsx('h2', {style: S.h2, children: t('agents.title')}), saved ? jsx('span', {style: {...S.small, ...S.muted}, children: saved}) : null]}),
       externalNote,
@@ -6163,7 +6196,7 @@ function SettingsAgents({p, setNotice}) {
       ]),
       jsx('div', {children: jsx(Button, {size: 'sm', disabled: !mdirty, onClick: async () => { try { await p.saveModels({coordinator_model: coord, thread_model: tmodel, coordinator_provider: coordP, thread_provider: tmodelP}); setMSaved(t('saved')); } catch (e) { setNotice(isConflict(e) ? t('conflict') : (e.message || String(e))); } }, children: t('models.save')})})
     ]})
-  ]});
+  ]);
 }
 
 // Path field + the app's native folder picker (ctx.files.requestFolder, an OS dialog on THIS
