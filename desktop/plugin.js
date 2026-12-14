@@ -1084,7 +1084,8 @@ export const MESSAGES = {
     'ps.unav.fail': 'Fail',
     'ps.sec.data': 'Data',
     'ps.sec.inbox': 'Bot inbox',
-    'ps.sec.inboxHint': 'Lets trusted bots drop mandates over HTTP. Enabled by a token on the machine (never shown here).',
+    'ps.sec.inboxHint': 'Lets your Hermes bots drop tasks into a project (their Bot Chat stays as it is). The secret is created on this machine and never shown; turning it off keeps it aside.',
+    'ps.sec.inboxEnv': 'The inbox is enabled by the backend environment (HERMES_PROJECTS_INBOX_TOKEN): turn it off there.',
     'ps.sec.inboxOn': 'enabled',
     'ps.sec.inboxOff': 'disabled',
     'ps.sec.media': 'Extra folders for bot images',
@@ -2122,7 +2123,8 @@ export const MESSAGES = {
     'ps.unav.fail': 'Échouer',
     'ps.sec.data': 'Données',
     'ps.sec.inbox': 'Boîte d’entrée des bots',
-    'ps.sec.inboxHint': 'Permet à des bots de confiance de déposer des mandats en HTTP. Activée par un jeton sur la machine (jamais affiché ici).',
+    'ps.sec.inboxHint': 'Permet à tes bots Hermes de déposer des tâches dans un projet (leur Bot Chat ne change pas). Le secret est créé sur cette machine et jamais affiché ; désactiver le met de côté.',
+    'ps.sec.inboxEnv': 'La boîte est activée par l’environnement du backend (HERMES_PROJECTS_INBOX_TOKEN) : désactive-la là.',
     'ps.sec.inboxOn': 'activée',
     'ps.sec.inboxOff': 'désactivée',
     'ps.sec.media': 'Dossiers supplémentaires pour les images des bots',
@@ -7419,11 +7421,15 @@ export function settingsStore(ctx, h = host) {
     try { return await ctx.rest('/harnesses/check-binary', {method: 'POST', body: {harness, path}}); }
     catch (e) { return {ok: false, reason: 'error', output: errText(e)}; }
   }
+  async function setInbox(enabled) {
+    try { await ctx.rest('/inbox/enabled', {method: 'POST', body: {enabled: !!enabled}}); await refreshStatus(); emit({saved: t('saved'), error: ''}); }
+    catch (e) { emit({error: /inbox\.env/.test(errText(e)) ? t('ps.sec.inboxEnv') : errText(e)}); }
+  }
   async function exportConfig() {
     try { const out = await ctx.rest('/settings/export'); emit({exported: JSON.stringify(out, null, 2)}); return out; }
     catch (e) { emit({error: settingsError(e)}); return null; }
   }
-  const store = {get: () => state, subscribe: f => { subs.add(f); return () => subs.delete(f); }, load, save, restore, probe, exportConfig, refreshStatus, stale, checkBinary};
+  const store = {get: () => state, subscribe: f => { subs.add(f); return () => subs.delete(f); }, load, save, restore, probe, exportConfig, refreshStatus, stale, checkBinary, setInbox};
   STORES.set(ctx, store);
   return store;
 }
@@ -7713,8 +7719,8 @@ function PSProjects({ctx}) {
     }),
     jsx(Note, {children: t('ps.agents.nativeNote')}),
     jsx(Heading, {children: t('ps.sec.data')}),
-    jsx(Row, {testid: 'ps-inbox', title: t('ps.sec.inbox'), description: t('ps.sec.inboxHint'), action: jsxs('span', {style: {display: 'inline-flex', gap: 6, alignItems: 'center', ...S.small}, children: [
-      jsx(Dot, {tone: st.status?.inbox_enabled ? 'good' : 'muted'}), st.status?.inbox_enabled ? t('ps.sec.inboxOn') : t('ps.sec.inboxOff')]})}),
+    jsx(Toggle, {testid: 'ps-inbox', label: t('ps.sec.inbox'), description: t('ps.sec.inboxHint'), checked: !!st.status?.inbox_enabled, disabled: !st.meta,
+      onChange: on => store.setInbox(on)}),
     jsx(Row, {title: t('ps.sec.media'), description: t('ps.sec.mediaHint'), below: jsxs('div', {style: {display: 'flex', flexDirection: 'column', gap: 6}, children: [
       jsx(Textarea, {'aria-label': t('ps.sec.media'), rows: 3, disabled: !st.meta, value: roots ?? current, onChange: e => setRoots(e.target.value), style: {...S.input, fontFamily: 'var(--font-mono, monospace)', width: '100%'}}),
       roots !== null && roots !== current ? jsx('div', {children: jsx(Button, {size: 'sm', ...ND, style: NO_DRAG, onClick: () => save(d => setPath(d, ['media_roots'], roots.split('\n').map(x => x.trim()).filter(Boolean))).then(() => setRoots(null)), children: t('save')})}) : null]})}),

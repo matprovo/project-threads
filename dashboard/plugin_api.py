@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import socket
 import stat
@@ -397,6 +398,11 @@ def restore_settings(dir_fd: int, which: str, expected: str | None) -> dict:
             _put_bytes(dir_fd, SETTINGS_BACKUPS['previous'], raw)   # restoring is itself reversible
         _put_bytes(dir_fd, SETTINGS_FILE, backup)
         return settings_doc(dir_fd)
+
+
+class InboxEnabled(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    enabled: bool
 
 
 class CheckBinary(BaseModel):
@@ -1173,6 +1179,31 @@ def inbox_token(data_root: Path) -> str | None:
     return tok or None
 
 
+def set_inbox_enabled(data_root: Path, enabled: bool) -> dict:
+    """Turned on and off from the plugin settings, no command to type. On: a random secret is written to
+    <data root>/inbox.token (0600), or a previously turned-off one is put back. Off: the file is renamed
+    inbox.token.off (kept, nothing deleted). A token set in the environment cannot be turned off here."""
+    if os.environ.get('HERMES_PROJECTS_INBOX_TOKEN', '').strip():
+        if not enabled:
+            raise HTTPException(409, 'inbox.env')
+        return {'enabled': True, 'source': 'env'}
+    on, off = data_root / 'inbox.token', data_root / 'inbox.token.off'
+    if enabled:
+        if inbox_token(data_root) is None:
+            if off.is_file() and not off.is_symlink() and not on.exists():
+                os.replace(off, on)
+            if inbox_token(data_root) is None:
+                if on.is_symlink():
+                    raise HTTPException(409, 'inbox.unsafe')
+                fd = os.open(str(on), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, 'w') as f:
+                    f.write(secrets.token_urlsafe(32) + '\n')
+            os.chmod(on, 0o600)
+    elif on.exists() and not on.is_symlink():
+        os.replace(on, off)
+    return {'enabled': inbox_token(data_root) is not None, 'source': 'file'}
+
+
 class _InboxLock:
     def __init__(self, dir_fd: int):
         self.dir_fd = dir_fd
@@ -1377,6 +1408,13 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
         if HX is None:
             raise HTTPException(503, 'harness module missing')
         return HX.public_status(base.parent)
+
+    @router.post('/inbox/enabled')
+    def inbox_enabled(body: InboxEnabled):
+        # The bot inbox switch of the settings page (the token never leaves the machine).
+        data = base.parent
+        data.mkdir(parents=True, exist_ok=True)
+        return set_inbox_enabled(data, body.enabled)
 
     @router.post('/harnesses/probe')
     def harnesses_probe():
