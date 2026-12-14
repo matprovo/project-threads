@@ -87,6 +87,9 @@ SECRET_PATTERNS = [re.compile(p) for p in (
     r'AIza[0-9A-Za-z_-]{20,}', r'xox[abposr]-[A-Za-z0-9-]{10,}', r'(?i)bearer\s+[A-Za-z0-9._~+/=-]{16,}',
     r'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}')]
 
+TRANSPORTS = ('print', 'acp')     # print: one headless process per turn ; acp: the runner's live session
+ACP_ENGINES = ('claude-code',)    # engines the runner serves (Phase 1)
+
 STATUS_FILE = 'harnesses.status.json'
 STATUS_MAX_AGE = 600.0
 RUNS_DIR = 'runs'
@@ -158,6 +161,8 @@ def engine_options(hid, opts) -> dict:
         o['mcp_servers'] = opts['mcp_servers']          # passed explicitly; the folder's own .mcp.json never loads
     if isinstance(opts.get('disable_skills'), bool):
         o['disable_skills'] = opts['disable_skills']
+    if opts.get('transport') in TRANSPORTS:            # 'print' pins the one-process-per-turn path
+        o['transport'] = opts['transport']
     if isinstance(opts.get('env_pass'), list):          # names only (e.g. a proxy variable), never values
         o['env_pass'] = [n for n in opts['env_pass'][:16] if isinstance(n, str) and re.fullmatch(r'[A-Z][A-Z0-9_]{0,63}', n)]
     return o
@@ -751,12 +756,70 @@ def _append_events(pdir: Path, run: dict, events) -> None:
         pass
 
 
+def runner_client():
+    """scripts/pt_runner_client.py, loaded once (the runner's Unix-socket client)."""
+    mod = sys.modules.get('pt_runner_client')
+    if mod is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('pt_runner_client', Path(__file__).with_name('pt_runner_client.py'))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sys.modules['pt_runner_client'] = mod
+    return mod
+
+
+def transport_for(harness: str, conf=None, root: Path | None = None) -> str:
+    """Transport of a NEW thread on this engine: 'acp' when the runner is up and serves it, unless the
+    settings pin `harnesses.engines.<id>.transport: print`. Fixed for the thread's whole life."""
+    if harness not in ACP_ENGINES:
+        return 'print'
+    eng = ((harness_settings(conf).get('engines') or {}).get(harness) or {}) if conf is not None else {}
+    if eng.get('transport') == 'print':
+        return 'print'
+    try:
+        return 'acp' if runner_client().serves(harness, root) else 'print'
+    except Exception:
+        return 'print'
+
+
+def _start_acp(pdir: Path, ad: Adapter, manifest: dict, run: dict, prompt: str, *, user_text=None, sender=None, ref=None) -> dict:
+    """Hands the turn to the runner (live ACP session). The record exists before; the runner owns it from
+    then on. A runner that is not running = the turn fails honestly, it is never retried in another way."""
+    rc = runner_client()
+    run.update(transport='acp', argv=None)
+    save_run(pdir, run)
+    body = {'run_path': str(run_path(pdir, run['id'])), 'project_dir': str(Path(pdir).resolve()), 'thread': run['thread'],
+            'harness': ad.id, 'cwd': run['cwd'], 'session_id': run.get('session_id') if run.get('resumed') else None,
+            'prompt': prompt, 'permission': run['permission'], 'model': run.get('model'), 'env': ad.env(),
+            'engine_binary': ad.binary() if hasattr(ad, 'binary') else None, 'ref': ref, 'from': sender or 'coordinator'}
+    if user_text:
+        body['user_text'] = user_text
+    try:
+        out = rc.request('POST', '/turns', body, root=Path(pdir).resolve().parent.parent)
+    except rc.RunnerError as e:
+        if e.status == 409 and e.error == 'thread_busy':
+            run.update(state='canceled', ended_at=now_iso(), error={'category': 'invalid_request', 'message': 'thread busy'})
+            save_run(pdir, run)
+            raise HarnessError('busy', 'this thread already has a turn in progress') from None
+        run.update(state='harness_unavailable', ended_at=now_iso(),
+                   error={'category': 'harness_unavailable', 'message': 'runner: %s' % e.error})
+        save_run(pdir, run)
+        return run
+    if out.get('duplicate'):
+        run.update(state='canceled', ended_at=now_iso(), error={'category': 'invalid_request', 'message': 'duplicate of ' + str(out.get('run_id'))})
+        save_run(pdir, run)
+        return load_run(pdir, out['run_id']) or run
+    return load_run(pdir, run['id']) or run
+
+
 def start(pdir: Path, ad: Adapter, manifest: dict, *, thread: str, bot: str, prompt: str, cwd: str, permission: str,
           session_id: str | None = None, model: str | None = None, mandate: str | None = None, wrapper=None,
-          effort: str | None = None, git: str = 'none') -> dict:
+          effort: str | None = None, git: str = 'none', transport: str = 'print', user_text: str | None = None,
+          sender: str | None = None, ref: str | None = None) -> dict:
     """Start one turn, detached. The run record (state 'starting', session id when the tool lets us
     choose it) is written BEFORE the process exists: a crash between the two is reconciled as
-    'unknown' by poll() and never relaunched. Returns the run record."""
+    'unknown' by poll() and never relaunched. Returns the run record.
+    transport 'acp': the turn goes to the runner's live session for this thread (scripts/pt_runner_client.py)."""
     if ad.kind != 'external':
         raise HarnessError('invalid_request', 'Hermes Native runs through its own native path')
     if permission not in PERMISSION_LEVELS:
@@ -764,6 +827,15 @@ def start(pdir: Path, ad: Adapter, manifest: dict, *, thread: str, bot: str, pro
     if not cwd or not Path(cwd).is_dir():
         raise HarnessError('invalid_request', 'working folder missing')
     resume = bool(session_id)
+    if transport == 'acp':
+        rid = 'r-' + uuid.uuid4().hex[:12]
+        run = {'id': rid, 'contract': CONTRACT, 'thread': thread, 'bot': bot, 'harness': ad.id, 'transport': 'acp',
+               'harness_version': ((manifest or {}).get('detected') or {}).get('version'),
+               'session_id': session_id if resume else None, 'resumed': resume, 'cwd': str(cwd), 'permission': permission,
+               'mandate': mandate, 'git': git, 'model': model if model and MODEL_RE.match(model) else None, 'effort': None,
+               'state': 'starting', 'started_at': now_iso(), 'pid': None, 'last_event_seq': 0, 'result': None, 'error': None}
+        save_run(pdir, run)
+        return _start_acp(pdir, ad, manifest, run, prompt, user_text=user_text, sender=sender, ref=ref)
     sid = session_id or str(uuid.uuid4())
     kw = {'effort': effort} if effort and EFFORT_RE.match(effort) else {}
     if git == 'local' and getattr(ad, 'GIT_AWARE', False):
@@ -848,6 +920,8 @@ def poll(pdir: Path, rid: str, ad: Adapter) -> dict | None:
     if not run or run.get('state') in TERMINAL:
         return run
     d = runs_dir(pdir)
+    if run.get('transport') == 'acp':
+        return _poll_acp(pdir, run)
     if (d / ('%s.cancel' % rid)).exists() and not run.get('cancel_requested'):
         cancel(pdir, rid)                                 # asked from the Desktop (backend wrote the marker)
         run = load_run(pdir, rid) or run
@@ -934,13 +1008,39 @@ def poll(pdir: Path, rid: str, ad: Adapter) -> dict | None:
     return run
 
 
+ACP_STALE_S = 120.0
+
+
+def _poll_acp(pdir: Path, run: dict) -> dict:
+    """Read-only: the runner writes this record. If the runner is gone and the record has not moved for
+    ACP_STALE_S, the turn is settled 'unknown' (never relaunched); a restarted runner does the same."""
+    d = runs_dir(pdir)
+    if (d / ('%s.cancel' % run['id'])).exists() and not run.get('cancel_requested'):
+        cancel(pdir, run['id'])
+        run = load_run(pdir, run['id']) or run
+    if time.time() - _epoch(run.get('updated_at')) > ACP_STALE_S and runner_client().health(Path(pdir).resolve().parent.parent) is None:
+        run.update(state='unknown', ended_at=now_iso(),
+                   error={'category': 'harness_crash', 'message': 'the runner stopped during this turn (not relaunched)'})
+        save_run(pdir, run)
+    return run
+
+
 def cancel(pdir: Path, rid: str) -> str:
-    """SIGINT (Claude Code ends the turn cleanly). 'requested' until the process is gone."""
+    """SIGINT (Claude Code ends the turn cleanly). 'requested' until the process is gone.
+    An ACP turn is cancelled by the runner (session/cancel), which keeps the session."""
     run = load_run(pdir, rid)
     if not run:
         return 'unknown_run'
     if run.get('state') in TERMINAL:
         return 'already_ended'
+    if run.get('transport') == 'acp':
+        rc = runner_client()
+        try:
+            rc.request('POST', '/cancel', {'project_dir': str(Path(pdir).resolve()), 'run_id': rid},
+                       root=Path(pdir).resolve().parent.parent)
+            return 'requested'
+        except rc.RunnerError as e:
+            return 'not_running' if e.status == 404 else 'runner_unavailable'
     run['cancel_requested'] = now_iso()
     save_run(pdir, run)
     for pid in (run.get('pid'), run.get('wrapper_pid')):
@@ -956,12 +1056,13 @@ def cancel(pdir: Path, rid: str) -> str:
 def public_run(run: dict, events: list | None = None) -> dict:
     """What the Desktop may show of a run: state, provider session id, result or error, usage. Never argv/env."""
     keys = ('id', 'thread', 'bot', 'harness', 'harness_version', 'session_id', 'resumed', 'permission', 'state', 'model',
-            'started_at', 'ended_at', 'updated_at', 'usage', 'denials', 'denied_tools', 'error', 'cancel_requested', 'exit_code')
+            'started_at', 'ended_at', 'updated_at', 'usage', 'denials', 'denied_tools', 'error', 'cancel_requested', 'exit_code',
+            'transport', 'mode', 'progress', 'question', 'submitted', 'last_event_seq')
     out = {k: run.get(k) for k in keys if run.get(k) is not None}
     res = run.get('result') or {}
     if res.get('result'):
         out['result'] = redact(res['result'], TEXT_MAX)
-    out['cancelable'] = run.get('state') in ('starting', 'running') and not run.get('cancel_requested')
+    out['cancelable'] = run.get('state') in ('queued', 'starting', 'running', 'waiting_approval') and not run.get('cancel_requested')
     if events is not None:
         out['events'] = events[-40:]
     return out
@@ -990,6 +1091,19 @@ def result_text(run: dict, lang='fr') -> str:
     fr = lang == 'fr'
     st = run.get('state')
     res = (run.get('result') or {}).get('result') or ''
+    sub = run.get('submitted') if isinstance(run.get('submitted'), dict) else None
+    if sub and sub.get('summary'):
+        # Structured deliverable handed in through the project-threads MCP tool submit_result.
+        lines = [sub['summary']]
+        for key, fr_l, en_l in (('files_changed', 'Fichiers modifiés', 'Files changed'), ('tests_run', 'Tests lancés', 'Tests run'),
+                                ('risks', 'Risques', 'Risks'), ('open_questions', 'Questions ouvertes', 'Open questions')):
+            items = [x for x in (sub.get(key) or []) if isinstance(x, str)]
+            if items:
+                lines.append('%s : %s' % (fr_l, ', '.join(items[:30])) if fr else '%s: %s' % (en_l, ', '.join(items[:30])))
+        res = '\n'.join(lines)
+    if st == 'completed' and run.get('question') and '```hermes-status' not in res:
+        # ask_coordinator: the thread waits for the coordinator's answer (it arrives as its next message).
+        res = (res + '\n\n' if res else '') + '```hermes-status\n' + json.dumps({'state': 'waiting', 'note': run['question']}, ensure_ascii=False) + '\n```'
     if st == 'completed':
         tail = ''
         if run.get('denials'):

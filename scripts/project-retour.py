@@ -95,6 +95,11 @@ try:
     import pt_harness as HX   # engines contract (external harnesses); Hermes Native never goes through it
 except ImportError:
     HX = None
+try:
+    import pt_threads as PT   # live threads on the runner (transport acp): direct messages and their queue
+    import pt_worktree as WT  # one git worktree per live thread
+except ImportError:
+    PT = WT = None
 
 THREAD_KEY = re.compile(r'^thread-[a-zA-Z0-9-]{8,80}$')
 # Same neutralization as pt_mandates.defang_envelopes / defangEnvelopes in desktop/plugin.js (kept here
@@ -730,6 +735,8 @@ def settle_thread(proj, key, state, answer=''):
     r.pop('report_pending', None)
     r.pop('relaunched_at', None)
     r.pop('relaunch_seq', None)
+    r.pop('report_mode', None)                            # the person's direct notes went in this report
+    r.pop('person_notes', None)
     if r.get('status') in ('creating', 'active'):
         r['status'] = 'error' if state == 'error' else 'idle'
     r['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
@@ -1110,15 +1117,18 @@ def _ext_record(rec, run, res=None):
             rec['harness_skipped'] = res['skipped'][:6]
 
 
-def _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, session_id=None, mandate=None):
+def _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, session_id=None, mandate=None, user_text=None, ref=None):
     ad = HX.adapter(harness, conf)
     st = HX.availability(conf, data_root()).get(harness) or {}
     workdir = proj.get('workdir') if isinstance(proj.get('workdir'), str) and proj.get('workdir') else str(pj.parent)
     rec = (proj.get('threads') or {}).get(key) or {}
+    if rec.get('transport') == 'acp' and rec.get('cwd'):
+        workdir = rec['cwd']                              # its own worktree
     perm = (res or {}).get('permission') or rec.get('permission') or HX.effective_permission(conf, proj, rec.get('bot'))
     return HX.start(pj.parent, ad, st.get('manifest') or {}, thread=key, bot=rec.get('bot') or '', prompt=prompt,
                     cwd=workdir, permission=perm, session_id=session_id, mandate=mandate,
-                    model=rec.get('harness_model'), effort=rec.get('harness_effort'), git=HX.project_git(proj))
+                    model=rec.get('harness_model'), effort=rec.get('harness_effort'), git=HX.project_git(proj),
+                    transport=rec.get('transport') or 'print', user_text=user_text, ref=ref)
 
 
 def external_threads(pid, pj, proj, conf, lang, now, dry):
@@ -1159,6 +1169,14 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
     for key, rec in list((proj.get('threads') or {}).items()):
         q = rec.get('pending_followups') if isinstance(rec, dict) else None
         if thread_harness(rec) == NATIVE or not isinstance(q, list) or not q or rec.get('status') == 'active':
+            continue
+        if rec.get('transport') == 'acp':
+            if PT is None or dry:
+                continue
+            r = PT.drain(pj.parent, key, conf)
+            if r.get('sent'):
+                log('%s/%s: message en attente envoyé au fil en direct (%s)' % (pid, key, r.get('run')))
+                return 1
             continue
         sid = (rec.get('harness_session') or {}).get('session_id')
         if not sid or dry or not isinstance(q[0], dict) or not isinstance(q[0].get('task'), str):
@@ -1224,6 +1242,20 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                     if ph and ph != k:
                         p['threads'].pop(ph, None)
                 write_project(pj, fold)
+                if old.get('transport') == 'acp' and PT is not None:
+                    try:
+                        out = PT.send(pj.parent, old_key, d['task'], 'coordinator', ref=ref, conf=conf)
+                    except (PT.ThreadError, HX.HarnessError) as e:
+                        log('%s/%s: suite non transmise au fil en direct (%s)' % (pid, old_key, e))
+                        write_project(pj, lambda p, r=ref: _finish_delegation(p, r))
+                        continue
+
+                    def done_live(p, k=old_key, r=ref, m=d.get('mandate')):
+                        tag_mandate(p['threads'][k], m)
+                        _finish_delegation(p, r)
+                    write_project(pj, done_live)
+                    log('%s/%s: suite %s au fil en direct (session conservée)' % (pid, old_key, 'mise en file' if out.get('queued') else 'envoyée'))
+                    return 0 if out.get('queued') else 1
                 if old.get('status') == 'active':
                     def queue(p, k=old_key, r=ref, task=d['task']):
                         t = p['threads'][k]
@@ -1290,6 +1322,17 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                    'chantier': slug, 'report_pending': True, 'resolved_by': res['resolved_by'], 'permission': res['permission']}
             if old_key:
                 rec['continues_from'] = old_key
+            # Live thread on the runner (ACP) when it serves this engine: chat, approvals, its own worktree.
+            rec['transport'] = HX.transport_for(harness, conf, data_root()) if res['decision'] == 'run' else 'print'
+            if rec['transport'] == 'acp' and WT is not None and (proj.get('security') or {}).get('worktrees', 'on') != 'off':
+                try:
+                    wt = WT.create(workdir, data_root(), pid, key, title)
+                except WT.WorktreeError as e:
+                    wt = None
+                    log('%s/%s: worktree non créé, le fil travaille dans le dossier du projet (%s)' % (pid, key, e))
+                if wt:
+                    rec['worktree'] = wt
+                    rec['cwd'] = wt['cwd']
             # Model and reasoning level of the project's engine, fixed for this thread's whole life: a later
             # change in the project applies to NEW threads only.
             opts = HX.project_engine_options(proj, harness)
@@ -1333,7 +1376,8 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
             write_project(pj, add)                        # recorded BEFORE the process starts
             proj = json.loads(pj.read_text(encoding='utf-8'))
             try:
-                run = _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, mandate=d.get('mandate'))
+                run = _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, mandate=d.get('mandate'),
+                                 user_text=d['task'], ref=ref)
             except HX.HarnessError as e:
                 write_project(pj, lambda p, k=key, m=str(e): p['threads'][k].update(status='error', summary=m[:300],
                                                                                   harness_block={'state': 'harness_unavailable', 'category': 'invalid_request'}))
@@ -1354,7 +1398,19 @@ def external_report(rec, pdir, lang):
     run = HX.load_run(pdir, rec['run']) if rec.get('run') else None
     if not run or run.get('state') not in HX.TERMINAL:
         return None
-    return ('done' if run['state'] in ('completed', 'canceled') else 'error'), HX.result_text(run, lang)
+    state = 'done' if run['state'] in ('completed', 'canceled') else 'error'
+    text = HX.result_text(run, lang)
+    if rec.get('report_mode') == 'summary':
+        # The person talked to the thread directly: the coordinator gets the change of direction in one
+        # line and the outcome in one line, never the transcript (a question or a status block stays whole).
+        notes = ' / '.join(str(x) for x in (rec.get('person_notes') or [])[-3:])
+        block = text[text.index('```hermes-status'):] if '```hermes-status' in text else ''
+        head = text[:text.index('```hermes-status')] if block else text
+        text = ('La personne a écrit directement dans ce fil : « %s ».\nRésultat : %s' if lang == 'fr'
+                else 'The person wrote to this thread directly: “%s”.\nOutcome: %s') % (notes, summarize(head, 240))
+        if block:
+            text += '\n\n' + block
+    return state, text
 
 
 def new_threads(pid, pj, proj, conf, lang, settle, now, dry, wait=20.0):
