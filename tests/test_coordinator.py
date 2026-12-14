@@ -61,6 +61,13 @@ class Coordinateur(unittest.TestCase):
                 vals = [v.group(1) for v in re.finditer(r"'%s': '((?:[^'\\]|\\.)*)'" % re.escape(key), js)]
                 self.assertEqual(vals[idx], self.m.TEXT[lang][short], '%s/%s' % (lang, key))
 
+    def test_overview_state_labels_match_desktop(self):
+        """One thread per line: singular state labels (report.state.*), same strings as plugin.js."""
+        js = (HERE.parent / 'desktop' / 'plugin.js').read_text(encoding='utf-8')
+        for b in ('running', 'waiting', 'blocked', 'review', 'done'):
+            vals = [v.group(1) for v in re.finditer(r"'report\.state\.%s': '((?:[^'\\]|\\.)*)'" % b, js)]
+            self.assertEqual(vals, [self.m.TEXT['en']['b.' + b], self.m.TEXT['fr']['b.' + b]], b)
+
     def test_settle_marks_waiting_and_relaunch_clears(self):
         proj = {'threads': {'thread-aaaa1111': {'status': 'active', 'report_pending': True}}}
         self.m.settle_thread(proj, 'thread-aaaa1111', 'done', 'Une question.\n```hermes-status\n{"state":"waiting","note":"q"}\n```')

@@ -129,10 +129,10 @@ TEXT = {
         'overviewNone': "Aucun autre fil ouvert dans ce projet.",
         'wrapUp': "Quand plus aucun fil ne travaille ni n’attend, termine par un bilan du projet en deux phrases pour la personne.",
         'b.waiting': "Attend ta réponse",
-        'b.blocked': "Bloqués",
-        'b.review': "Prêts pour revue",
+        'b.blocked': "Bloqué",
+        'b.review': "Prêt pour revue",
         'b.running': "En cours",
-        'b.done': "Inactifs",
+        'b.done': "Terminé",
     },
     'en': {
         'done': 'finished', 'error': 'failed', 'untitled': 'New thread',
@@ -155,7 +155,7 @@ TEXT = {
         'b.blocked': "Blocked",
         'b.review': "Ready for review",
         'b.running': "In progress",
-        'b.done': "Idle",
+        'b.done': "Done",
     },
 }
 

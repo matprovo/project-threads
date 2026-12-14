@@ -26,6 +26,6 @@
       "thread-eeee5555": {"session_id": null, "bot": "bob", "title": "Sans session", "status": "creating", "updated_at": "2026-12-13T23:55:00Z"}
     },
     "except": "thread-aaaa1111",
-    "fr": "Où en sont les autres fils du projet :\n- Base de données (Bob) · Attend ta réponse\n- Bloqué (Bob) · Bloqués"
+    "fr": "Où en sont les autres fils du projet :\n- Base de données (Bob) · Attend ta réponse\n- Bloqué (Bob) · Bloqué"
   }
 }
