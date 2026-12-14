@@ -70,6 +70,12 @@ Settings dialog and stored in its `project.json`.
 Let your Hermes bots drop tasks into a project, delivered to its coordinator as your message while
 the project is open in Desktop: see [BOT-INBOX.md](BOT-INBOX.md). Off until `inbox.token` exists.
 
+## Live threads runner (optional, 0.10.0)
+
+Claude Code threads can run live (streaming, approvals in the thread, direct messages). Install the
+runner once with `bash ~/.hermes/plugins/hermes-projects/scripts/install-runner.sh`: a systemd user
+service on a Unix socket, no network port, no sudo. See [LIVE-THREADS.md](LIVE-THREADS.md).
+
 ## Rollback
 
 Restore the previous plugin folder (the updater keeps `*.bak.<timestamp>` copies), reload the same

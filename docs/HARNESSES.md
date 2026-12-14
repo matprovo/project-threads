@@ -82,6 +82,8 @@ Hermes du coordinateur n'est jamais modifié.
 
 ## Claude Code CLI (`claude-code`)
 
+> 0.10.0 : quand le runner est installé, les nouveaux fils Claude Code tournent **en direct** sur ACP (réponse en continu, approbations dans le fil, écriture directe, file d'attente, interruption, worktree par fil). Voir [LIVE-THREADS.md](LIVE-THREADS.md). Sans runner, le chemin ci-dessous (un processus `claude -p` par tour) reste celui utilisé.
+
 Module `scripts/pt_harness_claude.py`. Niveau « run » : un processus `claude -p --output-format stream-json --verbose`
 par tour, lancé par la tâche de fond (superviseur), jamais par le Desktop.
 
