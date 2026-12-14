@@ -18,7 +18,7 @@ if args[:1] in (['--version'], ['-v']):
 if args[:1] == ['--help']:
     flags = ['--session-id', '--resume', '--fork-session', '--output-format', '--permission-mode', '--permission-prompts',
              '--setting-sources', '--strict-mcp-config', '--mcp-config', '--bare', '--json-schema', '--max-turns',
-             '--disable-slash-commands', '--model', '--verbose', '--input-format']
+             '--disable-slash-commands', '--model', '--verbose', '--input-format', '--allowedTools', '--disallowedTools']
     print('Usage: claude [options]\n' + '\n'.join('  %s <x>  doc' % f for f in flags if f not in cfg.get('help_without', [])))
     if '--effort' not in cfg.get('help_without', []):
         print('  --effort <level>  Effort level (choices: "%s")' % '", "'.join(cfg.get('efforts', ['alpha', 'beta', 'gamma'])))
@@ -41,6 +41,10 @@ if sc == 'ok':
     out({'type': 'system', 'subtype': 'permission_denied', 'tool_name': 'Bash', 'session_id': sid})
     out({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'Export corrigé. ' + prompt.strip()[-30:], 'session_id': sid,
          'total_cost_usd': 0.12, 'num_turns': 3, 'permission_denials': [{'tool_name': 'Bash'}]})
+elif sc == 'git_denied':
+    out({'type': 'system', 'subtype': 'permission_denied', 'tool_name': 'Bash', 'tool_input': {'command': 'git push origin fix/x'}, 'session_id': sid})
+    out({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'Commit fait sur fix/x.', 'session_id': sid,
+         'total_cost_usd': 0.01, 'num_turns': 2, 'permission_denials': [{'tool_name': 'Bash'}]})
 elif sc == 'limit':
     out({'type': 'result', 'subtype': 'success', 'is_error': True, 'result': 'Claude AI usage limit reached|1797800000', 'session_id': sid})
     sys.exit(1)

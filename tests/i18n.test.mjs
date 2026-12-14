@@ -114,12 +114,12 @@ test('English journey: gallery, coordinator, panel, settings — then switch to 
   // Settings modal in English, with the language picker in General.
   fireEvent.click(v.getByRole('button',{name:'Project settings'}));
   const dlg=await waitFor(()=>v.getByRole('dialog',{name:'Project settings'}));
-  for(const tab of ['General','Agents & models','Context & memory','Environment'])assert.ok(within(dlg).getByRole('tab',{name:tab}));
+  for(const tab of ['General','Engine & agents','Context & memory','Environment'])assert.ok(within(dlg).getByRole('tab',{name:tab}));
   const lang=within(dlg).getByRole('combobox',{name:'Language'});
   assert.equal(lang.value,'auto');
   assert.deepEqual([...lang.options].map(o=>o.textContent),['Automatic (English)','English','Français']);
   assert.match(dlg.textContent,/Automatic means English/);
-  fireEvent.click(within(dlg).getByRole('tab',{name:'Agents & models'}));
+  fireEvent.click(within(dlg).getByRole('tab',{name:'Engine & agents'}));
   await waitFor(()=>within(dlg).getByRole('button',{name:'Save agents'}));
   fireEvent.click(within(dlg).getByRole('tab',{name:'General'}));
   // Switch to French: the whole UI re-renders in French and the choice is stored.

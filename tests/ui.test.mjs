@@ -280,7 +280,8 @@ test('Réglages tab renders and saves the roster',async()=>{
   fireEvent.click(v.getByRole('button',{name:'Réglages du projet'}));
   // Les réglages s'ouvrent dans une modale (pop-up à la Claude Code), pas dans le panneau latéral.
   const dialog=await waitFor(()=>v.getByRole('dialog',{name:'Réglages du projet'}));
-  fireEvent.click(within(dialog).getByRole('tab',{name:'Agents & modèles'}));
+  assert.equal(within(dialog).queryByRole('tab',{name:'Agents & modèles'}),null,'agents live in the engine section');
+  fireEvent.click(within(dialog).getByRole('tab',{name:'Moteur et agents'}));
   const def=await waitFor(()=>within(dialog).getByRole('combobox',{name:'Bot par défaut'}));
   assert.equal(def.value,'alice');
   assert.ok(within(dialog).getByRole('checkbox',{name:'Alice'}).checked);
@@ -301,7 +302,7 @@ test('external engine: allowed agents and the Hermes thread model are hidden (no
   fireEvent.click(await waitFor(()=>v.getByRole('button',{name:'Ouvrir Projet d’origine'})));
   fireEvent.click(await waitFor(()=>v.getByRole('button',{name:'Réglages du projet'})));
   const dialog=await waitFor(()=>v.getByRole('dialog',{name:'Réglages du projet'}));
-  fireEvent.click(within(dialog).getByRole('tab',{name:'Agents & modèles'}));
+  fireEvent.click(within(dialog).getByRole('tab',{name:'Moteur et agents'}));
   const note=await waitFor(()=>within(dialog).getByTestId('agents-external'));
   assert.match(note.textContent,/Claude Code/);
   assert.equal(within(dialog).queryByRole('checkbox',{name:'Alice'}),null);
@@ -955,7 +956,7 @@ test('settings tabs stack their sections in an unconstrained column (no overlap)
   await waitFor(()=>v.getByRole('button',{name:'Réglages du projet'}));
   fireEvent.click(v.getByRole('button',{name:'Réglages du projet'}));
   const dialog=await waitFor(()=>v.getByRole('dialog',{name:'Réglages du projet'}));
-  for(const tab of ['Général','Agents & modèles','Contexte & mémoire','Environnement']){
+  for(const tab of ['Général','Moteur et agents','Contexte & mémoire','Environnement']){
     const trigger=within(dialog).queryByRole('tab',{name:tab}) || within(dialog).getByRole('tab',{name:new RegExp(tab.split(' ')[0])});
     fireEvent.click(trigger);
     const panes=await waitFor(()=>{const x=dialog.querySelectorAll('[data-testid="scroll-pane"]');assert.equal(x.length,1,tab+': one scroll pane');return x;});
@@ -972,9 +973,9 @@ test('settings tabs stack their sections in an unconstrained column (no overlap)
     // Aucune section positionnée en absolu dans le corps.
     for(const el of stack.querySelectorAll('*'))assert.notEqual(el.style.position,'absolute',tab+': no absolute block');
   }
-  // Les sections Agents / Modèles sont deux enfants frères de la colonne (empilés, pas imbriqués).
-  fireEvent.click(within(dialog).getByRole('tab',{name:'Agents & modèles'}));
-  const stack=await waitFor(()=>dialog.querySelector('[data-testid="pane-stack"]'));
+  // Les sections Agents / Modèles sont deux enfants frères (empilés, pas imbriqués) dans la section Moteur.
+  fireEvent.click(within(dialog).getByRole('tab',{name:'Moteur et agents'}));
+  const stack=await waitFor(()=>dialog.querySelector('[data-testid="pe-agents"]'));
   const sections=[...stack.children].filter(e=>e.tagName==='SECTION');
   assert.equal(sections.length,2);
   v.unmount();

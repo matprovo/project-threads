@@ -74,11 +74,11 @@ test('external engine: the Desktop hands the directive to the supervisor, create
   await p.load();await p.openMain();
   await p.send('main','Salut');
   const first=f.sessions[p.record('main').session_id].messages[0].content;
-  assert.match(first,/N’ajoute jamais de champ "harness"/,'one engine per project: the coordinator never picks one');
+  assert.match(first,/ne mets jamais de champ "bot" ni "harness"/,'one engine per project: the coordinator picks neither an engine nor an agent');
   // The coordinator knows the engine a new thread will use and that the bot does not choose it.
-  assert.match(first,/chaque nouveau fil tourne sur Claude Code, quel que soit le bot choisi/);
-  assert.match(first,/ne choisis jamais un bot parce que son nom évoque un moteur/);
-  assert.match(first,/tourne en TON nom/);
+  assert.match(first,/chaque fil tourne sur Claude Code, en ton nom/);
+  assert.ok(!/Bots autorisés/.test(first),'no agent roster with an external engine');
+  assert.ok(!/"bot":"/.test(first),'no bot in the block template');
   const before=f.calls.filter(c=>c[1]==='session.create').length;
   f.emit({type:'message.complete',session_id:p.state.views.main.runtime,profile:'default',seq:5,payload:{text:'```hermes-delegate\n{"bot":"alice","chantier":"export","title":"Export","task":"Corrige."}\n```'}});
   await until(()=>p.state.delegations?.some(d=>d.handoff==='claude-code'));
