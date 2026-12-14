@@ -177,6 +177,54 @@ class LiveThreads(unittest.TestCase):
         self.assertTrue(txt.startswith('Done\nFiles changed: a.py\nTests run: pytest -q'))
         self.assertNotIn('report_mode', self.rec())                # coordinator turns are reported in full
 
+    def test_backend_routes_chat_approval_interrupt(self):
+        try:
+            from fastapi import FastAPI
+            from fastapi.testclient import TestClient
+        except ImportError:
+            self.skipTest('fastapi not installed')
+        import dashboard.plugin_api as api
+        app = FastAPI()
+        app.include_router(api.make_router(self.root / 'projects'))
+        c = TestClient(app)
+        self.assertTrue(c.get('/status').json()['live_threads'])
+        self.assertTrue(c.get('/runner').json()['available'])
+        self.first_turn('hello')
+        base = '/projects/%s/threads/%s' % (self.pid, self.key)
+        r = c.post(base + '/messages', json={'text': 'permission please'})
+        self.assertEqual(r.status_code, 200, r.text)
+        rid = r.json()['run']
+
+        def pending():
+            out = c.post(base + '/events', json={'since': {}}).json()
+            run = [x for x in out['runs'] if x['run']['id'] == rid]
+            evs = run[0]['events'] if run else []
+            return [e for e in evs if e['kind'] == 'permission.request']
+        req = wait(pending)[0]['data']
+        self.assertIn('allow_always', req['choices'])
+        bad = c.post(base + '/approvals', json={'run': 'r-nope', 'request_id': 'x', 'decision': 'allow_once'})
+        self.assertEqual(bad.status_code, 404)
+        ok = c.post(base + '/approvals', json={'run': rid, 'request_id': req['request_id'], 'decision': 'allow_once'})
+        self.assertEqual(ok.status_code, 200, ok.text)
+        self.assertEqual(self.done(rid)['state'], 'completed')
+        out = c.post(base + '/events', json={'since': {}}).json()
+        kinds = [e['kind'] for x in out['runs'] for e in x['events']]
+        self.assertIn('permission.resolved', kinds)
+        self.assertEqual(out['thread']['transport'], 'acp')
+        # incremental: nothing new for finished runs already seen
+        seen = {x['run']['id']: x['run']['last_event_seq'] for x in out['runs']}
+        self.assertEqual(c.post(base + '/events', json={'since': seen}).json()['runs'], [])
+        # interrupt and send while a slow turn runs
+        r = c.post(base + '/messages', json={'text': 'slow'}).json()
+        wait(lambda: (self.run_of(r['run']) or {}).get('state') == 'running')
+        q = c.post(base + '/messages', json={'text': 'history?', 'interrupt': True}).json()
+        self.assertTrue(q['queued'] and q['interrupt'])
+        self.assertEqual(self.done(r['run'])['state'], 'canceled')
+        nxt = wait(lambda: (lambda rec: rec['run'] if rec.get('run') != r['run'] else None)(self.rec()))
+        self.assertEqual(self.done(nxt)['state'], 'completed')
+        self.assertEqual(c.post(base + '/messages', json={'text': ''}).status_code, 422)
+        self.assertEqual(c.post('/projects/%s/threads/nope/messages' % self.pid, json={'text': 'x'}).status_code, 404)
+
     def test_transport_choice(self):
         self.assertEqual(H.transport_for('claude-code', self.conf, self.root), 'acp')
         pinned = {'harnesses': {'engines': {'claude-code': {'transport': 'print'}}}}

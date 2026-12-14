@@ -420,6 +420,25 @@ class KanbanLookup(BaseModel):
     ids: list[str] = Field(default_factory=list, max_length=64)
 
 
+class ThreadMessage(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    text: str = Field(max_length=20000)
+    interrupt: bool = False
+    ref: str | None = Field(default=None, max_length=64, pattern=r'^[A-Za-z0-9._:-]+$')
+
+
+class ThreadEventsQuery(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    since: dict[str, int] = Field(default_factory=dict, max_length=60)
+
+
+class ThreadApproval(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    run: str = Field(max_length=64)
+    request_id: str = Field(max_length=128)
+    decision: str = Field(pattern=r'^(allow_once|allow_always|deny)$')
+
+
 # Native Hermes Kanban, READ-ONLY. A thread links to a card only by the card's exact id (t_ + 8 hex,
 # as hermes_cli.kanban_db mints them) found in the thread's own messages; nothing is matched by title.
 # The board databases are opened `mode=ro` (no init, no migration, no write); boards come from the
@@ -1156,6 +1175,32 @@ except Exception:      # an older install without the module: the native path is
     HX = None
 
 
+def _load_threads():
+    """scripts/pt_threads.py (direct conversation with a live thread) and pt_runner_client.py, re-imported
+    when their files change, like pt_harness. None on an install without them: the old thread view stays."""
+    import sys as _sys
+    scripts = Path(__file__).resolve().parent.parent / 'scripts'
+    if HX is None or not (scripts / 'pt_threads.py').is_file():
+        return None
+    sig = tuple((str(f), f.stat().st_size, f.stat().st_mtime_ns)
+                for f in (scripts / 'pt_threads.py', scripts / 'pt_runner_client.py') if f.is_file())
+    cached = _sys.modules.get('pt_threads')
+    if cached is not None and getattr(cached, '_PT_SIG', None) == sig and cached.HX is HX:
+        return cached
+    for name in ('pt_threads', 'pt_runner_client'):
+        _sys.modules.pop(name, None)
+    spec = _ilu.spec_from_file_location('pt_threads', scripts / 'pt_threads.py')
+    mod = _ilu.module_from_spec(spec)
+    mod._PT_SIG = sig
+    _sys.modules['pt_threads'] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        _sys.modules.pop('pt_threads', None)
+        return None
+    return mod
+
+
 def public_harness_settings(raw) -> dict:
     """Harness settings as the Desktop sees them: ids, defaults, permission ceilings. The explicit MCP
     server definitions stay on the service side (only their names are shown)."""
@@ -1432,7 +1477,7 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                 'update_url': PLUGIN_UPDATE_URL,
                 'root': str(base), 'legacy_root': str(pilot) if has_pilot() else None, 'files': sorted(FILES), 'projects': ids,
                 'settings': settings(), 'workdir': True, 'lifecycle': True, 'media': True, 'inbox_enabled': inbox_token(base.parent) is not None, 'inbox_claim': True, 'settings_page': SETTINGS_SCHEMA,
-                'supervisor': supervisor_status(base.parent)}
+                'supervisor': supervisor_status(base.parent), 'live_threads': _load_threads() is not None}
 
     # -- Settings page (Settings ▸ Plugins ▸ Project Threads) --------------------------------------
     def open_root():
@@ -1475,7 +1520,7 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
             os.close(fd)
         return {'exported_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'plugin': 'hermes-projects',
                 'version': PLUGIN_VERSION, 'schema_version': doc['schema_version'], 'settings': redact_settings(doc['settings']),
-                'inbox_enabled': inbox_token(base.parent) is not None, 'supervisor': supervisor_status(base.parent)}
+                'inbox_enabled': inbox_token(base.parent) is not None, 'supervisor': supervisor_status(base.parent), 'live_threads': _load_threads() is not None}
 
     @router.get('/harnesses')
     def harnesses():
@@ -2151,6 +2196,83 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                 pass
             return {'run': run, 'cancel': 'requested'}
         return with_runs(_pid(project), mark)
+
+
+    # -- Live threads (transport "acp", served by the runner) ----------------------------------------
+    # The person talks to the thread directly; the backend only goes through scripts/pt_threads.py
+    # (same flock as the supervisor) and the runner's Unix socket. It never starts an engine itself.
+    def _live(project: str):
+        PT = _load_threads()
+        if PT is None:
+            raise HTTPException(404, 'threads.unsupported')
+        pid = _pid(project)
+        if pid == 'test':
+            raise HTTPException(409, 'thread.notLive')
+        pdir = base / pid
+        if not (pdir / 'project.json').is_file():
+            raise HTTPException(404, 'Unknown project')
+        return PT, pdir
+
+    def _thread_rec(PT, pdir, key):
+        try:
+            proj = json.loads((pdir / 'project.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            raise HTTPException(404, 'Unknown project') from None
+        rec = (proj.get('threads') or {}).get(key)
+        if not isinstance(rec, dict):
+            raise HTTPException(404, 'thread.unknown')
+        return rec
+
+    @router.post('/projects/{project}/threads/{key}/messages')
+    def thread_message(project: str, key: str, body: ThreadMessage):
+        PT, pdir = _live(project)
+        try:
+            return PT.send(pdir, key, body.text, 'person', body.interrupt, body.ref)
+        except PT.ThreadError as e:
+            raise HTTPException(e.status, e.code) from None
+        except PT.HX.HarnessError as e:
+            raise HTTPException(409, str(e)) from None
+
+    @router.post('/projects/{project}/threads/{key}/events')
+    def thread_events(project: str, key: str, body: ThreadEventsQuery):
+        PT, pdir = _live(project)
+        rec = _thread_rec(PT, pdir, key)
+        since = {k: v for k, v in body.since.items() if RUN_RE.fullmatch(k)}
+        out = PT.thread_events(pdir, rec, since)
+        out['thread'] = {'transport': rec.get('transport') or 'print', 'harness': rec.get('harness'),
+                         'branch': (rec.get('worktree') or {}).get('branch'), 'status': rec.get('status'),
+                         'session': rec.get('harness_session')}
+        return out
+
+    @router.post('/projects/{project}/threads/{key}/approvals')
+    def thread_approval(project: str, key: str, body: ThreadApproval):
+        PT, pdir = _live(project)
+        rec = _thread_rec(PT, pdir, key)
+        if not RUN_RE.fullmatch(body.run) or body.run not in (rec.get('runs') or []):
+            raise HTTPException(404, 'Unknown run')
+        rc = PT.HX.runner_client()
+        try:
+            return rc.request('POST', '/approvals', {
+                'project_dir': str(pdir), 'run_id': body.run, 'request_id': body.request_id,
+                'decision': body.decision, 'by': 'person'}, root=base.parent)
+        except rc.RunnerError as e:
+            raise HTTPException(e.status or 503, e.error or 'runner.unavailable') from None
+
+    @router.post('/projects/{project}/threads/{key}/interrupt')
+    def thread_interrupt(project: str, key: str):
+        PT, pdir = _live(project)
+        rec = _thread_rec(PT, pdir, key)
+        if not rec.get('run'):
+            return {'canceled': False, 'why': 'idle'}
+        return {'canceled': True, 'result': PT.HX.cancel(pdir, rec['run'])}
+
+    @router.get('/runner')
+    def runner_status():
+        PT = _load_threads()
+        if PT is None:
+            return {'available': False, 'why': 'unsupported'}
+        h = PT.HX.runner_client().health(base.parent)
+        return {'available': bool(h), **(h or {})}
 
     @router.get('/projects/{project}/mandates/{mandate}')
     def mandate_get(project: str, mandate: str):
