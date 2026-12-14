@@ -4779,6 +4779,7 @@ export function threadBucket(r, nowMs = Date.now()) {
 // coordinateur) en cours ou en revue sur le tableau, compte comme « en cours ». Tout vient de données
 // lues (session, Kanban natif) ; sans elles, l'état enregistré reste tel quel.
 export const KANBAN_BUSY = new Set(['running', 'review']);
+const KANBAN_PROJECT_MAX = 60;
 export function threadCardIds(p, key) {
   const rec = p?.state?.project?.threads?.[key];
   if (!rec) return [];
@@ -4800,15 +4801,22 @@ export function liveReason(p, key) {
 }
 // Lit, pour tout le projet, les cartes citées par le coordinateur et par les fils ouverts ; relit toutes
 // les 30 s tant qu'une carte n'est pas terminée. Lecture seule, rien n'est copié dans project.json.
-function useProjectKanban(p) {
-  const ids = [...new Set([...coordinatorCardLinks(p.state.views?.main, p.state.project).cards,
-    ...Object.keys(p.state.project?.threads || {}).flatMap(k => threadCardIds(p, k))])].slice(0, 12);
+export function useProjectKanban(p) {
+  // Cartes des fils d'abord (elles décident de l'état « en cours »), puis celles du coordinateur ;
+  // toutes lues, par lots de 12 (limite de la route), dans la limite raisonnable de KANBAN_PROJECT_MAX.
+  const ids = [...new Set([...Object.keys(p.state.project?.threads || {}).flatMap(k => threadCardIds(p, k)),
+    ...coordinatorCardLinks(p.state.views?.main, p.state.project).cards])].slice(0, KANBAN_PROJECT_MAX);
   const key = ids.join(',');
   const [tick, setTick] = useState(0);
   useEffect(() => {
     let off = false;
     if (!key || typeof p?.kanbanCards !== 'function') return;
-    Promise.resolve(p.kanbanCards(ids)).then(r => { if (!off && r?.available) p.setKanban?.(r.tasks); }).catch(() => {});
+    const batches = [];
+    for (let i = 0; i < ids.length; i += 12) batches.push(ids.slice(i, i + 12));
+    Promise.all(batches.map(b => Promise.resolve(p.kanbanCards(b)).catch(() => null))).then(rs => {
+      if (off || !rs.some(r => r?.available)) return;
+      p.setKanban?.(rs.flatMap(r => (r?.available && Array.isArray(r.tasks) ? r.tasks : [])));
+    });
     return () => { off = true; };
   }, [key, tick]);
   const active = Object.values(p.state.kanban || {}).some(c => c && c.status !== 'done' && c.status !== 'archived');
@@ -5929,7 +5937,7 @@ export function coordinatorCardLinks(mainView, project) {
       for (const id of (own.length ? own : ids)) links[id] = links[id] || key;
     }
   }
-  return {cards: cards.slice(-12), links};
+  return {cards: cards.slice(-60), links};
 }
 // Colonnes natives du Kanban Hermes (DEFAULT_WORKFLOW v0.23.6) ; un état inconnu s'affiche tel quel.
 export let KANBAN_REFRESH_MS = 30000;
@@ -6221,7 +6229,7 @@ function ProjectView({ctx, p, onBack}) {
     jsxs('div', {style: {display: 'flex', flex: 1, minHeight: 0}, children: [
       jsxs('section', {'aria-label': master, style: {...S.col, flex: 1, minWidth: 0}, children: [
         Object.keys(st.project?.threads || {}).length ? jsx(ProjectOverview,{p,onOpen:openThread}) : null,
-        main ? (() => { const w = coordinatorCardLinks(main, st.project); return w.cards.length ? jsx(ThreadKanban, {p, view: main, project: st.project, ids: w.cards, links: w.links, onOpenThread: openThread, title: t('kb.coordTitle', {name: master}), testid: 'coordinator-kanban'}) : null; })() : null,
+        main ? (() => { const w = coordinatorCardLinks(main, st.project); return w.cards.length ? jsx(ThreadKanban, {p, view: main, project: st.project, ids: w.cards.slice(-12), links: w.links, onOpenThread: openThread, title: t('kb.coordTitle', {name: master}), testid: 'coordinator-kanban'}) : null; })() : null,
         jsx(Transcript, {view: main, name: master, onOpenThread: openThread, project: st.project, empty: main ? t('page.mainEmpty') : st.mainError ? t('page.mainBlocked', {name: master}) : t('page.opening', {name: master}),
           storage: ctx.storage, asides: main ? p.asides('main') : [], onDismissAside: idv => p.dismissAside('main', idv),
           commands: main ? p.commandNotes('main') : [], onDismissCommand: idv => p.dismissCommand('main', idv),

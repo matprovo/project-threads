@@ -498,3 +498,22 @@ test('delegation notices: one live line per thread instead of a banner per follo
   assert.equal(g[0].followups,3); assert.equal(g[0].queued,true); assert.deepEqual(g[0].idx,[0,1,2,3]);
   assert.deepEqual(g[2].idx,[5,6]);
 });
+
+test('project Kanban cache: more than 12 linked cards are all read, in batches, thread cards first',async()=>{
+  const hex=n=>'t_'+n.toString(16).padStart(8,'0');
+  const coordIds=Array.from({length:14},(_,i)=>hex(i+1));
+  const threadCard=hex(999);
+  const project={threads:{th1:{bot:'ops',title:'T',status:'idle',updated_at:new Date().toISOString()}},chantiers:{}};
+  const main={messages:[{role:'assistant',content:coordIds.join(' ')}]};
+  const calls=[];let cache=null;
+  const p={state:{project,views:{main,th1:{messages:[{role:'assistant',content:'working on '+threadCard}]}},kanban:{}},
+    kanbanCards:async ids=>{calls.push(ids);return {available:true,tasks:ids.map(id=>({id,status:id===threadCard?'running':'todo'}))};},
+    setKanban:tasks=>{cache=tasks;const m={};for(const c of tasks)m[c.id]=c;p.state.kanban=m;}};
+  function Probe(){mod.useProjectKanban(p);return null;}
+  render(React.createElement(Probe));
+  await waitFor(()=>assert.ok(cache));
+  assert.equal(calls.length,2); assert.ok(calls.every(b=>b.length<=12));
+  assert.equal(calls[0][0],threadCard);
+  assert.equal(cache.length,15);
+  assert.equal(mod.liveBucket(p,'th1',project.threads.th1),'running');
+});
