@@ -77,6 +77,21 @@ dashboard is behind its own login, `HERMES_AUTH` (the full `Authorization` heade
 `scripts/update.sh`). The endpoint answers `403` when the inbox is disabled, `401` on a wrong token,
 `422` on a bad sender/text, `429` when the queue is full. Use the project **id** here.
 
+## Allowed bots per project (0.8.12)
+
+The token is install-wide. To decide WHICH bots may drop tasks into a given project, list them in the
+project settings (Environment ▸ Bot inbox ▸ Allowed bots), stored as `inbox_allowed_from` in
+`project.json`:
+
+- empty or absent = every sender is accepted (previous behaviour); the settings show a warning;
+- otherwise only those Hermes profile ids are accepted; the others get `403 inbox.senderNotAllowed`
+  (HTTP) or exit code `5` (`project-inbox.py`, local or `--http`);
+- a value present but malformed refuses everyone (a broken list never opens the door), and the API
+  refuses to write one (`422`).
+
+The name is the one the bot declares (`--from`): the list scopes a project, it does not authenticate a
+bot. Keep the token secret.
+
 ## What it does not do
 
 - It does not wake the coordinator while Desktop is closed (see the limit above). An always-on relay

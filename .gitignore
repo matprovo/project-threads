@@ -9,3 +9,4 @@ node_modules/
 /tests/_plugin_mandates.gen.mjs
 /tests/_plugin_harness.gen.mjs
 /tests/_plugin_settings.gen.mjs
+/tests/_plugin_coordinator.gen.mjs

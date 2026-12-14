@@ -1,0 +1,31 @@
+{
+  "parse": [
+    {"text": "Fini.\n```hermes-status\n{\"state\":\"waiting\",\"note\":\"Quelle base   utiliser ?\"}\n```", "out": {"state": "waiting", "note": "Quelle base utiliser ?"}},
+    {"text": "```hermes-status\n{\"state\":\"blocked\",\"note\":\"a\"}\n```\nPuis :\n```hermes-status\n{\"state\":\"REVIEW\",\"note\":\"https://github.com/o/r/pull/7\"}\n```", "out": {"state": "review", "note": "https://github.com/o/r/pull/7"}},
+    {"text": "```hermes-status\n{\"state\":\"done\"}\n```", "out": {"state": "done", "note": ""}},
+    {"text": "```hermes-status\n{\"state\":\"working\",\"note\":\"x\"}\n```", "out": null},
+    {"text": "```hermes-status\nnot json\n```", "out": null},
+    {"text": "Pas de bloc.", "out": null}
+  ],
+  "review": [
+    {"current": "", "text": "```hermes-status\n{\"state\":\"waiting\",\"note\":\"q\"}\n```", "out": "awaiting_input"},
+    {"current": "", "text": "```hermes-status\n{\"state\":\"blocked\",\"note\":\"q\"}\n```", "out": "blocked"},
+    {"current": "", "text": "```hermes-status\n{\"state\":\"review\",\"note\":\"q\"}\n```", "out": "ready_review"},
+    {"current": "awaiting_input", "text": "```hermes-status\n{\"state\":\"done\"}\n```", "out": ""},
+    {"current": "blocked", "text": "```hermes-status\n{\"state\":\"done\"}\n```", "out": ""},
+    {"current": "ready_review", "text": "```hermes-status\n{\"state\":\"done\"}\n```", "out": "ready_review"},
+    {"current": "awaiting_input", "text": "Réponse sans bloc.", "out": "awaiting_input"}
+  ],
+  "overview": {
+    "now": "2026-12-14T00:00:00Z",
+    "threads": {
+      "thread-aaaa1111": {"session_id": "s1", "bot": "alice", "title": "Export CSV", "status": "active", "updated_at": "2026-12-13T23:59:00Z"},
+      "thread-bbbb2222": {"session_id": "s2", "bot": "bob", "title": "Base de données", "status": "idle", "review": "awaiting_input", "updated_at": "2026-12-13T23:58:00Z"},
+      "thread-cccc3333": {"session_id": "s3", "bot": "alice", "title": "Clos", "status": "idle", "review": "resolved", "updated_at": "2026-12-13T23:57:00Z"},
+      "thread-dddd4444": {"session_id": "s4", "bot": "bob", "title": "Bloqué", "status": "idle", "review": "blocked", "updated_at": "2026-12-13T23:56:00Z"},
+      "thread-eeee5555": {"session_id": null, "bot": "bob", "title": "Sans session", "status": "creating", "updated_at": "2026-12-13T23:55:00Z"}
+    },
+    "except": "thread-aaaa1111",
+    "fr": "Où en sont les autres fils du projet :\n- Base de données (Bob) · Attend ta réponse\n- Bloqué (Bob) · Bloqué"
+  }
+}
