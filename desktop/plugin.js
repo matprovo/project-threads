@@ -113,6 +113,32 @@ export function previewHarness(project, bot) {
   const ok = pref === NATIVE_HARNESS || (enabled.includes(pref) && (!allowedP || allowedP.includes(pref)));
   return {harness: pref, level, allowed: ok};
 }
+// Moteurs qu'on peut demander pour un fil de ce projet : activés pour l'installation ∩ autorisés par le projet.
+export function engineChoices(project) {
+  const enabled = SETTINGS.harnesses?.enabled || [NATIVE_HARNESS];
+  const allowedP = Array.isArray(project?.access?.harnesses) ? project.access.harnesses : null;
+  return [...new Set([NATIVE_HARNESS, ...enabled])].filter(h => h === NATIVE_HARNESS || !allowedP || allowedP.includes(h));
+}
+// Sélecteur de moteur dans la saisie du coordinateur : vide = moteur du projet ; sinon les fils ouverts par
+// les messages suivants partent sur ce moteur. Retenu par projet sur ce Desktop.
+export function EnginePicker({project, value, onChange}) {
+  const choices = engineChoices(project);
+  if (choices.length < 2) return null;
+  const def = preferredHarness(SETTINGS, project, '', null)[0];
+  return jsxs(Choice, {'aria-label': t('engine.pick'), title: t('engine.pick'), value: choices.includes(value) ? value : '', onChange: e => onChange(e.target.value),
+    style: {width: 'auto', maxWidth: 220, fontSize: 12}, children: [
+      jsx('option', {value: '', children: t('engine.projectDefault', {engine: engineLabel(def)})}, ''),
+      ...choices.map(h => jsx('option', {value: h, children: t('engine.option', {engine: engineLabel(h)})}, h))]});
+}
+export function EngineSwitch({p, k, rec, setNotice}) {
+  const choices = engineChoices(p.state.project);
+  if (!rec || choices.length < 2) return null;
+  const cur = isExternal(rec) ? rec.harness : NATIVE_HARNESS;
+  const busy = !!p.state.busy?.main || !!p.state.views?.main?.running || rec.status === 'creating';
+  return jsx(Choice, {'aria-label': t('engine.switch'), title: t('engine.switch'), value: cur, disabled: busy, style: {width: 'auto', maxWidth: 180, fontSize: 12},
+    onChange: e => { const v = e.target.value; p.switchEngine(k, v).then(ok => ok && setNotice?.(t('engine.switchSent', {engine: engineLabel(v)}))).catch(err => setNotice?.(err.message || String(err))); },
+    children: [...new Set([cur, ...choices])].map(h => jsx('option', {value: h, children: t('engine.option', {engine: engineLabel(h)})}, h))});
+}
 export const settings = () => SETTINGS;
 // Coordinator profile when a project names none: this install's settings.json default_coordinator_bot,
 // else Hermes' own root profile (`default`). No bot or model name is fixed in the plugin.
@@ -281,6 +307,14 @@ export const MESSAGES = {
     'tr.context': 'Project context attached',
     'tr.file': 'File: {name}',
     'tr.via': 'Sent by {bot} on your behalf',
+    'tr.engine': 'Engine: {engine}',
+    'prompt.engineAsked': '[Engine requested: {id}] Open every thread of this message on this engine: add "harness":"{id}" to each hermes-delegate block, whatever the bot.',
+    'engine.pick': 'Engine for the threads of your next messages',
+    'engine.projectDefault': 'Engine: project ({engine})',
+    'engine.option': 'Engine: {engine}',
+    'engine.switch': 'Engine of this thread',
+    'engine.switchAsk': 'Continue the thread “{title}” on {engine}. Delegate it with the same chantier “{chantier}” and "harness":"{id}", and start the task with a summary of the work already done in this thread.',
+    'engine.switchSent': 'Asked the coordinator to continue this thread on {engine}: a new linked thread opens.',
     'inbox.title': 'Bot inbox',
     'inbox.on': 'Enabled: your Hermes bots can drop tasks into this project.',
     'inbox.off': 'Disabled. To enable it, create the token file {file} (chmod 600) on the machine that hosts the Hermes data, then reopen the project.',
@@ -1268,6 +1302,14 @@ export const MESSAGES = {
     'tr.context': 'Contexte du projet joint',
     'tr.file': 'Fichier : {name}',
     'tr.via': 'Déposé par {bot} en ton nom',
+    'tr.engine': 'Moteur : {engine}',
+    'prompt.engineAsked': '[Moteur demandé : {id}] Ouvre chaque fil de ce message sur ce moteur : ajoute "harness":"{id}" à chaque bloc hermes-delegate, quel que soit le bot.',
+    'engine.pick': 'Moteur des fils de tes prochains messages',
+    'engine.projectDefault': 'Moteur : projet ({engine})',
+    'engine.option': 'Moteur : {engine}',
+    'engine.switch': 'Moteur de ce fil',
+    'engine.switchAsk': 'Continue le fil « {title} » sur {engine}. Délègue-le avec le même chantier « {chantier} » et "harness":"{id}", et commence la consigne par un résumé du travail déjà fait dans ce fil.',
+    'engine.switchSent': 'Demande envoyée au coordinateur : ce fil continue sur {engine} dans un nouveau fil relié.',
     'inbox.title': 'Boîte d’entrée des bots',
     'inbox.on': 'Activée : tes bots Hermes peuvent déposer des tâches dans ce projet.',
     'inbox.off': 'Désactivée. Pour l’activer, crée le fichier jeton {file} (chmod 600) sur la machine qui héberge les données Hermes, puis rouvre le projet.',
@@ -2427,10 +2469,15 @@ export function splitPrompt(text) {
   // The coordinator path prefixes context/files BEFORE the wrapped task: unwrap after stripping them.
   const late = !early && unwrapOutOfBand(body);
   if (late) ({body, via} = late);
+  let engine = '';
+  const em = body.match(/^\[(?:Engine requested|Moteur demandé) : ?([a-z0-9][a-z0-9-]{0,39})\][^\n]*\n+/);
+  if (em) { engine = em[1]; body = body.slice(em[0].length); }
   const imported = unwrapImport(body);
   if (imported) return {body: t('import.shown', {title: imported.title, n: imported.count}), context, files, via, imported};
   const report = unwrapThreadReport(body);
-  return report ? {body, context, files, via, report} : {body, context, files, via};
+  const out = report ? {body, context, files, via, report} : {body, context, files, via};
+  if (engine) out.engine = engine;
+  return out;
 }
 
 export function summarize(text, max = 140) {
@@ -3638,8 +3685,26 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       // The person steps in (writes to the coordinator, or in a thread): the automatic back-and-forth
       // counters start again from zero; a turn the person types in a thread is not reported back.
       if (!opts?.fromCoordinator && !opts?.auto) await update(p => { for (const [k, r] of Object.entries(p.threads || {})) if (r && (key === 'main' || k === key) && r.auto_rounds) r.auto_rounds = 0; });
+      // Engine the person picked in the composer: the coordinator is told to put it on every thread of
+      // this message (an explicit request; the supervisor still applies the security checks).
+      if (key === 'main' && opts?.engine && HARNESS_ID.test(opts.engine) && engineChoices(state.project).includes(opts.engine))
+        text = t('prompt.engineAsked', {id: opts.engine}) + '\n\n' + text;
       return submit(key, text, attachments, ups);
     }),
+    // Change the engine of an open thread: the coordinator delegates the same chantier with "harness",
+    // which opens a NEW thread linked to this one (a provider session never moves between engines).
+    switchEngine: async (key, engine) => {
+      const rec = record(key);
+      if (!rec || key === 'main' || !engineChoices(state.project).includes(engine)) throw Error(t('pe.err.badEngine'));
+      if ((isExternal(rec) ? rec.harness : NATIVE_HARNESS) === engine) return false;
+      let slug = Object.entries(state.project.chantiers || {}).find(([, k]) => k === key)?.[0] || '';
+      if (!slug) {
+        slug = projectSlug(rec.chantier || rec.title || key) || key;
+        await update(p => { if (!p.chantiers || typeof p.chantiers !== 'object') p.chantiers = {}; if (!p.chantiers[slug]) p.chantiers[slug] = key; });
+      }
+      await api.send('main', t('engine.switchAsk', {title: rec.title || key, chantier: slug, id: engine, engine: engineLabel(engine)}), [], []);
+      return true;
+    },
     // Instruction to one open thread: native steer on an active turn, otherwise a new turn in the same thread.
     instruct: (key, text) => guard(key, async () => {
       if (key === 'main') throw Error(t('err.instructThreadOnly'));
@@ -4697,12 +4762,12 @@ function Transcript({view, name, empty, onReact, onReply, storage, asides, onDis
   const rows = (view?.messages || []).flatMap((m, i) => {
     const divider = mark != null && mark > 0 && mark < total && i === mark ? [jsx(NewDivider, {}, 'new')] : [];
     if (m.role === 'user') {
-      const {body: full, context, files, via, report} = splitPrompt(textOf(m));
+      const {body: full, context, files, via, report, engine} = splitPrompt(textOf(m));
       if (report) return [...divider, jsx(ReportCard, {report, onOpenThread, record: project?.threads?.[report.key]}, i)];
       const {quote, rest: body} = splitQuote(full);
       return [...divider, jsxs(MessageRow, {m, align: 'end', onReact, onReply, children: [
         quote ? jsx('div', {'data-testid': 'message-quote', style: {...S.caption, ...S.muted, borderLeft: '2px solid var(--ui-stroke-secondary)', padding: '2px 0 2px 8px', marginBottom: 4, maxWidth: '85%', whiteSpace: 'pre-wrap'}, children: quote}) : null,
-        (context || files.length || m.steer || via) ? jsx('div', {style: {...S.muted, ...S.caption, marginBottom: 4}, children: [m.steer ? t('tr.steer') : '', via ? t('tr.via', {bot: botLabel(via)}) : '', context ? t('tr.context') : '', ...files.map(f => t('tr.file', {name: f}))].filter(Boolean).join(' · ')}) : null,
+        (context || files.length || m.steer || via || engine) ? jsx('div', {style: {...S.muted, ...S.caption, marginBottom: 4}, children: [m.steer ? t('tr.steer') : '', via ? t('tr.via', {bot: botLabel(via)}) : '', engine ? t('tr.engine', {engine: engineLabel(engine)}) : '', context ? t('tr.context') : '', ...files.map(f => t('tr.file', {name: f}))].filter(Boolean).join(' · ')}) : null,
         m.images?.length ? jsx('div', {'data-testid': 'message-images', style: {display: 'flex', flexWrap: 'wrap', gap: 6, justifyContent: 'flex-end', marginBottom: 6, maxWidth: '85%'}, children: m.images.map((im, j) =>
           jsx('img', {src: im.src, alt: im.name, title: im.name, style: {maxWidth: 220, maxHeight: 160, borderRadius: 10, border: '1px solid var(--ui-stroke-secondary)', objectFit: 'cover'}}, j))}) : null,
         compactPrompts && isLongPrompt(body)
@@ -6129,6 +6194,7 @@ export function ExternalThreadView({p, k, onBack, setNotice}) {
         jsx('strong', {style: {fontSize: 13, fontWeight: 600}, children: rec?.title || t('row.thread')}),
         jsx('span', {style: {...S.small, ...S.muted}, children: [botLabel(rec?.bot), engineLabel(rec?.harness), run?.model, statusLabel(rec?.review || rec?.status)].filter(Boolean).join(' · ')})
       ]}),
+      jsx(EngineSwitch, {p, k, rec, setNotice}),
       run?.cancelable && !run?.cancel_marked ? jsx(Ghost, {icon: 'debug-stop', onClick: () => p.cancelRun(k).then(() => setTick(x => x + 1)).catch(e => setNotice(e.message)), children: t('thread.stop')}) : null
     ]}),
     jsxs('div', {style: {padding: '8px 16px', display: 'flex', flexDirection: 'column', gap: 6, ...S.small}, children: [
@@ -6154,6 +6220,7 @@ function ThreadView({p, k, onBack, attachments, onDrop, setNotice}) {
         jsx('strong', {style: {fontSize: 13, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: rec?.title || t('row.thread')}),
         jsx('span', {style: {...S.small, ...S.muted}, children: [botLabel(rec?.bot),view?.model,statusLabel(rec?.review || rec?.status)].filter(Boolean).join(' · ')})
       ]}),
+      jsx(EngineSwitch, {p, k, rec, setNotice}),
       jsx(Ghost, {icon: 'link-external', title: t('thread.openInHermesTitle'), label: t('thread.openInHermes'), onClick: () => p.openInHermes(k).catch(e => setNotice(e.message))})
     ]}),
     rec ? jsx(ThreadSummary, {p, k, rec, view}) : null,
@@ -6521,6 +6588,10 @@ function ProjectView({ctx, p, onBack}) {
   const [attachments, setAttachments] = useState([]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [reply, setReply] = useState(null);
+  // Moteur choisi dans la saisie (vide = moteur du projet), retenu par projet sur ce Desktop.
+  const engineKey = 'nextEngine:' + (p.projectId || '');
+  const [nextEngine, setNextEngine] = useState(() => String(ctx.storage?.get?.(engineKey, '') || ''));
+  const pickEngine = v => { setNextEngine(v); try { ctx.storage?.set?.(engineKey, v); } catch { /* stockage absent */ } };
   const [importing, setImporting] = useState(false);
   useEffect(() => p.subscribe(() => paint(x => x + 1)), [p]);
   useEffect(() => onPinsChange(() => paint(x => x + 1)), []);
@@ -6597,7 +6668,8 @@ function ProjectView({ctx, p, onBack}) {
         jsx(DelegationNotices, {items: st.delegations, p, onOpen: openThread, onDismiss: i => p.dismissDelegation(i)}),
         st.project?.paused ? jsx(PausedBanner, {p, setNotice}) : jsx(Composer, {placeholder: t('page.writeTo', {name: master}), disabled: !main || main.running || main.uncertain, attachments: open ? [] : attachments, onDrop: drop,
           hint: main?.running ? t('page.replying', {name: master}) : t('page.coordinatorHint', {name: master}),
-          controls: main ? jsx(ComposerModelBar, {p, k: 'main', setNotice}) : null,
+          controls: main ? jsxs('span', {style: {display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap'}, children: [
+            jsx(EnginePicker, {project: st.project, value: nextEngine, onChange: pickEngine}, 'e'), jsx(ComposerModelBar, {p, k: 'main', setNotice}, 'm')]}) : null,
           voice: main ? composerVoice(p, 'main', setNotice) : null,
           slash: main ? composerSlash(p, 'main', setNotice) : null,
           capturePaste: !open, reply, onReplyMode: mode => setReply(r => r && {...r, mode}), onCancelReply: () => setReply(null),
@@ -6605,7 +6677,7 @@ function ProjectView({ctx, p, onBack}) {
             try {
               if (reply?.mode === 'aside') { if (!text.trim()) return false; await p.askAside('main', text, reply); setReply(null); return true; }
               const body = reply ? quoteBlock(reply.snippet) + '\n\n' + text : text;
-              await p.send('main', body, open ? [] : attachments, uploads); if (!open) setAttachments([]); setReply(null); return true;
+              await p.send('main', body, open ? [] : attachments, uploads, nextEngine ? {engine: nextEngine} : undefined); if (!open) setAttachments([]); setReply(null); return true;
             } catch (e) { setNotice(e.message || String(e)); return false; } }})
       ]}),
       panel ? jsxs('aside', {'aria-label': t('page.threadsContext'), style: {...S.col, position: 'relative', width, maxWidth: '60%', flexShrink: 0, borderLeft: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', background: 'var(--ui-sidebar-surface-background, transparent)'}, children: [

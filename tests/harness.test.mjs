@@ -128,3 +128,40 @@ test('external thread view: engine, state, provider session, result, stop reques
   assert.equal(v2.queryByText('Arrêter ce fil'),null);
   cleanup();
 });
+
+test('choisir le moteur : sélecteur de la saisie et changement de moteur d\'un fil ouvert', async () => {
+  const f=fixture(SETTINGS,{bots:['alice'],threads:{'thread-abcdefgh01':{session_id:'s-x',bot:'alice',status:'idle',title:'Export'}}});Object.assign(sdk.host,f.h);
+  const p=mod.createProjects(sdk.host,f.ctx,(()=>{let i=0;return ()=>'pick-'+(++i);})());
+  await p.load();await p.openMain();
+  assert.deepEqual(mod.engineChoices(p.state.project),['hermes-native','claude-code']);
+  // Composer: the engine picked goes to the coordinator as an explicit request, shown as a chip.
+  await p.send('main','Corrige l’export',[],[],{engine:'claude-code'});
+  const sent=f.sessions[p.record('main').session_id].messages.at(-1).content;
+  assert.match(sent,/\[Moteur demandé : claude-code\][^\n]*"harness":"claude-code"/);
+  const sp=mod.splitPrompt(sent);
+  assert.equal(sp.engine,'claude-code');assert.match(sp.body,/^Corrige l’export$/m);assert.doesNotMatch(sp.body,/Moteur demandé/);
+  // An engine the project does not allow is never asked for.
+  await p.send('main','Autre',[],[],{engine:'codex'});
+  assert.doesNotMatch(f.sessions[p.record('main').session_id].messages.at(-1).content,/Moteur demandé/);
+  // Open thread: switching its engine asks the coordinator for the same chantier with "harness".
+  assert.equal(await p.switchEngine('thread-abcdefgh01','claude-code'),true);
+  const ask=f.sessions[p.record('main').session_id].messages.at(-1).content;
+  assert.match(ask,/Continue le fil « Export » sur Claude Code/);assert.match(ask,/chantier « export »/);assert.match(ask,/"harness":"claude-code"/);
+  assert.equal(p.state.project.chantiers.export,'thread-abcdefgh01');
+  assert.equal(await p.switchEngine('thread-abcdefgh01','hermes-native'),false,'same engine: nothing sent');
+  await assert.rejects(p.switchEngine('thread-abcdefgh01','codex'));
+  p.dispose();
+});
+
+test('sélecteur de moteur : « projet (défaut) » + moteurs autorisés, caché sans moteur externe', () => {
+  const picked=[];
+  const v=render(React.createElement(mod.EnginePicker,{project:{},value:'',onChange:x=>picked.push(x)}));
+  const sel=v.getByRole('combobox',{name:'Moteur des fils de tes prochains messages'});
+  assert.deepEqual([...sel.querySelectorAll('option')].map(o=>o.textContent),['Moteur : projet (Claude Code)','Moteur : Hermes','Moteur : Claude Code']);
+  fireEvent.change(sel,{target:{value:'hermes-native'}});
+  assert.deepEqual(picked,['hermes-native']);
+  v.unmount();
+  const w=render(React.createElement(mod.EnginePicker,{project:{access:{harnesses:['hermes-native']}},value:'',onChange(){}}));
+  assert.equal(w.queryByRole('combobox'),null,'only Hermes allowed in this project: no picker');
+  w.unmount();
+});
