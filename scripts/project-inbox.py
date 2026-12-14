@@ -32,7 +32,7 @@ Environment: HERMES_PROJECTS_HOME (data root, default ~/hermes-projects), HERMES
 (default project), HERMES_INBOX_FROM / HERMES_PROFILE (default sender), HERMES_PROJECTS_URL (default
 http://127.0.0.1:9122/api/plugins/hermes-projects), HERMES_PROJECTS_INBOX_TOKEN, HERMES_AUTH.
 Exit codes: 0 queued (or duplicate), 2 usage/project error (unknown or ambiguous project), 3 inbox disabled,
-4 delivery error.
+4 delivery error, 5 sender not in the project's allowed bots (project.json inbox_allowed_from).
 """
 import argparse
 import json
@@ -124,6 +124,9 @@ def queue_local(project: dict, item: dict) -> dict:
         with M.Locked(d):
             try:
                 return M.submit(d, project['id'], item)
+            except M.SenderNotAllowed:
+                die(5, f'project "{project["id"]}" does not accept mandates from "{item["from"]}": '
+                       'add it to the allowed bots (project settings, bot inbox)', code_name='sender_not_allowed')
             except M.QueueFull:
                 die(4, 'project inbox full; open the project in Desktop (or wait for the scheduled task) so it drains, then retry')
             except ValueError as e:
@@ -159,7 +162,10 @@ def queue_http(pid: str, item: dict, tok: str) -> dict:
             return {'mandate_id': res.get('id') or res.get('mandate_id') or item['id'], 'duplicate': bool(res.get('duplicate')),
                     'status': res.get('status') or 'queued', 'pending': int(res.get('pending') or 0)}
     except urllib.error.HTTPError as e:
-        die(3 if e.code == 403 else 4, f'HTTP {e.code}: {e.read().decode("utf-8", "replace")[:300]}')
+        detail = e.read().decode('utf-8', 'replace')[:300]
+        if e.code == 403 and 'inbox.senderNotAllowed' in detail:
+            die(5, f'HTTP 403: {detail}', code_name='sender_not_allowed')
+        die(3 if e.code == 403 else 4, f'HTTP {e.code}: {detail}')
     except OSError as e:
         die(4, f'cannot reach {url}: {e}')
 

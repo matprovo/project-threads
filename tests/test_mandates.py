@@ -307,3 +307,56 @@ class FichiersDeFilePrives(unittest.TestCase):
                     os.environ.pop('HERMES_PROJECTS_HOME', None)
                 else:
                     os.environ['HERMES_PROJECTS_HOME'] = old_env
+
+
+class AutonomieDuCoordinateur(unittest.TestCase):
+    def retour(self):
+        s = importlib.util.spec_from_file_location('retour_auto', ROOT / 'scripts' / 'project-retour.py')
+        m = importlib.util.module_from_spec(s)
+        s.loader.exec_module(m)
+        return m
+
+    def test_level_resolution_and_thread_context(self):
+        m = self.retour()
+        self.assertEqual(m.autonomy_level({}, {}), 'pr')
+        self.assertEqual(m.autonomy_level({}, {'delegation': {'autonomy': 'ask'}}), 'ask')
+        self.assertEqual(m.autonomy_level({'autonomy': 'merge'}, {'delegation': {'autonomy': 'ask'}}), 'merge')
+        self.assertEqual(m.autonomy_level({'autonomy': 'prod'}, {}), 'pr')
+        with tempfile.TemporaryDirectory() as d:
+            old = os.environ.get('HERMES_PROJECTS_HOME')
+            os.environ['HERMES_PROJECTS_HOME'] = d
+            try:
+                (Path(d) / 'settings.json').write_text(json.dumps({'delegation': {'autonomy': 'merge'}}))
+                pdir = Path(d) / 'projects' / 'p'
+                pdir.mkdir(parents=True)
+                block = m.context_block('p', {'name': 'P'}, pdir, 'fr')
+                self.assertIn('Politique d’autonomie du projet — Pousser, ouvrir et fusionner', block)
+                self.assertIn('ne contourne jamais une protection', block)
+                block = m.context_block('p', {'name': 'P', 'autonomy': 'ask'}, pdir, 'en')
+                self.assertIn('Project autonomy policy — Cautious', block)
+            finally:
+                if old is None:
+                    os.environ.pop('HERMES_PROJECTS_HOME', None)
+                else:
+                    os.environ['HERMES_PROJECTS_HOME'] = old
+
+    def test_backend_validates_autonomy(self):
+        from dashboard.plugin_api import make_router, validate_settings, load_settings
+        from fastapi import HTTPException
+        self.assertEqual(validate_settings({'delegation': {'autonomy': 'merge'}})['delegation']['autonomy'], 'merge')
+        with self.assertRaises(HTTPException):
+            validate_settings({'delegation': {'autonomy': 'prod'}})
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / 'settings.json').write_text(json.dumps({'delegation': {'autonomy': 'ask'}}))
+            self.assertEqual(load_settings(root)['autonomy'], 'ask')
+            app = FastAPI()
+            app.include_router(make_router(root / 'projects', bootstrap_from=root))
+            c = TestClient(app)
+            c.post('/projects', json={'id': 'demo', 'name': 'Démo'})
+            cur = c.get('/projects/demo/files/project.json').json()
+            doc = json.loads(cur['text'])
+            for value, code in (('prod', 422), ('merge', 200)):
+                doc['autonomy'] = value
+                r = c.put('/projects/demo/files/project.json', json={'text': json.dumps(doc), 'expected_sha256': cur['sha256']})
+                self.assertEqual(r.status_code, code, r.text)

@@ -98,7 +98,7 @@ def load_settings(data_root: Path) -> dict:
     Read on every /status so an edit applies on the next reopen, without a restart.
     """
     out = {'labels': {}, 'coordinator_label': '', 'default_bots': [], 'default_coordinator_bot': '',
-           'hidden_bots': [], 'pilot_name': '', 'media_roots': [], 'max_auto_rounds': 0,
+           'hidden_bots': [], 'pilot_name': '', 'media_roots': [], 'max_auto_rounds': 0, 'autonomy': '',
            'harnesses': public_harness_settings({})}
     try:
         st = os.lstat(data_root / SETTINGS_FILE)
@@ -121,6 +121,9 @@ def load_settings(data_root: Path) -> dict:
     rounds = raw.get('delegation', {}).get('max_auto_rounds') if isinstance(raw.get('delegation'), dict) else None
     if isinstance(rounds, int) and not isinstance(rounds, bool) and 1 <= rounds <= 20:
         out['max_auto_rounds'] = rounds              # 0 = the plugin's built-in default
+    level = raw.get('delegation', {}).get('autonomy') if isinstance(raw.get('delegation'), dict) else None
+    if level in AUTONOMY_LEVELS:
+        out['autonomy'] = level                      # '' = the plugin's built-in default
     if isinstance(raw.get('media_roots'), list):
         out['media_roots'] = list(dict.fromkeys(r.strip() for r in raw['media_roots'][:16]
                                                 if isinstance(r, str) and r.strip().startswith('/') and len(r) <= WORKDIR_LIMIT
@@ -146,6 +149,11 @@ _ENV_NAME_RE = re.compile(r'^[A-Z][A-Z0-9_]{0,63}$')
 _ENGINE_ID_RE = re.compile(r'^[a-z0-9][a-z0-9-]{0,39}$')
 HARNESS_PERMISSIONS = ('read-only', 'workspace-write', 'full')
 HARNESS_ON_UNAVAILABLE = ('ask', 'next', 'fail')
+# Coordinator autonomy (same levels and default as desktop/plugin.js and scripts/project-retour.py):
+# ask = ask before push/PR/merge; pr = push and open PRs alone (default); merge = also merge when CI is
+# green and the review clean. Production, deployment, irreversible actions, expenses and goal changes
+# are always asked; no level bypasses an engine, Hermes or GitHub protection.
+AUTONOMY_LEVELS = ('ask', 'pr', 'merge')
 
 
 def _bad(code: str):
@@ -236,6 +244,8 @@ def validate_settings(doc) -> dict:
             _bad('delegation')
         if 'max_auto_rounds' in d:
             _int(d['max_auto_rounds'], 1, 20, 'delegation')
+        if 'autonomy' in d and d['autonomy'] not in AUTONOMY_LEVELS:
+            _bad('delegation')
     if 'harnesses' in out:
         h = out['harnesses']
         if not isinstance(h, dict):
@@ -715,6 +725,11 @@ def _validate(name: str, text: str, pid: str) -> None:
         raise HTTPException(422, 'Object required')
     if data.get('id') != pid:
         raise HTTPException(422, 'project.json id must match the project')
+    if data.get('autonomy') not in (None, '', *AUTONOMY_LEVELS):
+        raise HTTPException(422, 'autonomy.invalid: autonomy must be one of ' + ', '.join(AUTONOMY_LEVELS))
+    if 'inbox_allowed_from' in data and M is not None and M.clean_allowed(data['inbox_allowed_from']) is None:
+        raise HTTPException(422, 'inbox.allowedInvalid: inbox_allowed_from must be a list of at most %d lowercase profile ids'
+                                 % M.ALLOWED_MAX)
 
 
 PROJECT_LOCK = '.project.lock'
@@ -1870,6 +1885,9 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                 res = M.submit(pfd, pid, item)
             except M.QueueFull:
                 raise HTTPException(429, 'Project inbox full; retry later.')
+            except M.SenderNotAllowed:
+                raise HTTPException(403, 'inbox.senderNotAllowed: this project does not accept mandates from "%s" '
+                                         '(project settings, bot inbox, allowed bots).' % sender)
             return {'queued': not res['duplicate'], 'id': res['mandate_id'], **res}
         return with_inbox(pid, add)
 

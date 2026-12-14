@@ -1378,7 +1378,26 @@ test('boîte d’entrée : une tâche de bot arrive chez le coordinateur « en t
   const sec=await waitFor(()=>within(dlg).getByRole('region',{name:'Boîte d’entrée des bots'}));
   assert.match(sec.textContent,/Activée/);
   assert.match(sec.textContent,/Desktop fermé, les tâches attendent/);
-  assert.equal(within(sec).getByRole('textbox').value,mod.inboxCommand('test'));
+  assert.equal(within(sec).getByRole('textbox',{name:mod.t('inbox.cmdAria')}).value,mod.inboxCommand('test'));
+  // Bots autorisés : liste vide = ouverte à tous, avertissement visible ; la liste se valide et s’enregistre.
+  const state=within(sec).getByTestId('inbox-allowed-state');
+  assert.equal(state.getAttribute('role'),'alert');assert.match(state.textContent,/Ouverte à tous les bots/);
+  const field=within(sec).getByRole('textbox',{name:mod.t('inbox.allowedAria')});
+  const save=within(sec).getByRole('button',{name:'Enregistrer les bots autorisés'});
+  assert.ok(save.disabled,'rien à enregistrer');
+  fireEvent.change(field,{target:{value:'alice, Nom@Invalide'}});
+  await waitFor(()=>within(sec).getByText(/Pas un identifiant de profil Hermes/));
+  assert.ok(within(sec).getByRole('button',{name:'Enregistrer les bots autorisés'}).disabled,'une valeur invalide bloque l’enregistrement');
+  fireEvent.change(field,{target:{value:'Alice bob, alice'}});
+  fireEvent.click(within(sec).getByRole('button',{name:'Enregistrer les bots autorisés'}));
+  await waitFor(()=>assert.deepEqual(p.state.project.inbox_allowed_from,['alice','bob']));
+  await waitFor(()=>assert.match(within(sec).getByTestId('inbox-allowed-state').textContent,/Seuls ces bots peuvent déposer ici : alice, bob/));
+  assert.equal(within(sec).getByTestId('inbox-allowed-state').getAttribute('role'),null);
+  // Vider la liste retire la clé (retour au comportement ouvert).
+  assert.deepEqual(await p.saveInboxSenders([]),[]);
+  assert.ok(!('inbox_allowed_from' in p.state.project));
+  await assert.rejects(()=>p.saveInboxSenders(['Nom@Invalide']),/Pas un identifiant/);
+  assert.deepEqual(mod.parseAllowedSenders('a b;c,,a'),{list:['a','b','c'],bad:[]});
   v.unmount();p.dispose();
 });
 
@@ -2758,4 +2777,45 @@ test('notifications: ctx.os.notify when the coordinator replies or a thread fail
   fireEvent.click(within(sec).getByRole('link'));
   await until(() => opened[0] === 'https://github.com/acme/app/pull/3');
   v.unmount(); pc.dispose();
+});
+
+test('autonomie du coordinateur : politique par projet > installation > défaut, transmise au coordinateur et aux fils, affichée et réglable', async () => {
+  const f=fixture();Object.assign(sdk.host,f.h);
+  mod.applySettings(null);
+  assert.deepEqual(mod.effectiveAutonomy({}),{level:'pr',from:'default'},'défaut documenté : pousser et ouvrir des PR');
+  mod.applySettings({autonomy:'ask'});
+  assert.deepEqual(mod.effectiveAutonomy({}),{level:'ask',from:'install'});
+  assert.deepEqual(mod.effectiveAutonomy({autonomy:'merge'}),{level:'merge',from:'project'});
+  assert.deepEqual(mod.effectiveAutonomy({autonomy:'n’importe quoi'}),{level:'ask',from:'install'},'une valeur inconnue ne compte pas');
+  mod.applySettings(null);
+  let n=0;const p=mod.createProjects(sdk.host,f.ctx,()=>'autonomykey-'+(++n));
+  await p.load();await p.openMain();
+  await p.send('main','Salut');
+  const first=f.sessions[p.record('main').session_id].messages[0].content;
+  assert.match(first,/Politique d’autonomie du projet — Pousser et ouvrir/);
+  assert.match(first,/ne contourne jamais une protection du moteur, de Hermes ou de GitHub/);
+  assert.match(first,/suis la politique d’autonomie du projet/);
+  assert.ok(!/ne demande à la personne qu’avant une action irréversible/.test(first),'la règle fixe est remplacée par la politique');
+  // Réglée pour le projet : la consigne change, donc le contexte repart au prochain tour.
+  await p.setAutonomy('merge');
+  assert.equal(p.state.project.autonomy,'merge');
+  await p.send('main','Et maintenant ?');
+  const msgs=f.sessions[p.record('main').session_id].messages.filter(m=>m.role==='user');
+  assert.match(msgs.at(-1).content,/Pousser, ouvrir et fusionner : .*les fusionner une fois la CI verte/);
+  await assert.rejects(()=>p.setAutonomy('prod'),/autonomy/);
+  // Les fils reçoivent la même politique (contexte des fils).
+  f.emit({type:'message.complete',session_id:p.state.views.main.runtime,profile:'default',seq:20,payload:{text:'```hermes-delegate\n{"bot":"alice","chantier":"pr","title":"PR","task":"Ouvre la PR."}\n```'}});
+  const key=await until(()=>{const t=Object.keys(p.state.project.threads);return t.length===1&&p.record(t[0]).session_id&&t[0];});
+  assert.ok(f.sessions[p.record(key).session_id].messages.some(m=>/Politique d’autonomie du projet — Pousser, ouvrir et fusionner/.test(m.content)));
+  // Rendu : fiche du projet + réglage du projet.
+  const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx,controller:p}));
+  fireEvent.click(await waitFor(()=>v.getAllByRole('button').find(b=>/Ouvrir/.test(b.getAttribute('aria-label')||''))||assert.fail('cartes pas encore chargées')));
+  await waitFor(()=>assert.match(v.getByTestId('overview-autonomy').textContent,/Autonomie : Pousser, ouvrir et fusionner · réglée pour ce projet/));
+  fireEvent.click(v.getByRole('button',{name:'Réglages du projet'}));
+  const dlg=await waitFor(()=>v.getByRole('dialog'));
+  const sec=await waitFor(()=>within(dlg).getByTestId('project-autonomy'));
+  assert.match(sec.textContent,/Toujours demandé, quel que soit le niveau : déploiement, production/);
+  fireEvent.click(within(sec).getByRole('button',{name:/Défaut de l’installation \(Pousser et ouvrir des PR\)/}));
+  await waitFor(()=>assert.ok(!('autonomy' in p.state.project),'retour au défaut = clé retirée'));
+  v.unmount();p.dispose();
 });

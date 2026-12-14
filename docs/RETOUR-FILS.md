@@ -109,3 +109,25 @@ Hermes de l'installation.
 - **Nouveaux fils Desktop fermé** : une consigne `hermes-delegate` du coordinateur qui vise un chantier sans fil, vieille d'au moins 180 s (`--new-thread-settle`), crée le fil avec `hermes -p <bot> chat -c "<Projet> · <titre>" --create-if-missing --source desktop --in <dossier>`. Le fil est inscrit dans `project.json` (`created_by: supervisor`, `report_pending`) et son retour suit le chemin habituel. Un fil par projet et par passe, 32 fils au plus par projet ; un bot non autorisé n'est jamais lancé.
 - **Réservations, jamais deux exécutions** : chaque consigne est réservée dans `main.delegations_inflight[ref] = {by, until}` (10 min) avant d'être exécutée, par le Desktop comme par le superviseur ; elle est marquée faite dans `delegated_refs` puis libérée. Un Desktop qui échoue libère sa réservation. Les écritures de `project.json` (backend et script) passent par le même verrou `.project.lock`.
 - Un fil que le Desktop est en train de créer (même titre, même bot, état `creating`) n'est pas recréé ; le superviseur rattache la session une fois le `Session:` lu.
+
+## Le coordinateur gère tout le projet (0.8.20)
+Comme dans Claude Projects, où chaque fil dit lui-même s'il travaille, attend la personne, est bloqué
+ou est prêt pour revue, et où le coordinateur garde la vue d'ensemble :
+- **État déclaré par le fil** : chaque fil reçoit dans son contexte la consigne de terminer une réponse qui
+  rend la main par ```` ```hermes-status {"state":"done|waiting|blocked|review","note":"…"} ``` ````.
+  Le dernier bloc valide l'emporte. Effet sur `project.json` → `review` : `waiting` → `awaiting_input`
+  (« Attend ta réponse »), `blocked` → `blocked` (« Bloqués »), `review` → `ready_review` (« Prêts pour revue »),
+  `done` efface une marque d'attente ou de blocage. Un nouveau tour envoyé au fil efface aussi la marque.
+  Le bloc est masqué à l'affichage. Même règle dans `scripts/project-retour.py` (cas partagés
+  `tests/thread_status_cases.json`).
+- **Retour adapté** : l'enveloppe porte `status=waiting|blocked|review` et la consigne de la suite :
+  *waiting* → répondre au fil soi-même si c'est déjà tranché et que la politique d'autonomie le permet,
+  sinon relayer la question à la personne puis transmettre sa réponse (même chantier) ; *blocked* →
+  débloquer (information, autre approche, autre bot) ou dire à la personne exactement quoi faire ;
+  *review* → appliquer la politique d'autonomie (ex. fusionner si `merge` et CI verte), sinon dire quoi réviser.
+- **Vue d'ensemble dans chaque retour** : la liste des autres fils ouverts et leur état, et la consigne
+  de conclure par un bilan du projet quand plus rien ne travaille ni n'attend.
+- **Clore ou arrêter un fil** : le coordinateur écrit ```` ```hermes-thread {"chantier":"…","action":"resolve|stop"} ``` ````.
+  Chantier exact seulement (aucune correspondance par titre). `resolve` = « Clos » ; `stop` = interruption
+  native du tour en cours (`session.interrupt`). Desktop ouvert seulement pour ces deux actions ; Desktop
+  fermé, l'état déclaré et la vue d'ensemble passent par `project-retour.py`.
