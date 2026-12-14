@@ -740,6 +740,15 @@ export const MESSAGES = {
     'tm.liveTurn': 'A turn is running in this thread right now',
     'kb.title': 'Linked Kanban cards',
     'kb.open': 'Open Kanban',
+    'deleg.pendingShort': 'instruction waiting for the end of its turn',
+    'deleg.handedShort': 'handed off',
+    'deleg.followups': '{n} follow-ups',
+    'live.kanban': 'Working on the Kanban: card {id} is {col}',
+    'live.coordinator': '{name} is working now',
+    'kb.coordTitle': 'Kanban cards cited by {name}',
+    'kb.thread': 'Open the thread {title}',
+    'kb.noThread': 'no thread',
+    'kb.noThreadTitle': 'No thread of this project carries this card: the coordinator handles it, or a Kanban worker runs it on the board.',
     'kb.openTitle': 'Open the native Hermes Kanban board',
     'kb.elsewhere': 'This thread is idle, but its Kanban cards are still in progress: the work continues on the board.',
     'kb.col.triage': 'Triage', 'kb.col.todo': 'Todo', 'kb.col.scheduled': 'Scheduled', 'kb.col.ready': 'Ready',
@@ -1698,6 +1707,15 @@ export const MESSAGES = {
     'tm.liveTurn': 'Un tour est en cours dans ce fil',
     'kb.title': 'Cartes Kanban liées',
     'kb.open': 'Ouvrir le Kanban',
+    'deleg.pendingShort': 'consigne en attente de la fin du tour',
+    'deleg.handedShort': 'confié',
+    'deleg.followups': '{n} relances',
+    'live.kanban': 'Travail sur le Kanban : la carte {id} est {col}',
+    'live.coordinator': '{name} travaille en ce moment',
+    'kb.coordTitle': 'Cartes Kanban citées par {name}',
+    'kb.thread': 'Ouvrir le fil {title}',
+    'kb.noThread': 'aucun fil',
+    'kb.noThreadTitle': 'Aucun fil de ce projet ne porte cette carte : le coordinateur s’en occupe, ou un agent du Kanban l’exécute sur le tableau.',
     'kb.openTitle': 'Ouvrir le tableau Kanban natif de Hermes',
     'kb.elsewhere': 'Ce fil est inactif, mais ses cartes Kanban sont encore en cours : le travail continue sur le tableau.',
     'kb.col.triage': 'Triage', 'kb.col.todo': 'À faire', 'kb.col.scheduled': 'Planifiée', 'kb.col.ready': 'Prête',
@@ -2562,7 +2580,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   // Holder of inbox claims for this Desktop instance (lease owner in scripts/pt_mandates.py).
   const inboxHolder = 'desktop:' + Math.random().toString(16).slice(2, 10);
   const subscribers = new Set(), leases = new Map(), seen = new Map();
-  const state = {phase: 'idle', error: '', project: null, files: {}, views: {}, busy: {}, backend: null};
+  const state = {phase: 'idle', error: '', project: null, files: {}, views: {}, busy: {}, backend: null, kanban: {}};
   const emit = () => { if (!disposed) for (const fn of subscribers) fn(); };
   const live = () => { if (disposed) throw Error(t('err.viewClosed')); };
 
@@ -3369,6 +3387,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       if (!list.length) return {available: true, tasks: []};
       return rest('/kanban/lookup', {method: 'POST', body: {ids: list}});
     },
+    // Dernier état lu des cartes Kanban liées au projet (lecture seule), partagé par la liste des fils.
+    setKanban: tasks => { const next = {}; for (const c of tasks || []) if (c?.id) next[c.id] = c; state.kanban = next; emit(); },
     // Ouvre la page Kanban native (la route /kanban n'accepte pas d'id de carte en v0.23.6).
     openKanban: () => { if (typeof h?.navigate !== 'function') return false; h.navigate('/kanban'); return true; },
     // External engine run of a thread: read-only state, and a stop request the supervisor applies.
@@ -3748,7 +3768,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       ctx.storage?.set?.('suggestOff:' + projectId, state.suggestOff);
       emit();
     },
-    dismissDelegation(i) { state.delegations = (state.delegations || []).filter((_, idx) => idx !== i); emit(); },
+    dismissDelegation(i) { const drop = new Set(Array.isArray(i) ? i : [i]); state.delegations = (state.delegations || []).filter((_, idx) => !drop.has(idx)); emit(); },
     // Project settings persisted in project.json. Agent (bot) roster and model are distinct axes.
     async saveSettings(bots, default_bot) {
       const allowed = [...new Set((bots || []).filter(b => typeof b === 'string' && b !== coordinatorBot() && !hidden(b)))];
@@ -4487,15 +4507,18 @@ export function ThreadLink({threadKey, title, onOpenThread, tone, ...peek}) {
 
 // Délégation du coordinateur : une carte discrète qui reste dans la conversation (« Délégué à
 // <bot> · titre » + état du fil + Ouvrir le fil), à la place du bloc JSON qui s'écrivait puis s'effaçait.
+// Raison « en cours » d'un fil (tour en cours, carte Kanban en cours), fournie par la page projet.
+export const LiveCtx = createContext(null);
 export function DelegationCard({threadKey, title, onOpenThread, bot, statusKey, ...peek}) {
-  const st = statusOf(statusKey || 'creating');
+  const why = useContext(LiveCtx)?.(threadKey) || '';
+  const st = why ? {tone: 'warn', label: why} : statusOf(statusKey || 'creating');
   const can = !!(threadKey && onOpenThread);
   return jsxs('div', {'data-testid': 'delegation-card', 'data-thread': threadKey || '', role: 'group', 'aria-label': t('deleg.card', {bot: botLabel(bot), title}),
     style: {display: 'flex', alignItems: 'center', gap: 8, width: '100%', maxWidth: 520, boxSizing: 'border-box', margin: '4px 0', padding: '6px 10px', borderRadius: 10,
       border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', background: 'color-mix(in srgb, var(--ui-bg-elevated) 50%, transparent)'}, children: [
       jsx(Icon, {name: 'arrow-right', size: 12, style: S.muted}),
       jsxs('span', {style: {...S.col, flex: 1, minWidth: 0, gap: 0}, children: [
-        jsx('span', {style: {...S.caption, ...S.muted}, children: t('deleg.to', {bot: botLabel(bot)})}),
+        jsx('span', {style: {...S.caption, ...S.muted}, children: t('deleg.to', {bot: botLabel(bot)}) + (why ? ' · ' + bucketLabel('running') : '')}),
         jsx(ThreadLink, {threadKey, title, onOpenThread, bot, statusKey, ...peek})]}),
       jsx(Dot, {tone: st.tone, title: st.label}),
       can ? jsx(Button, {variant: 'link', size: 'xs', ...ND, style: NO_DRAG, onClick: () => onOpenThread(threadKey), children: t('deleg.open')})
@@ -4940,10 +4963,63 @@ export function threadBucket(r, nowMs = Date.now()) {
   return 'done';
 }
 
+// État VÉCU d'un fil, quand la coordination passe par une session partagée : un tour visible dans la
+// session du fil, ou une carte Kanban liée (citée par le fil ou rattachée par le message de délégation du
+// coordinateur) en cours ou en revue sur le tableau, compte comme « en cours ». Tout vient de données
+// lues (session, Kanban natif) ; sans elles, l'état enregistré reste tel quel.
+export const KANBAN_BUSY = new Set(['running', 'review']);
+const KANBAN_PROJECT_MAX = 60;
+export function threadCardIds(p, key) {
+  const rec = p?.state?.project?.threads?.[key];
+  if (!rec) return [];
+  const linked = Object.entries(coordinatorCardLinks(p.state.views?.main, p.state.project).links).filter(([, k]) => k === key).map(([id]) => id);
+  return threadWork(rec, p.state.views?.[key], p.state.project, linked).kanban;
+}
+export function liveBucket(p, key, rec, nowMs = Date.now()) {
+  const base = threadBucket(rec, nowMs);
+  if (base !== 'done') return base;
+  if (p?.state?.views?.[key]?.running) return 'running';
+  const cards = p?.state?.kanban || {};
+  return threadCardIds(p, key).some(id => KANBAN_BUSY.has(cards[id]?.status)) ? 'running' : base;
+}
+export function liveReason(p, key) {
+  if (p?.state?.views?.[key]?.running) return t('tm.liveTurn');
+  const cards = p?.state?.kanban || {};
+  const c = threadCardIds(p, key).map(id => cards[id]).find(x => KANBAN_BUSY.has(x?.status));
+  return c ? t('live.kanban', {id: c.id, col: kanbanColumn(c.status)}) : '';
+}
+// Lit, pour tout le projet, les cartes citées par le coordinateur et par les fils ouverts ; relit toutes
+// les 30 s tant qu'une carte n'est pas terminée. Lecture seule, rien n'est copié dans project.json.
+export function useProjectKanban(p) {
+  // Cartes des fils d'abord (elles décident de l'état « en cours »), puis celles du coordinateur ;
+  // toutes lues, par lots de 12 (limite de la route), dans la limite raisonnable de KANBAN_PROJECT_MAX.
+  const ids = [...new Set([...Object.keys(p.state.project?.threads || {}).flatMap(k => threadCardIds(p, k)),
+    ...coordinatorCardLinks(p.state.views?.main, p.state.project).cards])].slice(0, KANBAN_PROJECT_MAX);
+  const key = ids.join(',');
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    let off = false;
+    if (!key || typeof p?.kanbanCards !== 'function') return;
+    const batches = [];
+    for (let i = 0; i < ids.length; i += 12) batches.push(ids.slice(i, i + 12));
+    Promise.all(batches.map(b => Promise.resolve(p.kanbanCards(b)).catch(() => null))).then(rs => {
+      if (off || !rs.some(r => r?.available)) return;
+      p.setKanban?.(rs.flatMap(r => (r?.available && Array.isArray(r.tasks) ? r.tasks : [])));
+    });
+    return () => { off = true; };
+  }, [key, tick]);
+  const active = Object.values(p.state.kanban || {}).some(c => c && c.status !== 'done' && c.status !== 'archived');
+  useEffect(() => {
+    if (!active || !key) return;
+    const id = setInterval(() => setTick(n => n + 1), KANBAN_REFRESH_MS);
+    return () => clearInterval(id);
+  }, [active, key]);
+}
+
 // Ligne de fil : géométrie des lignes de session de la barre latérale (pastille de statut, titre,
 // âge à droite, survol `--ui-row-hover-background`), sur deux lignes pour garder le résumé.
-function ThreadRow({rec, onOpen}) {
-  const st = statusOf(rec.review || rec.status);
+function ThreadRow({rec, onOpen, live}) {
+  const st = live ? {tone: 'warn', label: live} : statusOf(rec.review || rec.status);
   const [hover, setHover] = useState(false);
   const look = useContext(AppearanceCtx);
   const compact = look.density === 'compact';
@@ -5086,7 +5162,8 @@ function ProjectOverview({p, onOpen}) {
   return jsxs('details', {style: {padding: '6px 12px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', ...S.small}, children: [
     jsx('summary', {style: {cursor: 'pointer', color: 'var(--ui-text-secondary)', padding: '2px 0'}, children: t('overview.summary', {n: urgent.length})}),
     jsx('section', {'aria-label': t('overview.title'), children: jsxs('div', {style: {...S.col, gap: 4}, children: [
-      jsx('span', {style: S.small, children: t('overview.running', {n: threads.filter(([,r]) => threadBucket(r) === 'running').length})}),
+      jsx('span', {style: S.small, children: t('overview.running', {n: threads.filter(([k, r]) => liveBucket(p, k, r) === 'running').length})}),
+      p.state.views?.main?.running ? jsxs('span', {'data-testid': 'coordinator-live', style: {...S.small, display: 'inline-flex', alignItems: 'center', gap: 4}, children: [jsx(Dot, {tone: 'warn'}), t('live.coordinator', {name: p.coordinatorLabel})]}) : null,
       (a => jsx('span', {'data-testid': 'overview-autonomy', title: t('autonomy.desc.' + a.level), style: {...S.small, ...S.muted}, children: t('autonomy.current', {level: t('autonomy.' + a.level)}) + ' · ' + t({project: 'autonomy.fromProject', install: 'autonomy.fromInstall', default: 'autonomy.fromDefault'}[a.from])}))(effectiveAutonomy(p.state.project)),
       ...urgent.map(([k,r]) => jsx(ThreadRow,{rec:r,onOpen:()=>onOpen(k)},k)),
       // Les fils ne se créent jamais à la main : on écrit au coordinateur, qui délègue et ouvre le fil.
@@ -5118,18 +5195,43 @@ function SuggestedThreads({p, setNotice}) {
   ]});
 }
 
-function DelegationNotices({items, onOpen, onDismiss}) {
-  if (!items?.length) return null;
-  return jsx('div', {'aria-label': t('deleg.aria'), style: {padding: '6px 16px', display: 'flex', flexDirection: 'column', gap: 6, flexShrink: 0}, children: items.map((d, i) =>
-    jsxs('div', {role: 'note', style: {...S.small, ...S.column, display: 'flex', gap: 8, alignItems: 'center', background: 'var(--ui-bg-card, var(--ui-bg-elevated))', border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', borderRadius: 8, padding: '4px 6px 4px 10px'}, children: [
-      jsx(Icon, {name: d.error ? 'warning' : 'comment-discussion', size: 14, style: d.error ? {color: 'var(--ui-yellow)'} : S.muted}),
-      jsx('span', {style: {flex: 1}, children: d.error
-        ? t('deleg.refused', {bot: botLabel(d.bot), reason: d.error})
-        : (d.handoff ? t('deleg.handoff', {bot: botLabel(d.bot), engine: engineLabel(d.handoff)})
-          : t(d.queued ? 'deleg.queued' : d.reused ? 'deleg.followup' : 'deleg.handed', {bot: botLabel(d.bot)})) + (d.title ? ' · ' + d.title : '')}),
-      d.key && !d.error ? jsx(Button, {variant: 'link', size: 'xs', ...ND, style: NO_DRAG, onClick: () => onOpen(d.key), children: t('deleg.open')}) : null,
-      jsx(Ghost, {icon: 'close', label: t('deleg.dismiss'), onClick: () => onDismiss(i)})
-    ]}, (d.key || 'err') + ':' + i))});
+// Délégations en cours, façon Claude Projects : UNE ligne vivante par fil (pas un bandeau par relance).
+// Les avis successifs d'un même fil (confié, relance, consigne en attente) se fondent : on garde le
+// dernier, le nombre de relances, et l'état réel du fil (tour en cours, consigne en attente dans
+// project.json, carte Kanban en cours). Les refus restent à part, un par bot + raison.
+export function groupDelegations(items) {
+  const out = [], byKey = new Map();
+  (items || []).forEach((d, i) => {
+    const id = d.key && !d.error ? 'k:' + d.key : 'e:' + (d.bot || '') + ':' + (d.error || d.handoff || '');
+    let g = byKey.get(id);
+    if (!g) { g = {id, key: d.key && !d.error ? d.key : '', idx: [], followups: 0, queued: false, last: d}; byKey.set(id, g); out.push(g); }
+    g.idx.push(i); g.last = d;
+    if (d.reused || d.queued) g.followups++;
+    g.queued = !!d.queued;   // the latest notice decides; the record's pending_followups refines it at render
+  });
+  return out;
+}
+function DelegationNotices({items, p, onOpen, onDismiss}) {
+  const groups = groupDelegations(items);
+  if (!groups.length) return null;
+  return jsx('div', {'aria-label': t('deleg.aria'), 'data-testid': 'delegation-notices', style: {padding: '6px 16px', display: 'flex', flexDirection: 'column', gap: 4, flexShrink: 0}, children: groups.map(g => {
+    const d = g.last, rec = g.key ? p?.state?.project?.threads?.[g.key] : null;
+    const pending = rec ? (Array.isArray(rec.pending_followups) && rec.pending_followups.length > 0) : g.queued;
+    const bucket = rec ? liveBucket(p, g.key, rec) : '';
+    const tone = d.error ? 'bad' : bucket === 'running' ? 'warn' : bucket === 'waiting' || bucket === 'blocked' ? 'bad' : bucket ? 'good' : 'muted';
+    const state = d.error ? t('deleg.refused', {bot: botLabel(d.bot), reason: d.error})
+      : d.handoff ? t('deleg.handoff', {bot: botLabel(d.bot), engine: engineLabel(d.handoff)})
+      : [pending ? t('deleg.pendingShort') : bucket ? bucketLabel(bucket) : t('deleg.handedShort'),
+         g.followups ? t('deleg.followups', {n: g.followups}) : ''].filter(Boolean).join(' · ');
+    return jsxs('div', {role: 'note', 'data-deleg': g.key || g.id, style: {...S.small, display: 'flex', gap: 8, alignItems: 'center', minWidth: 0, background: 'var(--ui-bg-card, var(--ui-bg-elevated))', border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', borderRadius: 8, padding: '3px 6px 3px 10px'}, children: [
+      jsx(Dot, {tone, title: state}),
+      jsx('span', {style: {color: 'var(--ui-text-primary)', whiteSpace: 'nowrap'}, children: botLabel(d.bot)}),
+      jsx('span', {title: rec?.title || d.title || '', style: {flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--ui-text-secondary)'}, children: rec?.title || d.title || ''}),
+      jsx('span', {'data-testid': 'deleg-state', style: {...S.muted, whiteSpace: 'nowrap'}, children: state}),
+      g.key ? jsx(Button, {variant: 'link', size: 'xs', ...ND, style: NO_DRAG, onClick: () => onOpen(g.key), children: t('deleg.open')}) : null,
+      jsx(Ghost, {icon: 'close', label: t('deleg.dismiss'), onClick: () => onDismiss(g.idx)})
+    ]}, g.id);
+  })});
 }
 
 // Liste des fils. `view` (facultatif) = vue personnalisée : restreint aux états cochés.
@@ -5137,7 +5239,7 @@ function ThreadList({p, onOpen, view}) {
   const [q, setQ] = useState('');
   const groups = view && view.buckets && view.buckets.length ? GROUPS.filter(g => view.buckets.includes(g)) : GROUPS;
   const all = Object.entries(p.state.project?.threads || {}).filter(([, r]) => r)
-    .filter(([, r]) => groups.includes(threadBucket(r)))
+    .filter(([k, r]) => groups.includes(liveBucket(p, k, r)))
     .filter(([, r]) => !q.trim() || (r.title + ' ' + r.summary + ' ' + botLabel(r.bot)).toLowerCase().includes(q.trim().toLowerCase()))
     .sort((a, b) => String(b[1].updated_at).localeCompare(String(a[1].updated_at)));
   return jsxs('div', {style: {...S.col, flex: 1}, children: [
@@ -5147,12 +5249,12 @@ function ThreadList({p, onOpen, view}) {
       : jsx(Field, {'aria-label': t('list.search'), placeholder: t('list.search'), value: q, onChange: e => setQ(e.target.value), style: {width: '100%'}})}),
     jsxs('div', {style: {flex: 1, overflowY: 'auto', padding: '0 6px 12px'}, children: [
       ...groups.map(group => {
-        const rows = all.filter(([,r]) => threadBucket(r) === group);
+        const rows = all.filter(([k, r]) => liveBucket(p, k, r) === group);
         if (!rows.length) return null;
         const label = bucketLabel(group);
         return jsxs('section', {'aria-label': label, 'data-bucket': group, children: [
           jsx(SectionLabel, {children: label + ' · ' + rows.length}),
-          ...rows.map(([k, r]) => jsx(ThreadRow, {rec: r, onOpen: () => onOpen(k)}, k))
+          ...rows.map(([k, r]) => jsx(ThreadRow, {rec: r, live: liveReason(p, k), onOpen: () => onOpen(k)}, k))
         ]}, group);
       }),
       // Pas de bouton « nouveau fil » : les fils sont ouverts par le coordinateur depuis la conversation.
@@ -5969,8 +6071,8 @@ function ThreadView({p, k, onBack, attachments, onDrop, setNotice}) {
       ]}),
       jsx(Ghost, {icon: 'link-external', title: t('thread.openInHermesTitle'), label: t('thread.openInHermes'), onClick: () => p.openInHermes(k).catch(e => setNotice(e.message))})
     ]}),
-    rec ? jsx(ThreadMeta, {rec, view, project: p.state.project}) : null,
-    rec ? jsx(ThreadKanban, {p, rec, view, project: p.state.project}) : null,
+    rec ? jsx(ThreadMeta, {rec, view, project: p.state.project, live: liveReason(p, k)}) : null,
+    rec ? jsx(ThreadKanban, {p, rec, view, project: p.state.project, extra: Object.entries(coordinatorCardLinks(p.state.views.main, p.state.project).links).filter(([, key]) => key === k).map(([id]) => id)}) : null,
     jsxs('div', {style:{...S.bar, padding:'4px 8px', minHeight: 36}, children:[
       jsxs('label', {style:{...S.small, ...S.muted, display: 'inline-flex', alignItems: 'center', gap: 6}, children:[t('thread.followUp') + ' ', jsx(Choice, {'aria-label':t('thread.followUpAria'), value:rec?.review || '', disabled:!rec?.session_id || !!p.state.busy[k], onChange:e=>p.setReview(k,e.target.value).catch(err=>setNotice(err.message)), children:[
         jsx('option',{value:'',children:t('thread.auto')}), jsx('option',{value:'awaiting_input',children:bucketLabel('waiting')}), jsx('option',{value:'blocked',children:bucketLabel('blocked')}),
@@ -6025,9 +6127,9 @@ function cleanBranch(b) {
   if (!/[A-Za-z]/.test(b)) return '';
   return b;
 }
-export function threadWork(rec, view, project) {
-  const texts = [];
-  for (const m of view?.messages || []) if (m.role === 'assistant') texts.push(stripDelegations(textOf(m)));
+export function threadWork(rec, view, project, extraKanban = []) {
+  const texts = [], asks = [];
+  for (const m of view?.messages || []) if (m.role === 'assistant') texts.push(stripDelegations(textOf(m))); else if (m.role === 'user') asks.push(splitPrompt(textOf(m)).body);
   if (rec?.summary) texts.push(String(rec.summary));
   const src = texts.join('\n');
   const repo = String(project?.repo_url || '').match(/^(?:https:\/\/github\.com\/|git@github\.com:)([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/);
@@ -6045,8 +6147,32 @@ export function threadWork(rec, view, project) {
   // branche (/, -, _ ou .) : « la branche principale » n'en est pas une. Les commandes git font foi.
   BRANCH_RES.forEach((re, i) => { for (const m of src.matchAll(re)) { const b = cleanBranch(m[1]); if (!b || branches.includes(b)) continue; if (i === 0 && !m[0].includes('`') && !/[/_.-]/.test(b)) continue; branches.push(b); } });
   for (const m of src.matchAll(COMMIT_RE)) { const c = m[1].toLowerCase(); if (!commits.some(x => x.startsWith(c) || c.startsWith(x))) commits.push(c); }
-  for (const m of src.matchAll(KANBAN_ID_RE)) if (!kanban.includes(m[0])) kanban.push(m[0]);
+  // Cartes : aussi celles que la consigne du fil cite (tâche déléguée par le coordinateur) et celles que
+  // le coordinateur a citées DANS le message qui délègue à ce fil (extraKanban) — toujours par id exact.
+  for (const m of [src, ...asks].join('\n').matchAll(KANBAN_ID_RE)) if (!kanban.includes(m[0])) kanban.push(m[0]);
+  for (const id of extraKanban || []) if (/^t_[0-9a-f]{8}$/.test(id) && !kanban.includes(id)) kanban.push(id);
   return {prs: prs.slice(0, WORK_MAX), branches: branches.slice(0, WORK_MAX), commits: commits.slice(0, WORK_MAX), kanban: kanban.slice(0, 12)};
+}
+// Cartes que le coordinateur cite et fil qui les porte : une carte citée dans le MÊME message qu'un bloc
+// hermes-delegate est rattachée au fil de ce chantier (project.chantiers). Aucune déduction sur le titre.
+// → {cards: [ids cités par le coordinateur], links: {id: clé du fil}}.
+export function coordinatorCardLinks(mainView, project) {
+  const cards = [], links = {};
+  for (const m of mainView?.messages || []) {
+    if (m.role !== 'assistant') continue;
+    const text = textOf(m);
+    const ids = [...new Set([...text.matchAll(KANBAN_ID_RE)].map(x => x[0]))];
+    for (const id of ids) if (!cards.includes(id)) cards.push(id);
+    if (!ids.length) continue;
+    for (const d of parseDelegations(text)) {
+      const slug = projectSlug(d.chantier);
+      const key = slug ? project?.chantiers?.[slug] : '';
+      if (!key || !project?.threads?.[key]) continue;
+      const own = [...String(d.task || '').matchAll(KANBAN_ID_RE)].map(x => x[0]);
+      for (const id of (own.length ? own : ids)) links[id] = links[id] || key;
+    }
+  }
+  return {cards: cards.slice(-60), links};
 }
 // Colonnes natives du Kanban Hermes (DEFAULT_WORKFLOW v0.23.6) ; un état inconnu s'affiche tel quel.
 export let KANBAN_REFRESH_MS = 30000;
@@ -6059,7 +6185,7 @@ export function kanbanColumn(status) { const k = 'kb.col.' + String(status || ''
 // vérifiée, session (copiable), dépôt/branche du projet, PR et erreur. Chaque puce n'existe que si la
 // donnée existe : rien n'est deviné. La dernière activité = updated_at écrit par le plugin (pas une
 // estimation). Branche : un fil natif travaille dans le dossier du projet ; c'est donc celle du projet.
-export function threadMeta(rec, view, project) {
+export function threadMeta(rec, view, project, liveWhy = '') {
   if (!rec) return [];
   const out = [];
   if (rec.bot) out.push({id: 'agent', icon: 'hubot', label: botLabel(rec.bot), title: t('tm.agent')});
@@ -6067,8 +6193,8 @@ export function threadMeta(rec, view, project) {
   if (view?.model) out.push({id: 'model', icon: 'sparkle', label: view.model, title: t('tm.model')});
   const st = statusOf(rec.review || rec.status);
   // Un tour visible en cours dans la session du fil prime sur l'état enregistré (souvent « idle » entre deux écritures).
-  const live = !!view?.running && !rec.review;
-  out.push({id: 'state', tone: live ? 'warn' : st.tone, label: bucketLabel(live ? 'running' : threadBucket(rec)), title: live ? t('tm.liveTurn') : (st.label || t('tm.state'))});
+  const live = (!!view?.running || !!liveWhy) && !rec.review && threadBucket(rec) === 'done' || (!!view?.running && !rec.review);
+  out.push({id: 'state', tone: live ? 'warn' : st.tone, label: bucketLabel(live ? 'running' : threadBucket(rec)), title: live ? (liveWhy || t('tm.liveTurn')) : (st.label || t('tm.state'))});
   if (rec.updated_at && Number.isFinite(Date.parse(rec.updated_at))) out.push({id: 'activity', icon: 'history', label: ago(rec.updated_at), title: t('tm.activity', {at: new Date(rec.updated_at).toLocaleString()})});
   if (rec.session_id) out.push({id: 'session', icon: 'comment-discussion', label: String(rec.session_id).slice(0, 12), title: t('tm.session'), copy: String(rec.session_id)});
   if (project?.repo_url) out.push({id: 'repo', icon: 'github', label: shortRepo(project.repo_url) + (project.repo_branch ? ' · ' + project.repo_branch : ''), title: t('tm.repo', {repo: project.repo_url})});
@@ -6082,9 +6208,9 @@ export function threadMeta(rec, view, project) {
   if (rec.limit) out.push({id: 'limit', icon: 'watch', tone: 'warn', label: t('tm.limit'), title: t('tm.limit')});
   return out;
 }
-function ThreadMeta({rec, view, project}) {
+function ThreadMeta({rec, view, project, live}) {
   const [copied, setCopied] = useState('');
-  const chips = threadMeta(rec, view, project);
+  const chips = threadMeta(rec, view, project, live);
   const copy = v => Promise.resolve(navigator.clipboard?.writeText?.(v)).then(() => { setCopied(v); setTimeout(() => setCopied(''), 1200); }).catch(() => {});
   return jsx('div', {'data-testid': 'thread-meta', 'data-selectable-text': 'true', role: 'list', 'aria-label': t('tm.title'), style: {...SELECTABLE, display: 'flex', flexWrap: 'wrap', gap: 6, padding: '4px 12px 6px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'},
     children: chips.map((c, i) => {
@@ -6102,8 +6228,8 @@ function ThreadMeta({rec, view, project}) {
 
 // Cartes Kanban natives liées au fil (id exact cité dans le fil). Rien n'est affiché si le Kanban
 // n'est pas lisible ou si aucun id cité n'existe : jamais de carte inventée, jamais de copie du tableau.
-export function ThreadKanban({p, rec, view, project}) {
-  const ids = threadWork(rec, view, project).kanban;
+export function ThreadKanban({p, rec, view, project, ids: given, extra, links, onOpenThread, title, testid = 'thread-kanban'}) {
+  const ids = given || threadWork(rec, view, project, extra).kanban;
   const key = ids.join(',');
   const [cards, setCards] = useState(null);
   const [tick, setTick] = useState(0);
@@ -6123,18 +6249,22 @@ export function ThreadKanban({p, rec, view, project}) {
   }, [active, key]);
   if (!cards || !cards.length) return null;
   const elsewhere = !view?.running && cards.some(c => KANBAN_ACTIVE.has(c.status));
-  return jsxs('div', {'data-testid': 'thread-kanban', 'data-selectable-text': 'true', style: {...SELECTABLE, ...S.col, gap: 4, padding: '4px 12px 6px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
+  return jsxs('div', {'data-testid': testid, 'data-selectable-text': 'true', style: {...SELECTABLE, ...S.col, gap: 4, padding: '4px 12px 6px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
     jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 6, ...S.small, ...S.muted}, children: [
-      jsx(Icon, {name: 'project', size: 12}), jsx('span', {style: {flex: 1}, children: t('kb.title')}),
+      jsx(Icon, {name: 'project', size: 12}), jsx('span', {style: {flex: 1}, children: title || t('kb.title')}),
       typeof p?.openKanban === 'function' ? jsx(Ghost, {icon: 'link-external', label: t('kb.open'), title: t('kb.openTitle'), onClick: () => p.openKanban(), children: t('kb.open')}) : null
     ]}),
-    elsewhere ? jsx('div', {'data-testid': 'thread-kanban-elsewhere', style: {...S.small, color: 'var(--ui-text-secondary)'}, children: t('kb.elsewhere')}) : null,
+    elsewhere && !links ? jsx('div', {'data-testid': 'thread-kanban-elsewhere', style: {...S.small, color: 'var(--ui-text-secondary)'}, children: t('kb.elsewhere')}) : null,
     ...cards.map(c => jsxs('div', {'data-card': c.id, role: 'listitem', style: {display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, ...S.small}, children: [
       jsx(Dot, {tone: kanbanTone(c.status), title: kanbanColumn(c.status)}),
       jsx('span', {style: {...MONO, color: 'var(--ui-text-secondary)'}, children: c.id}),
       jsx('span', {title: c.title || '', style: {flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: c.title || ''}),
       c.assignee ? jsx('span', {style: S.muted, children: botLabel(c.assignee)}) : null,
-      jsx(Tag, {size: 'xs', children: kanbanColumn(c.status)})
+      jsx(Tag, {size: 'xs', children: kanbanColumn(c.status)}),
+      // Vue coordinateur : le fil qui porte la carte (rattaché par délégation), sinon le dire honnêtement.
+      links ? (links[c.id] && project?.threads?.[links[c.id]]
+        ? jsx(Ghost, {'data-card-thread': links[c.id], icon: 'comment-discussion', label: t('kb.thread', {title: project.threads[links[c.id]].title || t('row.thread')}), onClick: () => onOpenThread?.(links[c.id]), children: project.threads[links[c.id]].title || t('row.thread')})
+        : jsx('span', {'data-card-thread': '', style: {...S.muted, whiteSpace: 'nowrap'}, title: t('kb.noThreadTitle'), children: t('kb.noThread')})) : null
     ]}, c.id))
   ]});
 }
@@ -6315,7 +6445,9 @@ function ProjectView({ctx, p, onBack}) {
   const mediaReader = useMemo(() => ({read: p.readMedia ? path => p.readMedia(path) : null, key: (host.state?.connectionId?.get?.() || '') + '/' + p.projectId}), [p]);
   const [look, setLook] = useState(() => appearance(ctx));
   useEffect(() => onAppearanceChange(() => setLook(appearance(ctx))), []);
-  return jsx(AppearanceCtx.Provider, {value: look, children: jsx(MediaContext.Provider, {value: mediaReader, children: jsxs('div', {style: S.page, children: [
+  useProjectKanban(p);
+  const liveOf = k => (k ? liveReason(p, k) : '');
+  return jsx(AppearanceCtx.Provider, {value: look, children: jsx(LiveCtx.Provider, {value: liveOf, children: jsx(MediaContext.Provider, {value: mediaReader, children: jsxs('div', {style: S.page, children: [
     jsxs('div', {'data-testid': 'project-header', style: {...S.bar, paddingRight: WINDOW_CONTROLS_RESERVE}, children: [
       jsxs(Button, {variant: 'ghost', size: 'sm', ...ND, style: {...NO_DRAG, color: 'var(--ui-text-tertiary)'}, onClick: onBack, 'aria-label': t('page.allProjects'), children: [jsx(Icon, {name: 'folder-library'}), t('page.projects'), jsx(Icon, {name: 'chevron-right', size: 12})]}),
       jsx('strong', {style: {fontSize: 13, fontWeight: 600}, children: (st.project?.icon ? st.project.icon + ' ' : '') + (st.project?.name || '')}),
@@ -6332,6 +6464,7 @@ function ProjectView({ctx, p, onBack}) {
     jsxs('div', {style: {display: 'flex', flex: 1, minHeight: 0}, children: [
       jsxs('section', {'aria-label': master, style: {...S.col, flex: 1, minWidth: 0}, children: [
         Object.keys(st.project?.threads || {}).length ? jsx(ProjectOverview,{p,onOpen:openThread}) : null,
+        main ? (() => { const w = coordinatorCardLinks(main, st.project); return w.cards.length ? jsx(ThreadKanban, {p, view: main, project: st.project, ids: w.cards.slice(-12), links: w.links, onOpenThread: openThread, title: t('kb.coordTitle', {name: master}), testid: 'coordinator-kanban'}) : null; })() : null,
         jsx(Transcript, {view: main, name: master, onOpenThread: openThread, project: st.project, empty: main ? t('page.mainEmpty') : st.mainError ? t('page.mainBlocked', {name: master}) : t('page.opening', {name: master}),
           storage: ctx.storage, asides: main ? p.asides('main') : [], onDismissAside: idv => p.dismissAside('main', idv),
           commands: main ? p.commandNotes('main') : [], onDismissCommand: idv => p.dismissCommand('main', idv),
@@ -6343,7 +6476,7 @@ function ProjectView({ctx, p, onBack}) {
           p.isPilot ? null : jsx(Button, {variant: 'link', size: 'xs', onClick: () => setSettingsOpen(true), children: t('page.pickCoordinator')})]}) : null,
         mainStatus === 'uncertain' ? jsxs('div', {role: 'alert', style: {padding: '8px 16px', ...S.small}, children: [t('page.mainUnconfirmed'), jsx(Button, {variant: 'link', size: 'xs', onClick: () => p.recreateMain().catch(e => setNotice(e.message)), children: t('page.newConversation')})]}) : null,
         main && !st.project?.paused ? jsx(SuggestedThreads, {p, setNotice}) : null,
-        jsx(DelegationNotices, {items: st.delegations, onOpen: openThread, onDismiss: i => p.dismissDelegation(i)}),
+        jsx(DelegationNotices, {items: st.delegations, p, onOpen: openThread, onDismiss: i => p.dismissDelegation(i)}),
         st.project?.paused ? jsx(PausedBanner, {p, setNotice}) : jsx(Composer, {placeholder: t('page.writeTo', {name: master}), disabled: !main || main.running || main.uncertain, attachments: open ? [] : attachments, onDrop: drop,
           hint: main?.running ? t('page.replying', {name: master}) : t('page.coordinatorHint', {name: master}),
           controls: main ? jsx(ComposerModelBar, {p, k: 'main', setNotice}) : null,
@@ -6385,7 +6518,7 @@ function ProjectView({ctx, p, onBack}) {
     importing ? jsx(ImportSessionDialog, {p, setNotice, onClose: () => setImporting(false)}) : null,
     settingsOpen ? jsx(Modal, {title: t('settings.title'), onClose: () => setSettingsOpen(false),
       children: jsx(Settings, {ctx, p, setNotice, attachments, onAttach: toggleAttach, onLeave: note => { setSettingsOpen(false); onBack(note); }})}) : null
-  ]})})});
+  ]})})})});
 }
 
 export function projectSlug(name) {
