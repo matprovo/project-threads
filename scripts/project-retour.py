@@ -1039,10 +1039,12 @@ def reconcile_creating(pid, pj, proj, now, dry=False):
 EXT_TEXT = {
     'fr': {'refused': 'Moteur « {h} » refusé pour ce fil ({why}). Rien n’a été lancé.',
            'ask': 'Le moteur prévu « {h} » n’est pas disponible ({why}). Le fil attend ta décision : connecte le moteur ou choisis-en un autre dans les réglages.',
-           'continues': 'Suite du fil « {title} » (moteur précédent : {h}). Résumé du travail déjà fait :\n{summary}\n\n'},
+           'continues': 'Suite du fil « {title} » (moteur précédent : {h}). Résumé du travail déjà fait :\n{summary}\n\n',
+           'identity': 'Tu es {bot}, l’agent de ce projet à qui ce fil est attribué ; le fil tourne sur {engine}. Présente-toi et signe sous le nom {bot} : un nom, un personnage ou un mode défini ailleurs dans ta configuration ne remplace pas ce nom.\n\n'},
     'en': {'refused': 'Engine “{h}” refused for this thread ({why}). Nothing was started.',
            'ask': 'The planned engine “{h}” is not available ({why}). The thread waits for your decision: sign the engine in or choose another one in settings.',
-           'continues': 'Continuation of the thread “{title}” (previous engine: {h}). Summary of the work already done:\n{summary}\n\n'},
+           'continues': 'Continuation of the thread “{title}” (previous engine: {h}). Summary of the work already done:\n{summary}\n\n',
+           'identity': 'You are {bot}, the agent of this project this thread is assigned to; the thread runs on {engine}. Introduce yourself and sign as {bot}: a name, persona or mode defined elsewhere in your configuration does not replace this name.\n\n'},
 }
 EXT_RUN_STATUS = {'completed': 'idle', 'canceled': 'idle'}
 
@@ -1282,7 +1284,11 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                 write_project(pj, refuse)
                 log('%s/%s: moteur %s non lancé (%s, %s)' % (pid, key, harness, res['decision'], why))
                 return 0
-            prompt = context_block(pid, proj, pj.parent, lang)
+            try:
+                engine_name = getattr(HX.adapter(harness, conf), 'label', '') or harness
+            except HX.HarnessError:
+                engine_name = harness
+            prompt = T['identity'].format(bot=label(d['bot'], conf), engine=engine_name) + context_block(pid, proj, pj.parent, lang)
             if old:
                 prompt += T['continues'].format(title=old.get('title') or old_key, h=thread_harness(old),
                                                summary=old.get('summary') or '-')

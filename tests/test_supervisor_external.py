@@ -60,6 +60,10 @@ class External(TS.Supervisor):
         self.assertEqual(argv[argv.index('--session-id') + 1], sid)
         self.assertIn('--strict-mcp-config', argv)
         self.assertNotIn('ANTHROPIC_API_KEY', self.runs()[0]['env'])
+        # The thread knows whose it is: a persona from the person's own engine config never renames it.
+        first = json.loads((self.tmp / 'claude-prompts.log').read_text().splitlines()[0])
+        self.assertTrue(first.startswith('Tu es Alice, l’agent de ce projet'), first[:120])
+        self.assertIn('le fil tourne sur Claude Code', first)
         self.run_script()                                   # settles the run, then reports it
         rec = self.proj()['threads'][key]
         self.assertEqual((rec['status'], rec['run_state']), ('idle', 'completed'))

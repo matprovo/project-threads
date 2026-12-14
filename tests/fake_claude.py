@@ -25,6 +25,8 @@ if args[:2] == ['auth', 'status']:
 if '-p' not in args:
     sys.exit(2)
 prompt = sys.stdin.read()
+with open(os.path.join(home, 'claude-prompts.log'), 'a') as f:
+    f.write(json.dumps(prompt) + '\n')
 sid = args[args.index('--session-id') + 1] if '--session-id' in args else args[args.index('--resume') + 1]
 def out(d):
     print(json.dumps(d), flush=True)
