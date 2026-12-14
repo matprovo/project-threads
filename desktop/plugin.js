@@ -11,6 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
+const KICK_DEBOUNCE_MS = 1500, KICK_RETRY_MS = 15000;
 export const VERSION = '0.9.4';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
@@ -451,8 +452,8 @@ export const MESSAGES = {
     'deleg.refused': 'Delegation refused ({bot}): {reason}',
     'deleg.followup': 'Follow-up handed to {bot}',
     'deleg.handed': 'Handed to {bot}',
-    'deleg.handoff': 'Thread opened on {engine} (agent {bot}): the Project Threads background task starts it within 2 minutes',
-    'ext.waitingStart': 'Starting on {engine}: the Project Threads background task launches it within 2 minutes.',
+    'deleg.handoff': 'Thread opened on {engine}',
+    'ext.waitingStart': 'Starting on {engine}…',
     'deleg.untitled': 'New thread',
     'prompt.harnesses': 'Execution engine: each thread has a bot (the Hermes agent it is credited to) and an engine (what actually runs it). The engine is set in the project settings, NOT by you or by the bot: in this project, every new thread runs on {engine}, whatever bot you pick; threads already open keep their engine. Never add a "harness" field and never pick a bot because its name evokes an engine; pick the bot for the work (by default {bot}). When you delegate, just say which thread you open and on which engine, e.g. “I am opening the thread “Title” on {engine}.”',
     'prompt.harnessExceptions': ' (except {list})',
@@ -468,7 +469,7 @@ export const MESSAGES = {
     'ext.queuedCoord': 'From the coordinator, waiting to be sent',
     'ext.inputAria': 'Write to this thread ({engine})',
     'ext.inputPlaceholder': 'Write to this thread…',
-    'ext.inputHint': 'Sent to {engine} in this same session, within about 2 minutes (background task).',
+    'ext.inputHint': 'Sent to {engine} in this same session.',
     'ext.inputBusy': '{engine} is working: your message is sent when this turn ends, in the same session.',
     'ext.send': 'Send',
     'ext.notExternal': 'This thread does not run on an external engine.',
@@ -1513,8 +1514,8 @@ export const MESSAGES = {
     'deleg.refused': 'Délégation refusée ({bot}) : {reason}',
     'deleg.followup': 'Suivi confié à {bot}',
     'deleg.handed': 'Confié à {bot}',
-    'deleg.handoff': 'Fil ouvert sur {engine} (agent {bot}) : la tâche de fond Project Threads le démarre d’ici 2 minutes',
-    'ext.waitingStart': 'Démarrage sur {engine} : la tâche de fond Project Threads le lance d’ici 2 minutes.',
+    'deleg.handoff': 'Fil ouvert sur {engine}',
+    'ext.waitingStart': 'Démarrage sur {engine}…',
     'deleg.untitled': 'Nouveau fil',
     'prompt.harnesses': 'Moteur d’exécution : chaque fil a un bot (l’agent Hermes à qui il est attribué) et un moteur (ce qui fait réellement le travail). Le moteur se règle dans les réglages du projet, PAS par toi ni par le bot : dans ce projet, chaque nouveau fil tourne sur {engine}, quel que soit le bot choisi ; les fils déjà ouverts gardent le leur. N’ajoute jamais de champ "harness" et ne choisis jamais un bot parce que son nom évoque un moteur ; choisis le bot selon le travail (par défaut {bot}). Quand tu délègues, dis simplement quel fil tu ouvres et sur quel moteur, par ex. « J’ouvre le fil « Titre » sur {engine}. »',
     'prompt.harnessExceptions': ' (sauf {list})',
@@ -1530,7 +1531,7 @@ export const MESSAGES = {
     'ext.queuedCoord': 'Du coordinateur, en attente d’envoi',
     'ext.inputAria': 'Écrire dans ce fil ({engine})',
     'ext.inputPlaceholder': 'Écrire dans ce fil…',
-    'ext.inputHint': 'Envoyé à {engine} dans cette même session, d’ici 2 minutes environ (tâche de fond).',
+    'ext.inputHint': 'Envoyé à {engine} dans cette même session.',
     'ext.inputBusy': '{engine} travaille : ton message part à la fin de ce tour, dans la même session.',
     'ext.send': 'Envoyer',
     'ext.notExternal': 'Ce fil ne tourne pas sur un moteur externe.',
@@ -2822,6 +2823,23 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     if (!connection || h.state.connectionId.get() !== connection) throw Error(t('err.connectionChanged', {app: DISPLAY_NAME}));
     if ((h.state.profile.get() ?? null) !== activeProfile) throw Error(t('err.profileChanged'));
   }
+  // Start an external thread NOW (the cron pass stays the safety net): one request shortly after the
+  // delegations of a turn, then once more if a thread is still waiting (the coordinator's answer may not
+  // be stored yet). An older backend without the route: ignored, the next pass starts it.
+  let kickTimer = null, kickRetry = null;
+  function kickSupervisor() {
+    clearTimeout(kickTimer);
+    kickTimer = setTimeout(() => {
+      if (disposed) return;
+      rest('/projects/' + projectId + '/supervisor/kick', {method: 'POST', body: {}}).catch(() => {});
+      clearTimeout(kickRetry);
+      kickRetry = setTimeout(() => {
+        if (disposed) return;
+        const waiting = Object.values(state.project?.threads || {}).some(r => r && isExternal(r) && ((r.status === 'creating' && !r.run) || (r.pending_followups || []).length));
+        if (waiting) rest('/projects/' + projectId + '/supervisor/kick', {method: 'POST', body: {}}).catch(() => {});
+      }, KICK_RETRY_MS);
+    }, KICK_DEBOUNCE_MS);
+  }
   async function rest(path, opts) {
     scope();
     const out = await ctx.rest(path, opts);
@@ -3321,6 +3339,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
           }).catch(() => { key = ''; });
         }
         noteDelegation({key: key || undefined, bot: coordinatorBot(), title: d.title, handoff: engine});
+        kickSupervisor();
       }
       return;
     }
@@ -3681,6 +3700,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         r.auto_rounds = 0;
         r.updated_at = now();
       });
+      kickSupervisor();
       return ref;
     },
     cancelRun: async key => {
@@ -5426,26 +5446,34 @@ export function useProjectKanban(p) {
   }, [active, key]);
 }
 
-// Ligne de fil : géométrie des lignes de session de la barre latérale (pastille de statut, titre,
-// âge à droite, survol `--ui-row-hover-background`), sur deux lignes pour garder le résumé.
-function ThreadRow({rec, onOpen, live}) {
+// Ligne de fil, façon Claude Projects : icône d'état à gauche, titre, UNE phrase d'état (première
+// ligne du résumé), puce de PR si le fil en cite une, âge à droite. Pas de mur de texte ni de badges :
+// le moteur est celui du projet (badge seulement s'il diffère), l'agent est une option d'apparence.
+const ROW_ICON = {waiting: ['comment', 'var(--ui-yellow)'], blocked: ['error', 'var(--ui-red)'], review: ['pass', 'var(--ui-accent)'],
+  running: ['loading', 'var(--ui-text-tertiary, var(--ui-text-secondary))'], done: ['circle-large-outline', 'var(--ui-text-quaternary)'], closed: ['check', 'var(--ui-text-quaternary)']};
+export const rowLine = text => (String(text || '').replace(/```[\s\S]*?```/g, ' ').split(/\n+/).map(x => x.trim()).find(Boolean) || '');
+function ThreadRow({rec, onOpen, live, bucket, engine}) {
   const st = live ? {tone: 'warn', label: live} : statusOf(rec.review || rec.status);
   const [hover, setHover] = useState(false);
   const look = useContext(AppearanceCtx);
   const compact = look.density === 'compact';
+  const [icon, color] = ROW_ICON[bucket] || ROW_ICON.done;
+  const pr = prLinks(rec.summary || '')[0];
+  const line = live || rowLine(rec.summary) || st.label;
   return jsxs('button', {type: 'button', onClick: onOpen, ...ND, onMouseEnter: () => setHover(true), onMouseLeave: () => setHover(false),
-    'data-density': look.density,
-    style: {all: 'unset', ...NO_DRAG, boxSizing: 'border-box', cursor: 'pointer', width: '100%', display: 'flex', alignItems: 'flex-start', gap: 8, padding: compact ? '3px 8px' : '6px 8px', borderRadius: 6,
+    'data-density': look.density, 'data-testid': 'thread-row', title: st.label,
+    style: {all: 'unset', ...NO_DRAG, boxSizing: 'border-box', cursor: 'pointer', width: '100%', display: 'flex', alignItems: 'flex-start', gap: 10, padding: compact ? '4px 10px' : '8px 10px', borderRadius: 8,
       background: hover ? 'var(--ui-row-hover-background, var(--chrome-action-hover))' : 'transparent', color: 'var(--ui-text-secondary)'}, children: [
-    jsx(Dot, {tone: st.tone, title: st.label}),
-    jsxs('span', {style: {...S.col, flex: 1, gap: 2}, children: [
+    jsx('span', {'data-tone': st.tone, style: {display: 'inline-flex', paddingTop: 2, color, flexShrink: 0}, children: jsx(Icon, {name: icon, size: 14, spin: bucket === 'running'})}),
+    jsxs('span', {style: {...S.col, flex: 1, minWidth: 0, gap: 2}, children: [
       jsxs('span', {style: {display: 'flex', gap: 6, alignItems: 'center', minWidth: 0}, children: [
         jsx('span', {style: {fontSize: 13, fontWeight: 500, color: 'var(--ui-text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: rec.title || t('row.thread')}),
         rec.unread ? jsx('span', {'aria-label': t('row.newResult'), title: t('row.newResult'), style: {display: 'inline-flex'}, children: jsx(Dot, {tone: 'good'})}) : null,
         look.rowAgent ? jsx(Tag, {size: 'xs', children: botLabel(rec.bot)}) : null,
-        isExternal(rec) ? jsx(Tag, {size: 'xs', 'data-testid': 'engine-tag', children: engineLabel(rec.harness)}) : null
+        isExternal(rec) && rec.harness !== engine ? jsx(Tag, {size: 'xs', 'data-testid': 'engine-tag', children: engineLabel(rec.harness)}) : null
       ]}),
-      look.rowSummary ? jsx('span', {style: {...S.small, ...S.muted, overflow: 'hidden', textOverflow: 'ellipsis', display: '-webkit-box', WebkitLineClamp: compact ? 1 : 2, WebkitBoxOrient: 'vertical'}, children: rec.summary || st.label}) : null
+      look.rowSummary ? jsx('span', {style: {...S.small, ...S.muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: line}) : null,
+      pr && !compact ? jsxs('span', {'data-testid': 'row-pr', style: {...S.caption, ...S.muted, display: 'inline-flex', gap: 4, alignItems: 'center'}, children: [jsx(Icon, {name: 'git-pull-request', size: 12}), pr.label]}) : null
     ]}),
     look.rowAge ? jsx('span', {style: {fontSize: 11, fontVariantNumeric: 'tabular-nums', color: 'var(--ui-text-quaternary)', flexShrink: 0, paddingTop: 2}, children: ago(rec.updated_at)}) : null
   ]});
@@ -5653,7 +5681,8 @@ function DelegationNotices({items, p, onOpen, onDismiss}) {
 // Liste des fils. `view` (facultatif) = vue personnalisée : restreint aux états cochés.
 function ThreadList({p, onOpen, view}) {
   const [q, setQ] = useState('');
-  const [openClosed, setOpenClosed] = useState(false);
+  // Every group folds, like Claude Projects (« Ready for review · 1 ⌄ »); Resolved starts folded.
+  const [fold, setFold] = useState({closed: true});
   const groups = view && view.buckets && view.buckets.length ? GROUPS.filter(g => view.buckets.includes(g)) : GROUPS;
   const shown = LIST_GROUPS.filter(g => groups.includes(g) || (g === 'waiting' && groups.includes('blocked')));
   const all = Object.entries(p.state.project?.threads || {}).filter(([, r]) => r)
@@ -5670,13 +5699,12 @@ function ThreadList({p, onOpen, view}) {
         const rows = all.filter(([k, r]) => listBucket(liveBucket(p, k, r)) === group);
         if (!rows.length) return null;
         const label = bucketLabel(group);
-        const folded = group === 'closed' && !openClosed && !q.trim();
+        const folded = !!fold[group] && !q.trim();
         return jsxs('section', {'aria-label': label, 'data-bucket': group, children: [
-          group === 'closed'
-            ? jsx('button', {type: 'button', ...ND, 'aria-expanded': !folded, 'data-testid': 'closed-toggle', onClick: () => setOpenClosed(o => !o),
-                style: {all: 'unset', ...NO_DRAG, cursor: 'pointer', display: 'block', width: '100%'}, children: jsx(SectionLabel, {children: (folded ? '▸ ' : '▾ ') + label + ' · ' + rows.length})})
-            : jsx(SectionLabel, {children: label + ' · ' + rows.length}),
-          ...(folded ? [] : rows.map(([k, r]) => jsx(ThreadRow, {rec: r, live: liveReason(p, k), onOpen: () => onOpen(k)}, k)))
+          jsx('button', {type: 'button', ...ND, 'aria-expanded': !folded, 'data-testid': group === 'closed' ? 'closed-toggle' : 'group-toggle', onClick: () => setFold(f => ({...f, [group]: !f[group]})),
+            style: {all: 'unset', ...NO_DRAG, cursor: 'pointer', display: 'block', width: '100%'}, children: jsx(SectionLabel, {children: jsxs('span', {style: {display: 'inline-flex', alignItems: 'center', gap: 4}, children: [
+              label + ' · ' + rows.length, jsx(Icon, {name: folded ? 'chevron-right' : 'chevron-down', size: 12})]})})}),
+          ...(folded ? [] : rows.map(([k, r]) => jsx(ThreadRow, {rec: r, live: liveReason(p, k), bucket: liveBucket(p, k, r), engine: projectEngine(p.state.project)[0], onOpen: () => onOpen(k)}, k)))
         ]}, group);
       }),
       // Pas de bouton « nouveau fil » : les fils sont ouverts par le coordinateur depuis la conversation.
@@ -6597,7 +6625,7 @@ export function ExternalThreadView({p, k, onBack, setNotice}) {
       ...(rec?.pending_followups || []).filter(x => x && typeof x.task === 'string').map((x, i) =>
         jsxs('div', {'data-testid': 'ext-queued', style: {...S.muted, whiteSpace: 'pre-wrap', borderLeft: '2px solid var(--ui-stroke-secondary)', paddingLeft: 8}, children: [
           jsx('div', {style: S.caption, children: x.from === 'person' ? t('ext.queuedYou') : t('ext.queuedCoord')}), x.task]}, x.ref || i)),
-      rec?.harness_session?.session_id ? null : jsx('div', {style: S.muted, children: t('ext.followUp')})
+      rec?.harness_session?.session_id || rec?.status === 'creating' ? null : jsx('div', {style: S.muted, children: t('ext.followUp')})
     ]}),
     rec?.harness_session?.session_id ? jsx(ExternalInput, {p, k, engine: engineLabel(rec?.harness), busy: rec?.status === 'active', setNotice}) : null
   ]});

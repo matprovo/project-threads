@@ -276,3 +276,19 @@ class NativeUntouched(TS.Supervisor):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SeveralAtOnce(External):
+    locals().update({n: None for n in dir(External) if n.startswith('test')})
+
+    def test_threads_delegated_together_start_in_the_same_pass(self):
+        blocks = ''.join('```hermes-delegate\n{"chantier":"Tache %d","title":"Tâche %d","task":"Lis le dossier %d."}\n```\n' % (i, i, i) for i in range(3))
+        self.directive(text='J’ouvre trois fils.\n' + blocks)
+        self.assertEqual(self.run_script(), 0)
+        threads = self.proj()['threads']
+        self.assertEqual(len(threads), 3, 'all three started in ONE pass, not one pass each')
+        self.assertTrue(all(r.get('run') for r in threads.values()))
+        self.wait_run(3)
+        self.assertEqual(len(self.runs()), 3, 'each launched exactly once')
+        self.run_script()
+        self.assertEqual(len(self.runs()), 3, 'never launched twice')

@@ -718,3 +718,33 @@ class HarnessDiagnostics(unittest.TestCase):
             self.assertEqual(r.json(), {'ok': False, 'reason': 'not_absolute'})
             self.assertEqual(c.post('/harnesses/check-binary', json={'harness': 'hermes-native', 'path': '/bin/sh'}).status_code, 422)
             self.assertNotIn('binary', json.loads((home / 'hermes-projects' / 'settings.json').read_text())['harnesses']['engines'].get('codex', {}))
+
+
+class SupervisorKick(unittest.TestCase):
+    def test_kick_starts_one_detached_pass_for_this_project_only(self):
+        import dashboard.plugin_api as api
+        calls = []
+
+        class P:
+            def wait(self):
+                return 0
+        orig = api._spawn
+        api._spawn = lambda argv, env: (calls.append((argv, env)), P())[1]
+        api._KICKS.clear()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp)
+                app = FastAPI()
+                app.include_router(make_router(home / 'hermes-projects' / 'projects', bootstrap_from=home))
+                c = TestClient(app)
+                self.assertEqual(c.post('/projects', json={'id': 'a', 'name': 'A'}).status_code, 200)
+                self.assertEqual(c.post('/projects/nope/supervisor/kick').status_code, 404)
+                self.assertEqual(c.post('/projects/a/supervisor/kick').json(), {'started': True})
+                self.assertEqual(c.post('/projects/a/supervisor/kick').json(), {'started': False, 'reason': 'recent'}, 'one pass at a time')
+                (argv, env), = calls
+                self.assertTrue(argv[1].endswith('project-retour.py'))
+                self.assertEqual(argv[2:], ['--once-project', 'a'])
+                self.assertEqual(env['HERMES_PROJECTS_HOME'], str(home / 'hermes-projects'))
+        finally:
+            api._spawn = orig
+            api._KICKS.clear()

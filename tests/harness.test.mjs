@@ -96,6 +96,9 @@ test('external engine: the Desktop hands the directive to the supervisor, create
   f.emit({type:'message.complete',session_id:p.state.views.main.runtime,profile:'default',seq:6,payload:{text:'```hermes-delegate\n{"bot":"alice","chantier":"export","title":"Export","task":"Corrige."}\n```'}});
   await new Promise(z=>setTimeout(z,50));
   assert.equal(Object.keys(p.state.project.threads||{}).length,1);
+  // Started NOW, not at the next cron pass: one request for a one-shot supervisor pass.
+  const kicks=()=>f.calls.filter(c=>c[0]==='rest'&&c[1]==='POST'&&c[2]==='/projects/test/supervisor/kick').length;
+  await until(()=>kicks()===1,4000);
   p.dispose();
 });
 
