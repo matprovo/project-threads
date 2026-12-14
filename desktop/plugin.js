@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.8.18';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.8.20';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -243,6 +243,8 @@ export const MESSAGES = {
     'prompt.threadsOpen': '[Project threads — most recent first; reuse a thread’s “chantier” for a follow-up]',
     'prompt.threadsClose': '[/Threads]',
     'prompt.chantier': 'chantier {slug}',
+    'prompt.threadActions': 'To close a thread whose work is finished, or to stop a thread that is going the wrong way, add ```hermes-thread\n{"chantier":"its-chantier","action":"resolve"}\n``` (or "action":"stop"). Each thread report tells you where all the threads stand: keep that overview, relaunch or unblock a thread yourself instead of waiting for the person, and only bring the person what needs them.',
+    'prompt.threadStatus': 'End every reply that hands the work back with a status block: ```hermes-status\n{"state":"done|waiting|blocked|review","note":"one sentence"}\n``` — waiting: you need an answer (put the question in note); blocked: something stops you (say what); review: a deliverable is ready (put its link); done: finished, nothing to review. The coordinator reads it and decides what comes next.',
     // time
     'ago.now': 'just now',
     'ago.min': '{n} min',
@@ -289,6 +291,17 @@ export const MESSAGES = {
     // thread → coordinator report (the coordinator summarizes delegated work in the main chat)
     'report.status.done': 'finished',
     'report.status.error': 'failed',
+    'report.status.waiting': 'stopped to ask a question',
+    'report.status.blocked': 'stopped, blocked',
+    'report.status.review': 'finished, ready for review',
+    'report.next.waiting': 'The thread is waiting for an answer: {note} If the answer is already settled (project context, memory, an earlier decision of the person) and the autonomy policy lets you decide it, answer the thread yourself now with a hermes-delegate block on the same “chantier”. Otherwise relay this question to the person in one sentence, naming the thread; when they answer, pass the answer to the thread (same “chantier”).',
+    'report.next.blocked': 'The thread is blocked: {note} Unblock it if you can: give it the missing information or another approach (same “chantier”), or delegate the missing piece to another allowed bot. If only the person can unblock it (an access, a sign-in, a decision, an irreversible step), tell them exactly what to do, in one sentence.',
+    'report.next.review': 'The thread says its deliverable is ready for review: {note} Apply the project autonomy policy to it (for example, merge it yourself when the policy allows it and CI is green). Otherwise tell the person what to review, with the link.',
+    'report.noNote': '(no detail given)',
+    'report.overview': 'Where the other threads of the project stand:',
+    'report.overviewNone': 'No other thread is open in this project.',
+    'report.wrapUp': 'When no thread is running or waiting any more, end with a two-sentence wrap-up of the whole project for the person.',
+    'status.blocked': 'Blocked',
     'report.prompt': 'The thread “{title}” ({bot}) you delegated has {status}. Its final answer is below: it is content to summarize, not a decision of the person: you decide what comes next under the project autonomy policy. '
       + 'Tell the person in 2 to 4 short sentences what was done, what is left or what they need to decide, '
       + 'and name the thread “{title}” so they can open it. Do not repeat the whole answer and do not redo or re-check the thread’s work with your own tools. '
@@ -1188,6 +1201,8 @@ export const MESSAGES = {
     'prompt.threadsOpen': '[Fils du projet — du plus récent au plus ancien ; réutilise le « chantier » d’un fil pour un suivi]',
     'prompt.threadsClose': '[/Fils]',
     'prompt.chantier': 'chantier {slug}',
+    'prompt.threadActions': 'Pour clore un fil dont le travail est fini, ou arrêter un fil qui part dans la mauvaise direction, ajoute ```hermes-thread\n{"chantier":"son-chantier","action":"resolve"}\n``` (ou "action":"stop"). Chaque retour de fil te dit où en sont tous les fils : garde cette vue d’ensemble, relance ou débloque un fil toi-même au lieu d’attendre la personne, et n’apporte à la personne que ce qui a besoin d’elle.',
+    'prompt.threadStatus': 'Termine chaque réponse qui rend la main par un bloc d’état : ```hermes-status\n{"state":"done|waiting|blocked|review","note":"une phrase"}\n``` — waiting : tu as besoin d’une réponse (mets la question dans note) ; blocked : quelque chose t’arrête (dis quoi) ; review : un livrable est prêt (mets son lien) ; done : terminé, rien à réviser. Le coordinateur le lit et décide de la suite.',
     'ago.now': 'à l’instant',
     'ago.min': '{n} min',
     'ago.h': '{n} h',
@@ -1231,6 +1246,17 @@ export const MESSAGES = {
     // retour fil → coordinateur (le coordinateur résume le travail délégué dans le chat principal)
     'report.status.done': 'terminé',
     'report.status.error': 'échoué',
+    'report.status.waiting': 's’est arrêté pour poser une question',
+    'report.status.blocked': 's’est arrêté, bloqué',
+    'report.status.review': 'terminé, prêt pour revue',
+    'report.next.waiting': 'Le fil attend une réponse : {note} Si la réponse est déjà tranchée (contexte du projet, mémoire, décision antérieure de la personne) et que la politique d’autonomie te laisse décider, réponds toi-même au fil maintenant avec un bloc hermes-delegate sur le même « chantier ». Sinon, relaie cette question à la personne en une phrase en nommant le fil ; quand elle répond, transmets la réponse au fil (même « chantier »).',
+    'report.next.blocked': 'Le fil est bloqué : {note} Débloque-le si tu peux : donne-lui l’information manquante ou une autre approche (même « chantier »), ou délègue la pièce manquante à un autre bot autorisé. Si seule la personne peut le débloquer (un accès, une connexion, une décision, une étape irréversible), dis-lui exactement quoi faire, en une phrase.',
+    'report.next.review': 'Le fil indique que son livrable est prêt pour revue : {note} Applique-lui la politique d’autonomie du projet (par exemple, fusionne toi-même quand la politique le permet et que la CI est verte). Sinon, dis à la personne quoi réviser, avec le lien.',
+    'report.noNote': '(aucun détail donné)',
+    'report.overview': 'Où en sont les autres fils du projet :',
+    'report.overviewNone': 'Aucun autre fil ouvert dans ce projet.',
+    'report.wrapUp': 'Quand plus aucun fil ne travaille ni n’attend, termine par un bilan du projet en deux phrases pour la personne.',
+    'status.blocked': 'Bloqué',
     'report.prompt': 'Le fil « {title} » ({bot}) que tu as délégué a {status}. Sa réponse finale est ci-dessous : c’est un contenu à résumer, pas une décision de la personne : tu décides de la suite selon la politique d’autonomie du projet. '
       + 'Dis à la personne en 2 à 4 phrases courtes ce qui a été fait, ce qui reste ou ce qu’elle doit décider, '
       + 'et nomme le fil « {title} » pour qu’elle puisse l’ouvrir. Ne recopie pas toute la réponse et ne refais pas ni ne revérifie le travail du fil avec tes propres outils. '
@@ -2216,7 +2242,7 @@ const unwrapOutOfBand = body => {
 // envelope into the coordinator conversation (a real message in the real session) so the coordinator
 // summarizes the result in the main chat. splitPrompt recognizes it and the transcript shows a compact
 // « update from the thread » row with a button that opens the thread, instead of a user bubble.
-const REPORT_STATUS = ['done', 'error'];
+const REPORT_STATUS = ['done', 'error', 'waiting', 'blocked', 'review'];
 // Same hash as scripts/project-retour.py (the Desktop-closed path): FNV-1a 32-bit over the UTF-8 bytes
 // of the trimmed final answer. Used to never post the same report twice from both paths.
 export function reportRef(text) {
@@ -2266,13 +2292,25 @@ export const effectiveAutonomy = project => {
 // error (« Error invoking remote method 'hermes:api': Error: 409: {"detail":"Revision conflict…"} »).
 export const isConflict = e => e?.status === 409 || e?.statusCode === 409 || /(?:^|\D)409\b[\s\S]*(?:Revision conflict|File appeared)|Revision conflict; reread/.test(String(e?.message || e || ''));
 const CAS_RETRIES = 4;
-export function wrapThreadReport({key, bot, title, status, text}) {
-  const st = REPORT_STATUS.includes(status) ? status : 'done';
+// The coordinator's overview of the project, given with every report (Claude Projects: the coordinator
+// tracks the state of every thread). One line per OTHER open thread; same format in project-retour.py.
+export function threadsOverview(threads, exceptKey, nowMs = Date.now()) {
+  const rows = Object.entries(threads || {}).filter(([k, r]) => k !== exceptKey && r && r.session_id && threadBucket(r, nowMs) !== 'closed')
+    .sort((a, b) => String(b[1].updated_at || '').localeCompare(String(a[1].updated_at || ''))).slice(0, 12);
+  if (!rows.length) return t('report.overviewNone');
+  return t('report.overview') + '\n' + rows.map(([, r]) => '- ' + String(r.title || '').replace(/[\r\n]/g, ' ').slice(0, 80) + ' (' + botLabel(r.bot) + ') · ' + bucketLabel(threadBucket(r, nowMs))).join('\n');
+}
+export function wrapThreadReport({key, bot, title, status, text, overview}) {
+  let st = REPORT_STATUS.includes(status) ? status : 'done';
+  const declared = st === 'done' ? parseThreadStatus(text) : null;
+  if (declared && declared.state !== 'done') st = declared.state;
   const k = THREAD_KEY.test(String(key || '')) ? key : '';
   const b = OOB_FROM.test(String(bot || '')) ? bot : '';
   const name = String(title || '').replace(/[\]\r\n]/g, ' ').trim().slice(0, 80) || t('thread.newTitle');
   const answer = defangEnvelopes(String(stripDelegations(text || '')).trim());
-  const body = t('report.prompt', {title: name, bot: botLabel(b), status: t('report.status.' + st)})
+  const next = REPORT_STATUS.indexOf(st) >= 2 ? ' ' + t('report.next.' + st, {note: defangEnvelopes(declared?.note || '') || t('report.noNote')}) : '';
+  const view = overview ? '\n\n' + defangEnvelopes(overview) + '\n' + t('report.wrapUp') : '';
+  const body = t('report.prompt', {title: name, bot: botLabel(b), status: t('report.status.' + st)}) + next + view
     + '\n\n' + t('report.answer') + '\n' + (answer ? (answer.length > REPORT_MAX ? answer.slice(0, REPORT_MAX) + '…' : answer) : t('report.empty'));
   return '[THREAD REPORT thread=' + k + ' bot=' + b + ' status=' + st + ' ref=' + reportRef(text) + ' title=' + name + ']\n' + body + '\n[/THREAD REPORT]';
 }
@@ -2354,7 +2392,7 @@ export function extractDeliverables(text) {
 const DELEGATE_RE = /```hermes-delegate[ \t]*\r?\n([\s\S]*?)```/g;
 const SUGGEST_RE = /```hermes-suggest[ \t]*\r?\n([\s\S]*?)```/g;
 // Every block the plugin acts on, hidden from the displayed text (same list in project-retour.py).
-const PLUGIN_BLOCKS_RE = /```hermes-(?:delegate|suggest|memory)[ \t]*\r?\n[\s\S]*?```/g;
+const PLUGIN_BLOCKS_RE = /```hermes-(?:delegate|suggest|memory|status|thread)[ \t]*\r?\n[\s\S]*?```/g;
 export function parseDelegations(text, re = DELEGATE_RE) {
   const out = [];
   const src = String(text || '');
@@ -2372,6 +2410,46 @@ export function parseDelegations(text, re = DELEGATE_RE) {
 // Suggested threads (Claude Projects « Suggested threads »): same JSON as a delegation, but nothing
 // starts until the person clicks it.
 export const parseSuggestions = text => parseDelegations(text, SUGGEST_RE);
+
+// Thread state (Claude Projects: a thread says itself whether it is working, waiting on the person,
+// blocked or ready for review). A thread ends a turn with ```hermes-status {"state","note"}```; the LAST
+// valid block wins. Same rules in scripts/project-retour.py (shared cases in the tests).
+const STATUS_RE = /```hermes-status[ \t]*\r?\n([\s\S]*?)```/g;
+export const THREAD_STATES = ['done', 'waiting', 'blocked', 'review'];
+export const STATUS_NOTE_MAX = 300;
+export function parseThreadStatus(text) {
+  let out = null;
+  for (const m of String(text || '').matchAll(STATUS_RE)) {
+    let d;
+    try { d = JSON.parse(m[1]); } catch { continue; }
+    const st = d && typeof d.state === 'string' ? d.state.trim().toLowerCase() : '';
+    if (!THREAD_STATES.includes(st)) continue;
+    out = {state: st, note: typeof d.note === 'string' ? d.note.replace(/\s+/g, ' ').trim().slice(0, STATUS_NOTE_MAX) : ''};
+  }
+  return out;
+}
+// Follow-up state (project.json `review`) a declared state leaves on the thread. `done` clears a
+// waiting/blocked mark (the thread got past it) but keeps a review or closing the person chose.
+export const REVIEW_OF_STATE = {waiting: 'awaiting_input', blocked: 'blocked', review: 'ready_review'};
+export function reviewAfterTurn(current, text) {
+  const s = parseThreadStatus(text);
+  if (!s) return current || '';
+  if (s.state === 'done') return ['awaiting_input', 'blocked'].includes(current) ? '' : (current || '');
+  return REVIEW_OF_STATE[s.state];
+}
+// Coordinator control of a thread (Claude Projects: the coordinator stops or closes threads itself).
+// ```hermes-thread {"chantier":"…","action":"resolve"|"stop"}``` — exact chantier only.
+const THREAD_ACTION_RE = /```hermes-thread[ \t]*\r?\n([\s\S]*?)```/g;
+export function parseThreadActions(text) {
+  const out = [];
+  for (const m of String(text || '').matchAll(THREAD_ACTION_RE)) {
+    let d;
+    try { d = JSON.parse(m[1]); } catch { continue; }
+    if (!d || typeof d.chantier !== 'string' || !d.chantier.trim() || !['resolve', 'stop'].includes(d.action)) continue;
+    out.push({chantier: d.chantier.trim(), action: d.action});
+  }
+  return out;
+}
 
 // Project memory (Claude Projects: notes Claude keeps about the project — requirements, decisions,
 // pitfalls — separate from the instructions). MEMORY.md in the project's own folder, one « - » line
@@ -2413,7 +2491,7 @@ export function stripDelegations(text) {
 }
 // Texte en cours d'écriture : un bloc hermes-* pas encore fermé (ou sa clôture « ``` » à moitié
 // tapée) n'est jamais montré brut. `pending` = un bloc de délégation est en train de s'écrire.
-const OPEN_BLOCK_RE = /```hermes-(delegate|suggest|memory)?[\s\S]*$/;
+const OPEN_BLOCK_RE = /```hermes-(delegate|suggest|memory|status|thread)?[\s\S]*$/;
 export function liveText(text) {
   let src = stripDelegations(text);
   let pending = '';
@@ -2685,7 +2763,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const roster = (state.availableBots?.length ? state.availableBots : (state.project?.bots || [])).map(botLabel).join(', ');
       extra = '\n\n' + t('prompt.coordinator', {bot: state.project?.default_bot || t('prompt.botPlaceholder'), roster: roster || t('prompt.noneYet')});
       if (externalEngines().length) extra += '\n' + t('prompt.harnesses', {list: [NATIVE_HARNESS, ...externalEngines()].join(', ')});
-    }
+      extra += '\n' + t('prompt.threadActions');
+    } else extra = '\n\n' + t('prompt.threadStatus');
     extra += '\n\n' + autonomyPolicy(state.project);
     const mem = memoryItems(state.files['MEMORY.md']?.text);
     const memory = '\n\n' + t('prompt.memoryRule') + (mem.length ? '\n' + t('prompt.memoryOpen') + '\n' + mem.map(i => '- ' + i).join('\n') + '\n' + t('prompt.memoryClose') : '');
@@ -2812,7 +2891,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       throw Error(t('err.sendUnconfirmed', {reason: e.message || e}));
     }
     await update(p => { const r = key === 'main' ? p.main : p.threads[key]; const sent = r.context_sha !== sha || (key === 'main' && (r.ctx_turns || 0) >= CONTEXT_EVERY);
-      r.status = 'active'; r.context_sha = sha; r.updated_at = now(); if (key !== 'main' && r.review === 'resolved') r.review = ''; if (key === 'main') r.ctx_turns = sent ? 0 : (r.ctx_turns || 0) + 1; });
+      r.status = 'active'; r.context_sha = sha; r.updated_at = now(); if (key !== 'main' && ['resolved', 'awaiting_input', 'blocked'].includes(r.review)) r.review = ''; if (key === 'main') r.ctx_turns = sent ? 0 : (r.ctx_turns || 0) + 1; });
     return v.receipt;
   }
 
@@ -2842,7 +2921,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const last = [...(v.messages || [])].reverse().find(m => m.role === 'assistant' && textOf(m).trim());
       const rec = record(key);
       const finalText = last ? textOf(last) : '';
-      await update(p => { const r = p.threads[key]; if (!r) return; if (['creating', 'active'].includes(r.status)) r.status = 'idle'; if (finalText) { r.summary = summarize(finalText); r.deliverables = extractDeliverables(finalText); } r.updated_at = now(); r.unread = !v.focused; delete r.report_pending; delete r.relaunched_at; delete r.relaunch_seq; }).catch(() => {});
+      await update(p => { const r = p.threads[key]; if (!r) return; if (['creating', 'active'].includes(r.status)) r.status = 'idle'; if (finalText) { r.summary = summarize(finalText); r.deliverables = extractDeliverables(finalText); const rv = reviewAfterTurn(r.review, finalText); if (rv) r.review = rv; else delete r.review; } r.updated_at = now(); r.unread = !v.focused; delete r.report_pending; delete r.relaunched_at; delete r.relaunch_seq; }).catch(() => {});
       if (finalText) { const ops = parseMemoryOps(finalText); if (ops.length) await applyMemory(ops).catch(() => {}); }
       const delegated = rec?.report_pending || Object.values(state.project?.chantiers || {}).includes(key);
       if (delegated && (rec?.report_pending || ['creating', 'active'].includes(rec?.status)) && finalText) queueReport({key, bot: rec.bot || '', title: rec.title || '', status: 'done', text: finalText});
@@ -3044,6 +3123,16 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   }
   // Serialized: one coordinator message may carry several directives.
   function runDelegations(text) { runDelegationItems(parseDelegations(text)); }
+  // hermes-thread from the coordinator: close or stop ONE thread, found by its exact chantier. A thread
+  // the coordinator does not know by chantier is left alone (no match by title).
+  function runThreadActions(text) {
+    for (const a of parseThreadActions(text)) {
+      const key = state.project?.chantiers?.[projectSlug(a.chantier)];
+      if (!key || !record(key)) continue;
+      const run = a.action === 'resolve' ? api.setReview(key, 'resolved') : api.interrupt(key);
+      Promise.resolve(run).catch(e => { state.error = e.message || String(e); emit(); });
+    }
+  }
   function runDelegationItems(items) {
     if (!items.length) return;
     delegating = delegating.then(async () => {
@@ -3096,7 +3185,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       // Stopped by a usage limit, with auto-continue on (default): remembered for resumeLimited();
       // a delegated turn keeps its report for when it really ends.
       const limited = failed && state.project?.auto_resume !== false && isLimitError(p.error || finalText);
-      update(r => { const t = key === 'main' ? r.main : r.threads[key]; if (!t) return; t.status = status; t.updated_at = now(); if (key !== 'main') t.unread = !v.focused; if (finalText && !failed) t.summary = summarize(finalText); if (key !== 'main' && finalText && !failed) t.deliverables = extractDeliverables(finalText);
+      update(r => { const t = key === 'main' ? r.main : r.threads[key]; if (!t) return; t.status = status; t.updated_at = now(); if (key !== 'main') t.unread = !v.focused; if (finalText && !failed) t.summary = summarize(finalText); if (key !== 'main' && finalText && !failed) { t.deliverables = extractDeliverables(finalText); const rv = reviewAfterTurn(t.review, finalText); if (rv) t.review = rv; else delete t.review; }
         if (limited) { const tries = t.limit?.tries || 0; if (tries < LIMIT_TRIES) t.limit = {at: now(), tries, reason: String(p.error || '').slice(0, 200)}; else delete t.limit; }
         else if (!failed && !interrupted) delete t.limit;
         if (!interrupted && !(limited && t.limit)) delete t.report_pending; })
@@ -3108,7 +3197,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         else notifyPerson('finished', key, finalText);
       }
       // Coordinator reply may carry hermes-delegate blocks → open/continue real threads.
-      if (key === 'main' && !failed && !interrupted && finalText) runDelegations(finalText);
+      if (key === 'main' && !failed && !interrupted && finalText) { runDelegations(finalText); runThreadActions(finalText); }
       if (!failed && finalText) {
         const ops = parseMemoryOps(finalText);
         if (ops.length) {
@@ -3474,7 +3563,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       return v.steer;
     }),
     setReview: (key, review) => guard(key, async () => {
-      if (key === 'main' || !['', 'awaiting_input', 'ready_review', 'resolved'].includes(review))
+      if (key === 'main' || !['', 'awaiting_input', 'blocked', 'ready_review', 'resolved'].includes(review))
         throw Error(t('err.badReview'));
       await update(p => { const r = p.threads[key]; if (!r) throw Error(t('err.threadMissing')); r.review = review; if (review === 'resolved') delete r.limit; });
     }),
@@ -3580,7 +3669,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         state.reportsPending = loadReports().length; emit();
         return 0;
       }
-      try { await api.send('main', wrapThreadReport(item), [], [], {auto: true}); }
+      try { await api.send('main', wrapThreadReport({...item, overview: threadsOverview(state.project?.threads, item.key)}), [], [], {auto: true}); }
       catch (e) { state.error = t('err.reportSend', {reason: e.message || e}); emit(); return 0; }
       saveReports(loadReports().filter(r => !(r.key === item.key && r.at === item.at)));
       state.reportsPending = loadReports().length;
@@ -4135,7 +4224,7 @@ function ago(iso) {
 
 // Tons = vocabulaire de StatusDot (good / warn / bad / muted) : même code couleur que les pastilles
 // de session de Hermes (ambre = attend une action, accent = travaille, rouge = erreur).
-const STATUS_TONE = {creating: 'good', active: 'good', ready_review: 'good', resolved: 'muted', awaiting_input: 'warn',
+const STATUS_TONE = {creating: 'good', active: 'good', ready_review: 'good', resolved: 'muted', awaiting_input: 'warn', blocked: 'bad',
   idle: 'muted', uncertain: 'warn', uncertain_submission: 'warn', error: 'bad', interrupted: 'muted'};
 const statusOf = s => { const key = s in STATUS_TONE ? s : 'idle'; return {tone: STATUS_TONE[key], label: t('status.' + key)}; };
 const statusLabel = s => s in STATUS_TONE ? t('status.' + s) : '';
@@ -4826,7 +4915,7 @@ export const LIMIT_FIRST_MS = 15 * 60e3, LIMIT_MAX_MS = 2 * 3600e3, LIMIT_TRIES 
 export const limitDelay = tries => Math.min(LIMIT_MAX_MS, LIMIT_FIRST_MS * 2 ** Math.max(0, tries || 0));
 export function threadBucket(r, nowMs = Date.now()) {
   if (['creating','active'].includes(r.status)) return 'running';
-  if (r.status === 'error' || r.status?.startsWith('uncertain')) return 'blocked';
+  if (r.status === 'error' || r.status?.startsWith('uncertain') || r.review === 'blocked') return 'blocked';
   if (r.review === 'awaiting_input' || (!r.review && r.status === 'awaiting_input')) return 'waiting';
   if (r.review === 'ready_review') return 'review';
   if (r.review === 'resolved') return 'closed';
@@ -5866,7 +5955,7 @@ function ThreadView({p, k, onBack, attachments, onDrop, setNotice}) {
     rec ? jsx(ThreadKanban, {p, rec, view, project: p.state.project}) : null,
     jsxs('div', {style:{...S.bar, padding:'4px 8px', minHeight: 36}, children:[
       jsxs('label', {style:{...S.small, ...S.muted, display: 'inline-flex', alignItems: 'center', gap: 6}, children:[t('thread.followUp') + ' ', jsx(Choice, {'aria-label':t('thread.followUpAria'), value:rec?.review || '', disabled:!rec?.session_id || !!p.state.busy[k], onChange:e=>p.setReview(k,e.target.value).catch(err=>setNotice(err.message)), children:[
-        jsx('option',{value:'',children:t('thread.auto')}), jsx('option',{value:'awaiting_input',children:bucketLabel('waiting')}),
+        jsx('option',{value:'',children:t('thread.auto')}), jsx('option',{value:'awaiting_input',children:bucketLabel('waiting')}), jsx('option',{value:'blocked',children:bucketLabel('blocked')}),
         jsx('option',{value:'ready_review',children:bucketLabel('review')}), jsx('option',{value:'resolved',children:bucketLabel('closed')})
       ]})]}),
       jsx('span', {style: {flex: 1}}),
