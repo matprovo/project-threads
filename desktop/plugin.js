@@ -6719,6 +6719,45 @@ export function projectSlug(name) {
 // /status est le premier appel ctx.rest d'une vue. ctx.rest joint le backend du plugin du profil
 // ACTIF : sur un profil où le plugin n'est pas chargé, on le dit (profil nommé + voie de sortie)
 // au lieu d'un « 404 » ou d'un chargement sans fin.
+// ctx.rest atteint le backend du plugin du PROFIL ACTIF. Si ce profil n'a pas le plugin activé
+// (« 404 Plugin not found »), on relit la même route par le pont natif (window.hermesDesktop.api) sur
+// un autre profil de la même connexion, le profil principal d'abord. Le profil qui répond est retenu
+// pour la suite ; aucun réglage n'est modifié. Sans pont ni profil qui répond : l'erreur d'origine.
+export const PLUGIN_API = '/api/plugins/hermes-projects';
+const notMounted = e => /\b404\b[\s\S]*Plugin not found|Plugin not found/i.test(String(e?.message || e || ''));
+export function withProfileFallback(ctx, h = host, bridge = desktopBridge) {
+  if (!ctx || typeof ctx.rest !== 'function') return ctx;
+  let via = null;                                         // {connectionId, profile} qui a répondu
+  const direct = (path, opts) => ctx.rest(path, opts);
+  async function viaBridge(route, path, opts) {
+    const b = bridge();
+    return b.api({connectionId: route.connectionId, profile: route.profile, priority: 'foreground', path: PLUGIN_API + path,
+      method: opts?.method || 'GET', ...(opts && 'body' in opts ? {body: opts.body} : {})});
+  }
+  async function rest(path, opts) {
+    const active = h?.state?.profile?.get?.() ?? null, conn = h?.state?.connectionId?.get?.() ?? null;
+    if (via && via.connectionId === conn && via.active === active) return viaBridge(via, path, opts);
+    try { return await direct(path, opts); }
+    catch (e) {
+      const b = bridge();
+      if (!notMounted(e) || !b || typeof b.api !== 'function' || typeof h?.profileRoutes !== 'function') throw e;
+      let routes = [];
+      try { routes = await h.profileRoutes(); } catch { throw e; }
+      const seen = new Set(), cands = routes.filter(r => r && r.connectionId === conn && r.profile && r.profile !== active)
+        .sort((a, b2) => (b2.profile === COORDINATOR) - (a.profile === COORDINATOR) || (b2.primary ? 1 : 0) - (a.primary ? 1 : 0))
+        .filter(r => !seen.has(r.profile) && seen.add(r.profile)).slice(0, 4);
+      for (const r of cands) {
+        try {
+          const out = await viaBridge(r, path, opts);
+          via = {connectionId: r.connectionId, profile: r.profile, active};
+          return out;
+        } catch (e2) { if (!notMounted(e2)) throw e2; }
+      }
+      throw e;
+    }
+  }
+  return new Proxy(ctx, {get(target, key) { if (key === 'rest') return rest; const v = target[key]; return typeof v === 'function' ? v.bind(target) : v; }});
+}
 export async function statusFor(ctx, call = () => ctx.rest('/status'), profile = host.state?.profile?.get?.() ?? null) {
   try { return await call(); }
   catch (e) {
@@ -7616,7 +7655,8 @@ export default {
   id: 'hermes-projects',
   name: DISPLAY_NAME,
   defaultEnabled: false,
-  register(ctx) {
+  register(rawCtx) {
+    const ctx = withProfileFallback(rawCtx);
     ctx.register({id: 'projects-page', area: ROUTES_AREA, data: {path: PATH}, render: () => jsx(ProjectsPage, {ctx})});
     ctx.register({id: 'projects-nav', area: SIDEBAR_NAV_AREA, data: {path: PATH, label: DISPLAY_NAME, codicon: 'folder-library'}});
     // Badge on a project's coordinator row in Chats (Pinned and Recents): one click opens the project.

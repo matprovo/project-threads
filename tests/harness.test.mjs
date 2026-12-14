@@ -165,3 +165,24 @@ test('sélecteur de moteur : « projet (défaut) » + moteurs autorisés, caché
   assert.equal(w.queryByRole('combobox'),null,'only Hermes allowed in this project: no picker');
   w.unmount();
 });
+
+test('profil actif sans le plugin (404 Plugin not found) : la même route est relue sur un autre profil de la connexion', async () => {
+  const calls=[];
+  const ctx={rest:async p=>{calls.push(['rest',p]);throw Error('404: {"detail":"Plugin not found"}');},storage:{get:()=>null},tag:'ctx'};
+  const h={state:{profile:{get:()=>'luc'},connectionId:{get:()=>'local'}},
+    profileRoutes:async()=>[{connectionId:'local',profile:'luc'},{connectionId:'local',profile:'bob'},{connectionId:'local',profile:'default',primary:true},{connectionId:'remote',profile:'default'}]};
+  const bridge={api:async r=>{calls.push(['bridge',r.profile,r.path,r.method]);if(r.profile==='default')return {plugin:'hermes-projects',ok:true};throw Error('404: {"detail":"Plugin not found"}');}};
+  const w=mod.withProfileFallback(ctx,h,()=>bridge);
+  assert.equal(w.tag,'ctx');
+  assert.deepEqual(await w.rest('/status'),{plugin:'hermes-projects',ok:true});
+  assert.deepEqual(calls,[['rest','/status'],['bridge','default','/api/plugins/hermes-projects/status','GET']],'main profile first, same connection');
+  calls.length=0;
+  await w.rest('/settings',{method:'PUT',body:{a:1}});
+  assert.deepEqual(calls,[['bridge','default','/api/plugins/hermes-projects/settings','PUT']],'the profile that answered is kept');
+  // Another error is never masked.
+  const w2=mod.withProfileFallback({rest:async()=>{throw Error('500: boom');}},h,()=>bridge);
+  await assert.rejects(w2.rest('/status'),/500: boom/);
+  // No profile answers: the original error.
+  const w3=mod.withProfileFallback(ctx,h,()=>({api:async()=>{throw Error('404: {"detail":"Plugin not found"}');}}));
+  await assert.rejects(w3.rest('/status'),/Plugin not found/);
+});
