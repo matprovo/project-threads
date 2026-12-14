@@ -101,3 +101,14 @@ setting removes its key (additive, reversible).
 - Delegation notices above the coordinator composer are grouped: one live line per thread (agent, title,
   real state, number of follow-ups, "instruction waiting" while `pending_followups` is not empty) instead
   of one banner per follow-up. The "Delegated to …" card in the conversation shows the same live state.
+
+## Thread summary (0.8.23)
+- The thread header is one readable state line (In progress / Waiting on you / Blocked / Ready for
+  review / Idle / Resolved) with one sentence (the thread's own `hermes-status` note, the live reason,
+  the error, or its summary), then what to do next, then this thread's PRs.
+- Session, repository, branches and commits are folded behind "Details"; Kanban cards behind
+  "N linked cards". A card is linked only when it is in the thread's delegated task (first message) or
+  inside the coordinator's `hermes-delegate` block for this thread; a card merely mentioned in the
+  conversation is not linked.
+- Drop-downs use the Hermes kit `Select` (Radix, native menu tokens) when the SDK exposes it; the
+  fallback `<select>` sets explicit option colours so options stay readable in dark mode.

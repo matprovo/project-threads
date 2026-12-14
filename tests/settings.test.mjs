@@ -24,6 +24,9 @@ const tmp=new URL('./_plugin_settings.gen.mjs',import.meta.url);fs.writeFileSync
 const mod=await import(tmp.href);
 const sdk=await import(new URL(SDK_MOCK,import.meta.url).href);
 const NATIVE=process.env.SDK_MOCK!=='min';
+// Le Select natif (Radix) n'accepte pas '' : le plugin passe par une sentinelle, ramenée ici à ''.
+const EMPTY=NATIVE?'__pt_none__':'';
+const optVals=sel=>[...sel.querySelectorAll('option')].map(o=>o.value===EMPTY?'':o.value);
 
 const REGISTRY={contract:1,updated_at:'2026-12-13T20:00:00Z',implemented:['claude-code','hermes-native'],load_errors:{},engines:{
   'claude-code':{installed:true,version:'2.1.0',auth:{state:'ok',method:'claude.ai',mode:'subscription'},capabilities:{'run.headless':true,'session.resume':true,'turn.cancel':'signal','models.list':false,'network.restrict':'unknown'},unknowns:['usage.quota'],probed_at:'2026-12-13T20:00:00Z'},
@@ -68,7 +71,7 @@ test('General: default coordinator comes from the live roster and is written to 
   const b=backend({settings:{labels:{ops:'Ops'},custom:'kept'}});
   const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'general'}));
   const sel=await waitFor(()=>v.getByLabelText('Default coordinator'));
-  const opts=[...sel.querySelectorAll('option')].map(o=>o.value);
+  const opts=optVals(sel);
   assert.deepEqual(opts,['','ops','scout'],'roster discovered, main profile first');
   fireEvent.change(sel,{target:{value:'scout'}});
   await waitFor(()=>assert.equal(b.doc().default_coordinator_bot,'scout'));
@@ -94,7 +97,7 @@ test('Harnesses: real registry, native always on, default engine only among enab
   assert.match(v.getByTestId('ps-engine-codex').textContent,/No adapter for this engine/);
   assert.match(v.getByTestId('ps-engine-hermes-native').textContent,/always on/);
   let sel=v.getByLabelText('Default engine');
-  assert.deepEqual([...sel.querySelectorAll('option')].map(o=>o.value),['hermes-native'],'only enabled engines are offered');
+  assert.deepEqual(optVals(sel),['hermes-native'],'only enabled engines are offered');
   assert.throws(()=>mod.setDefaultEngine({},'claude-code'),/not enabled/);
   // enable Claude Code, then make it the default
   const sw=v.getByLabelText('Enable Claude Code');
@@ -152,7 +155,7 @@ test('Agents: per-agent engine preference among enabled engines, label saved on 
   const b=backend({settings:{harnesses:{enabled:['hermes-native','claude-code']}}});
   const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'agents'}));
   const pick=await waitFor(()=>v.getByLabelText('Preferred engine — ops'));
-  assert.deepEqual([...pick.querySelectorAll('option')].map(o=>o.value),['','hermes-native','claude-code']);
+  assert.deepEqual(optVals(pick),['','hermes-native','claude-code']);
   fireEvent.change(pick,{target:{value:'claude-code'}});
   await waitFor(()=>assert.equal(b.doc().agents.ops.harness,'claude-code'));
   const name=v.getByLabelText('Name — scout');fireEvent.change(name,{target:{value:'Scout'}});fireEvent.blur(name);
@@ -242,7 +245,7 @@ test('project engines: policy validated, narrows the install, previews the next 
   // UI: the tab lists only engines the install enabled, with the preview line
   const v=render(React.createElement(mod.SettingsEngines,{ctx:f.ctx,p,setNotice(){}}));
   const def=v.getByLabelText(/Project default engine/);
-  assert.deepEqual([...def.querySelectorAll('option')].map(o=>o.value),['','hermes-native','claude-code','codex']);
+  assert.deepEqual(optVals(def),['','hermes-native','claude-code','codex']);
   assert.match(v.getByTestId('pe-preview-ops').textContent,/next thread: Codex \(install\)/);
   fireEvent.change(v.getByLabelText('Engine for Scout in this project'),{target:{value:'claude-code'}});
   fireEvent.click(v.getByTestId('pe-save'));
@@ -410,7 +413,9 @@ test('thread work: PRs, branches, commits and Kanban ids are taken word for word
   assert.deepEqual(w.prs,[{num:'12',url:'https://github.com/acme/app/pull/12'},{num:'481',url:'https://github.com/acme/app/pull/481'}]);
   assert.deepEqual(w.branches,['fix/login-crash','feat/kanban-meta']);
   assert.deepEqual(w.commits,['a1b2c3d4']);
-  assert.deepEqual(w.kanban,['t_8171f55e','t_55c01c3c']);
+  assert.deepEqual(w.kanban,[]);   // cards merely mentioned in the conversation are NOT attached
+  const task=mod.threadWork({},{messages:[{role:'user',content:'Corrige le login (carte t_8171f55e).'},{role:'user',content:'Voir aussi t_55c01c3c'},msg('t_aaaaaaaa')]},{},['t_bbbbbbbb']);
+  assert.deepEqual(task.kanban,['t_8171f55e','t_bbbbbbbb']);   // the delegated task (first message) + the coordinator's delegation block
   // no GitHub repo on the project → "PR #481" stays a label without a link
   const plain=mod.threadWork({},{messages:[msg('ouvert la PR #481')]},{});
   assert.deepEqual(plain.prs,[{num:'481',url:''}]);
@@ -425,7 +430,7 @@ test('thread work: PRs, branches, commits and Kanban ids are taken word for word
 
 test('thread Kanban: linked native cards read-only by exact id; hidden when the Kanban is not readable',async()=>{
   const msg=t=>({role:'assistant',content:t});
-  const view={messages:[msg('Created t_8171f55e and t_55c01c3c; t_00000000 was a typo.')]};
+  const view={messages:[{role:'user',content:'Task: cards t_8171f55e and t_55c01c3c; t_00000000 was a typo.'}]};
   const asked=[];let opened=0;
   const p={kanbanCards:async ids=>{asked.push(ids);return {available:true,tasks:[
     {id:'t_8171f55e',title:'Fix CRM login',status:'running',assignee:'ops',board:'default'},
@@ -459,7 +464,7 @@ test('thread Kanban: active cards are re-read while the thread stays idle, and p
   mod.setKanbanRefreshMs(25);
   let n=0;
   const p={kanbanCards:async()=>{n++;return {available:true,tasks:[{id:'t_8171f55e',title:'Fix',status:n>=2?'done':'running',assignee:null,board:'default'}]};}};
-  const v=render(React.createElement(mod.ThreadKanban,{p,rec:{status:'idle'},view:{messages:[{role:'assistant',content:'card t_8171f55e'}]},project:{}}));
+  const v=render(React.createElement(mod.ThreadKanban,{p,rec:{status:'idle'},view:{messages:[{role:'user',content:'card t_8171f55e'}]},project:{}}));
   await waitFor(()=>assert.match(v.getByTestId('thread-kanban').textContent,/Done/));
   assert.equal(v.queryByTestId('thread-kanban-elsewhere'),null);
   const after=n; await new Promise(r=>setTimeout(r,120));
@@ -521,7 +526,7 @@ test('project Kanban cache: more than 12 linked cards are all read, in batches, 
   const project={threads:{th1:{bot:'ops',title:'T',status:'idle',updated_at:new Date().toISOString()}},chantiers:{}};
   const main={messages:[{role:'assistant',content:coordIds.join(' ')}]};
   const calls=[];let cache=null;
-  const p={state:{project,views:{main,th1:{messages:[{role:'assistant',content:'working on '+threadCard}]}},kanban:{}},
+  const p={state:{project,views:{main,th1:{messages:[{role:'user',content:'working on '+threadCard}]}},kanban:{}},
     kanbanCards:async ids=>{calls.push(ids);return {available:true,tasks:ids.map(id=>({id,status:id===threadCard?'running':'todo'}))};},
     setKanban:tasks=>{cache=tasks;const m={};for(const c of tasks)m[c.id]=c;p.state.kanban=m;}};
   function Probe(){mod.useProjectKanban(p);return null;}

@@ -169,7 +169,10 @@ test('Claude-like journey: cards → project, Agent principal centre, thread rig
   f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:20,payload:{text:'Alice a listé trois mots : voir le fil.'}});
   await until(()=>pc.state.views.main.running===false);
   // back to list
-  { const tm=v.getByTestId('thread-meta'); for(const c of ['agent','engine','state','session'])assert.ok(tm.querySelector('[data-chip="'+c+'"]'),c); assert.match(tm.textContent,/Hermes Native/); assert.ok(document.querySelector('[data-selectable-text="true"][data-session]'),'native selectable scope'); }
+  { const sm=v.getByTestId('thread-summary'); assert.ok(v.getByTestId('thread-state')); assert.ok(v.getByTestId('thread-next').textContent.length>0);
+    assert.equal(sm.querySelector('[data-testid="thread-details"]'),null);   // details folded by default
+    fireEvent.click(v.getByTestId('toggle-details')); assert.match(v.getByTestId('thread-details').textContent,/Hermes Native/);
+    assert.ok(document.querySelector('[data-selectable-text="true"][data-session]'),'native selectable scope'); }
   fireEvent.click(v.getByRole('button',{name:'Retour aux fils'}));
   await waitFor(()=>v.getByRole('region',{name:'Inactifs'}));assert.ok(within(v.getByRole('region',{name:'Inactifs'})).getByText('un deux trois'));
   // context
@@ -684,6 +687,10 @@ test('top controls are no-drag and the header reserves the native window-control
   const cv = render(React.createElement(mod.CoordinatorBotPicker, {p, setNotice: () => {}}));
   const sel = cv.getByRole('combobox', {name: 'Bot du coordinateur'});
   assert.equal(sel.getAttribute('data-app-region'), 'no-drag');
+  // Kit natif : le Select de Hermes (menu aux jetons natifs, lisible en thème sombre) ; sinon <select>
+  // avec color-scheme et des options aux couleurs explicites (« blanc sur blanc » sinon).
+  if (process.env.SDK_MOCK !== 'min') assert.equal(sel.getAttribute('data-slot'), 'select');
+  else { assert.equal(sel.style.colorScheme, 'light dark'); assert.ok(sel.querySelector('option').getAttribute('style').includes('--ui-text-primary')); }
   assert.equal(cv.getByRole('combobox', {name: 'Bot du coordinateur'}).value, 'alice');
   cv.unmount();
   // Le pilote reste verrouillé : pas de sélecteur de coordinateur.
