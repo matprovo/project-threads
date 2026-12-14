@@ -77,6 +77,7 @@ test('external engine: the Desktop hands the directive to the supervisor, create
   // The coordinator knows the engine a new thread will use and that the bot does not choose it.
   assert.match(first,/un nouveau fil tourne sur Claude Code/);
   assert.match(first,/ne choisis jamais un bot parce que son nom évoque un moteur/);
+  assert.match(first,/tourne en TON nom/);
   const before=f.calls.filter(c=>c[1]==='session.create').length;
   f.emit({type:'message.complete',session_id:p.state.views.main.runtime,profile:'default',seq:5,payload:{text:'```hermes-delegate\n{"bot":"alice","chantier":"export","title":"Export","task":"Corrige."}\n```'}});
   await until(()=>p.state.delegations?.some(d=>d.handoff==='claude-code'));
@@ -87,7 +88,7 @@ test('external engine: the Desktop hands the directive to the supervisor, create
   assert.equal(keys.length,1);
   const ph=p.record(keys[0]);
   assert.equal(ph.harness,'claude-code');assert.equal(ph.status,'creating');assert.equal(ph.created_by,'desktop');
-  assert.equal(ph.session_id,null);assert.equal(ph.bot,'alice');assert.equal(ph.title,'Export');assert.match(ph.ref,/./);
+  assert.equal(ph.session_id,null);assert.equal(ph.bot,'default','credited to the coordinator');assert.equal(ph.delegated_bot,'alice');assert.equal(ph.title,'Export');assert.match(ph.ref,/./);
   assert.ok(mod.isExternal(ph));
   assert.ok(!(p.state.project.main.delegated_refs||[]).length,'not marked done: the supervisor runs and records it');
   // Same directive seen again (reload): no second placeholder.

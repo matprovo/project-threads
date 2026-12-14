@@ -1262,7 +1262,10 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
             stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))
             workdir = proj.get('workdir') if isinstance(proj.get('workdir'), str) and proj.get('workdir') else str(pj.parent)
             harness = res['harness'] or res['refused']['harness']
-            rec = {'session_id': None, 'bot': d['bot'], 'harness': harness, 'status': 'creating', 'title': title, 'summary': '',
+            # A thread on an external engine is credited to the project's coordinator: the CLI answers
+            # and signs in its name (the bot the directive named stays for reference).
+            owner = coord_bot(proj, conf) if BOT.match(coord_bot(proj, conf)) else d['bot']
+            rec = {'session_id': None, 'bot': owner, 'delegated_bot': d['bot'], 'harness': harness, 'status': 'creating', 'title': title, 'summary': '',
                    'cwd': workdir, 'created_at': stamp, 'updated_at': stamp, 'created_by': 'supervisor', 'ref': ref,
                    'chantier': slug, 'report_pending': True, 'resolved_by': res['resolved_by'], 'permission': res['permission']}
             if old_key:
@@ -1288,7 +1291,7 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                 engine_name = getattr(HX.adapter(harness, conf), 'label', '') or harness
             except HX.HarnessError:
                 engine_name = harness
-            prompt = T['identity'].format(bot=label(d['bot'], conf), engine=engine_name) + context_block(pid, proj, pj.parent, lang)
+            prompt = T['identity'].format(bot=label(owner, conf), engine=engine_name) + context_block(pid, proj, pj.parent, lang)
             if old:
                 prompt += T['continues'].format(title=old.get('title') or old_key, h=thread_harness(old),
                                                summary=old.get('summary') or '-')

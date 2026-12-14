@@ -1322,7 +1322,8 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                              and stat.S_ISDIR(os.stat(e, dir_fd=fd, follow_symlinks=False).st_mode))
             finally:
                 os.close(fd)
-        return {'plugin': 'hermes-projects', 'version': PLUGIN_VERSION, 'multiproject': True, 'machine': socket.gethostname(),
+        # Read on every call: a frontend-only update changes plugin.yaml without re-importing this module.
+        return {'plugin': 'hermes-projects', 'version': _plugin_version(), 'multiproject': True, 'machine': socket.gethostname(),
                 'update_url': PLUGIN_UPDATE_URL,
                 'root': str(base), 'legacy_root': str(pilot) if has_pilot() else None, 'files': sorted(FILES), 'projects': ids,
                 'settings': settings(), 'workdir': True, 'lifecycle': True, 'media': True, 'inbox_enabled': inbox_token(base.parent) is not None, 'inbox_claim': True, 'settings_page': SETTINGS_SCHEMA,

@@ -25,7 +25,7 @@ class External(TS.Supervisor):
         self.fake({})
 
     def settings(self, extra):
-        (self.root / 'settings.json').write_text(json.dumps({'labels': {'alice': 'Alice'}, 'language': 'fr', **extra}))
+        (self.root / 'settings.json').write_text(json.dumps({'labels': {'alice': 'Alice', 'default': 'Coordo'}, 'language': 'fr', **extra}))
 
     def fake(self, cfg):
         (self.tmp / 'fake-claude.json').write_text(json.dumps(cfg))
@@ -51,7 +51,8 @@ class External(TS.Supervisor):
         self.assertEqual(self.run_script(), 0)
         self.assertEqual(self.creates(), [], 'no Hermes Native thread for an external directive')
         (key, rec), = self.proj()['threads'].items()
-        self.assertEqual((rec['harness'], rec['bot'], rec['resolved_by'], rec['permission']), ('claude-code', 'alice', 'global', 'workspace-write'))
+        # Credited to the project's coordinator (the CLI answers in its name); the named bot is kept.
+        self.assertEqual((rec['harness'], rec['bot'], rec['delegated_bot'], rec['resolved_by'], rec['permission']), ('claude-code', 'default', 'alice', 'global', 'workspace-write'))
         self.assertIsNone(rec['session_id'], 'no fake Hermes session for an external thread')
         sid = rec['harness_session']['session_id']
         self.assertEqual(self.proj()['chantiers'], {'export-csv': key})
@@ -62,16 +63,16 @@ class External(TS.Supervisor):
         self.assertNotIn('ANTHROPIC_API_KEY', self.runs()[0]['env'])
         # The thread knows whose it is: a persona from the person's own engine config never renames it.
         first = json.loads((self.tmp / 'claude-prompts.log').read_text().splitlines()[0])
-        self.assertTrue(first.startswith('Tu es Alice, l’agent de ce projet'), first[:120])
+        self.assertTrue(first.startswith('Tu es Coordo, l’agent de ce projet'), first[:120])
         self.assertIn('le fil tourne sur Claude Code', first)
         self.run_script()                                   # settles the run, then reports it
         rec = self.proj()['threads'][key]
         self.assertEqual((rec['status'], rec['run_state']), ('idle', 'completed'))
         reports = [s for s in self.sent() if '[THREAD REPORT' in s['text']]
         self.assertEqual(len(reports), 1)
-        self.assertIn('thread=%s bot=alice status=done' % key, reports[0]['text'])
+        self.assertIn('thread=%s bot=default status=done' % key, reports[0]['text'])
         self.assertIn('Export corrigé', reports[0]['text'])
-        self.assertIn('Alice · claude-code', reports[0]['text'])
+        self.assertIn('Coordo · claude-code', reports[0]['text'])
         self.coord.execute('INSERT INTO messages (session_id, role, content) VALUES (?,?,?)', ('main-1', 'user', reports[0]['text']))
         self.coord.commit()
         self.run_script()

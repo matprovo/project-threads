@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.8.25';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.8.27';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -66,12 +66,12 @@ export const engineLabel = id => ENGINE_LABELS[id] || String(id || '');
 const externalEngines = () => (SETTINGS.harnesses?.enabled || []).filter(h => h !== NATIVE_HARNESS);
 // Ce que le coordinateur doit savoir des moteurs : celui d'un nouveau fil dans ce projet, les bots qui
 // font exception (préférence d'agent), et que le bot ne choisit pas le moteur.
-export function coordinatorEngines(project, bots) {
+export function coordinatorEngines(project, bots, coord = '') {
   const engine = preferredHarness(SETTINGS, project, '', null)[0];
   const odd = (bots || []).filter(b => typeof b === 'string').map(b => [b, preferredHarness(SETTINGS, project, b, null)[0]]).filter(([, h]) => h !== engine);
   return t('prompt.harnesses', {engine: engineLabel(engine), bot: project?.default_bot || t('prompt.botPlaceholder'),
     exceptions: odd.length ? t('prompt.harnessExceptions', {list: odd.map(([b, h]) => botLabel(b) + ' → ' + engineLabel(h)).join(', ')}) : '',
-    list: [NATIVE_HARNESS, ...externalEngines()].join(', ')});
+    list: [NATIVE_HARNESS, ...externalEngines()].join(', ')}) + (coord ? ' ' + t('prompt.harnessOwner', {coord: botLabel(coord)}) : '');
 }
 // Politique de moteurs d'un projet, validée avant écriture (mêmes valeurs que scripts/pt_harness.py
 // project_harness). allowed = null : tous les moteurs activés globalement ; Hermes Native y est toujours.
@@ -480,6 +480,7 @@ export const MESSAGES = {
     'deleg.untitled': 'New thread',
     'prompt.harnesses': 'Execution engines: each thread has a bot (the Hermes agent it is credited to) and an engine (what actually runs it). The engine comes from the settings, NOT from the bot: in this project, a new thread runs on {engine}{exceptions}. Pick the bot for the work (by default {bot}); never pick a bot because its name evokes an engine. To run one thread on another engine, add "harness":"<id>" to its hermes-delegate block (available: {list}), only when the person asks for that engine. When you delegate, just say which thread you open and on which engine, e.g. “I am opening the thread “Title” on {engine}.”',
     'prompt.harnessExceptions': ' (except {list})',
+    'prompt.harnessOwner': 'A thread on an engine other than Hermes runs in YOUR name ({coord}): it answers and signs as {coord}, whatever bot the block names.',
     'ext.noRun': 'No run for this thread yet.',
     'ext.state': '{engine}: {state}',
     'ext.session': 'Provider session: {id}',
@@ -1474,6 +1475,7 @@ export const MESSAGES = {
     'deleg.untitled': 'Nouveau fil',
     'prompt.harnesses': 'Moteurs d’exécution : chaque fil a un bot (l’agent Hermes à qui il est attribué) et un moteur (ce qui fait réellement le travail). Le moteur vient des réglages, PAS du bot : dans ce projet, un nouveau fil tourne sur {engine}{exceptions}. Choisis le bot selon le travail (par défaut {bot}) ; ne choisis jamais un bot parce que son nom évoque un moteur. Pour faire tourner un fil sur un autre moteur, ajoute "harness":"<id>" à son bloc hermes-delegate (disponibles : {list}), seulement si la personne demande ce moteur. Quand tu délègues, dis simplement quel fil tu ouvres et sur quel moteur, par ex. « J’ouvre le fil « Titre » sur {engine}. »',
     'prompt.harnessExceptions': ' (sauf {list})',
+    'prompt.harnessOwner': 'Un fil sur un autre moteur que Hermes tourne en TON nom ({coord}) : il répond et signe comme {coord}, quel que soit le bot nommé dans le bloc.',
     'ext.noRun': 'Pas encore d’exécution pour ce fil.',
     'ext.state': '{engine} : {state}',
     'ext.session': 'Session du fournisseur : {id}',
@@ -2882,7 +2884,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     if (forCoordinator) {
       const roster = (state.availableBots?.length ? state.availableBots : (state.project?.bots || [])).map(botLabel).join(', ');
       extra = '\n\n' + t('prompt.coordinator', {bot: state.project?.default_bot || t('prompt.botPlaceholder'), roster: roster || t('prompt.noneYet')});
-      if (externalEngines().length) extra += '\n' + coordinatorEngines(state.project, state.availableBots?.length ? state.availableBots : (state.project?.bots || []));
+      if (externalEngines().length) extra += '\n' + coordinatorEngines(state.project, state.availableBots?.length ? state.availableBots : (state.project?.bots || []), coordinatorBot());
       extra += '\n' + t('prompt.threadActions');
     } else extra = '\n\n' + t('prompt.threadStatus');
     extra += '\n\n' + autonomyPolicy(state.project);
@@ -3155,11 +3157,11 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
           await update(p => {
             if (Object.values(p.threads || {}).some(r => r && r.ref === ref)) return;
             if (!p.threads || typeof p.threads !== 'object') p.threads = {};
-            p.threads[key] = {session_id: null, bot: d.bot, harness: engine, status: 'creating', title, summary: t('ext.waitingStart', {engine: engineLabel(engine)}),
+            p.threads[key] = {session_id: null, bot: coordinatorBot(), delegated_bot: d.bot, harness: engine, status: 'creating', title, summary: t('ext.waitingStart', {engine: engineLabel(engine)}),
               created_at: now(), updated_at: now(), created_by: 'desktop', ref, chantier: projectSlug(d.chantier) || ''};
           }).catch(() => { key = ''; });
         }
-        noteDelegation({key: key || undefined, bot: d.bot, title: d.title, handoff: engine});
+        noteDelegation({key: key || undefined, bot: coordinatorBot(), title: d.title, handoff: engine});
       }
       return;
     }
@@ -7612,11 +7614,34 @@ export function ProjectRowBadge({ctx, sessionId}) {
   return jsx(Ghost, {icon: 'folder-library', label: t('pin.openProject', {name: hit.name}), onClick: go, onMouseDown: e => e.stopPropagation(), style: {width: 16, height: 16, color: 'var(--ui-text-tertiary)'}});
 }
 
+// ctx.rest follows the ACTIVE agent's profile. Hermes serves this plugin's routes only in the profiles
+// where it is enabled: with another agent active (seen on the GX10), every call answered
+// 404 {"detail":"Plugin not found"} and the settings page and the projects showed nothing. Then the
+// same request goes, through the native bridge, to Hermes' root profile on the same connection.
+export const PLUGIN_NOT_FOUND = /\b404\b[^]*Plugin not found|Plugin not found[^]*\b404\b/i;
+export function withRootProfileFallback(ctx, h = host, bridge = desktopBridge) {
+  if (!ctx || typeof ctx.rest !== 'function' || ctx.__ptRootFallback) return ctx;
+  const own = ctx.rest.bind(ctx);
+  ctx.rest = async (path, opts = {}) => {
+    try { return await own(path, opts); }
+    catch (e) {
+      const b = bridge();
+      if (!PLUGIN_NOT_FOUND.test(String(e?.message || e || '')) || !b || typeof b.api !== 'function') throw e;
+      const connectionId = h?.state?.connectionId?.get?.() ?? undefined;
+      return b.api({connectionId, profile: COORDINATOR, priority: 'foreground', path: '/api/plugins/hermes-projects' + path,
+        method: opts.method || 'GET', ...(opts.body !== undefined ? {body: opts.body} : {})});
+    }
+  };
+  ctx.__ptRootFallback = true;
+  return ctx;
+}
+
 export default {
   id: 'hermes-projects',
   name: DISPLAY_NAME,
   defaultEnabled: false,
   register(ctx) {
+    withRootProfileFallback(ctx);
     ctx.register({id: 'projects-page', area: ROUTES_AREA, data: {path: PATH}, render: () => jsx(ProjectsPage, {ctx})});
     ctx.register({id: 'projects-nav', area: SIDEBAR_NAV_AREA, data: {path: PATH, label: DISPLAY_NAME, codicon: 'folder-library'}});
     // Badge on a project's coordinator row in Chats (Pinned and Recents): one click opens the project.
