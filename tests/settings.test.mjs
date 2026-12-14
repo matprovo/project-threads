@@ -53,15 +53,15 @@ function backend({settings={}, sha='s0', harnesses=REGISTRY, conflictOnce=false}
   return {ctx,calls,store,doc:()=>doc,puts:()=>calls.filter(c=>c[0]==='PUT')};
 }
 
-test('registered natively in Settings ▸ Plugins with seven pages, else through the area, else a dialog fallback',()=>{
+test('registered natively in Settings ▸ Plugins with five pages (General + 4), else through the area, else a dialog fallback',()=>{
   const pages=[];const viaPage={registerSettingsPage:p=>pages.push(p),storage:{get:(k,d)=>d,set(){}},register(){}};
   assert.equal(mod.registerPluginSettings(viaPage),'page');
   assert.equal(pages[0].title,'Project Threads');
-  assert.deepEqual(pages[0].children.map(c=>c.id),['harnesses','agents','execution','appearance','security','diagnostics']);
+  assert.deepEqual(pages[0].children.map(c=>c.id),['harnesses','projects','appearance','diagnostics']);
   assert.ok(pages[0].children.every(c=>typeof c.render==='function'&&c.title));
   const regs=[];const viaArea={register:c=>regs.push(c),storage:{get:(k,d)=>d,set(){}}};
   assert.equal(mod.registerPluginSettings(viaArea,{SETTINGS_PLUGINS_AREA:'settings.plugins'}),'area');
-  assert.equal(regs[0].area,'settings.plugins');assert.equal(regs[0].data.children.length,6);
+  assert.equal(regs[0].area,'settings.plugins');assert.equal(regs[0].data.children.length,4);
   assert.equal(mod.registerPluginSettings({register(){},storage:{get:(k,d)=>d,set(){}}},{}),'none');
   let opened=0;assert.equal(mod.openPluginSettings({},()=>opened++,{}),'dialog');assert.equal(opened,1);
 });
@@ -95,14 +95,14 @@ test('Harnesses: real registry, native always on, default engine only among enab
   assert.match(v.getByTestId('ps-engine-codex').textContent,/not installed/);
   assert.match(v.getByTestId('ps-engine-codex').textContent,/No adapter for this engine/);
   assert.match(v.getByTestId('ps-engine-hermes-native').textContent,/always on/);
-  let sel=v.getByLabelText('Default engine');
+  let sel=v.getByLabelText('Engine for new projects');
   assert.deepEqual(optVals(sel),['hermes-native'],'only enabled engines are offered');
   assert.throws(()=>mod.setDefaultEngine({},'claude-code'),/not enabled/);
   // enable Claude Code, then make it the default
   const sw=v.getByLabelText('Enable Claude Code');
   NATIVE?fireEvent.click(sw):fireEvent.click(sw);
   await waitFor(()=>assert.deepEqual(b.doc().harnesses.enabled,['hermes-native','claude-code']));
-  sel=v.getByLabelText('Default engine');
+  sel=v.getByLabelText('Engine for new projects');
   await waitFor(()=>assert.ok([...sel.querySelectorAll('option')].some(o=>o.value==='claude-code')));
   fireEvent.change(sel,{target:{value:'claude-code'}});
   await waitFor(()=>assert.equal(b.doc().harnesses.default,'claude-code'));
@@ -182,27 +182,34 @@ test('a concurrent writer is reread and our change reapplied (compare-and-swap)'
   assert.equal(b.puts().length,2);
 });
 
-test('Agents: per-agent engine preference among enabled engines, label saved on blur',async()=>{
+test('Project settings: who does what, agents offered without any per-agent engine, label saved on blur',async()=>{
   const b=backend({settings:{harnesses:{enabled:['hermes-native','claude-code']}}});
-  const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'agents'}));
-  const pick=await waitFor(()=>v.getByLabelText('Preferred engine — ops'));
-  assert.deepEqual(optVals(pick),['','hermes-native','claude-code']);
-  fireEvent.change(pick,{target:{value:'claude-code'}});
-  await waitFor(()=>assert.equal(b.doc().agents.ops.harness,'claude-code'));
+  const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'projects'}));
+  await waitFor(()=>v.getByTestId('ps-agent-ops'));
+  const roles=v.getByTestId('ps-roles').textContent;
+  for(const r of ['Plugin host','Coordinator','Agents','Engine','Model'])assert.match(roles,new RegExp(r));
+  assert.equal(v.queryByLabelText('Preferred engine — ops'),null,'no engine choice per agent: one engine per project');
+  assert.ok(v.getByTestId('ps-project-gear'));
+  fireEvent.click(v.getByLabelText('Hidden — scout'));
+  await waitFor(()=>assert.deepEqual(b.doc().hidden_bots,['scout']));
   const name=v.getByLabelText('Name — scout');fireEvent.change(name,{target:{value:'Scout'}});fireEvent.blur(name);
   await waitFor(()=>assert.equal(b.doc().labels.scout,'Scout'));
+  assert.ok(!b.calls.some(c=>/\/projects/.test(c[1])),'install settings never touch a project');
 });
 
-test('Security: permission ceiling and unavailable policy, banner, secret refusal explained',async()=>{
+test('Harnesses: permission ceiling, no automatic fallback, security banner, secret refusal explained',async()=>{
   const b=backend();
-  const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'security'}));
+  const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'harnesses'}));
   await waitFor(()=>v.getByTestId('ps-security-banner'));
   assert.match(v.getByTestId('ps-security-banner').textContent,/never replace them/);
+  assert.ok(v.getByTestId('ps-no-fallback'));
+  assert.equal(v.queryByText('Fail'),null,'no unavailable policy to pick: never a fallback');
   fireEvent.click(v.getByText('Read only'));
   await waitFor(()=>assert.equal(b.doc().harnesses?.permission,'read-only'));
-  fireEvent.click(v.getByText('Fail'));
-  await waitFor(()=>assert.equal(b.doc().harnesses?.on_unavailable,'fail'));
   assert.match(mod.settingsError(Error('422: settings.secret')),/never hold a token/);
+  // legacy page ids still render (old links)
+  const w=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'security'}));
+  await waitFor(()=>assert.ok(w.getAllByTestId('ps-security-banner').length>=1));
 });
 
 test('Appearance: per-Desktop preferences read by the project view',async()=>{

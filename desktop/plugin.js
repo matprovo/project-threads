@@ -903,6 +903,7 @@ export const MESSAGES = {
     'ps.page.general': 'General',
     'ps.page.harnesses': 'Harnesses',
     'ps.page.agents': 'Agents',
+    'ps.page.projects': 'Project settings',
     'ps.page.execution': 'Execution',
     'ps.page.appearance': 'Appearance',
     'ps.page.security': 'Security',
@@ -947,8 +948,9 @@ export const MESSAGES = {
     'ps.h.noContract': 'This plugin backend has no adapter contract yet (older than 0.8.1): only Hermes Native is available. Update the plugin on the machine that runs the sessions.',
     'ps.h.notProbed': 'not tested yet',
     'ps.h.notImplemented': 'No adapter for this engine in this plugin version yet: it cannot run work.',
-    'ps.h.default': 'Default engine',
-    'ps.h.defaultHint': 'Used for NEW work when neither the thread, the agent nor the project chooses. Existing projects, threads and sessions keep their engine.',
+    'ps.h.default': 'Engine for new projects',
+    'ps.h.defaultHint': 'A new project starts on this engine; each project then has ONE engine for all its new threads, changed in its own settings. Existing projects, threads and sessions keep theirs.',
+    'ps.h.noFallback': 'No automatic fallback: when a project’s engine is not ready, its new thread waits and says why. Nothing moves to another provider on its own.',
     'ps.h.notEnabled': '{engine} is not enabled.',
     'ps.h.engines': 'Engines',
     'ps.h.test': 'Re-detect',
@@ -999,6 +1001,20 @@ export const MESSAGES = {
     'ps.h.binary': 'Program path',
     'ps.h.binaryHint': 'Empty = automatic search (PATH, ~/.local/bin, npm, nvm, Homebrew…). Only “--version” is run to check it.',
     'ps.h.noSecrets': 'No token or key is ever stored here. Each engine keeps its own sign-in.',
+    'ps.projects.intro': 'What new projects start with. Each project then has its own settings (gear in the project): coordinator, agents, engine and model, context and repository, workspace, limits and permissions.',
+    'ps.projects.roles': 'Who does what',
+    'ps.role.host': 'Plugin host',
+    'ps.role.hostHint': 'The Hermes profile where Project Threads is enabled. It only serves the pages; it is not an agent of your projects.',
+    'ps.role.coordinator': 'Coordinator',
+    'ps.role.coordinatorHint': 'A Hermes agent chosen per project. It keeps its own Bot Chat, memory, tools and model outside the project.',
+    'ps.role.agents': 'Agents',
+    'ps.role.agentsHint': 'The Hermes profiles a project allows; a thread is credited to one of them.',
+    'ps.role.engine': 'Engine',
+    'ps.role.engineHint': 'What runs a project’s new threads: Hermes Native or one external CLI, ONE per project.',
+    'ps.role.model': 'Model',
+    'ps.role.modelHint': 'Native threads: the agent’s Hermes model. External engine: the model and level chosen in the project, never the coordinator’s.',
+    'ps.projects.agents': 'Agents offered to new projects',
+    'ps.projects.perProject': 'Settings of one project: open it, then the gear. Nothing here changes an existing project.',
     'ps.agents.intro': 'Profiles discovered from your Hermes roster on this connection. Models, skills and tools of a profile are set in Hermes.',
     'ps.agents.noRoster': 'No profile reachable on this connection. Open the Desktop on the machine that runs the bots, or check the connection.',
     'ps.agents.main': 'main profile',
@@ -1909,6 +1925,7 @@ export const MESSAGES = {
     'ps.page.general': 'Général',
     'ps.page.harnesses': 'Moteurs',
     'ps.page.agents': 'Agents',
+    'ps.page.projects': 'Réglages des projets',
     'ps.page.execution': 'Exécution',
     'ps.page.appearance': 'Apparence',
     'ps.page.security': 'Sécurité',
@@ -1953,8 +1970,9 @@ export const MESSAGES = {
     'ps.h.noContract': 'Ce backend du plugin n’a pas encore le contrat d’adaptateurs (antérieur à 0.8.1) : seul Hermes Native est disponible. Mets le plugin à jour sur la machine qui fait tourner les sessions.',
     'ps.h.notProbed': 'pas encore testé',
     'ps.h.notImplemented': 'Pas encore d’adaptateur pour ce moteur dans cette version du plugin : il ne peut pas exécuter de travail.',
-    'ps.h.default': 'Moteur par défaut',
-    'ps.h.defaultHint': 'Utilisé pour les NOUVEAUX travaux quand ni le fil, ni l’agent, ni le projet ne choisit. Les projets, fils et sessions existants gardent leur moteur.',
+    'ps.h.default': 'Moteur des nouveaux projets',
+    'ps.h.defaultHint': 'Un nouveau projet démarre sur ce moteur ; chaque projet a ensuite UN moteur pour tous ses nouveaux fils, réglé dans ses propres réglages. Les projets, fils et sessions existants gardent le leur.',
+    'ps.h.noFallback': 'Aucun repli automatique : quand le moteur d’un projet n’est pas prêt, son nouveau fil attend et dit pourquoi. Rien ne passe tout seul chez un autre fournisseur.',
     'ps.h.notEnabled': '{engine} n’est pas activé.',
     'ps.h.engines': 'Moteurs',
     'ps.h.test': 'Re-détecter',
@@ -2005,6 +2023,20 @@ export const MESSAGES = {
     'ps.h.binary': 'Chemin du programme',
     'ps.h.binaryHint': 'Vide = recherche automatique (PATH, ~/.local/bin, npm, nvm, Homebrew…). Seul « --version » est lancé pour le vérifier.',
     'ps.h.noSecrets': 'Aucun jeton ni clé n’est jamais stocké ici. Chaque moteur garde sa propre connexion.',
+    'ps.projects.intro': 'Ce avec quoi démarre un nouveau projet. Chaque projet a ensuite ses propres réglages (roue dentée dans le projet) : coordinateur, agents, moteur et modèle, contexte et dépôt, espace de travail, limites et permissions.',
+    'ps.projects.roles': 'Qui fait quoi',
+    'ps.role.host': 'Hôte du plugin',
+    'ps.role.hostHint': 'Le profil Hermes où Project Threads est activé. Il sert seulement les pages ; ce n’est pas un agent de tes projets.',
+    'ps.role.coordinator': 'Coordinateur',
+    'ps.role.coordinatorHint': 'Un agent Hermes choisi par projet. Il garde hors du projet son Bot Chat, sa mémoire, ses outils et son modèle.',
+    'ps.role.agents': 'Agents',
+    'ps.role.agentsHint': 'Les profils Hermes autorisés dans un projet ; un fil est attribué à l’un d’eux.',
+    'ps.role.engine': 'Moteur',
+    'ps.role.engineHint': 'Ce qui exécute les nouveaux fils d’un projet : Hermes Native ou un CLI externe, UN seul par projet.',
+    'ps.role.model': 'Modèle',
+    'ps.role.modelHint': 'Fils natifs : le modèle Hermes de l’agent. Moteur externe : le modèle et le niveau choisis dans le projet, jamais ceux du coordinateur.',
+    'ps.projects.agents': 'Agents proposés aux nouveaux projets',
+    'ps.projects.perProject': 'Réglages d’un projet : ouvre-le, puis la roue dentée. Rien ici ne modifie un projet existant.',
     'ps.agents.intro': 'Profils découverts dans ton roster Hermes sur cette connexion. Modèles, skills et outils d’un profil se règlent dans Hermes.',
     'ps.agents.noRoster': 'Aucun profil joignable sur cette connexion. Ouvre le Desktop sur la machine des bots, ou vérifie la connexion.',
     'ps.agents.main': 'profil principal',
@@ -7048,8 +7080,10 @@ const META = {display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12
 // pour ce que le superviseur et le backend lisent ; ctx.storage (par Desktop) pour l'apparence.
 // Moteurs : GET /harnesses (contrat d'adaptateurs, scripts/pt_harness.py). Backend plus ancien → seul
 // Hermes Native est montré, avec la raison ; aucun état de moteur n'est jamais inventé.
-export const SETTINGS_PAGES = ['general', 'harnesses', 'agents', 'execution', 'appearance', 'security', 'diagnostics'];
-const PAGE_ICONS = {general: 'settings-gear', harnesses: 'server-process', agents: 'organization', execution: 'run-all', appearance: 'symbol-color', security: 'shield', diagnostics: 'pulse'};
+// Five pages (0.9.0): General, Harnesses, Project settings, Appearance, Diagnostics. The former Agents,
+// Execution and Security pages live inside them (old ids still render, for links and tests).
+export const SETTINGS_PAGES = ['general', 'harnesses', 'projects', 'appearance', 'diagnostics'];
+const PAGE_ICONS = {general: 'settings-gear', harnesses: 'server-process', projects: 'folder-library', appearance: 'symbol-color', diagnostics: 'pulse'};
 export const NATIVE_ENGINE = 'hermes-native';
 // Libellé complet dans les réglages (« Hermes Native ») ; ailleurs, engineLabel (contrat).
 export const harnessLabel = id => id === NATIVE_ENGINE ? 'Hermes Native' : engineLabel(id);
@@ -7311,7 +7345,8 @@ function PSGeneral({ctx}) {
         onChange: e => { const n = Math.round(Number(e.target.value)); if (n >= 1 && n <= 20) save(d => setPath(d, ['delegation', 'max_auto_rounds'], n === MAX_AUTO_ROUNDS ? undefined : n)); }})}),
     jsx(Toggle, {testid: 'ps-return-bot-chat', label: t('ps.general.return'), description: t('ps.general.returnHint'), checked: ret, disabled: !st.meta,
       onChange: on => save(d => setPath(d, ['mandates', 'return_to_bot_chat'], on ? undefined : false))}),
-    jsx(Note, {children: t('ps.general.notifyNote')})
+    jsx(Note, {children: t('ps.general.notifyNote')}),
+    ...executionRows(st)
   ]});
 }
 
@@ -7459,12 +7494,17 @@ function PSHarnesses({ctx}) {
       jsx(Heading, {children: t('ps.h.engines')}), jsx('span', {style: {flex: 1}}),
       reg.missing ? null : jsx(Ghost, {icon: 'refresh', disabled: probing, onClick: redetect, children: probing ? t('ps.h.testing') : t('ps.h.test')})]}),
     ...reg.engines.map(e => jsx(EngineCard, {e, conf, st, store}, e.id)),
+    jsx(Heading, {children: t('ps.sec.engines')}),
+    jsx('div', {'data-testid': 'ps-security-banner', role: 'note', style: {padding: '8px 10px', borderRadius: 6, background: 'var(--ui-bg-tertiary, var(--ui-control-active-background))', ...S.small, color: 'var(--ui-text-secondary)'}, children: t('ps.sec.banner')}),
+    jsx(Row, {testid: 'ps-permission', title: t('ps.sec.permission'), description: t('ps.sec.permissionHint'), action: jsx(Segmented, {label: t('ps.sec.permission'), value: conf.permission, disabled: !st.meta,
+      onChange: v => store.save(d => setPath(d, ['harnesses', 'permission'], v)).catch(() => {}), options: [{id: '', label: t('ps.defaultOf', {value: t('ps.perm.workspace-write')})}, ...PERMISSIONS.map(id => ({id, label: t('ps.perm.' + id)}))]})}),
+    jsx(Note, {testid: 'ps-no-fallback', children: t('ps.h.noFallback')}),
     jsx(Note, {children: t('ps.h.noSecrets')})
   ]});
 }
 
 // Agents — roster natif découvert dynamiquement, libellés, masqués, proposés, moteur préféré.
-function PSAgents({ctx}) {
+function PSProjects({ctx}) {
   const store = useSettingsStore(ctx), st = store.get(), doc = st.doc || {}, conf = harnessConf(doc);
   const save = f => store.save(f).catch(() => {});
   const [edit, setEdit] = useState({});
@@ -7472,11 +7512,16 @@ function PSAgents({ctx}) {
   const hiddenList = Array.isArray(doc.hidden_bots) ? doc.hidden_bots : [], offered = Array.isArray(doc.default_bots) ? doc.default_bots : [];
   const known = [...new Set([...st.roster, ...Object.keys(labels), ...offered, ...hiddenList])];
   const toggleIn = (key, bot, on) => save(d => { const cur = new Set(Array.isArray(d[key]) ? d[key] : []); if (on) cur.add(bot); else cur.delete(bot); return {...d, [key]: [...cur]}; });
-  const engines = st.registry.engines.filter(e => conf.enabled.includes(e.id));
-  return jsx(PageFrame, {page: 'agents', store, intro: t('ps.agents.intro'), children: [
+  const [roots, setRoots] = useState(null);
+  const current = (Array.isArray(doc.media_roots) ? doc.media_roots : []).join('\n');
+  return jsx(PageFrame, {page: 'projects', store, intro: t('ps.projects.intro'), children: [
+    jsx(Heading, {children: t('ps.projects.roles')}),
+    jsx('dl', {'data-testid': 'ps-roles', style: {display: 'grid', gridTemplateColumns: 'max-content 1fr', gap: '4px 12px', margin: '4px 0 6px', ...S.small}, children: ['host', 'coordinator', 'agents', 'engine', 'model'].flatMap(k => [
+      jsx('dt', {style: {color: 'var(--ui-text-primary)', fontWeight: 500}, children: t('ps.role.' + k)}, k + 't'),
+      jsx('dd', {style: {margin: 0, color: 'var(--ui-text-secondary)'}, children: t('ps.role.' + k + 'Hint')}, k + 'd')])}),
+    jsx(Heading, {children: t('ps.projects.agents')}),
     !st.roster.length ? jsx(Note, {tone: 'warn', children: t('ps.agents.noRoster')}) : null,
     ...known.map(bot => {
-      const pref = doc.agents?.[bot]?.harness || '';
       return jsxs('section', {'data-testid': 'ps-agent-' + bot, 'aria-label': botLabel(bot), style: {borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', padding: '10px 0', display: 'flex', flexDirection: 'column', gap: 6}, children: [
         jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap'}, children: [
           jsx('strong', {style: {fontSize: 13}, children: botLabel(bot)}), jsx('code', {style: {...S.small, ...S.muted}, children: bot}),
@@ -7488,32 +7533,31 @@ function PSAgents({ctx}) {
               onChange: e => setEdit(x => ({...x, [bot]: e.target.value})),
               onBlur: () => { const v = edit[bot]; if (v !== undefined && v.trim() !== (labels[bot] || '')) save(d => setPath(d, ['labels', bot], v.trim())); setEdit(x => { const n = {...x}; delete n[bot]; return n; }); }})]}),
           jsxs('label', {style: {display: 'inline-flex', alignItems: 'center', gap: 6}, children: [jsx(Check, {label: t('ps.agents.offered') + ' — ' + bot, checked: offered.includes(bot), disabled: !st.meta, onChange: () => toggleIn('default_bots', bot, !offered.includes(bot))}), t('ps.agents.offered')]}),
-          jsxs('label', {style: {display: 'inline-flex', alignItems: 'center', gap: 6}, children: [jsx(Check, {label: t('ps.agents.hidden') + ' — ' + bot, checked: hiddenList.includes(bot), disabled: !st.meta, onChange: () => toggleIn('hidden_bots', bot, !hiddenList.includes(bot))}), t('ps.agents.hidden')]}),
-          jsxs('label', {style: {display: 'inline-flex', alignItems: 'center', gap: 6}, children: [t('ps.agents.engine'),
-            jsx(Choice, {'aria-label': t('ps.agents.engine') + ' — ' + bot, value: pref, disabled: !st.meta, style: {width: 'auto'}, onChange: e => save(d => setPath(d, ['agents', bot, 'harness'], e.target.value)), children: [
-              jsx('option', {value: '', children: t('ps.agents.inherit', {engine: harnessLabel(conf.default)})}, ''),
-              ...engines.map(e => jsx('option', {value: e.id, children: e.label}, e.id))]})]})]})]}, bot);
+          jsxs('label', {style: {display: 'inline-flex', alignItems: 'center', gap: 6}, children: [jsx(Check, {label: t('ps.agents.hidden') + ' — ' + bot, checked: hiddenList.includes(bot), disabled: !st.meta, onChange: () => toggleIn('hidden_bots', bot, !hiddenList.includes(bot))}), t('ps.agents.hidden')]})]})]}, bot);
     }),
     jsx(Note, {children: t('ps.agents.nativeNote')}),
-    st.registry.missing ? jsx(Note, {tone: 'warn', children: t('ps.agents.prefPreview')}) : null
+    jsx(Heading, {children: t('ps.sec.data')}),
+    jsx(Row, {testid: 'ps-inbox', title: t('ps.sec.inbox'), description: t('ps.sec.inboxHint'), action: jsxs('span', {style: {display: 'inline-flex', gap: 6, alignItems: 'center', ...S.small}, children: [
+      jsx(Dot, {tone: st.status?.inbox_enabled ? 'good' : 'muted'}), st.status?.inbox_enabled ? t('ps.sec.inboxOn') : t('ps.sec.inboxOff')]})}),
+    jsx(Row, {title: t('ps.sec.media'), description: t('ps.sec.mediaHint'), below: jsxs('div', {style: {display: 'flex', flexDirection: 'column', gap: 6}, children: [
+      jsx(Textarea, {'aria-label': t('ps.sec.media'), rows: 3, disabled: !st.meta, value: roots ?? current, onChange: e => setRoots(e.target.value), style: {...S.input, fontFamily: 'var(--font-mono, monospace)', width: '100%'}}),
+      roots !== null && roots !== current ? jsx('div', {children: jsx(Button, {size: 'sm', ...ND, style: NO_DRAG, onClick: () => save(d => setPath(d, ['media_roots'], roots.split('\n').map(x => x.trim()).filter(Boolean))).then(() => setRoots(null)), children: t('save')})}) : null]})}),
+    jsx(Note, {testid: 'ps-project-gear', children: t('ps.projects.perProject')})
   ]});
 }
 
 // Execution — Desktop fermé (superviseur, tâche native hermes cron), reprise.
-function PSExecution({ctx}) {
-  const store = useSettingsStore(ctx), st = store.get();
+function executionRows(st) {
   const sup = st.status?.supervisor || null;
   const state = !sup ? 'unknown' : sup.active ? 'active' : sup.heartbeat_at ? 'idle' : 'never';
-  return jsx(PageFrame, {page: 'execution', store, intro: t('ps.execution.intro'), children: [
+  return [
     jsx(Heading, {children: t('ps.exec.closed')}),
     jsx(Row, {testid: 'ps-supervisor', title: t('ps.exec.supervisor'), description: t('ps.exec.supervisorHint'), action:
       jsxs('span', {style: {display: 'inline-flex', alignItems: 'center', gap: 6, ...S.small}, children: [jsx(Dot, {tone: state === 'active' ? 'good' : state === 'idle' ? 'warn' : 'muted'}),
         t('ps.exec.sup.' + state, {ago: sup?.heartbeat_at ? ago(sup.heartbeat_at) : ''})]})}),
     sup?.last_pass ? jsx(Row, {title: t('ps.exec.lastPass'), action: jsx('span', {style: {...S.small, ...S.muted}, children: t('ps.exec.lastPassValue', {ago: ago(sup.last_pass.finished_at || sup.last_pass.started_at || ''), n: sup.last_pass.threads_started ?? 0})})}) : null,
-    jsx(Note, {children: t('ps.exec.cronNote')}),
-    jsx(Heading, {children: t('ps.exec.engines')}),
-    jsx(Note, {testid: 'ps-exec-pending', children: t('ps.exec.enginesNote')})
-  ]});
+    jsx(Note, {children: t('ps.exec.cronNote')})
+  ];
 }
 
 // Appearance — préférences de CE Desktop (ctx.storage), lues par la vue projet.
@@ -7548,30 +7592,6 @@ function PSAppearance({ctx}) {
   ]});
 }
 
-// Security — plafonds et politiques. Ne remplace jamais les protections de Hermes ni du moteur.
-function PSSecurity({ctx}) {
-  const store = useSettingsStore(ctx), st = store.get(), doc = st.doc || {}, conf = harnessConf(doc);
-  const save = f => store.save(f).catch(() => {});
-  const [roots, setRoots] = useState(null);
-  const current = (Array.isArray(doc.media_roots) ? doc.media_roots : []).join('\n');
-  return jsx(PageFrame, {page: 'security', store, intro: t('ps.security.intro'), children: [
-    jsx('div', {'data-testid': 'ps-security-banner', role: 'note', style: {padding: '8px 10px', borderRadius: 6, background: 'var(--ui-bg-tertiary, var(--ui-control-active-background))', ...S.small, color: 'var(--ui-text-secondary)'}, children: t('ps.sec.banner')}),
-    jsx(Heading, {children: t('ps.sec.engines')}),
-    jsx(Row, {title: t('ps.sec.allowed'), description: t('ps.sec.allowedHint'), action: jsx('span', {'data-testid': 'ps-allowed', style: {...S.small, ...S.muted, textAlign: 'right'}, children: conf.enabled.map(harnessLabel).join(', ')})}),
-    jsx(Row, {testid: 'ps-permission', title: t('ps.sec.permission'), description: t('ps.sec.permissionHint'), action: jsx(Segmented, {label: t('ps.sec.permission'), value: conf.permission, disabled: !st.meta,
-      onChange: v => save(d => setPath(d, ['harnesses', 'permission'], v)), options: [{id: '', label: t('ps.defaultOf', {value: t('ps.perm.workspace-write')})}, ...PERMISSIONS.map(id => ({id, label: t('ps.perm.' + id)}))]})}),
-    jsx(Row, {testid: 'ps-on-unavailable', title: t('ps.sec.unavailable'), description: t('ps.sec.unavailableHint'), action: jsx(Segmented, {label: t('ps.sec.unavailable'), value: conf.on_unavailable || 'ask', disabled: !st.meta,
-      onChange: v => save(d => setPath(d, ['harnesses', 'on_unavailable'], v === 'ask' ? undefined : v)), options: ON_UNAVAILABLE.map(id => ({id, label: t('ps.unav.' + id)}))})}),
-    jsx(Heading, {children: t('ps.sec.data')}),
-    jsx(Row, {testid: 'ps-inbox', title: t('ps.sec.inbox'), description: t('ps.sec.inboxHint'), action: jsxs('span', {style: {display: 'inline-flex', gap: 6, alignItems: 'center', ...S.small}, children: [
-      jsx(Dot, {tone: st.status?.inbox_enabled ? 'good' : 'muted'}), st.status?.inbox_enabled ? t('ps.sec.inboxOn') : t('ps.sec.inboxOff')]})}),
-    jsx(Row, {title: t('ps.sec.media'), description: t('ps.sec.mediaHint'), below: jsxs('div', {style: {display: 'flex', flexDirection: 'column', gap: 6}, children: [
-      jsx(Textarea, {'aria-label': t('ps.sec.media'), rows: 3, disabled: !st.meta, value: roots ?? current, onChange: e => setRoots(e.target.value), style: {...S.input, fontFamily: 'var(--font-mono, monospace)', width: '100%'}}),
-      roots !== null && roots !== current ? jsx('div', {children: jsx(Button, {size: 'sm', ...ND, style: NO_DRAG, onClick: () => save(d => setPath(d, ['media_roots'], roots.split('\n').map(x => x.trim()).filter(Boolean))).then(() => setRoots(null)), children: t('save')})}) : null]})}),
-    jsx(Note, {children: t('ps.sec.projectNote')})
-  ]});
-}
-
 // Diagnostics — versions, capacités, superviseur, sauvegardes, export sans secrets.
 export function diagnostics({status, meta, registry}, mod = sdk) {
   const kit = nativeKit(mod);
@@ -7598,6 +7618,7 @@ function PSDiagnostics({ctx}) {
     line('schema', d.schema === null ? t('ps.diag.noSettingsApi') : d.schema + ' / ' + d.latestSchema, 'ps-diag-schema'),
     line('settingsPage', yes(d.settingsPage)), line('settingsRows', yes(d.settingsRows)), line('kit', d.kit),
     line('backendCaps', d.backendCaps.join(', ') || '—'),
+    ...executionRows(st).slice(1, 3),
     line('contract', d.contract === null ? t('ps.diag.contractMissing') : t('ps.diag.contractValue', {n: d.contract, list: d.implemented.join(', ') || '—'}), 'ps-diag-contract'),
     ...d.loadErrors.map((x, i) => jsx(Note, {tone: 'warn', children: x}, 'le' + i)),
     jsx(Heading, {children: t('ps.diag.backups')}),
@@ -7614,7 +7635,8 @@ function PSDiagnostics({ctx}) {
   ]});
 }
 
-const PS_RENDER = {general: PSGeneral, harnesses: PSHarnesses, agents: PSAgents, execution: PSExecution, appearance: PSAppearance, security: PSSecurity, diagnostics: PSDiagnostics};
+const PS_RENDER = {general: PSGeneral, harnesses: PSHarnesses, projects: PSProjects, appearance: PSAppearance, diagnostics: PSDiagnostics,
+  agents: PSProjects, security: PSHarnesses, execution: PSGeneral};
 export function SettingsPage({ctx, page = 'general'}) {
   const C = PS_RENDER[page] || PSGeneral;
   return jsx(C, {ctx});
@@ -7629,7 +7651,7 @@ export function PluginSettingsDialog({ctx, onClose}) {
         style: {justifyContent: 'flex-start', background: page === id ? 'var(--ui-control-active-background)' : undefined}, children: t('ps.page.' + id)}, id))}),
     jsx('div', {style: {flex: 1, minWidth: 0, overflowY: 'auto', padding: '8px 20px'}, children: jsx(SettingsPage, {ctx, page})})]})});
 }
-// Inscription native : une entrée « Project Threads » dans Réglages ▸ Plugins, sept sous-pages.
+// Inscription native : une entrée « Project Threads » dans Réglages ▸ Plugins, cinq sous-pages.
 // Renvoie le mode retenu ('page' | 'area' | 'none') pour que la galerie propose le repli au besoin.
 export function registerPluginSettings(ctx, mod = sdk) {
   applyLocalePref(ctx);
