@@ -53,6 +53,7 @@ BOT = re.compile(r'^[a-z0-9][a-z0-9_-]{0,62}$')
 RUN_ID = re.compile(r'^r-[0-9a-f]{12}$')
 UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 MODEL_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}$')
+EFFORT_RE = re.compile(r'^[a-z][a-z0-9-]{1,23}$')     # a reasoning level as the engine names it
 
 # Normalized run states (feed the Threads buckets) and error categories.
 STATES = ('queued', 'starting', 'running', 'waiting_approval', 'waiting_input', 'completed', 'failed',
@@ -185,35 +186,48 @@ def project_harness(project) -> dict:
 # Resolution: allowed (security first), then preferred (most specific first).
 # ---------------------------------------------------------------------------------------------------
 
-def preferred(conf, project, bot, requested=None):
-    """(harness, level) of the first preference: thread > agent (project) > project > agent (global) > global > native.
-    The engine chosen for a PROJECT applies whatever agent the coordinator picks; an install-wide agent
-    preference only fills in when the project has none. Pure; mirrored by preferredHarness() in plugin.js."""
-    g, p = harness_settings(conf), project_harness(project)
-    if isinstance(requested, str) and HARNESS_ID.match(requested):
-        return requested, 'thread'
-    if bot in p['agent_prefs']:
-        return p['agent_prefs'][bot], 'agent'
-    if p['default']:
-        return p['default'], 'project'
-    a = g['agents'].get(bot) or {}
-    if a.get('harness'):
-        return a['harness'], 'agent'
-    if g['default'] != NATIVE:
-        return g['default'], 'global'
-    return NATIVE, 'default'
+def project_engine(project):
+    """(harness, level) of the ONE engine of a project: project.json defaults.harness, else Hermes Native.
+    Every new thread of the project runs on it; an existing thread keeps the engine it was born with.
+    The install default only seeds NEW projects (see seed_engine); it is never read here."""
+    p = project_harness(project)
+    return (p['default'], 'project') if p['default'] else (NATIVE, 'default')
 
 
-def allowed(conf, project, bot) -> list[str]:
-    """Configured allowed set (before detection): global ∩ project ∩ agent. Native is always in it."""
-    g, p = harness_settings(conf), project_harness(project)
-    out = list(g['enabled'])
-    if p['allowed'] is not None:
-        out = [h for h in out if h in p['allowed'] or h == NATIVE]
-    a = g['agents'].get(bot) or {}
-    if a.get('harnesses') is not None:
-        out = [h for h in out if h in a['harnesses'] or h == NATIVE]
+def project_engine_options(project, harness) -> dict:
+    """Model and reasoning level chosen in the project for `harness` (project.json
+    defaults.harness_options.<harness> = {model, effort}); each engine keeps its own choice, so going
+    back to an engine finds it again. {} = the engine's own defaults. Independent of the model of the
+    coordinator's Hermes profile, which this never reads nor changes."""
+    p = project if isinstance(project, dict) else {}
+    d = p.get('defaults') if isinstance(p.get('defaults'), dict) else {}
+    o = (d.get('harness_options') or {}).get(harness) if isinstance(d.get('harness_options'), dict) else None
+    out = {}
+    if isinstance(o, dict):
+        if isinstance(o.get('model'), str) and MODEL_RE.match(o['model']):
+            out['model'] = o['model']
+        if isinstance(o.get('effort'), str) and EFFORT_RE.match(o['effort']):
+            out['effort'] = o['effort']
     return out
+
+
+def seed_engine(conf) -> str:
+    """Engine written into a new project's defaults.harness: the install default (settings), else native."""
+    return harness_settings(conf)['default']
+
+
+def preferred(conf, project, bot=None, requested=None):
+    """(harness, level) for a NEW thread of this project. One engine per project: neither the thread,
+    the message, the agent nor the coordinator chooses it (`bot`/`requested` are ignored, kept for
+    callers). Mirrored by preferredHarness() in plugin.js."""
+    return project_engine(project)
+
+
+def allowed(conf, project=None, bot=None) -> list[str]:
+    """Engines enabled on this install (Hermes Native always). The project then picks ONE of them;
+    the old per-project and per-agent allow-lists (access.harnesses, agents.<bot>.harnesses) are kept
+    in the files for rollback but no longer read."""
+    return list(harness_settings(conf)['enabled'])
 
 
 def effective_permission(conf, project, bot, requested=None) -> str:
@@ -237,34 +251,28 @@ def security_gaps(project, manifest) -> list[str]:
 
 
 def resolve(conf, project, bot, requested=None, availability=None) -> dict:
-    """Which harness runs this thread. `availability` maps harness id → status entry (detect/auth/manifest),
-    as returned by availability(); an engine missing from it is 'not_probed'.
+    """Which harness runs a NEW thread of this project: always the project's engine. `availability` maps
+    harness id → status entry (detect/auth/manifest), as returned by availability(); an engine missing
+    from it is 'not_probed'.
 
-    Returns {harness, resolved_by, permission, skipped:[{harness, reason}], refused: {harness, reason}|None,
-    decision: 'run'|'ask'|'fail'}. decision 'ask'/'fail' leaves harness None: the thread waits for the person
-    (or fails) with the reason, nothing is replaced in silence."""
+    Returns {harness, resolved_by, permission, skipped:[], refused: {harness, reason}|None,
+    decision: 'run'|'ask'|'fail'}. No fallback to another engine, ever: when the project's engine is not
+    ready the thread waits for the person ('ask', or 'fail' when the project says so) with the reason."""
     _load_engines()
     availability = availability or {}
     g, p = harness_settings(conf), project_harness(project)
     configured = allowed(conf, project, bot)
-    policy = p['on_unavailable'] or g['on_unavailable']
-    want, by = preferred(conf, project, bot, requested)
-    chain = [(want, by)]
-    rest = []
-    if bot in p['agent_prefs']:
-        rest.append((p['agent_prefs'][bot], 'agent'))
-    if p['default']:
-        rest.append((p['default'], 'project'))
-    if (g['agents'].get(bot) or {}).get('harness'):
-        rest.append((g['agents'][bot]['harness'], 'agent'))
-    if g['default'] != NATIVE:
-        rest.append((g['default'], 'global'))
-    rest.append((NATIVE, 'default'))
-    for item in rest:
-        if item[0] not in [c[0] for c in chain]:
-            chain.append(item)
-    skipped = []
+    policy = 'fail' if (p['on_unavailable'] or g['on_unavailable']) == 'fail' else 'ask'
+    want, by = project_engine(project)
     perm = effective_permission(conf, project, bot)
+
+    def engine_permission(h):
+        # The effective level is a CEILING: the engine runs at the highest level it supports under it.
+        if h == NATIVE:
+            return perm
+        levels = (((availability.get(h) or {}).get('manifest') or {}).get('capabilities') or {}).get('permission.levels') or []
+        ok = [lv for lv in PERMISSION_LEVELS[:PERMISSION_LEVELS.index(perm) + 1] if lv in levels]
+        return ok[-1] if ok else None
 
     def unavailable(h):
         if h == NATIVE:
@@ -288,27 +296,11 @@ def resolve(conf, project, bot, requested=None, availability=None) -> dict:
             return 'permission_level'
         return None
 
-    def engine_permission(h):
-        # The effective level is a CEILING: the engine runs at the highest level it supports under it.
-        if h == NATIVE:
-            return perm
-        levels = (((availability.get(h) or {}).get('manifest') or {}).get('capabilities') or {}).get('permission.levels') or []
-        ok = [lv for lv in PERMISSION_LEVELS[:PERMISSION_LEVELS.index(perm) + 1] if lv in levels]
-        return ok[-1] if ok else None
-
-    for i, (h, how) in enumerate(chain):
-        why = unavailable(h)
-        if why is None:
-            return {'harness': h, 'resolved_by': how, 'permission': engine_permission(h), 'skipped': skipped, 'refused': None, 'decision': 'run'}
-        if how == 'thread':
-            # Explicit choice: refused with its reason, never replaced.
-            return {'harness': None, 'resolved_by': how, 'permission': perm, 'skipped': skipped,
-                    'refused': {'harness': h, 'reason': why}, 'decision': 'fail'}
-        skipped.append({'harness': h, 'reason': why})
-        if policy != 'next':
-            return {'harness': None, 'resolved_by': how, 'permission': perm, 'skipped': skipped,
-                    'refused': {'harness': h, 'reason': why}, 'decision': policy}
-    return {'harness': NATIVE, 'resolved_by': 'default', 'permission': perm, 'skipped': skipped, 'refused': None, 'decision': 'run'}
+    why = unavailable(want)
+    if why is None:
+        return {'harness': want, 'resolved_by': by, 'permission': engine_permission(want), 'skipped': [], 'refused': None, 'decision': 'run'}
+    return {'harness': None, 'resolved_by': by, 'permission': perm, 'skipped': [],
+            'refused': {'harness': want, 'reason': why}, 'decision': policy}
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -440,6 +432,24 @@ def version_tuple(v):
 # Adapters
 # ---------------------------------------------------------------------------------------------------
 
+def effort_choices(help_text: str, flag: str):
+    """The levels a CLI's --help lists for `flag` (None when the flag is absent, [] when it lists none):
+    quoted choices (`(choices: "low", "high")`) or a short comma/pipe-separated run of words."""
+    m = re.search(r'(?<![\w-])' + re.escape(flag) + r'(?![\w-])', help_text or '')
+    if not m:
+        return None
+    rest = help_text[m.end():]
+    nxt = re.search(r'\n\s*-{1,2}[A-Za-z]', rest)
+    seg = rest[:nxt.start()] if nxt else rest[:400]
+    quoted = re.findall(r'"([a-z][a-z0-9-]{1,23})"', seg)
+    if len(quoted) >= 2:
+        return list(dict.fromkeys(quoted))
+    run = re.search(r'\b([a-z][a-z0-9-]{1,23}(?:\s*[,|]\s*(?:or\s+)?[a-z][a-z0-9-]{1,23}){1,11})\b', seg)
+    if run:
+        return [w for w in dict.fromkeys(re.findall(r'[a-z][a-z0-9-]{1,23}', run.group(1))) if w != 'or']
+    return []
+
+
 class Adapter:
     id = ''
     label = ''
@@ -490,8 +500,16 @@ class Adapter:
     def env(self) -> dict:                          # allow-listed child environment
         return child_env(base=self.base_env)
 
-    def command(self, manifest, *, session_id, resume, permission, model=None) -> list:
+    def command(self, manifest, *, session_id, resume, permission, model=None, effort=None) -> list:
         raise NotImplementedError
+
+    def list_models(self) -> dict:
+        """The engine's OWN catalog, read from its CLI when it offers one (never a list kept in the plugin):
+        {source: 'cli'|'none', command, models: [{id, label, efforts?, default_effort?, default?, orchestrator?}],
+        efforts: [..]|None (levels valid for any model), effort_flag: bool, error?}. 'none' = the CLI has no
+        catalog: its default model, or an id typed by the person (checked against MODEL_RE; the engine
+        itself refuses an unknown id at the first turn, and nothing falls back)."""
+        return {'source': 'none', 'command': None, 'models': [], 'efforts': None, 'effort_flag': False}
 
     def stdin_payload(self, prompt: str) -> str:    # what the tool reads on stdin (default: the prompt itself)
         return prompt
@@ -718,7 +736,8 @@ def _append_events(pdir: Path, run: dict, events) -> None:
 
 
 def start(pdir: Path, ad: Adapter, manifest: dict, *, thread: str, bot: str, prompt: str, cwd: str, permission: str,
-          session_id: str | None = None, model: str | None = None, mandate: str | None = None, wrapper=None) -> dict:
+          session_id: str | None = None, model: str | None = None, mandate: str | None = None, wrapper=None,
+          effort: str | None = None) -> dict:
     """Start one turn, detached. The run record (state 'starting', session id when the tool lets us
     choose it) is written BEFORE the process exists: a crash between the two is reconciled as
     'unknown' by poll() and never relaunched. Returns the run record."""
@@ -730,13 +749,15 @@ def start(pdir: Path, ad: Adapter, manifest: dict, *, thread: str, bot: str, pro
         raise HarnessError('invalid_request', 'working folder missing')
     resume = bool(session_id)
     sid = session_id or str(uuid.uuid4())
-    argv = ad.command(manifest, session_id=sid, resume=resume, permission=permission, model=model)
+    kw = {'effort': effort} if effort and EFFORT_RE.match(effort) else {}
+    argv = ad.command(manifest, session_id=sid, resume=resume, permission=permission, model=model, **kw)
     rid = 'r-' + uuid.uuid4().hex[:12]
     d = runs_dir(pdir)
     run = {'id': rid, 'contract': CONTRACT, 'thread': thread, 'bot': bot, 'harness': ad.id,
            'harness_version': ((manifest or {}).get('detected') or {}).get('version'),
            'session_id': sid if (resume or (manifest.get('capabilities') or {}).get('session.preassign_id')) else None,
            'resumed': resume, 'cwd': str(cwd), 'permission': permission, 'mandate': mandate,
+           'model': model if model and MODEL_RE.match(model) else None, 'effort': kw.get('effort'),
            'state': 'starting', 'started_at': now_iso(), 'pid': None, 'last_event_seq': 0, 'out_offset': 0,
            'result': None, 'error': None, 'argv': argv}
     save_run(pdir, run)

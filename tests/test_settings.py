@@ -93,3 +93,65 @@ class SettingsPage(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class InboxSwitch(SettingsPage):
+    locals().update({n: None for n in dir(SettingsPage) if n.startswith('test')})
+
+    def test_switch_creates_a_private_secret_then_puts_it_aside_and_back(self):
+        os.environ.pop('HERMES_PROJECTS_INBOX_TOKEN', None)
+        self.assertFalse(self.c.get('/status').json()['inbox_enabled'])
+        r = self.c.post('/inbox/enabled', json={'enabled': True})
+        self.assertEqual(r.json(), {'enabled': True, 'source': 'file'})
+        tok = self.root / 'inbox.token'
+        self.assertEqual(oct(tok.stat().st_mode & 0o777), '0o600')
+        secret = tok.read_text()
+        self.assertNotIn(secret.strip(), r.text + self.c.get('/status').text, 'the secret is never returned')
+        self.assertTrue(self.c.get('/status').json()['inbox_enabled'])
+        self.assertEqual(self.c.post('/inbox/enabled', json={'enabled': False}).json()['enabled'], False)
+        self.assertFalse(tok.exists())
+        self.assertEqual((self.root / 'inbox.token.off').read_text(), secret, 'kept aside, not deleted')
+        self.c.post('/inbox/enabled', json={'enabled': True})
+        self.assertEqual(tok.read_text(), secret, 'the same secret comes back')
+
+    def test_environment_token_cannot_be_turned_off_here(self):
+        os.environ['HERMES_PROJECTS_INBOX_TOKEN'] = 'env-secret'
+        try:
+            self.assertEqual(self.c.post('/inbox/enabled', json={'enabled': False}).status_code, 409)
+            self.assertEqual(self.c.post('/inbox/enabled', json={'enabled': True}).json(), {'enabled': True, 'source': 'env'})
+        finally:
+            os.environ.pop('HERMES_PROJECTS_INBOX_TOKEN', None)
+
+
+
+class BotSkill(SettingsPage):
+    locals().update({n: None for n in dir(SettingsPage) if n.startswith('test')})
+
+    def test_skill_added_to_a_profile_then_removed_only_if_ours(self):
+        home = Path(self.tmp.name) / 'hermes'
+        (home / 'profiles' / 'ops').mkdir(parents=True)
+        old = os.environ.get('HERMES_HOME')
+        os.environ['HERMES_HOME'] = str(home)
+        try:
+            st = self.c.get('/bots/skill', params={'profiles': 'default,ops,ghost'}).json()
+            self.assertTrue(st['available'])
+            self.assertEqual([(x['profile'], x['installed']) for x in st['profiles']], [('default', False), ('ops', False), ('ghost', False)])
+            r = self.c.post('/bots/skill', json={'profile': 'ops', 'enabled': True}).json()
+            self.assertTrue(r['installed'] and r['current'])
+            f = home / 'profiles' / 'ops' / 'skills' / 'project-threads-mandate' / 'SKILL.md'
+            self.assertTrue(f.is_file())
+            self.assertFalse((home / 'skills').exists(), 'other profiles untouched')
+            self.assertEqual(self.c.post('/bots/skill', json={'profile': 'ghost', 'enabled': True}).status_code, 404)
+            self.assertEqual(self.c.post('/bots/skill', json={'profile': '../x', 'enabled': True}).status_code, 404)
+            # a hand-edited copy is never overwritten nor removed
+            f.write_text('my own notes')
+            self.assertEqual(self.c.post('/bots/skill', json={'profile': 'ops', 'enabled': False}).status_code, 409)
+            self.assertEqual(f.read_text(), 'my own notes')
+            f.write_text(f.read_text() if False else (Path(__file__).resolve().parent.parent / 'skills' / 'project-threads-mandate' / 'SKILL.md').read_text())
+            self.assertFalse(self.c.post('/bots/skill', json={'profile': 'ops', 'enabled': False}).json()['installed'])
+            self.assertFalse(f.exists())
+        finally:
+            if old is None:
+                os.environ.pop('HERMES_HOME', None)
+            else:
+                os.environ['HERMES_HOME'] = old

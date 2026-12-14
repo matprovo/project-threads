@@ -192,6 +192,29 @@ test('Claude-like journey: cards → project, Agent principal centre, thread rig
   v.unmount();pc.dispose();
 });
 
+test('panel: the 5 Claude Projects states, a blocked thread sits under « Attend ta réponse », « Résolus » folded',async()=>{
+  const now=new Date().toISOString();
+  const th=(title,o)=>({title,bot:'alice',status:'idle',updated_at:now,summary:title+' résumé',...o});
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const pj=JSON.parse(f.files['project.json'].text);
+  pj.threads={a:th('Fil attente',{review:'awaiting_input'}),b:th('Fil bloqué',{review:'blocked'}),c:th('Fil revue',{review:'ready_review'}),
+    d:th('Fil actif',{status:'active'}),e:th('Fil inactif',{}),g:th('Fil résolu',{review:'resolved'})};
+  f.files['project.json'].text=JSON.stringify(pj);
+  const pc=mod.createProjects(sdk.host,f.ctx);
+  const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx,controller:pc}));
+  fireEvent.click(await waitFor(()=>v.getByRole('button',{name:'Ouvrir Projet d’origine'})));
+  await waitFor(()=>v.getByText('Fil inactif'));
+  const sections=[...v.container.querySelectorAll('section[data-bucket]')].map(x=>x.getAttribute('data-bucket'));
+  assert.deepEqual(sections,['waiting','review','running','done','closed']);
+  assert.deepEqual(mod.LIST_GROUPS,['waiting','review','running','done','closed']);
+  const waiting=v.getByRole('region',{name:'Attend ta réponse'});
+  assert.ok(within(waiting).getByText('Fil bloqué'));assert.ok(within(waiting).getByText('Fil attente'));
+  assert.equal(v.queryByText('Fil résolu'),null,'resolved folded by default');
+  fireEvent.click(v.getByTestId('closed-toggle'));
+  await waitFor(()=>v.getByText('Fil résolu'));
+  v.unmount();pc.dispose();
+});
+
 test('sanitizeViews keeps valid named views, drops unknown states, trims and caps',()=>{
   const out=mod.sanitizeViews([
     {name:'  À voir ',buckets:['review','inexistant','Bloqués']},   // 'Bloqués' = libellé ≤ 0.6.2, migré
@@ -267,6 +290,24 @@ test('Réglages tab renders and saves the roster',async()=>{
   // Fermeture par le bouton : la modale disparaît.
   fireEvent.click(v.getByRole('button',{name:'Fermer les réglages'}));
   await waitFor(()=>assert.equal(v.queryByRole('dialog',{name:'Réglages du projet'}),null));
+  v.unmount();
+});
+
+test('external engine: allowed agents and the Hermes thread model are hidden (no effect), the coordinator stays settable',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const pj=JSON.parse(f.files['project.json'].text);pj.defaults={harness:'claude-code'};pj.bots=['alice','bob'];
+  f.files['project.json'].text=JSON.stringify(pj);
+  const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx}));
+  fireEvent.click(await waitFor(()=>v.getByRole('button',{name:'Ouvrir Projet d’origine'})));
+  fireEvent.click(await waitFor(()=>v.getByRole('button',{name:'Réglages du projet'})));
+  const dialog=await waitFor(()=>v.getByRole('dialog',{name:'Réglages du projet'}));
+  fireEvent.click(within(dialog).getByRole('tab',{name:'Agents & modèles'}));
+  const note=await waitFor(()=>within(dialog).getByTestId('agents-external'));
+  assert.match(note.textContent,/Claude Code/);
+  assert.equal(within(dialog).queryByRole('checkbox',{name:'Alice'}),null);
+  assert.equal(within(dialog).queryByRole('combobox',{name:'Bot par défaut'}),null);
+  assert.ok(within(dialog).getByRole('combobox',{name:mod.t('coord.botAria')}),'coordinator still chosen');
+  assert.deepEqual(JSON.parse(f.files['project.json'].text).bots,['alice','bob'],'kept for a switch back');
   v.unmount();
 });
 
@@ -970,6 +1011,9 @@ test('coordinator composer shows model + reasoning like the real chat and switch
   // Modèle : le ModelCatalogMenu natif s'ouvre ; un choix change le modèle SANS recréer la session.
   fireEvent.click(within(bar).getByTestId('model-pill'));
   const menu = await waitFor(() => bar.querySelector('[data-model-menu]'));
+  // Desktop 1.0 : le menu natif exige son Menu parent (doublure stricte) ; la page ne plante pas.
+  assert.equal(v.queryByTestId('render-guard'), null);
+  assert.equal(v.queryByTestId('model-menu-failed'), null);
   assert.equal(menu.__controller.current.model, 'gpt-x');
   assert.equal(menu.__controller.current.provider, 'prov');
   await React.act(async () => { assert.equal(await menu.__controller.select('autre', 'prov'), true); });

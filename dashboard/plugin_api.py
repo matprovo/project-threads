@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import socket
 import stat
@@ -397,6 +398,17 @@ def restore_settings(dir_fd: int, which: str, expected: str | None) -> dict:
             _put_bytes(dir_fd, SETTINGS_BACKUPS['previous'], raw)   # restoring is itself reversible
         _put_bytes(dir_fd, SETTINGS_FILE, backup)
         return settings_doc(dir_fd)
+
+
+class BotSkill(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    profile: str = Field(max_length=64)
+    enabled: bool
+
+
+class InboxEnabled(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    enabled: bool
 
 
 class CheckBinary(BaseModel):
@@ -1173,6 +1185,96 @@ def inbox_token(data_root: Path) -> str | None:
     return tok or None
 
 
+SKILL_NAME = 'project-threads-mandate'
+SKILL_SRC = Path(__file__).resolve().parent.parent / 'skills' / SKILL_NAME / 'SKILL.md'
+
+
+def hermes_root_home() -> Path:
+    env = os.environ.get('HERMES_HOME', '').strip()
+    if not env or not os.path.isabs(env):
+        return Path.home() / '.hermes'
+    p = Path(env)
+    return p.parent.parent if p.parent.name == 'profiles' and not p.name.startswith('.') else p
+
+
+def profile_home(profile: str) -> Path | None:
+    """`default` = the root Hermes home; any other profile = <root>/profiles/<name> (must exist)."""
+    if not _PROFILE_RE.fullmatch(profile or ''):
+        return None
+    root = hermes_root_home()
+    home = root if profile == 'default' else root / 'profiles' / profile
+    return home if home.is_dir() and not home.is_symlink() else None
+
+
+def bot_skill_state(profile: str) -> dict:
+    home = profile_home(profile)
+    if home is None:
+        return {'profile': profile, 'available': False, 'installed': False}
+    dst = home / 'skills' / SKILL_NAME / 'SKILL.md'
+    src = SKILL_SRC.read_text(encoding='utf-8') if SKILL_SRC.is_file() else None
+    cur = dst.read_text(encoding='utf-8') if dst.is_file() and not dst.is_symlink() else None
+    return {'profile': profile, 'available': src is not None, 'installed': cur is not None,
+            'current': cur is not None and cur == src, 'edited': cur is not None and src is not None and cur != src
+            and not cur.lstrip().startswith('---\nname: ' + SKILL_NAME)}
+
+
+def set_bot_skill(profile: str, enabled: bool) -> dict:
+    """Adds or removes ONLY the plugin's own skill file in that profile's skills folder. A copy the
+    person edited by hand is never overwritten nor removed."""
+    home = profile_home(profile)
+    if home is None:
+        raise HTTPException(404, 'profile.unknown')
+    if not SKILL_SRC.is_file():
+        raise HTTPException(503, 'skill.missing')
+    src = SKILL_SRC.read_text(encoding='utf-8')
+    d = home / 'skills' / SKILL_NAME
+    dst = d / 'SKILL.md'
+    if d.is_symlink() or dst.is_symlink():
+        raise HTTPException(409, 'skill.unsafe')
+    cur = dst.read_text(encoding='utf-8') if dst.is_file() else None
+    if enabled:
+        if cur is not None and cur != src and not cur.lstrip().startswith('---\nname: ' + SKILL_NAME):
+            raise HTTPException(409, 'skill.edited')
+        d.mkdir(parents=True, exist_ok=True)
+        tmp = d / '.SKILL.md.tmp'
+        tmp.write_text(src, encoding='utf-8')
+        os.replace(tmp, dst)
+    elif cur is not None:
+        if cur != src and not cur.lstrip().startswith('---\nname: ' + SKILL_NAME):
+            raise HTTPException(409, 'skill.edited')
+        dst.unlink()
+        try:
+            d.rmdir()
+        except OSError:
+            pass
+    return bot_skill_state(profile)
+
+
+def set_inbox_enabled(data_root: Path, enabled: bool) -> dict:
+    """Turned on and off from the plugin settings, no command to type. On: a random secret is written to
+    <data root>/inbox.token (0600), or a previously turned-off one is put back. Off: the file is renamed
+    inbox.token.off (kept, nothing deleted). A token set in the environment cannot be turned off here."""
+    if os.environ.get('HERMES_PROJECTS_INBOX_TOKEN', '').strip():
+        if not enabled:
+            raise HTTPException(409, 'inbox.env')
+        return {'enabled': True, 'source': 'env'}
+    on, off = data_root / 'inbox.token', data_root / 'inbox.token.off'
+    if enabled:
+        if inbox_token(data_root) is None:
+            if off.is_file() and not off.is_symlink() and not on.exists():
+                os.replace(off, on)
+            if inbox_token(data_root) is None:
+                if on.is_symlink():
+                    raise HTTPException(409, 'inbox.unsafe')
+                fd = os.open(str(on), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, 'w') as f:
+                    f.write(secrets.token_urlsafe(32) + '\n')
+            os.chmod(on, 0o600)
+    elif on.exists() and not on.is_symlink():
+        os.replace(on, off)
+    return {'enabled': inbox_token(data_root) is not None, 'source': 'file'}
+
+
 class _InboxLock:
     def __init__(self, dir_fd: int):
         self.dir_fd = dir_fd
@@ -1378,6 +1480,22 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
             raise HTTPException(503, 'harness module missing')
         return HX.public_status(base.parent)
 
+    @router.get('/bots/skill')
+    def bots_skill(profiles: str = ''):
+        names = [x for x in profiles.split(',') if _PROFILE_RE.fullmatch(x)][:64]
+        return {'skill': SKILL_NAME, 'available': SKILL_SRC.is_file(), 'profiles': [bot_skill_state(n) for n in names]}
+
+    @router.post('/bots/skill')
+    def bots_skill_set(body: BotSkill):
+        return set_bot_skill(body.profile, body.enabled)
+
+    @router.post('/inbox/enabled')
+    def inbox_enabled(body: InboxEnabled):
+        # The bot inbox switch of the settings page (the token never leaves the machine).
+        data = base.parent
+        data.mkdir(parents=True, exist_ok=True)
+        return set_inbox_enabled(data, body.enabled)
+
     @router.post('/harnesses/probe')
     def harnesses_probe():
         # Detection + official sign-in status of the ENABLED engines (no task, no quota used).
@@ -1390,6 +1508,31 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
         with lock:
             HX.availability(raw if isinstance(raw, dict) else {}, base.parent, force=True, every=True)
         return HX.public_status(base.parent)
+
+    models_cache = {}
+
+    @router.get('/harnesses/{harness}/models')
+    def harness_models(harness: str, refresh: bool = False):
+        # The engine's OWN model catalog, read from its CLI when it has one (`codex debug models`,
+        # `agy models`), cached 10 min. No list is kept in the plugin; no task is run, no quota used.
+        if HX is None:
+            raise HTTPException(503, 'harness module missing')
+        if harness not in HX.KNOWN or harness == HX.NATIVE:
+            raise HTTPException(422, 'harness.unknown')
+        hit = models_cache.get(harness)
+        if hit and not refresh and time.time() - hit[0] < 600:
+            return hit[1]
+        try:
+            raw = json.loads((base.parent / SETTINGS_FILE).read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            raw = {}
+        try:
+            out = HX.adapter(harness, raw if isinstance(raw, dict) else {}).list_models()
+        except HX.HarnessError as e:
+            out = {'source': 'none', 'command': None, 'models': [], 'efforts': None, 'effort_flag': False, 'error': str(e)[:200]}
+        out['harness'] = harness
+        models_cache[harness] = (time.time(), out)
+        return out
 
     @router.post('/harnesses/check-binary')
     def harnesses_check_binary(body: CheckBinary):
@@ -1542,6 +1685,11 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                             'coordinator_bot': coord, 'threads': {}, 'main': None}
                     if workdir:
                         seed['workdir'] = workdir
+                    # One engine per project: a new project starts on the install's default engine
+                    # (Hermes Native unless changed in Settings ▸ Harnesses). Existing projects are not touched.
+                    engine = (cfg.get('harnesses') or {}).get('default') or 'hermes-native'
+                    if engine and engine != 'hermes-native':
+                        seed['defaults'] = {'harness': engine}
                     _write(pfd, 'project.json', json.dumps(seed, indent=2), None)
                     _write(pfd, 'CONTEXT.md', '# ' + name + '\n', None)
                     files = {n: _read(pfd, n) if n != 'MEMORY.md' else None for n in sorted(FILES)}

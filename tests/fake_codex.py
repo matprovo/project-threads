@@ -18,6 +18,10 @@ if args[:2] == ['login', 'status']:
     if l == 'none':
         print('Not logged in', file=sys.stderr); sys.exit(1)
     print('Logged in using ChatGPT' if l == 'chatgpt' else 'Logged in using an API key - sk-proj-***ABCD'); sys.exit(0)
+if args[:2] == ['debug', 'models']:
+    print(json.dumps(cfg.get('catalog', {'models': [
+        {'slug': 'synthetic-a', 'display_name': 'Synthetic A', 'supported_reasoning_levels': [{'effort': 'low'}, {'effort': 'high'}], 'default_reasoning_level': 'low'},
+        {'slug': 'synthetic-hidden', 'visibility': 'hide'}]}))); sys.exit(0)
 if args[:2] == ['exec', '--help']:
     print('Usage: codex exec [OPTIONS] [PROMPT]\n\nCommands:\n  resume  Resume a previous session\n' if not cfg.get('no_resume') else 'Usage: codex exec\n')
     print('  --json\n  -s, --sandbox <MODE>\n  --skip-git-repo-check\n  -m, --model <M>\n  -C, --cd <DIR>\n  --output-schema <F>'); sys.exit(0)

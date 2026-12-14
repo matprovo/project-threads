@@ -53,3 +53,17 @@ export const SelectTrigger = ({children}) => h('button', {type: 'button'}, child
 export const SelectItem = props => h(MenuItem, props);
 export const SelectContent = ({children}) => h('div', null, children);
 export const Select = ({children}) => h('div', null, children);
+// Desktop 1.0.x : le ModelCatalogMenu natif rend des MenuItem → il plante hors d'un Menu parent.
+// Le DropdownMenu du kit fournit ce parent (Radix : Trigger asChild, Content ouvert seulement).
+const DropCtx = React.createContext(null);
+export const DropdownMenu = ({open, onOpenChange, children}) => h(DropCtx.Provider, {value: {open: !!open, onOpenChange}}, children);
+export const DropdownMenuTrigger = ({asChild, children}) => {
+  const d = React.useContext(DropCtx);
+  const toggle = () => d?.onOpenChange?.(!d.open);
+  return asChild ? React.cloneElement(children, {onClick: toggle, 'aria-expanded': d?.open, 'aria-haspopup': 'menu'}) : h('button', {type: 'button', onClick: toggle}, children);
+};
+export const DropdownMenuContent = ({children, align, className, ...p}) => {
+  const d = React.useContext(DropCtx);
+  return d?.open ? h(MenuCtx.Provider, {value: true}, h('div', {role: 'menu', ...p}, children)) : null;
+};
+export const ModelCatalogMenu = ({controller}) => h('div', {'data-model-menu': 1, ref: n => { if (n) n.__controller = controller; }}, h(MenuItem, null, 'model rows'));

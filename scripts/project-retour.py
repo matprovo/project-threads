@@ -304,8 +304,7 @@ def parse_delegations(text):
                 'chantier': d['chantier'].strip() if isinstance(d.get('chantier'), str) else ''}
         if isinstance(d.get('mandate'), str) and MANDATE_RE.fullmatch(d['mandate'].strip()):
             item['mandate'] = d['mandate'].strip()        # not part of delegation_ref (same as plugin.js)
-        if isinstance(d.get('harness'), str) and HARNESS_RE.fullmatch(d['harness'].strip()):
-            item['harness'] = d['harness'].strip()        # explicit engine for this thread (not part of the ref)
+        # A "harness" field is ignored: the project's settings choose the engine, never the coordinator.
         out.append(item)
     return out
 
@@ -1071,9 +1070,14 @@ def wants_external(proj, conf, d):
     slug = project_slug(d['chantier']) if d['chantier'] else ''
     key = (proj.get('chantiers') or {}).get(slug) if slug else None
     rec = (proj.get('threads') or {}).get(key) if key else None
-    if rec and thread_harness(rec) != NATIVE and 'resolved' not in (rec.get('review'), rec.get('status')):
+    if rec and 'resolved' not in (rec.get('review'), rec.get('status')):
+        return thread_harness(rec) != NATIVE          # an open thread keeps the engine it was born with
+    # The Desktop already shows this directive on an external engine (placeholder): it stays there even
+    # if the project's engine changed since, so the placeholder is always adopted (or retired) here.
+    ph = _placeholder(proj, ref)
+    if ph and thread_harness(proj['threads'][ph]) != NATIVE:
         return True
-    return HX.preferred(conf, proj, d['bot'], d.get('harness'))[0] != NATIVE
+    return HX.project_engine(proj)[0] != NATIVE
 
 
 def _route(p, ref, harness):
@@ -1111,7 +1115,8 @@ def _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, session_id=
     rec = (proj.get('threads') or {}).get(key) or {}
     perm = (res or {}).get('permission') or rec.get('permission') or HX.effective_permission(conf, proj, rec.get('bot'))
     return HX.start(pj.parent, ad, st.get('manifest') or {}, thread=key, bot=rec.get('bot') or '', prompt=prompt,
-                    cwd=workdir, permission=perm, session_id=session_id, mandate=mandate)
+                    cwd=workdir, permission=perm, session_id=session_id, mandate=mandate,
+                    model=rec.get('harness_model'), effort=rec.get('harness_effort'))
 
 
 def external_threads(pid, pj, proj, conf, lang, now, dry):
@@ -1189,8 +1194,10 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
             ref = delegation_ref(d)
             if ref in done or not wants_external(proj, conf, d):
                 continue
-            if d['bot'] not in allowed or not BOT.match(d['bot']):
-                log('%s: consigne pour %s ignorée (bot non autorisé dans ce projet)' % (pid, d['bot']))
+            # External engine: the thread answers in the coordinator's name; the allowed agents only
+            # apply to Hermes Native threads (the bot named in the block is kept as delegated_bot).
+            if not BOT.match(d['bot']):
+                log('%s: consigne pour %s ignorée (nom de bot invalide)' % (pid, d['bot']))
                 if not dry:
                     write_project(pj, lambda p, r=ref: _finish_delegation(p, r))
                 continue
@@ -1203,13 +1210,18 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
             old = (proj.get('threads') or {}).get(old_key) if old_key else None
             if old and 'resolved' in (old.get('review'), old.get('status')):
                 old = old_key = None
-            explicit = d.get('harness')
-            same_engine = old is not None and (not explicit or explicit == thread_harness(old))
-            if same_engine and thread_harness(old) != NATIVE:
+            if old is not None and thread_harness(old) != NATIVE:
                 # Follow-up on the same chantier: the SAME provider session is resumed.
                 if dry:
                     log('%s/%s: [dry-run] suite prête (%s)' % (pid, old_key, ref))
                     return 0
+                def fold(p, k=old_key, r=ref):
+                    # The Desktop may have shown this follow-up as its own placeholder before the
+                    # chantier was known: one chantier, one thread.
+                    ph = _placeholder(p, r)
+                    if ph and ph != k:
+                        p['threads'].pop(ph, None)
+                write_project(pj, fold)
                 if old.get('status') == 'active':
                     def queue(p, k=old_key, r=ref, task=d['task']):
                         t = p['threads'][k]
@@ -1241,8 +1253,12 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                 write_project(pj, relaunch)
                 log('%s/%s: suite envoyée à %s (session %s conservée)' % (pid, old_key, thread_harness(old), sid))
                 return 1
-            # New thread (or explicit switch of engine: a NEW thread linked to the old one).
-            res = HX.resolve(conf, proj, d['bot'], explicit, HX.availability(conf, data_root()))
+            # New thread: on the project's engine (one engine per project, no fallback).
+            # A thread the Desktop already shows on an engine keeps it (the project may have changed since).
+            ph = _placeholder(proj, ref)
+            shown = thread_harness(proj['threads'][ph]) if ph else NATIVE
+            basis = dict(proj, defaults={**(proj.get('defaults') if isinstance(proj.get('defaults'), dict) else {}), 'harness': shown}) if shown != NATIVE else proj
+            res = HX.resolve(conf, basis, d['bot'], None, HX.availability(conf, data_root()))
             if dry:
                 log('%s: [dry-run] moteur résolu %s (%s)' % (pid, res['harness'], ref))
                 return 0
@@ -1270,6 +1286,13 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                    'chantier': slug, 'report_pending': True, 'resolved_by': res['resolved_by'], 'permission': res['permission']}
             if old_key:
                 rec['continues_from'] = old_key
+            # Model and reasoning level of the project's engine, fixed for this thread's whole life: a later
+            # change in the project applies to NEW threads only.
+            opts = HX.project_engine_options(proj, harness)
+            if opts.get('model'):
+                rec['harness_model'] = opts['model']
+            if opts.get('effort'):
+                rec['harness_effort'] = opts['effort']
             if res['decision'] != 'run':
                 why = res['refused']['reason']
                 rec.update(status='error' if res['decision'] == 'fail' else 'idle',

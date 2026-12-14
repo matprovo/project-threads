@@ -27,9 +27,11 @@ test('preferredHarness matches the shared vectors', () => {
   for (const c of CASES.preferred) assert.deepEqual(mod.preferredHarness(c.conf, c.project, c.bot, c.requested), c.expect, c.name);
 });
 
-test('public settings shape (agents under harnesses) gives the same preference', () => {
-  const conf = {harnesses: {default: 'hermes-native', agents: {bravo: {harness: 'claude-code'}}}};
-  assert.deepEqual(mod.preferredHarness(conf, {}, 'bravo', null), ['claude-code', 'agent']);
+test('one engine per project: agent preferences and the install default never pick a thread engine', () => {
+  const conf = {harnesses: {default: 'codex', agents: {bravo: {harness: 'claude-code'}}}};
+  assert.deepEqual(mod.preferredHarness(conf, {}, 'bravo', 'antigravity'), ['hermes-native', 'default']);
+  assert.deepEqual(mod.preferredHarness(conf, {defaults: {harness: 'codex'}}, 'bravo', 'claude-code'), ['codex', 'project']);
+  assert.deepEqual(mod.projectEngine({defaults: {harness: 'antigravity'}}), ['antigravity', 'project']);
 });
 
 test('settings keep Hermes Native enabled and default', () => {
@@ -67,15 +69,14 @@ const until=async(fn,ms=3000)=>{const t=Date.now();for(;;){let r;try{r=await fn(
 const SETTINGS={labels:{},default_bots:['alice'],harnesses:{enabled:['hermes-native','claude-code'],default:'claude-code',on_unavailable:'ask',agents:{}}};
 
 test('external engine: the Desktop hands the directive to the supervisor, creates no Hermes thread', async () => {
-  const f=fixture(SETTINGS,{bots:['alice']});Object.assign(sdk.host,f.h);
+  const f=fixture(SETTINGS,{bots:['alice'],defaults:{harness:'claude-code'}});Object.assign(sdk.host,f.h);
   const p=mod.createProjects(sdk.host,f.ctx,(()=>{let i=0;return ()=>'extkey-'+(++i);})());
   await p.load();await p.openMain();
   await p.send('main','Salut');
   const first=f.sessions[p.record('main').session_id].messages[0].content;
-  assert.match(first,/"harness":"<id>"/,'the coordinator learns the optional engine field');
-  assert.match(first,/hermes-native, claude-code/);
+  assert.match(first,/N’ajoute jamais de champ "harness"/,'one engine per project: the coordinator never picks one');
   // The coordinator knows the engine a new thread will use and that the bot does not choose it.
-  assert.match(first,/un nouveau fil tourne sur Claude Code/);
+  assert.match(first,/chaque nouveau fil tourne sur Claude Code, quel que soit le bot choisi/);
   assert.match(first,/ne choisis jamais un bot parce que son nom évoque un moteur/);
   assert.match(first,/tourne en TON nom/);
   const before=f.calls.filter(c=>c[1]==='session.create').length;
@@ -130,39 +131,22 @@ test('external thread view: engine, state, provider session, result, stop reques
   cleanup();
 });
 
-test('choisir le moteur : sélecteur de la saisie et changement de moteur d\'un fil ouvert', async () => {
-  const f=fixture(SETTINGS,{bots:['alice'],threads:{'thread-abcdefgh01':{session_id:'s-x',bot:'alice',status:'idle',title:'Export'}}});Object.assign(sdk.host,f.h);
-  const p=mod.createProjects(sdk.host,f.ctx,(()=>{let i=0;return ()=>'pick-'+(++i);})());
-  await p.load();await p.openMain();
-  assert.deepEqual(mod.engineChoices(p.state.project),['hermes-native','claude-code']);
-  // Composer: the engine picked goes to the coordinator as an explicit request, shown as a chip.
-  await p.send('main','Corrige l’export',[],[],{engine:'claude-code'});
-  const sent=f.sessions[p.record('main').session_id].messages.at(-1).content;
-  assert.match(sent,/\[Moteur demandé : claude-code\][^\n]*"harness":"claude-code"/);
-  const sp=mod.splitPrompt(sent);
-  assert.equal(sp.engine,'claude-code');assert.match(sp.body,/^Corrige l’export$/m);assert.doesNotMatch(sp.body,/Moteur demandé/);
-  // An engine the project does not allow is never asked for.
-  await p.send('main','Autre',[],[],{engine:'codex'});
-  assert.doesNotMatch(f.sessions[p.record('main').session_id].messages.at(-1).content,/Moteur demandé/);
-  // Open thread: switching its engine asks the coordinator for the same chantier with "harness".
-  assert.equal(await p.switchEngine('thread-abcdefgh01','claude-code'),true);
-  const ask=f.sessions[p.record('main').session_id].messages.at(-1).content;
-  assert.match(ask,/Continue le fil « Export » sur Claude Code/);assert.match(ask,/chantier « export »/);assert.match(ask,/"harness":"claude-code"/);
-  assert.equal(p.state.project.chantiers.export,'thread-abcdefgh01');
-  assert.equal(await p.switchEngine('thread-abcdefgh01','hermes-native'),false,'same engine: nothing sent');
-  await assert.rejects(p.switchEngine('thread-abcdefgh01','codex'));
-  p.dispose();
-});
-
-test('sélecteur de moteur : « projet (défaut) » + moteurs autorisés, caché sans moteur externe', () => {
-  const picked=[];
-  const v=render(React.createElement(mod.EnginePicker,{project:{},value:'',onChange:x=>picked.push(x)}));
-  const sel=v.getByRole('combobox',{name:'Moteur des fils de tes prochains messages'});
-  assert.deepEqual([...sel.querySelectorAll('option')].map(o=>o.textContent),['Moteur : projet (Claude Code)','Moteur : Hermes','Moteur : Claude Code']);
-  fireEvent.change(sel,{target:{value:'hermes-native'}});
-  assert.deepEqual(picked,['hermes-native']);
-  v.unmount();
-  const w=render(React.createElement(mod.EnginePicker,{project:{access:{harnesses:['hermes-native']}},value:'',onChange(){}}));
-  assert.equal(w.queryByRole('combobox'),null,'only Hermes allowed in this project: no picker');
-  w.unmount();
+test('external thread: the person writes directly; queued for the SAME engine session, shown as waiting, never sent twice', async () => {
+  const f=fixture({labels:{},default_bots:['alice']},{bots:['alice'],defaults:{harness:'claude-code'},threads:{'thread-x':{bot:'default',harness:'claude-code',status:'idle',title:'Export',auto_rounds:4,
+    harness_session:{session_id:'11111111-2222-4333-8444-555555555555'}}}});
+  Object.assign(sdk.host,f.h);
+  const p=mod.createProjects(sdk.host,f.ctx);await p.load();
+  const pp={...p,record:k=>p.record(k),state:p.state,queueExternal:(k,t)=>p.queueExternal(k,t),runInfo:async()=>({state:'completed',result:'ok',cancelable:false})};
+  const v=render(React.createElement(mod.ExternalThreadView,{p:pp,k:'thread-x',onBack(){},setNotice(){}}));
+  const box=await waitFor(()=>v.getByRole('textbox',{name:'Écrire dans ce fil (Claude Code)'}));
+  fireEvent.change(box,{target:{value:'Ajoute aussi un test.'}});
+  fireEvent.click(v.getByText('Envoyer'));
+  await waitFor(()=>{const r=JSON.parse(f.files['project.json'].text).threads['thread-x'];assert.equal(r.pending_followups.length,1);});
+  const r=JSON.parse(f.files['project.json'].text).threads['thread-x'];
+  assert.equal(r.pending_followups[0].task,'Ajoute aussi un test.');assert.equal(r.pending_followups[0].from,'person');
+  assert.equal(r.auto_rounds,0,'a person writing resets the automatic rounds');
+  assert.equal(r.harness_session.session_id,'11111111-2222-4333-8444-555555555555','same engine session');
+  // no session yet: refused with the reason, nothing queued
+  await assert.rejects(p.queueExternal('thread-y','x'));
+  p.dispose();cleanup();
 });

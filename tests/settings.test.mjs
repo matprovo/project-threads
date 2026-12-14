@@ -32,12 +32,12 @@ const REGISTRY={contract:1,updated_at:'2026-12-13T20:00:00Z',implemented:['claud
   codex:{installed:false,auth:{state:'unknown',login:'codex login'},capabilities:{}}}};
 
 function backend({settings={}, sha='s0', harnesses=REGISTRY, conflictOnce=false}={}){
-  const calls=[];let doc=JSON.parse(JSON.stringify(settings)), rev=sha, n=0, clash=conflictOnce;
+  const calls=[];let doc=JSON.parse(JSON.stringify(settings)), rev=sha, n=0, clash=conflictOnce, inbox=false, skill=new Set();
   const meta=()=>({settings:JSON.parse(JSON.stringify(doc)),sha256:rev,exists:true,valid:true,schema_version:doc.schema_version||1,latest_schema:2,backups:{v1:true,previous:false}});
   const store={};
   const ctx={storage:{get:(k,d)=>(k in store?store[k]:d),set:(k,v)=>{store[k]=v;}},register:(c)=>calls.push(['register',c]),
     rest:async(path,o={})=>{calls.push([o.method||'GET',path,o.body]);
-      if(path==='/status')return {plugin:'hermes-projects',version:'9.9.9',multiproject:true,settings_page:2,inbox_enabled:false,settings:{labels:doc.labels||{}},supervisor:{active:true,heartbeat_at:new Date().toISOString().slice(0,19)+'Z'}};
+      if(path==='/status')return {plugin:'hermes-projects',version:'9.9.9',multiproject:true,settings_page:2,inbox_enabled:inbox,settings:{labels:doc.labels||{}},supervisor:{active:true,heartbeat_at:new Date().toISOString().slice(0,19)+'Z'}};
       if(path==='/settings'&&!o.method)return meta();
       if(path==='/settings'&&o.method==='PUT'){
         if(clash){clash=false;doc={...doc,other_writer:true};rev='other';}
@@ -47,21 +47,24 @@ function backend({settings={}, sha='s0', harnesses=REGISTRY, conflictOnce=false}
       if(path==='/settings/export')return {plugin:'hermes-projects',settings:{nested:{password:'[redacted]'}}};
       if(path==='/harnesses'){if(!harnesses){const e=Error('404 Not Found');e.status=404;throw e;}return harnesses;}
       if(path==='/harnesses/probe')return harnesses;
+      if(path.startsWith('/bots/skill?'))return {skill:'project-threads-mandate',available:true,profiles:['default','ops','scout'].map(x=>({profile:x,available:true,installed:skill.has(x)}))};
+      if(path==='/bots/skill'){if(o.body.enabled)skill.add(o.body.profile);else skill.delete(o.body.profile);return {profile:o.body.profile,available:true,installed:skill.has(o.body.profile)};}
+      if(path==='/inbox/enabled'){inbox=!!o.body.enabled;return {enabled:inbox,source:'file'};}
       throw Error('unexpected '+path);}};
   const routes=['default','ops','scout'].map(p=>({connectionId:'local',profile:p,targetProfile:p}));
   Object.assign(sdk.host,{profileRoutes:async()=>routes});
   return {ctx,calls,store,doc:()=>doc,puts:()=>calls.filter(c=>c[0]==='PUT')};
 }
 
-test('registered natively in Settings ▸ Plugins with seven pages, else through the area, else a dialog fallback',()=>{
+test('registered natively in Settings ▸ Plugins with five pages (General + 4), else through the area, else a dialog fallback',()=>{
   const pages=[];const viaPage={registerSettingsPage:p=>pages.push(p),storage:{get:(k,d)=>d,set(){}},register(){}};
   assert.equal(mod.registerPluginSettings(viaPage),'page');
   assert.equal(pages[0].title,'Project Threads');
-  assert.deepEqual(pages[0].children.map(c=>c.id),['harnesses','agents','execution','appearance','security','diagnostics']);
+  assert.deepEqual(pages[0].children.map(c=>c.id),['harnesses','projects','appearance','diagnostics']);
   assert.ok(pages[0].children.every(c=>typeof c.render==='function'&&c.title));
   const regs=[];const viaArea={register:c=>regs.push(c),storage:{get:(k,d)=>d,set(){}}};
   assert.equal(mod.registerPluginSettings(viaArea,{SETTINGS_PLUGINS_AREA:'settings.plugins'}),'area');
-  assert.equal(regs[0].area,'settings.plugins');assert.equal(regs[0].data.children.length,6);
+  assert.equal(regs[0].area,'settings.plugins');assert.equal(regs[0].data.children.length,4);
   assert.equal(mod.registerPluginSettings({register(){},storage:{get:(k,d)=>d,set(){}}},{}),'none');
   let opened=0;assert.equal(mod.openPluginSettings({},()=>opened++,{}),'dialog');assert.equal(opened,1);
 });
@@ -95,14 +98,14 @@ test('Harnesses: real registry, native always on, default engine only among enab
   assert.match(v.getByTestId('ps-engine-codex').textContent,/not installed/);
   assert.match(v.getByTestId('ps-engine-codex').textContent,/No adapter for this engine/);
   assert.match(v.getByTestId('ps-engine-hermes-native').textContent,/always on/);
-  let sel=v.getByLabelText('Default engine');
+  let sel=v.getByLabelText('Engine for new projects');
   assert.deepEqual(optVals(sel),['hermes-native'],'only enabled engines are offered');
   assert.throws(()=>mod.setDefaultEngine({},'claude-code'),/not enabled/);
   // enable Claude Code, then make it the default
   const sw=v.getByLabelText('Enable Claude Code');
   NATIVE?fireEvent.click(sw):fireEvent.click(sw);
   await waitFor(()=>assert.deepEqual(b.doc().harnesses.enabled,['hermes-native','claude-code']));
-  sel=v.getByLabelText('Default engine');
+  sel=v.getByLabelText('Engine for new projects');
   await waitFor(()=>assert.ok([...sel.querySelectorAll('option')].some(o=>o.value==='claude-code')));
   fireEvent.change(sel,{target:{value:'claude-code'}});
   await waitFor(()=>assert.equal(b.doc().harnesses.default,'claude-code'));
@@ -182,27 +185,34 @@ test('a concurrent writer is reread and our change reapplied (compare-and-swap)'
   assert.equal(b.puts().length,2);
 });
 
-test('Agents: per-agent engine preference among enabled engines, label saved on blur',async()=>{
+test('Project settings: who does what, agents offered without any per-agent engine, label saved on blur',async()=>{
   const b=backend({settings:{harnesses:{enabled:['hermes-native','claude-code']}}});
-  const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'agents'}));
-  const pick=await waitFor(()=>v.getByLabelText('Preferred engine — ops'));
-  assert.deepEqual(optVals(pick),['','hermes-native','claude-code']);
-  fireEvent.change(pick,{target:{value:'claude-code'}});
-  await waitFor(()=>assert.equal(b.doc().agents.ops.harness,'claude-code'));
+  const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'projects'}));
+  await waitFor(()=>v.getByTestId('ps-agent-ops'));
+  const roles=v.getByTestId('ps-roles').textContent;
+  for(const r of ['Plugin host','Coordinator','Agents','Engine','Model'])assert.match(roles,new RegExp(r));
+  assert.equal(v.queryByLabelText('Preferred engine — ops'),null,'no engine choice per agent: one engine per project');
+  assert.ok(v.getByTestId('ps-project-gear'));
+  fireEvent.click(v.getByLabelText('Hidden — scout'));
+  await waitFor(()=>assert.deepEqual(b.doc().hidden_bots,['scout']));
   const name=v.getByLabelText('Name — scout');fireEvent.change(name,{target:{value:'Scout'}});fireEvent.blur(name);
   await waitFor(()=>assert.equal(b.doc().labels.scout,'Scout'));
+  assert.ok(!b.calls.some(c=>/\/projects/.test(c[1])),'install settings never touch a project');
 });
 
-test('Security: permission ceiling and unavailable policy, banner, secret refusal explained',async()=>{
+test('Harnesses: permission ceiling, no automatic fallback, security banner, secret refusal explained',async()=>{
   const b=backend();
-  const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'security'}));
+  const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'harnesses'}));
   await waitFor(()=>v.getByTestId('ps-security-banner'));
   assert.match(v.getByTestId('ps-security-banner').textContent,/never replace them/);
+  assert.ok(v.getByTestId('ps-no-fallback'));
+  assert.equal(v.queryByText('Fail'),null,'no unavailable policy to pick: never a fallback');
   fireEvent.click(v.getByText('Read only'));
   await waitFor(()=>assert.equal(b.doc().harnesses?.permission,'read-only'));
-  fireEvent.click(v.getByText('Fail'));
-  await waitFor(()=>assert.equal(b.doc().harnesses?.on_unavailable,'fail'));
   assert.match(mod.settingsError(Error('422: settings.secret')),/never hold a token/);
+  // legacy page ids still render (old links)
+  const w=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'security'}));
+  await waitFor(()=>assert.ok(w.getAllByTestId('ps-security-banner').length>=1));
 });
 
 test('Appearance: per-Desktop preferences read by the project view',async()=>{
@@ -248,39 +258,41 @@ function projectFixture(project){
   return {ctx,files,calls,project:()=>JSON.parse(files['project.json'].text)};
 }
 
-test('project engines: policy validated, narrows the install, previews the next thread, never touches existing threads',async()=>{
-  assert.throws(()=>mod.cleanHarnessPolicy({allowed:['claude-code'],default:'codex'}),/allowed engines/);
+test('project engine: ONE engine for new threads, chosen in the project, never retroactive, legacy keys kept for rollback',async()=>{
+  assert.throws(()=>mod.cleanHarnessPolicy({default:'Bad!'}),/engine/);
   assert.throws(()=>mod.cleanHarnessPolicy({security:{network:'some'}}),/security/);
-  assert.deepEqual(mod.cleanHarnessPolicy({allowed:['claude-code']}).allowed,['hermes-native','claude-code'],'native always allowed');
   const f=projectFixture();
   const p=mod.createProjects(sdk.host,f.ctx);await p.load();
   mod.applySettings({harnesses:{enabled:['hermes-native','claude-code','codex'],default:'codex'}});
-  // install default (codex) is previewed for an agent without preference
-  assert.deepEqual(mod.previewHarness(p.state.project,'ops'),{harness:'codex',level:'global',allowed:true});
+  // an existing project without an engine stays on Hermes Native: the install default only seeds new projects
+  assert.deepEqual(mod.previewHarness(p.state.project),{harness:'hermes-native',level:'default',allowed:true});
+  // legacy per-agent / allow-list keys written by an older version stay in the file but are not read
+  await p.saveHarnessPolicy({allowed:['claude-code','codex'],default:'',agent_prefs:{scout:'claude-code'},security:{}});
   const before=JSON.stringify(f.project().threads);
-  await p.saveHarnessPolicy({allowed:['claude-code'],default:'claude-code',agent_prefs:{scout:'hermes-native'},security:{network:'none',permission:'read-only'}});
+  await p.saveHarnessPolicy({default:'codex',security:{permission:'read-only'}});
   const saved=f.project();
-  assert.deepEqual(saved.access.harnesses,['hermes-native','claude-code']);
-  assert.equal(saved.defaults.harness,'claude-code');
-  assert.equal(saved.agent_prefs.scout.harness,'hermes-native');
-  assert.deepEqual(saved.security,{permission:'read-only',network:'none'});
+  assert.equal(saved.defaults.harness,'codex');
+  assert.deepEqual(saved.access.harnesses,['hermes-native','claude-code','codex'],'old allow-list kept (rollback)');
+  assert.equal(saved.agent_prefs.scout.harness,'claude-code','old agent preference kept (rollback)');
+  assert.deepEqual(mod.preferredHarness({},saved,'scout'),['codex','project'],'…but the project engine wins for every agent');
   assert.equal(JSON.stringify(saved.threads),before,'existing threads keep their engine and session');
-  assert.deepEqual(mod.previewHarness(saved,'ops'),{harness:'claude-code',level:'project',allowed:true});
-  // a global default the project excludes is NOT reintroduced
-  const narrowed={...saved,defaults:{}};
-  assert.deepEqual(mod.previewHarness(narrowed,'ops'),{harness:'codex',level:'global',allowed:false});
-  // clearing returns to the install settings, keys removed (additive, reversible)
-  await p.saveHarnessPolicy({allowed:null,default:'',agent_prefs:{scout:''},security:{}});
-  const cleared=f.project();
-  for(const k of ['access','defaults','agent_prefs','security'])assert.ok(!(k in cleared),k+' removed');
-  // UI: the tab lists only engines the install enabled, with the preview line
+  // UI: one radio group, the install's enabled engines, a note on what a change does
   const v=render(React.createElement(mod.SettingsEngines,{ctx:f.ctx,p,setNotice(){}}));
-  const def=v.getByLabelText(/Project default engine/);
-  assert.deepEqual(optVals(def),['','hermes-native','claude-code','codex']);
-  assert.match(v.getByTestId('pe-preview-ops').textContent,/next thread: Codex \(install\)/);
-  fireEvent.change(v.getByLabelText('Engine for Scout in this project'),{target:{value:'claude-code'}});
+  const radios=v.getAllByRole('radio');
+  assert.deepEqual(radios.map(r=>r.value),['hermes-native','claude-code','codex']);
+  assert.deepEqual(radios.filter(r=>r.checked).map(r=>r.value),['codex'],'exactly one engine');
+  assert.equal(v.queryByLabelText(/Engine for Scout/),null,'no per-agent engine');
+  fireEvent.click(radios[1]);
+  assert.match(v.getByTestId('pe-change-note').textContent,/new threads run on Claude Code/);
   fireEvent.click(v.getByTestId('pe-save'));
-  await waitFor(()=>assert.equal(f.project().agent_prefs?.scout?.harness,'claude-code'));
+  await waitFor(()=>assert.equal(f.project().defaults?.harness,'claude-code'));
+  assert.equal(JSON.stringify(f.project().threads),before);
+  // back to Hermes Native removes the key (additive, reversible)
+  cleanup();
+  const v2=render(React.createElement(mod.SettingsEngines,{ctx:f.ctx,p,setNotice(){}}));
+  fireEvent.click(v2.getAllByRole('radio')[0]);
+  fireEvent.click(v2.getByTestId('pe-save'));
+  await waitFor(()=>assert.ok(!f.project().defaults?.harness));
   mod.applySettings({});
   p.dispose();
 });
@@ -567,4 +579,119 @@ test('project Kanban cache: more than 12 linked cards are all read, in batches, 
   assert.equal(calls[0][0],threadCard);
   assert.equal(cache.length,15);
   assert.equal(mod.liveBucket(p,'th1',project.threads.th1),'running');
+});
+
+test('engine model and reasoning: catalog from the engine, typed id validated, saved per engine, new threads only',async()=>{
+  const CAT={'codex':{source:'cli',command:'codex debug models',effort_flag:true,efforts:null,models:[{id:'synthetic-a',label:'Synthetic A',efforts:['low','high'],default_effort:'low'}]},
+    'claude-code':{source:'none',command:null,effort_flag:true,efforts:['alpha','beta'],models:[]},
+    'antigravity':{source:'cli',command:'agy models',effort_flag:false,efforts:null,models:[{id:'synthetic-orchestrator',label:'Orchestrator (Synthetic)',orchestrator:true}]}};
+  const f=projectFixture();
+  const rest=f.ctx.rest;
+  f.ctx.rest=async(path,o)=>{const m=path.match(/^\/harnesses\/([a-z-]+)\/models/);if(m)return JSON.parse(JSON.stringify(CAT[m[1]]));return rest(path,o);};
+  const p=mod.createProjects(sdk.host,f.ctx);await p.load();
+  mod.applySettings({harnesses:{enabled:['hermes-native','claude-code','codex','antigravity']}});
+  const before=JSON.stringify(f.project().threads);
+  const v=render(React.createElement(mod.SettingsEngines,{ctx:f.ctx,p,setNotice(){}}));
+  assert.ok(v.getByTestId('pe-native-model'),'native: the Hermes profile model, nothing to set here');
+  fireEvent.click(v.getAllByRole('radio').find(r=>r.value==='codex'));
+  await waitFor(()=>assert.match(v.getByTestId('pe-model-source').textContent,/codex debug models/));
+  fireEvent.change(v.getByTestId('pe-model-select'),{target:{value:'synthetic-a'}});
+  await waitFor(()=>assert.deepEqual(optVals(v.getByTestId('pe-effort-select')),['','low','high']));
+  fireEvent.change(v.getByTestId('pe-effort-select'),{target:{value:'high'}});
+  fireEvent.click(v.getByTestId('pe-save'));
+  await waitFor(()=>assert.deepEqual(f.project().defaults,{harness:'codex',harness_options:{codex:{model:'synthetic-a',effort:'high'}}}));
+  assert.equal(JSON.stringify(f.project().threads),before,'no existing thread changed');
+  // Claude Code: no catalog, typed id checked, levels from its help
+  fireEvent.click(v.getAllByRole('radio').find(r=>r.value==='claude-code'));
+  await waitFor(()=>assert.match(v.getByTestId('pe-model-source').textContent,/no model list/));
+  fireEvent.change(v.getByTestId('pe-model-select'),{target:{value:'__custom__'}});
+  fireEvent.change(v.getByTestId('pe-model-typed'),{target:{value:'bad id!'}});
+  assert.ok(v.getByText(/Model id not valid/));
+  fireEvent.click(v.getByTestId('pe-save'));
+  await waitFor(()=>assert.ok(v.getAllByRole('alert').some(a=>/Model id not valid/.test(a.textContent))));
+  fireEvent.change(v.getByTestId('pe-model-typed'),{target:{value:'synthetic-typed'}});
+  fireEvent.change(v.getByTestId('pe-effort-select'),{target:{value:'beta'}});
+  fireEvent.click(v.getByTestId('pe-save'));
+  await waitFor(()=>assert.deepEqual(f.project().defaults.harness_options['claude-code'],{model:'synthetic-typed',effort:'beta'}));
+  assert.deepEqual(f.project().defaults.harness_options.codex,{model:'synthetic-a',effort:'high'},'each engine keeps its own choice');
+  // Antigravity Orchestrator: no level to set (the save reloaded the install settings: enable it again)
+  mod.applySettings({harnesses:{enabled:['hermes-native','claude-code','codex','antigravity']}});
+  v.rerender(React.createElement(mod.SettingsEngines,{ctx:f.ctx,p,setNotice(){}}));
+  fireEvent.click(v.getAllByRole('radio').find(r=>r.value==='antigravity'));
+  await waitFor(()=>assert.match(v.getByTestId('pe-model-source').textContent,/agy models/));
+  fireEvent.change(v.getByTestId('pe-model-select'),{target:{value:'synthetic-orchestrator'}});
+  await waitFor(()=>assert.ok(v.getByTestId('pe-orchestrator')));
+  assert.equal(v.queryByTestId('pe-effort-select'),null);
+  // the chosen model shows on a thread created with it
+  const meta=mod.threadMeta({bot:'x',harness:'codex',status:'active',harness_model:'synthetic-a',harness_effort:'high'},null,{});
+  assert.equal(meta.find(c=>c.id==='model').label,'synthetic-a · high');
+  mod.applySettings({});
+  p.dispose();
+});
+
+test('dropdowns follow the APP theme, not the system one (dark Hermes on a light system stays readable)',()=>{
+  const {JSDOM}=require('jsdom');
+  const mk=html=>new JSDOM(html).window.document;
+  assert.equal(mod.appScheme(mk('<html style="color-scheme: dark"><body></body></html>')),'dark');
+  assert.equal(mod.appScheme(mk('<html data-theme="light"><body></body></html>')),'light');
+  assert.equal(mod.appScheme(mk('<html class="dark"><body></body></html>')),'dark');
+  assert.equal(mod.appScheme(mk('<html><body style="background-color: rgb(20, 20, 22)"></body></html>')),'dark');
+  assert.equal(mod.appScheme(mk('<html><body style="background-color: rgb(250, 250, 250)"></body></html>')),'light');
+  assert.equal(mod.appScheme(mk('<html><body></body></html>')),'light dark','unknown: browser default');
+  assert.equal(mod.appScheme(null),'light dark');
+});
+
+test('engine model: a backend older than the page (404 Not Found on the catalog route) is said plainly, the default stays usable',async()=>{
+  const ctx={rest:async()=>{throw Error('404: {"detail":"Not Found"}');}};
+  const v=render(React.createElement(mod.EngineModel,{ctx,harness:'claude-code',value:{model:'',effort:''},onChange(){}}));
+  await waitFor(()=>v.getByTestId('pe-model-error'));
+  assert.match(v.getByTestId('pe-model-error').textContent,/older than this page/);
+  assert.ok(v.getByTestId('pe-model-select'));
+  assert.equal(mod.isOldBackend404(Error('404: {"detail":"Not Found"}')),true);
+  assert.equal(mod.isOldBackend404(Error('422: harness.unknown')),false);
+  assert.equal(mod.isOldBackend404(Error('500: boom')),false);
+});
+
+test('coordinator composer, external engine: a « Threads: engine · model » pill sets the CLI model of NEW threads, the coordinator model pill is untouched',async()=>{
+  let doc={defaults:{harness:'codex',harness_options:{codex:{model:'gpt-a'}}},threads:{}};const puts=[];
+  const p={state:{project:doc,views:{main:{model:'hermes-coord',runtime:'rt'}},busy:{}},record:()=>({session_id:'s'}),
+    saveHarnessPolicy:async pol=>{puts.push(pol);}};
+  const ctx={rest:async path=>{assert.equal(path,'/harnesses/codex/models');return {source:'cli',command:'codex debug models',models:[{id:'gpt-a',efforts:['low','high']},{id:'gpt-b',efforts:['low','high']}]};}};
+  const v=render(React.createElement(mod.ComposerModelBar,{p,k:'main',setNotice(){},ctx}));
+  const pill=v.getByTestId('engine-pill');assert.match(pill.textContent,/Codex.*gpt-a/);
+  assert.equal(v.getByTestId('model-pill').textContent,'hermes-coord','coordinator keeps its own Hermes model');
+  fireEvent.click(pill);
+  const sel=await waitFor(()=>v.getByTestId('pe-model-select'));
+  await waitFor(()=>assert.ok([...sel.querySelectorAll('option')].some(o=>o.value==='gpt-b')));
+  fireEvent.change(sel,{target:{value:'gpt-b'}});
+  fireEvent.click(v.getByTestId('engine-save'));
+  await waitFor(()=>assert.deepEqual(puts,[{options:{harness:'codex',model:'gpt-b',effort:''}}]));
+  cleanup();
+  // Hermes Native project: no engine pill
+  const v2=render(React.createElement(mod.ComposerModelBar,{p:{...p,state:{...p.state,project:{threads:{}}}},k:'main',setNotice(){},ctx}));
+  assert.equal(v2.queryByTestId('engine-pill'),null);
+});
+
+test('Project settings: the bot inbox is turned on and off with a switch, no command, no token shown',async()=>{
+  const b=backend();
+  const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'projects'}));
+  const sw=await waitFor(()=>v.getByLabelText('Bot inbox'));
+  assert.equal(sw.checked??(sw.getAttribute('aria-checked')==='true'),false);
+  fireEvent.click(sw);
+  await waitFor(()=>assert.ok(b.calls.some(c=>c[0]==='POST'&&c[1]==='/inbox/enabled'&&c[2].enabled===true)));
+  await waitFor(()=>{const x=v.getByLabelText('Bot inbox');assert.equal(x.checked??(x.getAttribute('aria-checked')==='true'),true);});
+  assert.doesNotMatch(v.container.textContent,/inbox\.token|token_urlsafe/);
+});
+
+test('Project settings: ticking « Can hand tasks to projects » adds the skill to that bot profile, unticking removes it',async()=>{
+  const b=backend();
+  const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'projects'}));
+  const box=await waitFor(()=>v.getByLabelText('Can hand tasks to projects — ops'));
+  assert.equal(box.checked,false);
+  fireEvent.click(box);
+  await waitFor(()=>assert.ok(b.calls.some(c=>c[0]==='POST'&&c[1]==='/bots/skill'&&c[2].profile==='ops'&&c[2].enabled===true)));
+  await waitFor(()=>assert.equal(v.getByLabelText('Can hand tasks to projects — ops').checked,true));
+  fireEvent.click(v.getByLabelText('Can hand tasks to projects — ops'));
+  await waitFor(()=>assert.ok(b.calls.some(c=>c[1]==='/bots/skill'&&c[2].enabled===false)));
+  assert.ok(v.getByTestId('ps-skill-note'));
 });
