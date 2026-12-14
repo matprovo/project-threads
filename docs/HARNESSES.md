@@ -37,7 +37,8 @@ Le cœur fournit `start()`, `poll()`, `cancel()`, `result_text()` :
    ∩ moteurs détectés, connectés, et capables d'appliquer les exigences de sécurité du projet
    (`security.network: none`, `security.data: local-only`, `security.approvals: human`).
 2. **Préféré** = fil (`"harness"` dans le bloc `hermes-delegate`) > agent dans le projet (`agent_prefs`) >
-   agent global (`agents.<profil>.harness`) > projet (`defaults.harness`) > global (`harnesses.default`) > Hermes Native.
+   projet (`defaults.harness`) > agent global (`agents.<profil>.harness`) > global (`harnesses.default`) > Hermes Native.
+   Le moteur choisi pour un projet s'applique quel que soit l'agent choisi par le coordinateur (0.8.25).
 3. Choix explicite du fil hors autorisés : **refus motivé**, jamais remplacé. Préférence héritée
    indisponible : `on_unavailable` = `ask` (défaut : le fil attend la personne), `next` (niveau suivant,
    tracé), `fail`.

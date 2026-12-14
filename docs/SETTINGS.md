@@ -39,8 +39,9 @@ instruction found in a thread's answer, a bot's message or a web page is not a d
 ## Engine resolution
 
 Owned by the adapter contract (see [HARNESSES.md](HARNESSES.md)): security first (global ∩ project ∩
-agent, then detection and sign-in), then the most specific preference (thread > agent > project >
-global > Hermes Native). Changing the global default only affects NEW work: a project, thread or
+agent, then detection and sign-in), then the most specific preference (thread > agent in the project >
+project > agent install-wide > global > Hermes Native: the engine chosen for a project applies whatever
+agent the coordinator picks). Changing the global default only affects NEW work: a project, thread or
 session keeps the engine it was created with.
 
 ## settings.json v2 migration (versioned, additive, reversible)
@@ -118,3 +119,9 @@ setting removes its key (additive, reversible).
 - La 0.8.23 utilisait le `Select` du kit Hermes pour les listes déroulantes. Dans Hermes Desktop 1.0.x, ses items sont des `MenuItem` qui exigent un `Menu` parent : la page Project Threads entière plantait (« `MenuItem` must be used within `Menu` »). Les listes reviennent au `<select>` stylé (color-scheme clair/sombre, options aux couleurs explicites), lisible dans les deux thèmes.
 - Garde de rendu (`RenderGuard`) autour de la page Projets et de chaque page de Réglages : une erreur de composant affiche un encart avec le message et « Réessayer », le reste de Hermes continue de fonctionner.
 - Tests : la doublure du kit natif est stricte (un `SelectItem` hors `Menu` lève la même erreur que l'app), et toutes les pages des suites UI et Réglages sont montées avec elle.
+
+## 0.8.25 — le moteur choisi s'applique, le fil s'affiche tout de suite
+
+- Ordre des préférences de moteur : fil > agent dans le projet > **projet** > agent (installation) > installation > Hermes Native. Le moteur choisi pour un projet s'applique quel que soit l'agent choisi par le coordinateur ; une préférence d'agent réglée pour toute l'installation ne sert que si le projet n'a pas de moteur. Les restrictions de sécurité restent appliquées avant toute préférence.
+- Le coordinateur reçoit le moteur d'un nouveau fil dans ce projet (et les agents qui font exception), la consigne de choisir le bot selon le travail (jamais parce que son nom évoque un moteur) et d'annoncer « J'ouvre le fil « Titre » sur <moteur> ».
+- Délégation vers un moteur externe : le fil apparaît aussitôt à droite (« Démarrage sur Claude Code… ») ; la tâche de fond reprend ce même fil (même clé, par `ref`) quand elle lance le moteur, ou le retire si elle renvoie la consigne vers Hermes Native.

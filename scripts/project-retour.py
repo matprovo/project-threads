@@ -1081,6 +1081,14 @@ def _route(p, ref, harness):
     m['harness_routes'] = dict(list(r.items())[-60:])
 
 
+def _placeholder(proj, ref):
+    """Key of the thread the Desktop already shows for this directive (created_by desktop, not started)."""
+    for k, r in (proj.get('threads') or {}).items():
+        if isinstance(r, dict) and r.get('ref') == ref and r.get('created_by') == 'desktop' and not r.get('run') and r.get('status') == 'creating':
+            return k
+    return None
+
+
 def _ext_record(rec, run, res=None):
     rec['run'] = run['id']
     rec['runs'] = ((rec.get('runs') or []) + [run['id']])[-20:]
@@ -1237,11 +1245,17 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                 log('%s: [dry-run] moteur résolu %s (%s)' % (pid, res['harness'], ref))
                 return 0
             if res['decision'] == 'run' and res['harness'] == NATIVE:
-                write_project(pj, lambda p, r=ref: _route(p, r, NATIVE))
+                def to_native(p, r=ref):
+                    _route(p, r, NATIVE)
+                    k = _placeholder(p, r)
+                    if k:
+                        p['threads'].pop(k, None)             # the native path opens the real thread
+                write_project(pj, to_native)
                 log('%s: consigne %s confiée à Hermes Native (%s)' % (pid, ref, ', '.join('%s:%s' % (x['harness'], x['reason']) for x in res['skipped']) or res['resolved_by']))
                 continue                                  # the native path (Desktop or new_threads) runs it
             import uuid
-            key = 'thread-' + uuid.uuid4().hex[:12]
+            # The Desktop shows the thread at once (placeholder with this ref): reuse its key.
+            key = _placeholder(proj, ref) or 'thread-' + uuid.uuid4().hex[:12]
             title = (d['title'] or summarize(d['task'], 60) or 'Thread').strip()
             stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))
             workdir = proj.get('workdir') if isinstance(proj.get('workdir'), str) and proj.get('workdir') else str(pj.parent)
