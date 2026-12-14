@@ -670,6 +670,24 @@ class HarnessDiagnostics(unittest.TestCase):
     """Harness contract seen from the backend: settings exposed without MCP definitions, status read
     from the supervisor's cache, a forced probe never runs a task."""
 
+    def test_engine_chosen_at_creation(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            app = FastAPI()
+            app.include_router(make_router(home / 'hermes-projects' / 'projects', bootstrap_from=home))
+            c = TestClient(app)
+            c.get('/status')
+            (home / 'hermes-projects' / 'settings.json').write_text(json.dumps({'harnesses': {'enabled': ['claude-code'], 'default': 'hermes-native'}}))
+            self.assertEqual(c.post('/projects', json={'id': 'a', 'name': 'A', 'engine': 'claude-code'}).status_code, 200)
+            pj = json.loads((home / 'hermes-projects' / 'projects' / 'a' / 'project.json').read_text())
+            self.assertEqual(pj['defaults']['harness'], 'claude-code')
+            self.assertEqual(c.post('/projects', json={'id': 'b', 'name': 'B', 'engine': 'codex'}).status_code, 422, 'not enabled')
+            self.assertEqual(c.post('/projects', json={'id': 'n', 'name': 'N', 'engine': 'hermes-native'}).status_code, 200)
+            self.assertNotIn('defaults', json.loads((home / 'hermes-projects' / 'projects' / 'n' / 'project.json').read_text()))
+            self.assertEqual(c.post('/projects', json={'id': 'd', 'name': 'D'}).status_code, 200)
+            self.assertNotIn('defaults', json.loads((home / 'hermes-projects' / 'projects' / 'd' / 'project.json').read_text()), 'install default = native')
+
     def test_settings_status_and_probe(self):
         import json
         with tempfile.TemporaryDirectory() as tmp:
