@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.9.3';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.9.4';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -4905,20 +4905,23 @@ export function ThreadLink({threadKey, title, onOpenThread, tone, ...peek}) {
 // <bot> · titre » + état du fil + Ouvrir le fil), à la place du bloc JSON qui s'écrivait puis s'effaçait.
 // Raison « en cours » d'un fil (tour en cours, carte Kanban en cours), fournie par la page projet.
 export const LiveCtx = createContext(null);
-export function DelegationCard({threadKey, title, onOpenThread, bot, statusKey, ...peek}) {
+// ONE presentation per delegation (no second link under it, no banner above the composer): a single
+// compact row « → Delegated to <who> · ⌒ Title  ● state  Open ». <who> = the engine for a thread on an
+// external engine (it runs in the coordinator's name), else the Hermes agent.
+export function DelegationCard({threadKey, title, onOpenThread, bot, engine, statusKey, ...peek}) {
   const why = useContext(LiveCtx)?.(threadKey) || '';
   const st = why ? {tone: 'warn', label: why} : statusOf(statusKey || 'creating');
   const can = !!(threadKey && onOpenThread);
-  return jsxs('div', {'data-testid': 'delegation-card', 'data-thread': threadKey || '', role: 'group', 'aria-label': t('deleg.card', {bot: botLabel(bot), title}),
-    style: {display: 'flex', alignItems: 'center', gap: 8, width: '100%', maxWidth: 520, boxSizing: 'border-box', margin: '4px 0', padding: '6px 10px', borderRadius: 10,
+  const who = engine && engine !== NATIVE_HARNESS ? engineLabel(engine) : botLabel(bot);
+  return jsxs('div', {'data-testid': 'delegation-card', 'data-thread': threadKey || '', role: 'group', 'aria-label': t('deleg.card', {bot: who, title}),
+    style: {display: 'flex', alignItems: 'center', gap: 8, width: '100%', maxWidth: 520, boxSizing: 'border-box', margin: '4px 0', padding: '4px 10px', borderRadius: 8,
       border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', background: 'color-mix(in srgb, var(--ui-bg-elevated) 50%, transparent)'}, children: [
       jsx(Icon, {name: 'arrow-right', size: 12, style: S.muted}),
-      jsxs('span', {style: {...S.col, flex: 1, minWidth: 0, gap: 0}, children: [
-        jsx('span', {style: {...S.caption, ...S.muted}, children: t('deleg.to', {bot: botLabel(bot)}) + (why ? ' · ' + bucketLabel('running') : '')}),
-        jsx(ThreadLink, {threadKey, title, onOpenThread, bot, statusKey, ...peek})]}),
+      jsx('span', {style: {...S.caption, ...S.muted, whiteSpace: 'nowrap'}, children: t('deleg.to', {bot: who})}),
+      jsx('span', {style: {flex: 1, minWidth: 0, overflow: 'hidden'}, children: jsx(ThreadLink, {threadKey, title, onOpenThread, bot, statusKey, ...peek})}),
       jsx(Dot, {tone: st.tone, title: st.label}),
       can ? jsx(Button, {variant: 'link', size: 'xs', ...ND, style: NO_DRAG, onClick: () => onOpenThread(threadKey), children: t('deleg.open')})
-        : jsx('span', {style: {...S.caption, ...S.muted}, children: t('deleg.starting')})]});
+        : jsx('span', {style: {...S.caption, ...S.muted, whiteSpace: 'nowrap'}, children: t('deleg.starting')})]});
 }
 
 // Consigne longue dans un fil : une ligne cliquable (en-tête + début du texte), dépliée pour tout lire.
@@ -4981,13 +4984,20 @@ function CoordinatorLinks({text, project, prsOf, onOpenThread}) {
   const threads = project.threads || {}, chantiers = project.chantiers || {};
   const links = [], keys = [];
   for (const d of parseDelegations(text)) {
-    const key = d.chantier ? chantiers[projectSlug(d.chantier)] : '';
+    // The thread of this delegation: by its chantier, else by the directive's ref (a placeholder the
+    // plugin wrote before the chantier is known), else by its title while it is being created.
+    const ref = delegationRef(d), wanted = (d.title || '').trim();
+    const key = (d.chantier ? chantiers[projectSlug(d.chantier)] : '')
+      || (Object.entries(threads).find(([, r]) => r && r.ref === ref) || [])[0]
+      || (wanted ? (Object.entries(threads).find(([, r]) => r && r.title === wanted && (r.status === 'creating' || r.status === 'active')) || [])[0] : '') || '';
     if (key && keys.includes(key)) continue;
     const rec = key ? threads[key] : null;
     if (key) keys.push(key);
-    links.push(jsx(DelegationCard, {threadKey: rec ? key : '', title: rec?.title || d.title || d.chantier || summarize(d.task, 60), onOpenThread, record: rec, bot: d.bot,
+    links.push(jsx(DelegationCard, {threadKey: rec ? key : '', title: rec?.title || d.title || d.chantier || summarize(d.task, 60), onOpenThread, record: rec, bot: rec?.delegated_bot || d.bot,
+      engine: rec ? (isExternal(rec) ? rec.harness : NATIVE_HARNESS) : projectEngine(project)[0],
       statusKey: rec?.status || 'creating', gist: rec?.summary || summarize(d.task, 400), prs: rec ? prsOf(key) : []}, 'd' + links.length));
   }
+  // A thread already shown by a delegation card is never linked a second time under it.
   for (const n of mentionedThreads(stripDelegations(text), threads, keys))
     links.push(jsx(ThreadLink, {threadKey: n.key, title: n.title, onOpenThread, record: threads[n.key], gist: threads[n.key]?.summary || '', prs: prsOf(n.key)}, n.key));
   if (!links.length) return null;
@@ -5613,7 +5623,9 @@ export function groupDelegations(items) {
   return out;
 }
 function DelegationNotices({items, p, onOpen, onDismiss}) {
-  const groups = groupDelegations(items);
+  // A delegation that went through is shown once, by its card in the coordinator's message. The banner
+  // above the composer is kept for what has no card: a refused delegation.
+  const groups = groupDelegations(items).filter(g => g.last?.error);
   if (!groups.length) return null;
   return jsx('div', {'aria-label': t('deleg.aria'), 'data-testid': 'delegation-notices', style: {padding: '6px 16px', display: 'flex', flexDirection: 'column', gap: 4, flexShrink: 0}, children: groups.map(g => {
     const d = g.last, rec = g.key ? p?.state?.project?.threads?.[g.key] : null;
@@ -6554,7 +6566,7 @@ export function ExternalThreadView({p, k, onBack, setNotice}) {
     const timer = setTimeout(() => setTick(x => x + 1), 5000);
     return () => { off = true; clearTimeout(timer); };
   }, [k, rec?.run, rec?.status, tick]);
-  const state = run?.state || (rec?.harness_block ? rec.harness_block.state : '');
+  const state = run?.state || (rec?.harness_block ? rec.harness_block.state : '') || (rec?.status === 'creating' ? 'starting' : '');
   const session = run?.session_id || rec?.harness_session?.session_id || '';
   return jsxs('div', {'data-testid': 'external-thread', style: {...S.col, flex: 1, overflow: 'auto'}, children: [
     jsxs('div', {style: {...S.bar, padding: '6px 8px'}, children: [

@@ -2892,3 +2892,14 @@ test('garde de rendu : un composant qui plante (MenuItem hors Menu) affiche un e
     assert.ok(v.getByText('revenu'));
   } finally { console.error = err; }
 });
+
+test('chat du coordinateur : une délégation = une seule carte (pas de « ⌒ Titre » en plus), pas de bandeau si elle a réussi', () => {
+  const text='J’ouvre le fil « Test de retour » sur Claude Code.\n```hermes-delegate\n{"chantier":"retour","title":"Test de retour","task":"Liste le dossier."}\n```';
+  const project={defaults:{harness:'claude-code'},threads:{'thread-r1':{title:'Test de retour',status:'creating',harness:'claude-code',bot:'default',ref:mod.delegationRef({bot:'',chantier:'retour',task:'Liste le dossier.'})}},chantiers:{}};
+  const view={messages:[{role:'assistant',content:text}],live:''};
+  const v=render(React.createElement(mod.Transcript,{view,name:'Coordinateur',project,onOpenThread(){}}));
+  assert.equal(v.getAllByTestId('delegation-card').length,1);
+  assert.equal(v.getAllByTestId('thread-link').length,1,'the card\'s own link only');
+  assert.equal(v.getByTestId('delegation-card').getAttribute('data-thread'),'thread-r1','found by its ref before the chantier is known');
+  v.unmount();
+});

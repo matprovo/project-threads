@@ -714,3 +714,12 @@ test('création de projet : le moteur se choisit dans le formulaire (Native + mo
   assert.equal('engine' in bodies[1], false, 'empty = install default');
   mod.applySettings({});
 });
+
+test('délégation affichée une seule fois : carte compacte sur une ligne, moteur externe nommé, pas de lien en double', () => {
+  const v=render(React.createElement(mod.DelegationCard,{threadKey:'',title:'Test de retour',bot:'',engine:'claude-code',onOpenThread(){}}));
+  const card=v.getByTestId('delegation-card');
+  assert.match(card.textContent,/Delegated to Claude Code/);
+  assert.equal(card.querySelectorAll('[data-testid="thread-link"]').length,1);
+  assert.equal(card.style.flexDirection||'row','row');
+  cleanup();
+});
