@@ -31,21 +31,30 @@ Le cœur fournit `start()`, `poll()`, `cancel()`, `result_text()` :
   blocked_auth blocked_quota harness_unavailable unknown` ;
 - une limite d'usage met le run en `blocked_quota` ; rien n'est relancé automatiquement.
 
-## Résolution (sécurité d'abord)
+## Résolution (0.9.0 : UN moteur par projet)
 
-1. **Autorisés** = global (`harnesses.enabled`) ∩ projet (`access.harnesses`) ∩ agent (`agents.<profil>.harnesses`)
-   ∩ moteurs détectés, connectés, et capables d'appliquer les exigences de sécurité du projet
-   (`security.network: none`, `security.data: local-only`, `security.approvals: human`).
-2. **Préféré** = fil (`"harness"` dans le bloc `hermes-delegate`) > agent dans le projet (`agent_prefs`) >
-   projet (`defaults.harness`) > agent global (`agents.<profil>.harness`) > global (`harnesses.default`) > Hermes Native.
-   Le moteur choisi pour un projet s'applique quel que soit l'agent choisi par le coordinateur (0.8.25).
-3. Choix explicite du fil hors autorisés : **refus motivé**, jamais remplacé. Préférence héritée
-   indisponible : `on_unavailable` = `ask` (défaut : le fil attend la personne), `next` (niveau suivant,
-   tracé), `fail`.
-4. Niveau de permission = **minimum** des plafonds global, projet, agent et de la demande
-   (`read-only` < `workspace-write` < `full`). Une préférence ne peut jamais l'élever.
-5. Le moteur est **figé** à la création du fil. Changer de moteur ouvre un **nouveau fil** lié
-   (`continues_from`) : chaque fournisseur garde ses propres sessions.
+1. **Moteur du projet** = `project.json` → `defaults.harness` ; absent = Hermes Native (cas de tous les
+   projets existants). Il se règle dans les réglages du projet. Pas de choix par fil, par message ni par
+   agent : un champ `"harness"` dans un bloc `hermes-delegate` est ignoré, `agent_prefs` et
+   `agents.<profil>.harness` ne sont plus lus (gardés pour un retour arrière).
+2. Ce moteur doit être activé dans l'installation (`harnesses.enabled`), détecté, connecté et capable
+   d'appliquer les exigences de sécurité du projet. Sinon : **aucun repli** ; le fil attend la personne
+   (`ask`) ou échoue (`fail`). L'ancienne valeur `next` est traitée comme `ask`.
+3. Niveau de permission = **minimum** des plafonds global, projet, agent et de la demande
+   (`read-only` < `workspace-write` < `full`).
+4. Le moteur est **figé** à la création du fil. Changer le moteur du projet ne vaut que pour les
+   nouveaux fils ; un fil ouvert garde son moteur et sa session.
+5. `harnesses.default` (installation) ne sert qu'à initialiser un **nouveau** projet.
+
+### Modèle et niveau de raisonnement (par projet)
+
+`defaults.harness_options.<moteur> = {"model": "...", "effort": "..."}`, appliqué aux nouveaux fils
+(`--model`, puis `--effort` pour Claude Code, `--config model_reasoning_effort=` pour Codex ; pour
+Antigravity le niveau fait partie de l'identifiant du modèle). Catalogue lu auprès du moteur :
+`GET /harnesses/<moteur>/models` (`codex debug models`, `agy models`, choix de `--effort` dans
+`claude --help` ; Claude Code n'a pas de commande de liste : défaut du CLI ou identifiant saisi).
+Les modèles Orchestrator d'Antigravity n'exposent pas de niveau de raisonnement côté CLI. Le modèle
+Hermes du coordinateur n'est jamais modifié.
 
 ## Réglages (`settings.json`, tous facultatifs)
 

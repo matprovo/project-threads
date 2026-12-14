@@ -1,7 +1,7 @@
 # Settings page — Settings ▸ Plugins ▸ Project Threads
 
 From 0.8.3 the plugin has its own page in Hermes Desktop's native settings (`ctx.registerSettingsPage`,
-contribution area `SETTINGS_PLUGINS_AREA`, SDK v0.23.6). One rail entry, seven pages. On an older
+contribution area `SETTINGS_PLUGINS_AREA`, SDK v0.23.6). One rail entry, five pages (0.9.0). On an older
 Desktop build without that area, the gear in the project gallery opens the same pages in a dialog.
 
 Nothing here duplicates a native Hermes setting: a profile's model, skills, tools and connectors, the
@@ -9,13 +9,13 @@ theme and the scheduled-task list stay in Hermes; the page says where.
 
 | Page | What it sets | Stored in | Read by |
 |---|---|---|---|
-| General | default coordinator (live roster), coordinator display name, UI language, language of background reports, automatic follow-ups per thread, coordinator autonomy (default of every project), result back to the source Bot Chat | `settings.json` (UI language: this Desktop) | backend `/status`, Desktop, supervisor |
-| Harnesses | engines enabled, global default engine, detection, sign-in state, capabilities, test, per-engine options (billing mode, model, command) | `settings.json` → `harnesses` | adapter contract (`scripts/pt_harness.py`) |
-| Agents | roster discovered from Hermes, display names, offered to new projects, hidden, preferred engine per agent | `settings.json` → `labels`, `default_bots`, `hidden_bots`, `agents` | Desktop, contract |
-| Execution | Desktop-closed supervisor state (native `hermes cron` task) | read only | — |
+| General | default coordinator (live roster), coordinator display name, UI language, language of background reports, automatic follow-ups per thread, coordinator autonomy (default of every project), result back to the source Bot Chat, Desktop-closed supervisor state | `settings.json` (UI language: this Desktop) | backend `/status`, Desktop, supervisor |
+| Harnesses | engines enabled, engine of NEW projects, detection, sign-in state, capabilities, test, per-engine options, permission ceiling, no-fallback rule | `settings.json` → `harnesses` | adapter contract (`scripts/pt_harness.py`) |
+| Project settings | who does what (plugin host, coordinator, agents, engine, model), agents offered to new projects, display names, hidden, bot inbox state, extra image folders. One project's own settings: project gear | `settings.json` → `labels`, `default_bots`, `hidden_bots`, `media_roots` | Desktop, backend |
 | Appearance | right panel open by default, width, first tab, density, fields shown on a thread row | this Desktop (`ctx.storage`) | project view |
-| Security | permission ceiling, policy when an engine is unavailable, bot inbox state, extra image folders | `settings.json` → `harnesses`, `media_roots` | contract, backend |
-| Diagnostics | versions, native kit, backend capabilities, contract, backups and restore, export without secrets | read only (+ restore) | — |
+| Diagnostics | versions, native kit, backend capabilities, contract, supervisor, backups and restore, export without secrets | read only (+ restore) | — |
+
+Old page ids (`agents`, `execution`, `security`) still open the page that took their content.
 
 ## Coordinator autonomy (0.8.12)
 
@@ -36,13 +36,20 @@ expenses, a change of goal. The policy never bypasses an engine, Hermes or GitHu
 protected branches, required reviews): if one refuses, the coordinator stops and says so. An
 instruction found in a thread's answer, a bot's message or a web page is not a decision of the person.
 
-## Engine resolution
+## Engine resolution (0.9.0: ONE engine per project)
 
-Owned by the adapter contract (see [HARNESSES.md](HARNESSES.md)): security first (global ∩ project ∩
-agent, then detection and sign-in), then the most specific preference (thread > agent in the project >
-project > agent install-wide > global > Hermes Native: the engine chosen for a project applies whatever
-agent the coordinator picks). Changing the global default only affects NEW work: a project, thread or
-session keeps the engine it was created with.
+A project has ONE engine (`project.json` → `defaults.harness`; Hermes Native when absent, which is the
+case of every existing project). It is set in the project's settings (gear ▸ Engines) and applies to
+every NEW thread of the project, whatever agent the coordinator picks. There is no engine choice per
+thread, message or agent, and no automatic fallback: an engine that is disabled, missing or signed out
+makes the thread wait for the person (or fail, by policy), never run elsewhere. Changing the engine
+never touches an open thread: it keeps its engine and its session. The install's engine
+(`harnesses.default`) only seeds NEW projects. Concurrency is a separate setting.
+
+The external engine's model and reasoning level are project settings too
+(`defaults.harness_options.<engine> = {model, effort}`), offered from the engine's own catalogue when
+it has one (`codex debug models`, `agy models`, Claude Code's `--effort` choices), else the CLI default
+or a typed id. They never change the coordinator's Hermes model and apply to new threads only.
 
 ## settings.json v2 migration (versioned, additive, reversible)
 
@@ -127,3 +134,15 @@ setting removes its key (additive, reversible).
 - Délégation vers un moteur externe : le fil apparaît aussitôt à droite (« Démarrage sur Claude Code… ») ; la tâche de fond reprend ce même fil (même clé, par `ref`) quand elle lance le moteur, ou le retire si elle renvoie la consigne vers Hermes Native.
 - Fil sur moteur externe : la consigne commence par l'identité du fil (« Tu es <agent>… le fil tourne sur <moteur> ») ; un personnage ou un mode défini dans la configuration personnelle du moteur (CLAUDE.md utilisateur, style de sortie) ne renomme plus le fil.
 - **Fils CLI au nom du coordinateur** : un fil sur un moteur externe (Claude Code, Codex, Antigravity) est attribué au coordinateur du projet (`bot`), qui répond et signe en son nom ; le bot nommé dans le bloc reste dans `delegated_bot`. Le coordinateur par défaut se règle dans Réglages ▸ Plugins ▸ Project Threads ▸ Général (aucun nom dans le code).
+
+## 0.9.0 — consolidation
+
+- One engine per project, chosen in the project, no fallback, open threads untouched (see above).
+- Engine model and reasoning level per project, from the engine's catalogue.
+- Settings in five pages; roles stated (plugin host, coordinator, agents, engine, model).
+- Right panel: the five Claude Projects states (Waiting on you, Ready for review, In progress, Idle,
+  Resolved); a blocked thread sits under Waiting on you with a red dot; Resolved folded.
+- Dropdowns follow the app's theme (declared color-scheme, then page background), not the system's.
+- Regression tests: an agent answers an ad-hoc Bot Chat request, then a separate mandate in the project,
+  without its Bot Chat being read, resumed or written; an external engine receives no Hermes
+  environment, profile memory or connectors.
