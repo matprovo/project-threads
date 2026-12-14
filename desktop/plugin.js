@@ -4174,6 +4174,20 @@ const NO_DRAG_ATTR = {'data-app-region': 'no-drag'}; // marqueur testable de l'i
 // Texte sélectionnable : la coque Electron coupe la sélection sur le chrome (user-select: none) ;
 // les conversations, rapports et fiches du plugin la rétablissent explicitement.
 export const SELECTABLE = {userSelect: 'text', WebkitUserSelect: 'text', cursor: 'auto'};
+// Filet de sécurité : une règle de page, plus forte que toute classe « select-none » d'un composant du
+// kit ou d'un hôte, rend le texte de nos zones de lecture sélectionnable (boutons, icônes et images
+// exclus). Posée une seule fois, retirée nulle part (inoffensive hors de nos zones).
+export const TEXT_SCOPE = 'data-pt-text';
+export const TEXT_CSS = '[data-pt-text],[data-pt-text] *:not(button):not([role="button"]):not(svg):not(img){-webkit-user-select:text!important;user-select:text!important}'
+  + '[data-pt-text] :is(p,li,pre,code,span,div,td,th,blockquote,h1,h2,h3,h4){cursor:text}';
+export function ensureTextSelectable(doc = typeof document !== 'undefined' ? document : null) {
+  if (!doc?.head || doc.getElementById('pt-text-selectable')) return false;
+  const el = doc.createElement('style');
+  el.id = 'pt-text-selectable';
+  el.textContent = TEXT_CSS;
+  doc.head.appendChild(el);
+  return true;
+}
 // Netteté : lissage des polices du système, comme les vues de conversation de Hermes.
 const CRISP = {WebkitFontSmoothing: 'antialiased', MozOsxFontSmoothing: 'grayscale', textRendering: 'optimizeLegibility'};
 // Même portée typographique que le fil natif ([data-slot=aui_thread-content]) : le texte suit le
@@ -4808,7 +4822,7 @@ function CoordinatorLinks({text, project, prsOf, onOpenThread}) {
   return jsx('div', {'data-testid': 'thread-mentions', 'aria-label': t('card.mentions'), style: {display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 2, marginTop: 6}, children: links});
 }
 
-function Transcript({view, name, empty, onReact, onReply, storage, asides, onDismissAside, onOpenThread, project, commands, onDismissCommand, compactPrompts}) {
+export function Transcript({view, name, empty, onReact, onReply, storage, asides, onDismissAside, onOpenThread, project, commands, onDismissCommand, compactPrompts}) {
   const end = useRef(null);
   // Links found in each thread's reports in this conversation (for the « Review PR » of the bubbles).
   const prsBy = {};
@@ -4841,7 +4855,8 @@ function Transcript({view, name, empty, onReact, onReply, storage, asides, onDis
       jsx(CoordinatorLinks, {text: textOf(m), project, prsOf, onOpenThread})
     ]}, i)];
   });
-  return jsxs('div', {'data-deltas': view?.deltas || 0, 'data-session': view?.stored || '', 'data-selectable-text': 'true', style: {flex: 1, overflowY: 'auto', minHeight: 0, ...SELECTABLE, ...CONVERSATION_SCOPE}, children: [
+  useEffect(() => { ensureTextSelectable(); }, []);
+  return jsxs('div', {'data-deltas': view?.deltas || 0, 'data-session': view?.stored || '', 'data-selectable-text': 'true', [TEXT_SCOPE]: '', style: {flex: 1, overflowY: 'auto', minHeight: 0, ...SELECTABLE, ...CONVERSATION_SCOPE}, children: [
     jsxs('div', {style: {...S.column, padding: '8px 24px 24px', fontSize: 'var(--conversation-text-font-size, 0.8125rem)', lineHeight: 'var(--conversation-line-height, 1.125rem)'}, children: [
       rows.length || view?.live ? null : jsx('p', {style: {...S.muted, ...S.caption, marginTop: 40, textAlign: 'center'}, children: empty}),
       ...rows,
@@ -6519,7 +6534,7 @@ function ThreadSummary({p, k, rec, view}) {
   const toggle = id => setOpen(o => (o === id ? '' : id));
   const cards = sum.work.kanban;
   const pill = {display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, padding: '1px 6px', borderRadius: 999, border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', color: 'var(--ui-text-secondary)', textDecoration: 'none'};
-  return jsxs('div', {'data-testid': 'thread-summary', 'data-selectable-text': 'true', style: {...SELECTABLE, ...S.col, gap: 4, padding: '6px 12px 8px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
+  return jsxs('div', {'data-testid': 'thread-summary', 'data-selectable-text': 'true', [TEXT_SCOPE]: '', style: {...SELECTABLE, ...S.col, gap: 4, padding: '6px 12px 8px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
     jsxs('div', {'data-testid': 'thread-state', 'data-bucket': sum.bucket, style: {display: 'flex', alignItems: 'baseline', gap: 6, minWidth: 0}, children: [
       jsx(Dot, {tone: sum.tone}),
       jsx('strong', {style: {fontSize: 13, fontWeight: 600, whiteSpace: 'nowrap'}, children: bucketLabel(sum.bucket)}),
@@ -6566,7 +6581,7 @@ export function ThreadKanban({p, rec, view, project, ids: given, extra, links, o
   }, [active, key]);
   if (!cards || !cards.length) return null;
   const elsewhere = !view?.running && cards.some(c => KANBAN_ACTIVE.has(c.status));
-  return jsxs('div', {'data-testid': testid, 'data-selectable-text': 'true', style: {...SELECTABLE, ...S.col, gap: 4, padding: '4px 12px 6px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
+  return jsxs('div', {'data-testid': testid, 'data-selectable-text': 'true', [TEXT_SCOPE]: '', style: {...SELECTABLE, ...S.col, gap: 4, padding: '4px 12px 6px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
     jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 6, ...S.small, ...S.muted}, children: [
       jsx(Icon, {name: 'project', size: 12}), jsx('span', {style: {flex: 1}, children: title || t('kb.title')}),
       typeof p?.openKanban === 'function' ? jsx(Ghost, {icon: 'link-external', label: t('kb.open'), title: t('kb.openTitle'), onClick: () => p.openKanban(), children: t('kb.open')}) : null
