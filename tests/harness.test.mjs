@@ -150,3 +150,43 @@ test('external thread: the person writes directly; queued for the SAME engine se
   await assert.rejects(p.queueExternal('thread-y','x'));
   p.dispose();cleanup();
 });
+
+test('live thread (acp): streamed text, tool diff, approval buttons, queue, interrupt and send', async () => {
+  const rec={bot:'alice',harness:'claude-code',transport:'acp',status:'active',title:'Export',run:'r-000000000002',worktree:{branch:'threads/x-export'}};
+  let state='waiting_approval';
+  const ev1=[{seq:1,kind:'user.message',data:{text:'Corrige export',from:'coordinator'}},{seq:2,kind:'message.delta',data:{text:'Bonjour '}},{seq:3,kind:'message.delta',data:{text:'Mathieu'}},
+    {seq:4,kind:'tool',data:{id:'t1',title:'Edit a.js',kind:'edit',status:'completed',diffs:[{path:'/w/a.js',new:'x=1',added:1,removed:0}]}},
+    {seq:5,kind:'permission.request',data:{request_id:'q1',tool:'Bash',title:'git push',input:{command:'git push'},choices:['allow_once','allow_always','deny']}}];
+  const calls=[];
+  const p={record:()=>rec,
+    liveEvents:async(k,since)=>{calls.push(['events',{...since}]);const evs=ev1.filter(e=>e.seq>(since['r-000000000002']||0));
+      return {runs:[{run:{id:'r-000000000002',state,model:'claude-test',last_event_seq:5},events:evs}],queue:state==='running'?[{ref:'a',task:'Et un test',from:'person'}]:[],thread:{branch:'threads/x-export'}};},
+    liveApprove:async(k,run,req,dec)=>{calls.push(['approve',run,req,dec]);state='running';return {ok:true};},
+    liveSend:async(k,text,interrupt)=>{calls.push(['send',text,interrupt]);return {queued:true};},
+    liveInterrupt:async()=>({canceled:true})};
+  const v=render(React.createElement(mod.LiveThreadView,{p,k:'thread-x',onBack(){},setNotice(){}}));
+  await waitFor(()=>assert.equal(v.getAllByTestId('live-text')[0].textContent,'Bonjour Mathieu'));
+  assert.match(v.getByTestId('live-meta').textContent,/Claude Code · claude-test · threads\/x-export · attend ton approbation · 1 tours/);
+  assert.match(v.getByTestId('live-tool').textContent,/a\.js \+1 −0/);
+  assert.ok(v.getByText('Toujours pour ce fil'));
+  fireEvent.click(v.getByText('Autoriser une fois'));
+  await waitFor(()=>assert.deepEqual(calls.find(c=>c[0]==='approve'),['approve','r-000000000002','q1','allow_once']));
+  await waitFor(()=>assert.ok(v.getByTestId('live-queued')),{timeout:3000});
+  const box=v.getByRole('textbox');
+  fireEvent.change(box,{target:{value:'Stop, fais plutôt ça'}});
+  fireEvent.click(v.getByText('Interrompre et envoyer'));
+  await waitFor(()=>assert.deepEqual(calls.find(c=>c[0]==='send'),['send','Stop, fais plutôt ça',true]));
+  // incremental polling: the second call asks only for what is new
+  assert.ok(calls.filter(c=>c[0]==='events').some(c=>c[1]['r-000000000002']===5));
+  cleanup();
+});
+
+test('liveRows: a past approval shows its outcome; gated actions offer no "always"', () => {
+  const rows=mod.liveRows([{run:{id:'r1',state:'completed'},events:[
+    {seq:1,kind:'permission.request',data:{request_id:'q',title:'git push',choices:['allow_once','deny'],policy:'gate'}},
+    {seq:2,kind:'permission.resolved',data:{request_id:'q',decision:'deny',by:'timeout'}},
+    {seq:3,kind:'thought.delta',data:{text:'a'}},{seq:4,kind:'thought.delta',data:{text:'b'}}]}]);
+  assert.equal(rows[0].open,false);assert.equal(rows[0].resolved.by,'timeout');
+  assert.equal(rows[1].text,'ab');
+  assert.equal(mod.liveMeta([{run:{id:'r1'},events:[{kind:'usage',data:{cost:{amount:0.5,currency:'USD'}}}]}]).cost,'0.50 USD');
+});

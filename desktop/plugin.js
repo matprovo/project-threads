@@ -473,6 +473,19 @@ export const MESSAGES = {
     'ext.notExternal': 'This thread does not run on an external engine.',
     'ext.noSessionYet': 'The engine has not started this thread yet: write to the coordinator for now.',
     'ext.followUp': 'To continue, write to the coordinator: the same workstream resumes this same session.',
+    'live.tool': 'Tool', 'live.you': 'You', 'live.coordinator': 'Coordinator', 'live.thought': 'Reasoning',
+    'live.plan': 'Plan', 'live.progress': 'Progress: {summary}', 'live.question': 'Question for the coordinator', 'live.result': 'Result',
+    'live.modeForced': 'The engine tried another permission mode; set back to "{mode}".',
+    'live.approvalAria': 'Approval request', 'live.approvalAsk': 'Allow this action?', 'live.approvalPast': 'Approval request',
+    'live.gate': 'Gated action: it can only be allowed once.',
+    'live.choice.allow_once': 'Allow once', 'live.choice.allow_always': 'Always for this thread', 'live.choice.deny': 'Deny',
+    'live.decided.allow': 'Allowed ({by})', 'live.decided.deny': 'Denied ({by})', 'live.notAnswered': 'Not answered (turn ended)',
+    'live.byYou': 'by you', 'live.byPolicy': 'by policy', 'live.byTimeout': 'no answer in time',
+    'live.waitingApproval': 'waiting for your approval', 'live.turns': '{n} turns',
+    'live.empty': 'No message yet. Write to {engine} below.', 'live.working': '{engine} is working…',
+    'live.hint': 'Sent to {engine} right away, in this same session.',
+    'live.hintBusy': '{engine} is working: your message waits for the end of this turn, or interrupt it.',
+    'live.interruptSend': 'Interrupt and send', 'live.queue': 'Queue',
     'ext.st.queued': 'queued', 'ext.st.starting': 'starting', 'ext.st.running': 'running', 'ext.st.completed': 'finished',
     'ext.st.failed': 'failed', 'ext.st.canceled': 'stopped', 'ext.st.interrupted': 'interrupted', 'ext.st.blocked_auth': 'sign-in required',
     'ext.st.blocked_quota': 'usage limit reached', 'ext.st.harness_unavailable': 'engine unavailable', 'ext.st.unknown': 'unknown state',
@@ -1534,6 +1547,19 @@ export const MESSAGES = {
     'ext.notExternal': 'Ce fil ne tourne pas sur un moteur externe.',
     'ext.noSessionYet': 'Le moteur n’a pas encore démarré ce fil : écris au coordinateur pour l’instant.',
     'ext.followUp': 'Pour continuer, écris au coordinateur : le même chantier reprend cette même session.',
+    'live.tool': 'Outil', 'live.you': 'Toi', 'live.coordinator': 'Coordinateur', 'live.thought': 'Raisonnement',
+    'live.plan': 'Plan', 'live.progress': 'Avancement : {summary}', 'live.question': 'Question au coordinateur', 'live.result': 'Résultat',
+    'live.modeForced': 'Le moteur a tenté un autre mode de permissions ; remis sur « {mode} ».',
+    'live.approvalAria': 'Demande d’approbation', 'live.approvalAsk': 'Autoriser cette action ?', 'live.approvalPast': 'Demande d’approbation',
+    'live.gate': 'Action protégée : elle ne peut être autorisée qu’une fois.',
+    'live.choice.allow_once': 'Autoriser une fois', 'live.choice.allow_always': 'Toujours pour ce fil', 'live.choice.deny': 'Refuser',
+    'live.decided.allow': 'Autorisé ({by})', 'live.decided.deny': 'Refusé ({by})', 'live.notAnswered': 'Sans réponse (tour terminé)',
+    'live.byYou': 'par toi', 'live.byPolicy': 'par la règle', 'live.byTimeout': 'pas de réponse à temps',
+    'live.waitingApproval': 'attend ton approbation', 'live.turns': '{n} tours',
+    'live.empty': 'Aucun message pour l’instant. Écris à {engine} ci-dessous.', 'live.working': '{engine} travaille…',
+    'live.hint': 'Envoyé tout de suite à {engine}, dans cette même session.',
+    'live.hintBusy': '{engine} travaille : ton message attend la fin de ce tour, ou interromps-le.',
+    'live.interruptSend': 'Interrompre et envoyer', 'live.queue': 'Mettre en file',
     'ext.st.queued': 'en file', 'ext.st.starting': 'démarrage', 'ext.st.running': 'en cours', 'ext.st.completed': 'terminé',
     'ext.st.failed': 'échec', 'ext.st.canceled': 'arrêté', 'ext.st.interrupted': 'interrompu', 'ext.st.blocked_auth': 'connexion requise',
     'ext.st.blocked_quota': 'limite d’usage atteinte', 'ext.st.harness_unavailable': 'moteur indisponible', 'ext.st.unknown': 'état inconnu',
@@ -3681,6 +3707,15 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       });
       return ref;
     },
+    // Live thread (transport "acp"): direct chat through the backend, which goes to the runner.
+    liveEvents: async (key, since) => rest('/projects/' + projectId + '/threads/' + encodeURIComponent(key) + '/events', {method: 'POST', body: {since: since || {}}}),
+    liveSend: async (key, text, interrupt) => {
+      const msg = String(text || '').trim().slice(0, 20000);
+      if (!msg) return null;
+      return rest('/projects/' + projectId + '/threads/' + encodeURIComponent(key) + '/messages', {method: 'POST', body: {text: msg, interrupt: !!interrupt, ref: 'person-' + id()}});
+    },
+    liveApprove: async (key, run, request_id, decision) => rest('/projects/' + projectId + '/threads/' + encodeURIComponent(key) + '/approvals', {method: 'POST', body: {run, request_id, decision}}),
+    liveInterrupt: async key => rest('/projects/' + projectId + '/threads/' + encodeURIComponent(key) + '/interrupt', {method: 'POST', body: {}}),
     cancelRun: async key => {
       const r = record(key);
       if (!r?.run) throw Error(t('ext.noRun'));
@@ -6596,6 +6631,173 @@ function ExternalInput({p, k, engine, busy, setNotice}) {
       jsx(Button, {size: 'sm', disabled: !text.trim() || sending, ...ND, style: NO_DRAG, onClick: send, children: t('ext.send')})]})]});
 }
 
+// ---------------------------------------------------------------------------
+// Live thread (transport "acp"): the thread runs on the runner, the person talks to it directly.
+// The chat is drawn ONLY from the runner's normalized events (never an engine transcript): text,
+// reasoning (folded), tool calls with their diffs, plan, approval requests with their buttons,
+// progress / question / structured result (MCP tools), and the queue of messages waiting for the turn.
+export const LIVE_BUSY = ['queued', 'starting', 'running', 'waiting_approval'];
+// Events of all runs -> rows to draw, in order. Consecutive deltas merge; a tool call keeps its latest state.
+export function liveRows(runs) {
+  const rows = [];
+  for (const {run, events} of runs || []) {
+    const tools = {}, resolved = {};
+    for (const e of events || []) if (e?.kind === 'permission.resolved') resolved[e.data?.request_id] = e.data;
+    let last = null;
+    for (const e of events || []) {
+      const d = e?.data || {};
+      if (e?.kind === 'message.delta' || e?.kind === 'thought.delta') {
+        const kind = e.kind === 'message.delta' ? 'text' : 'thought';
+        if (last && last.kind === kind && last.run === run.id) { last.text += d.text || ''; continue; }
+        last = {kind, run: run.id, key: run.id + ':' + e.seq, text: d.text || ''};
+        rows.push(last);
+        continue;
+      }
+      last = null;
+      if (e?.kind === 'tool') {
+        if (tools[d.id]) { Object.assign(tools[d.id].tool, Object.fromEntries(Object.entries(d).filter(([, v]) => v != null))); continue; }
+        tools[d.id] = {kind: 'tool', run: run.id, key: run.id + ':' + e.seq, tool: {...d}};
+        rows.push(tools[d.id]);
+      } else if (e?.kind === 'permission.request') {
+        rows.push({kind: 'approval', run: run.id, key: run.id + ':' + e.seq, req: d, resolved: resolved[d.request_id] || null,
+          open: !resolved[d.request_id] && run.state === 'waiting_approval'});
+      } else if (['user.message', 'plan', 'progress', 'question', 'result.submitted', 'error'].includes(e?.kind)) {
+        rows.push({kind: e.kind, run: run.id, key: run.id + ':' + e.seq, data: d});
+      } else if (e?.kind === 'mode' && d.forced) {
+        rows.push({kind: 'mode', run: run.id, key: run.id + ':' + e.seq, data: d});
+      }
+    }
+    if (!LIVE_BUSY.includes(run.state) && run.state && run.state !== 'completed')
+      rows.push({kind: 'end', run: run.id, key: run.id + ':end', state: run.state, error: run.error});
+  }
+  return rows;
+}
+export function liveMeta(runs) {
+  let cost = 0, currency = '', turns = 0;
+  for (const {run, events} of runs || []) {
+    turns += 1;
+    const u = [...(events || [])].reverse().find(e => e?.kind === 'usage' && e.data?.cost);
+    if (u) { cost += Number(u.data.cost.amount || 0); currency = u.data.cost.currency || currency; }
+  }
+  return {turns, cost: cost ? cost.toFixed(2) + (currency ? ' ' + currency : '') : ''};
+}
+const TOOL_ICON = {completed: 'check', failed: 'error', in_progress: 'loading', pending: 'circle-outline'};
+function LiveTool({tool}) {
+  const diffs = Array.isArray(tool.diffs) ? tool.diffs : [];
+  return jsxs('details', {'data-testid': 'live-tool', style: {margin: '6px 0', ...S.small}, children: [
+    jsxs('summary', {style: {cursor: 'pointer', display: 'flex', gap: 6, alignItems: 'center'}, children: [
+      jsx(Icon, {name: TOOL_ICON[tool.status] || 'tools', spin: tool.status === 'in_progress'}),
+      jsx('span', {style: {flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: tool.title || tool.kind || t('live.tool')}),
+      ...diffs.map((x, i) => jsx('code', {style: {...S.caption, ...S.muted}, children: (x.path || '').split('/').pop() + ' +' + (x.added || 0) + ' −' + (x.removed || 0)}, i))]}),
+    ...diffs.map((x, i) => jsxs('div', {style: {margin: '4px 0 4px 20px'}, children: [
+      jsx('code', {style: {...S.caption, ...S.muted}, children: x.path}),
+      jsx('pre', {'data-testid': 'live-diff', style: {margin: 0, padding: 6, maxHeight: 240, overflow: 'auto', whiteSpace: 'pre-wrap', ...S.caption, background: 'var(--ui-bg-secondary, transparent)', borderRadius: 4},
+        children: String(x.new || '').split('\n').slice(0, 200).map(l => '+ ' + l).join('\n')})]}, 'd' + i)),
+    tool.output ? jsx('pre', {style: {margin: '4px 0 4px 20px', maxHeight: 200, overflow: 'auto', whiteSpace: 'pre-wrap', ...S.caption, ...S.muted}, children: String(tool.output)}) : null]});
+}
+function LiveApproval({row, onDecide}) {
+  const {req, resolved, open} = row;
+  const choices = Array.isArray(req.choices) ? req.choices : ['allow_once', 'deny'];
+  const what = req.title || req.tool || '';
+  return jsxs('div', {'data-testid': 'live-approval', role: open ? 'alertdialog' : undefined, 'aria-label': t('live.approvalAria'),
+    style: {margin: '10px 0', padding: '8px 10px', borderRadius: 6, border: '1px solid ' + (open ? 'var(--ui-accent, var(--ui-stroke-secondary))' : 'var(--ui-stroke-secondary)'), ...S.small}, children: [
+    jsx('div', {style: {fontWeight: 600, marginBottom: 4}, children: open ? t('live.approvalAsk') : t('live.approvalPast')}),
+    jsx('code', {style: {display: 'block', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere'}, children: what + (req.input && typeof req.input === 'object' && req.input.command ? '\n' + req.input.command : '')}),
+    req.policy === 'gate' ? jsx('div', {style: {...S.caption, ...S.muted, marginTop: 4}, children: t('live.gate')}) : null,
+    open ? jsxs('div', {style: {display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap'}, children: choices.map(c =>
+      jsx(Button, {size: 'sm', variant: c === 'deny' ? 'ghost' : (c === 'allow_once' ? 'default' : 'secondary'), ...ND, style: NO_DRAG,
+        onClick: () => onDecide(row.run, req.request_id, c), children: t('live.choice.' + c)}, c))})
+      : jsx('div', {'data-testid': 'live-approval-outcome', style: {...S.caption, ...S.muted, marginTop: 4},
+          children: resolved ? t('live.decided.' + (String(resolved.decision).startsWith('allow') ? 'allow' : 'deny'), {by: resolved.by === 'policy' ? t('live.byPolicy') : resolved.by === 'timeout' ? t('live.byTimeout') : t('live.byYou')}) : t('live.notAnswered')})]});
+}
+function LiveRow({row, engine, onDecide}) {
+  const d = row.data || {};
+  const label = txt => jsx('div', {style: {...S.muted, ...S.caption, marginBottom: 4}, children: txt});
+  switch (row.kind) {
+    case 'user.message': return jsxs('div', {'data-testid': 'live-user', style: {margin: '18px 0 6px'}, children: [label(d.from === 'person' ? t('live.you') : t('live.coordinator')),
+      jsx('div', {style: {whiteSpace: 'pre-wrap', overflowWrap: 'anywhere'}, children: d.text})]});
+    case 'text': return jsxs('div', {'data-testid': 'live-text', style: {margin: '6px 0'}, children: [jsx(Markdown, {text: row.text})]});
+    case 'thought': return jsxs('details', {style: {margin: '4px 0', ...S.caption, ...S.muted}, children: [jsx('summary', {style: {cursor: 'pointer'}, children: t('live.thought')}),
+      jsx('div', {style: {whiteSpace: 'pre-wrap'}, children: row.text})]});
+    case 'tool': return jsx(LiveTool, {tool: row.tool});
+    case 'approval': return jsx(LiveApproval, {row, onDecide});
+    case 'plan': return jsxs('div', {style: {margin: '6px 0', ...S.small}, children: [label(t('live.plan')),
+      ...(d.entries || []).map((x, i) => jsx('div', {style: x.status === 'completed' ? {...S.muted, textDecoration: 'line-through'} : null, children: (x.status === 'in_progress' ? '▸ ' : '· ') + x.content}, i))]});
+    case 'progress': return jsx('div', {'data-testid': 'live-progress', style: {margin: '4px 0', ...S.caption, ...S.muted}, children: t('live.progress', {summary: d.summary}) + (d.percent != null ? ' (' + d.percent + ' %)' : '')});
+    case 'question': return jsxs('div', {'data-testid': 'live-question', style: {margin: '8px 0', padding: '6px 10px', borderLeft: '2px solid var(--ui-accent, var(--ui-stroke-secondary))', ...S.small}, children: [label(t('live.question')), d.question]});
+    case 'result.submitted': return jsxs('div', {'data-testid': 'live-result', style: {margin: '8px 0', ...S.small}, children: [label(t('live.result')), jsx(Markdown, {text: String(d.result?.summary || d.summary || '')})]});
+    case 'mode': return jsx('div', {style: {...S.caption, ...S.muted}, children: t('live.modeForced', {mode: d.mode})});
+    case 'error': return jsx('div', {role: 'alert', style: {margin: '6px 0', ...S.small, color: 'var(--ui-text-danger, var(--ui-text-secondary))'}, children: d.message});
+    case 'end': return jsx('div', {'data-testid': 'live-end', style: {margin: '6px 0', ...S.caption, ...S.muted}, children: RUN_STATES.includes(row.state) ? t('ext.st.' + row.state) : row.state});
+    default: return null;
+  }
+}
+export function LiveThreadView({p, k, onBack, setNotice}) {
+  const rec = p.record(k);
+  const [data, setData] = useState({runs: [], queue: [], thread: null});
+  const [tick, setTick] = useState(0);
+  const seen = useRef({}), runsRef = useRef({}), order = useRef([]);
+  const engine = engineLabel(rec?.harness);
+  useEffect(() => { seen.current = {}; runsRef.current = {}; order.current = []; setData({runs: [], queue: [], thread: null}); }, [k]);
+  const current = order.current.length ? runsRef.current[order.current[order.current.length - 1]]?.run : null;
+  const busy = !!current && LIVE_BUSY.includes(current.state);
+  useEffect(() => {
+    let off = false;
+    p.liveEvents(k, seen.current).then(out => {
+      if (off || !out) return;
+      for (const r of out.runs || []) {
+        const id = r.run?.id;
+        if (!id) continue;
+        const prev = runsRef.current[id] || {run: r.run, events: []};
+        const maxSeen = seen.current[id] || 0;
+        const fresh = (r.events || []).filter(e => (e.seq || 0) > maxSeen);
+        runsRef.current[id] = {run: r.run, events: prev.events.concat(fresh).slice(-4000)};
+        if (!order.current.includes(id)) order.current.push(id);
+        seen.current[id] = Math.max(maxSeen, ...fresh.map(e => e.seq || 0));
+      }
+      setData({runs: order.current.map(id => runsRef.current[id]), queue: out.queue || [], thread: out.thread || null});
+    }).catch(e => { if (!off) setNotice(e.message || String(e)); });
+    const timer = setTimeout(() => setTick(x => x + 1), busy ? 1000 : 4000);
+    return () => { off = true; clearTimeout(timer); };
+  }, [k, tick]);
+  const rows = liveRows(data.runs), meta = liveMeta(data.runs);
+  const decide = (run, request_id, decision) => p.liveApprove(k, run, request_id, decision).then(() => setTick(x => x + 1)).catch(e => setNotice(e.message || String(e)));
+  const state = current?.state || '';
+  const branch = data.thread?.branch || rec?.worktree?.branch;
+  useEffect(() => { ensureTextSelectable(); }, []);
+  return jsxs('div', {'data-testid': 'live-thread', style: {...S.col, flex: 1, minHeight: 0}, children: [
+    jsxs('div', {style: {...S.bar, padding: '6px 8px'}, children: [
+      jsx(Ghost, {icon: 'arrow-left', label: t('thread.back'), onClick: onBack}),
+      jsxs('div', {style: {...S.col, flex: 1}, children: [
+        jsx('strong', {style: {fontSize: 13, fontWeight: 600}, children: rec?.title || t('row.thread')}),
+        jsx('span', {'data-testid': 'live-meta', style: {...S.small, ...S.muted}, children: [engine, current?.model, branch, state === 'waiting_approval' ? t('live.waitingApproval') : (RUN_STATES.includes(state) ? t('ext.st.' + state) : ''),
+          meta.turns ? t('live.turns', {n: meta.turns}) : '', meta.cost].filter(Boolean).join(' · ')})]}),
+      busy ? jsx(Ghost, {icon: 'debug-stop', onClick: () => p.liveInterrupt(k).then(() => setTick(x => x + 1)).catch(e => setNotice(e.message)), children: t('thread.stop')}) : null]}),
+    jsx('div', {'data-selectable-text': 'true', [TEXT_SCOPE]: '', style: {flex: 1, overflowY: 'auto', minHeight: 0, ...SELECTABLE, ...CONVERSATION_SCOPE}, children:
+      jsxs('div', {style: {...S.column, padding: '8px 24px 24px', fontSize: 'var(--conversation-text-font-size, 0.8125rem)', lineHeight: 'var(--conversation-line-height, 1.125rem)'}, children: [
+        rows.length ? null : jsx('p', {style: {...S.muted, ...S.caption, marginTop: 40, textAlign: 'center'}, children: t('live.empty', {engine})}),
+        ...rows.map(row => jsx(LiveRow, {row, engine, onDecide: decide}, row.key)),
+        busy && state !== 'waiting_approval' ? jsx('div', {role: 'status', style: {...S.caption, ...S.muted, margin: '8px 0'}, children: t('live.working', {engine})}) : null,
+        ...(data.queue || []).map((x, i) => jsxs('div', {'data-testid': 'live-queued', style: {...S.muted, whiteSpace: 'pre-wrap', borderLeft: '2px solid var(--ui-stroke-secondary)', paddingLeft: 8, margin: '6px 0'}, children: [
+          jsx('div', {style: S.caption, children: x.from === 'person' ? t('ext.queuedYou') : t('ext.queuedCoord')}), x.task]}, x.ref || i))]})}),
+    jsx(LiveInput, {p, k, engine, busy, setNotice, onSent: () => setTick(x => x + 1)})]});
+}
+function LiveInput({p, k, engine, busy, setNotice, onSent}) {
+  const [text, setText] = useState(''), [sending, setSending] = useState(false);
+  const send = async interrupt => {
+    if (!text.trim() || sending) return;
+    setSending(true);
+    try { await p.liveSend(k, text, interrupt); setText(''); onSent(); } catch (e) { setNotice(e.message || String(e)); } finally { setSending(false); }
+  };
+  return jsxs('div', {'data-testid': 'live-input', style: {...S.col, gap: 6, padding: '8px 16px 12px', borderTop: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
+    jsx(Textarea, {'aria-label': t('ext.inputAria', {engine}), rows: 3, value: text, placeholder: t('ext.inputPlaceholder', {engine}), onChange: e => setText(e.target.value),
+      onKeyDown: e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(false); } }, style: {...S.input, width: '100%'}}),
+    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [
+      jsx('span', {style: {...S.caption, ...S.muted, flex: 1}, children: busy ? t('live.hintBusy', {engine}) : t('live.hint', {engine})}),
+      busy ? jsx(Button, {size: 'sm', variant: 'ghost', disabled: !text.trim() || sending, ...ND, style: NO_DRAG, onClick: () => send(true), children: t('live.interruptSend')}) : null,
+      jsx(Button, {size: 'sm', disabled: !text.trim() || sending, ...ND, style: NO_DRAG, onClick: () => send(false), children: busy ? t('live.queue') : t('ext.send')})]})]});
+}
+
 function ThreadView({p, k, onBack, attachments, onDrop, setNotice}) {
   const rec = p.record(k), view = p.state.views[k];
   const running = !!view?.running;
@@ -7083,6 +7285,7 @@ function ProjectView({ctx, p, onBack}) {
         addView ? jsx(AddViewMenu, {p, setNotice, onClose: () => setAddView(false), onCreated: id => { setAddView(false); if (id) { setOpen(null); p.closeThread(); setTab(id); } }}) : null,
         knownTab === 'context' ? jsx(ContextPanel, {ctx, p, attachments, onAttach: toggleAttach, setNotice, onOpenThread: openThread}) :
           currentView?.kind === 'schedules' ? jsx(SchedulesPanel, {p, setNotice}, currentView.id) :
+            open && isExternal(p.record(open)) && p.record(open)?.transport === 'acp' ? jsx(LiveThreadView, {p, k: open, setNotice, onBack: () => { setOpen(null); p.closeThread(); }}) :
             open && isExternal(p.record(open)) ? jsx(ExternalThreadView, {p, k: open, setNotice, onBack: () => { setOpen(null); p.closeThread(); }}) :
             open ? jsx(ThreadView, {p, k: open, attachments, onDrop: drop, setNotice, onBack: () => { setOpen(null); p.closeThread(); }}) :
               jsx(ThreadList, {p, onOpen: openThread, view: currentView})
