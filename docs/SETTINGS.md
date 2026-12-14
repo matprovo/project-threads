@@ -112,3 +112,9 @@ setting removes its key (additive, reversible).
   conversation is not linked.
 - Drop-downs use the Hermes kit `Select` (Radix, native menu tokens) when the SDK exposes it; the
   fallback `<select>` sets explicit option colours so options stay readable in dark mode.
+
+## 0.8.24 — correctif : listes déroulantes et garde de rendu
+
+- La 0.8.23 utilisait le `Select` du kit Hermes pour les listes déroulantes. Dans Hermes Desktop 1.0.x, ses items sont des `MenuItem` qui exigent un `Menu` parent : la page Project Threads entière plantait (« `MenuItem` must be used within `Menu` »). Les listes reviennent au `<select>` stylé (color-scheme clair/sombre, options aux couleurs explicites), lisible dans les deux thèmes.
+- Garde de rendu (`RenderGuard`) autour de la page Projets et de chaque page de Réglages : une erreur de composant affiche un encart avec le message et « Réessayer », le reste de Hermes continue de fonctionner.
+- Tests : la doublure du kit natif est stricte (un `SelectItem` hors `Menu` lève la même erreur que l'app), et toutes les pages des suites UI et Réglages sont montées avec elle.

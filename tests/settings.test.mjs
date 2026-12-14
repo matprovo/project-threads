@@ -25,8 +25,7 @@ const mod=await import(tmp.href);
 const sdk=await import(new URL(SDK_MOCK,import.meta.url).href);
 const NATIVE=process.env.SDK_MOCK!=='min';
 // Le Select natif (Radix) n'accepte pas '' : le plugin passe par une sentinelle, ramenée ici à ''.
-const EMPTY=NATIVE?'__pt_none__':'';
-const optVals=sel=>[...sel.querySelectorAll('option')].map(o=>o.value===EMPTY?'':o.value);
+const optVals=sel=>[...sel.querySelectorAll('option')].map(o=>o.value);
 
 const REGISTRY={contract:1,updated_at:'2026-12-13T20:00:00Z',implemented:['claude-code','hermes-native'],load_errors:{},engines:{
   'claude-code':{installed:true,version:'2.1.0',auth:{state:'ok',method:'claude.ai',mode:'subscription'},capabilities:{'run.headless':true,'session.resume':true,'turn.cancel':'signal','models.list':false,'network.restrict':'unknown'},unknowns:['usage.quota'],probed_at:'2026-12-13T20:00:00Z'},

@@ -687,10 +687,10 @@ test('top controls are no-drag and the header reserves the native window-control
   const cv = render(React.createElement(mod.CoordinatorBotPicker, {p, setNotice: () => {}}));
   const sel = cv.getByRole('combobox', {name: 'Bot du coordinateur'});
   assert.equal(sel.getAttribute('data-app-region'), 'no-drag');
-  // Kit natif : le Select de Hermes (menu aux jetons natifs, lisible en thème sombre) ; sinon <select>
-  // avec color-scheme et des options aux couleurs explicites (« blanc sur blanc » sinon).
-  if (process.env.SDK_MOCK !== 'min') assert.equal(sel.getAttribute('data-slot'), 'select');
-  else { assert.equal(sel.style.colorScheme, 'light dark'); assert.ok(sel.querySelector('option').getAttribute('style').includes('--ui-text-primary')); }
+  // <select> stylé (color-scheme + options aux couleurs explicites), jamais le Select du kit : ses items
+  // exigent un Menu parent dans Hermes Desktop 1.0.x et la page entière plantait (0.8.23).
+  assert.equal(sel.getAttribute('data-slot'), null);
+  assert.equal(sel.style.colorScheme, 'light dark'); assert.ok(sel.querySelector('option').getAttribute('style').includes('--ui-text-primary'));
   assert.equal(cv.getByRole('combobox', {name: 'Bot du coordinateur'}).value, 'alice');
   cv.unmount();
   // Le pilote reste verrouillé : pas de sélecteur de coordinateur.
@@ -2825,4 +2825,25 @@ test('autonomie du coordinateur : politique par projet > installation > défaut,
   fireEvent.click(within(sec).getByRole('button',{name:/Défaut de l’installation \(Pousser et ouvrir des PR\)/}));
   await waitFor(()=>assert.ok(!('autonomy' in p.state.project),'retour au défaut = clé retirée'));
   v.unmount();p.dispose();
+});
+
+test('garde de rendu : un composant qui plante (MenuItem hors Menu) affiche un encart, pas une page blanche ; les listes ne passent jamais par le Select du kit', async () => {
+  const strict = await import(new URL('./sdk-mock-native.mjs', import.meta.url).href);
+  // La doublure stricte reproduit l'erreur réelle de Hermes Desktop 1.0.x.
+  assert.throws(() => render(React.createElement(strict.SelectItem, {value: 'a'}, 'a')), /MenuItem` must be used within `Menu`/);
+  cleanup();
+  const err = console.error; console.error = () => {};
+  try {
+    const Boom = () => React.createElement(strict.Select, null, React.createElement(strict.SelectContent, null, React.createElement(strict.SelectItem, {value: 'x'}, 'x')));
+    const ok = {current: false};
+    const Maybe = () => ok.current ? React.createElement('p', null, 'revenu') : React.createElement(Boom);
+    const v = render(React.createElement('div', null, React.createElement('span', null, 'en-tête'), React.createElement(mod.RenderGuard, null, React.createElement(Maybe))));
+    const box = v.getByTestId('render-guard');
+    assert.match(box.textContent, /pas pu s’afficher/);
+    assert.match(box.textContent, /MenuItem/);
+    assert.ok(v.getByText('en-tête'), 'le reste de la page reste affiché');
+    ok.current = true;
+    fireEvent.click(within(box).getByRole('button', {name: 'Réessayer'}));
+    assert.ok(v.getByText('revenu'));
+  } finally { console.error = err; }
 });
