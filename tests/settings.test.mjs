@@ -145,6 +145,24 @@ test('another agent active: a "Plugin not found" 404 is retried on Hermes root p
   assert.equal(mod.withRootProfileFallback(ctx,h,bridge),ctx,'wrapped once');
 });
 
+test('Plugin not found: the configured coordinator profile is tried before the root profile, nothing hard-coded',async()=>{
+  const nf=()=>Error('404: {"detail":"Plugin not found"}');
+  const calls=[];
+  const ctx={rest:async()=>{throw nf();}};
+  const h={state:{connectionId:{get:()=>'c1'}}};
+  mod.applySettings({default_coordinator_bot:'coord-x'});
+  try {
+    mod.withRootProfileFallback(ctx,h,()=>({api:async req=>{calls.push(req.profile);if(req.profile==='coord-x')throw nf();return {ok:req.profile};}}));
+    assert.deepEqual(await ctx.rest('/status'),{ok:'default'});
+    assert.deepEqual(calls,['coord-x','default']);
+    calls.length=0;
+    const ctx2={rest:async()=>{throw nf();}};
+    mod.withRootProfileFallback(ctx2,h,()=>({api:async req=>{calls.push(req.profile);return {ok:req.profile};}}));
+    assert.deepEqual(await ctx2.rest('/status'),{ok:'coord-x'});
+    assert.deepEqual(calls,['coord-x']);
+  } finally { mod.applySettings({}); }
+});
+
 test('Harnesses: a backend without the contract shows only Hermes Native, with the reason, never invented states',async()=>{
   const b=backend({harnesses:null});
   const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'harnesses'}));
