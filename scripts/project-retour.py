@@ -1589,14 +1589,68 @@ def wrap_out_of_band(sender, text, mid=''):
     return '[OUT-OF-BAND USER MESSAGE' + attrs + ']\n' + defang_envelopes(text) + '\n[/OUT-OF-BAND USER MESSAGE]'
 
 
+# Hermes closes a coordinator turn that ended without an answer (provider error, interrupted run,
+# gateway restart) with one of these boundary rows (hermes-agent agent/turn_failure_copy.py). FAILED =
+# nothing ran: the mandate can be sent again without double execution. PARTIAL / AUTOMATION = a tool may
+# have run: never resend, the person decides. Same strings in desktop/plugin.js (FAILED_TURN_NOTICES).
+FAILED_TURN_NOTICE = 'Your request was not processed. Send it again if you still want me to carry it out.'
+PARTIAL_TURN_NOTICES = (
+    'This turn did not complete. Some actions may already have run; verify their effects before resending.',
+    'An automated delivery was interrupted and was not run again. Some actions may already have run; verify their effects.',
+)
+MANDATE_MAX_FAILED = 3      # sends of one mandate ended by FAILED_TURN_NOTICE before it is given up
+
+
+def turn_notice(content):
+    """'failed' | 'partial' | None for an assistant row's content."""
+    t = ' '.join(str(content or '').split())
+    if t == FAILED_TURN_NOTICE:
+        return 'failed'
+    if t in PARTIAL_TURN_NOTICES:
+        return 'partial'
+    return None
+
+
+def delivery_outcome(db, session_id, mid):
+    """What the coordinator conversation says about this mandate: (state, failed_sends).
+    state: none (envelope absent) | pending (no answer yet) | failed (last send closed by FAILED_TURN_NOTICE,
+    nothing ran) | partial (closed by a partial/interrupted notice) | answered. failed_sends counts every send
+    of this mandate closed by FAILED_TURN_NOTICE."""
+    c = cols(db, 'messages')
+    if not c or not mid or 'content' not in c:
+        return 'none', 0
+    order = pick(c, 'id', 'timestamp') or 'rowid'
+    pat = '%[OUT-OF-BAND USER MESSAGE%mandate=' + mid + ']%'
+    first = db.execute("SELECT %s FROM messages WHERE session_id=? AND role='user' AND content LIKE ? ORDER BY %s LIMIT 1"
+                       % (order, order), (session_id, pat)).fetchone()
+    if not first:
+        return 'none', 0
+    marker = 'mandate=' + mid + ']'
+    rows = db.execute("SELECT role, content FROM messages WHERE session_id=? AND %s >= ? ORDER BY %s LIMIT 2000"
+                      % (order, order), (session_id, first[0])).fetchall()
+    failed, state, open_ = 0, 'none', False
+    for role, content in rows:
+        text = content if isinstance(content, str) else ''
+        if role == 'user':
+            if '[OUT-OF-BAND USER MESSAGE' in text and marker in text:
+                state, open_ = 'pending', True
+            elif open_:
+                state, open_ = 'answered', False   # the person wrote before any answer: cannot tell, never resend
+            continue
+        if role != 'assistant' or not open_ or not text.strip():
+            continue
+        n = turn_notice(text)
+        if n == 'failed':
+            failed += 1
+        state, open_ = (n or 'answered'), False
+    return state, failed
+
+
 def already_delivered(db, session_id, mid):
     """The coordinator conversation already holds this mandate's envelope (a previous pass, or Desktop,
-    sent it and crashed before acknowledging): acknowledge only, never send twice."""
-    if not cols(db, 'messages') or not mid:
-        return False
-    pat = '%[OUT-OF-BAND USER MESSAGE%mandate=' + mid + ']%'
-    return db.execute("SELECT 1 FROM messages WHERE session_id=? AND role='user' AND content LIKE ? LIMIT 1",
-                      (session_id, pat)).fetchone() is not None
+    sent it and crashed before acknowledging) and Hermes did not close that turn as not processed:
+    acknowledge only, never send twice."""
+    return delivery_outcome(db, session_id, mid)[0] not in ('none', 'failed')
 
 
 def _inbox_rw(pdir: Path, change):
@@ -1695,16 +1749,35 @@ def inbox_task(pid, pj, proj, conf, lang, settle, now, dry):
             log('%s: mise à jour du mandat %s impossible (%s)' % (pid, mid, e))
             return None
 
-    if item.get('attempt', 1) > 1:
+    def outcome():
         try:
             with ro(state_db(mbot)) as cdb:
-                seen = already_delivered(cdb, msid, mid)
+                return delivery_outcome(cdb, msid, mid)
         except sqlite3.Error:
-            seen = False
-        if seen:
-            finish(lambda d2: M.ack(d2, [mid], holder, now, ref='found-in-session'))
+            return 'unknown', 0
+
+    def settle_failed(nfail):
+        """Turn closed as not processed: nothing ran. Send again later, or give up after MANDATE_MAX_FAILED."""
+        if nfail >= MANDATE_MAX_FAILED:
+            finish(lambda d2: M.ack(d2, [mid], holder, now, ref='failed-turn'))
+            log('%s: mandat %s non traité par le coordinateur %d fois, abandonné' % (pid, mid, nfail))
+            return 4
+        finish(lambda d2: M.release(d2, mid, holder, now, error='failed-turn'))
+        log('%s: tour du coordinateur non traité (Hermes), mandat %s remis en file' % (pid, mid))
+        return 4
+
+    if item.get('attempt', 1) > 1:
+        st, nfail = outcome()
+        if st == 'unknown':
+            log('%s: conversation du coordinateur illisible, mandat %s laissé réservé' % (pid, mid))
+            return 0          # claim kept until its lease ends; never sent twice
+        # pending here = envelope present, coordinator idle, no answer row: cannot tell, never resend.
+        if st in ('answered', 'partial', 'pending'):
+            finish(lambda d2: M.ack(d2, [mid], holder, now, ref='partial-turn' if st == 'partial' else 'found-in-session'))
             log('%s: mandat %s déjà livré (trouvé dans la conversation), acquitté sans renvoi' % (pid, mid))
             return 0
+        if st == 'failed' and nfail >= MANDATE_MAX_FAILED:
+            return settle_failed(nfail)
     text = str(item.get('text') or '')[:8192]
     if not text.strip():
         finish(lambda d2: M.ack(d2, [mid], holder, now, ref='empty'))
@@ -1726,7 +1799,10 @@ def inbox_task(pid, pj, proj, conf, lang, settle, now, dry):
         except OSError:
             pass
     if code in (0, 3):
-        finish(lambda d2: M.ack(d2, [mid], holder, now, ref='supervisor'))
+        st, nfail = outcome()
+        if st == 'failed':
+            return settle_failed(nfail)
+        finish(lambda d2: M.ack(d2, [mid], holder, now, ref='partial-turn' if st == 'partial' else 'supervisor'))
         log('%s: mandat %s de %s livré au coordinateur, Desktop fermé (code %s)' % (pid, mid, item.get('from'), code))
         return 1
     finish(lambda d2: M.release(d2, mid, holder, now, error='code %s' % code))
@@ -1783,6 +1859,8 @@ def coordinator_reply_after(db, session_id, mid):
         if fin and r[1] not in (None, 'stop', 'end_turn'):
             continue
         if isinstance(r[0], str) and r[0].strip():
+            if turn_notice(r[0]):
+                return ''   # Hermes' "not processed" boundary is never the coordinator's answer
             return r[0]
     return ''
 
