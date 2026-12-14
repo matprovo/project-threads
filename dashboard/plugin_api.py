@@ -26,6 +26,7 @@ import shutil
 import socket
 import stat
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -2152,6 +2153,31 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
             return {'run': run, 'cancel': 'requested'}
         return with_runs(_pid(project), mark)
 
+    # Start now instead of waiting for the next supervisor pass (cron every 2 minutes): the Desktop asks
+    # right after it hands a thread to an external engine, or queues a message for one. It runs the SAME
+    # one-shot pass as the cron (scripts/project-retour.py --once-project), detached: the supervisor
+    # lease and the delegation registry keep a thread from starting twice; the cron stays the safety net.
+    @router.post('/projects/{project}/supervisor/kick')
+    def supervisor_kick(project: str):
+        pid = _pid(project)
+        if not (base / pid / 'project.json').is_file():
+            raise HTTPException(404, 'Unknown project')
+        script = _supervisor_script()
+        if script is None:
+            return {'started': False, 'reason': 'no-supervisor'}
+        now = time.monotonic()
+        with _KICK_LOCK:
+            if now - _KICKS.get(pid, -1e9) < KICK_GAP:
+                return {'started': False, 'reason': 'recent'}
+            _KICKS[pid] = now
+        env = {**os.environ, 'HERMES_PROJECTS_HOME': str(base.parent)}
+        try:
+            proc = _spawn([sys.executable, str(script), '--once-project', pid], env)
+        except OSError as e:
+            return {'started': False, 'reason': 'spawn-failed', 'error': str(e)[:200]}
+        threading.Thread(target=proc.wait, daemon=True).start()     # reaped, never a zombie
+        return {'started': True}
+
     @router.get('/projects/{project}/mandates/{mandate}')
     def mandate_get(project: str, mandate: str):
         def get(pfd):
@@ -2162,6 +2188,25 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
         return with_inbox(_pid(project), get)
 
     return router
+
+
+KICK_GAP = 5.0
+_KICKS: dict = {}
+_KICK_LOCK = threading.Lock()
+
+
+def _supervisor_script() -> Path | None:
+    """The supervisor script installed with the plugin (or the cron's copy)."""
+    for c in (Path(__file__).resolve().parent.parent / 'scripts' / 'project-retour.py',
+              Path.home() / '.hermes' / 'scripts' / 'project-retour.py'):
+        if c.is_file():
+            return c
+    return None
+
+
+def _spawn(argv, env):
+    return subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True, close_fds=True)
 
 
 def _data_root() -> tuple[Path, Path]:

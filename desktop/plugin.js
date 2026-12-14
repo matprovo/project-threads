@@ -11,7 +11,8 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.9.3';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+const KICK_DEBOUNCE_MS = 1500, KICK_RETRY_MS = 15000;
+export const VERSION = '0.9.4';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -451,8 +452,8 @@ export const MESSAGES = {
     'deleg.refused': 'Delegation refused ({bot}): {reason}',
     'deleg.followup': 'Follow-up handed to {bot}',
     'deleg.handed': 'Handed to {bot}',
-    'deleg.handoff': 'Thread opened on {engine} (agent {bot}): the Project Threads background task starts it within 2 minutes',
-    'ext.waitingStart': 'Starting on {engine}: the Project Threads background task launches it within 2 minutes.',
+    'deleg.handoff': 'Thread opened on {engine}',
+    'ext.waitingStart': 'Starting on {engine}…',
     'deleg.untitled': 'New thread',
     'prompt.harnesses': 'Execution engine: each thread has a bot (the Hermes agent it is credited to) and an engine (what actually runs it). The engine is set in the project settings, NOT by you or by the bot: in this project, every new thread runs on {engine}, whatever bot you pick; threads already open keep their engine. Never add a "harness" field and never pick a bot because its name evokes an engine; pick the bot for the work (by default {bot}). When you delegate, just say which thread you open and on which engine, e.g. “I am opening the thread “Title” on {engine}.”',
     'prompt.harnessExceptions': ' (except {list})',
@@ -460,6 +461,7 @@ export const MESSAGES = {
     'prompt.externalThreads': 'In this project every thread runs on {engine}, in your name ({coord}): there is no agent to choose, so never put a "bot" or "harness" field in the block and never hand work to an agent by name. The thread reports back to you here when its turn ends. When you delegate, say which thread you open, e.g. “I am opening the thread “Title” on {engine}.”',
     'ext.noRun': 'No run for this thread yet.',
     'ext.state': '{engine}: {state}',
+    'ext.declared': '{state} — {note}', 'ext.decl.done': 'Done', 'ext.decl.waiting': 'Waiting on you', 'ext.decl.blocked': 'Blocked', 'ext.decl.review': 'Ready for review',
     'ext.session': 'Provider session: {id}',
     'ext.continues': 'Continues the thread “{title}” (other engine, its sessions are kept).',
     'ext.cancelAsked': 'Stop requested: applied by the background task within a minute or two.',
@@ -467,7 +469,7 @@ export const MESSAGES = {
     'ext.queuedCoord': 'From the coordinator, waiting to be sent',
     'ext.inputAria': 'Write to this thread ({engine})',
     'ext.inputPlaceholder': 'Write to this thread…',
-    'ext.inputHint': 'Sent to {engine} in this same session, within about 2 minutes (background task).',
+    'ext.inputHint': 'Sent to {engine} in this same session.',
     'ext.inputBusy': '{engine} is working: your message is sent when this turn ends, in the same session.',
     'ext.send': 'Send',
     'ext.notExternal': 'This thread does not run on an external engine.',
@@ -1512,8 +1514,8 @@ export const MESSAGES = {
     'deleg.refused': 'Délégation refusée ({bot}) : {reason}',
     'deleg.followup': 'Suivi confié à {bot}',
     'deleg.handed': 'Confié à {bot}',
-    'deleg.handoff': 'Fil ouvert sur {engine} (agent {bot}) : la tâche de fond Project Threads le démarre d’ici 2 minutes',
-    'ext.waitingStart': 'Démarrage sur {engine} : la tâche de fond Project Threads le lance d’ici 2 minutes.',
+    'deleg.handoff': 'Fil ouvert sur {engine}',
+    'ext.waitingStart': 'Démarrage sur {engine}…',
     'deleg.untitled': 'Nouveau fil',
     'prompt.harnesses': 'Moteur d’exécution : chaque fil a un bot (l’agent Hermes à qui il est attribué) et un moteur (ce qui fait réellement le travail). Le moteur se règle dans les réglages du projet, PAS par toi ni par le bot : dans ce projet, chaque nouveau fil tourne sur {engine}, quel que soit le bot choisi ; les fils déjà ouverts gardent le leur. N’ajoute jamais de champ "harness" et ne choisis jamais un bot parce que son nom évoque un moteur ; choisis le bot selon le travail (par défaut {bot}). Quand tu délègues, dis simplement quel fil tu ouvres et sur quel moteur, par ex. « J’ouvre le fil « Titre » sur {engine}. »',
     'prompt.harnessExceptions': ' (sauf {list})',
@@ -1521,6 +1523,7 @@ export const MESSAGES = {
     'prompt.externalThreads': 'Dans ce projet, chaque fil tourne sur {engine}, en ton nom ({coord}) : il n’y a aucun agent à choisir, donc ne mets jamais de champ "bot" ni "harness" dans le bloc et ne confie jamais un travail à un agent par son nom. Le fil te fait son rapport ici à la fin de son tour. Quand tu délègues, dis quel fil tu ouvres, par ex. « J’ouvre le fil « Titre » sur {engine}. »',
     'ext.noRun': 'Pas encore d’exécution pour ce fil.',
     'ext.state': '{engine} : {state}',
+    'ext.declared': '{state} — {note}', 'ext.decl.done': 'Terminé', 'ext.decl.waiting': 'Attend ta réponse', 'ext.decl.blocked': 'Bloqué', 'ext.decl.review': 'Prêt pour revue',
     'ext.session': 'Session du fournisseur : {id}',
     'ext.continues': 'Suite du fil « {title} » (autre moteur, ses sessions sont conservées).',
     'ext.cancelAsked': 'Arrêt demandé : appliqué par la tâche de fond d’ici une à deux minutes.',
@@ -1528,7 +1531,7 @@ export const MESSAGES = {
     'ext.queuedCoord': 'Du coordinateur, en attente d’envoi',
     'ext.inputAria': 'Écrire dans ce fil ({engine})',
     'ext.inputPlaceholder': 'Écrire dans ce fil…',
-    'ext.inputHint': 'Envoyé à {engine} dans cette même session, d’ici 2 minutes environ (tâche de fond).',
+    'ext.inputHint': 'Envoyé à {engine} dans cette même session.',
     'ext.inputBusy': '{engine} travaille : ton message part à la fin de ce tour, dans la même session.',
     'ext.send': 'Envoyer',
     'ext.notExternal': 'Ce fil ne tourne pas sur un moteur externe.',
@@ -2820,6 +2823,23 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     if (!connection || h.state.connectionId.get() !== connection) throw Error(t('err.connectionChanged', {app: DISPLAY_NAME}));
     if ((h.state.profile.get() ?? null) !== activeProfile) throw Error(t('err.profileChanged'));
   }
+  // Start an external thread NOW (the cron pass stays the safety net): one request shortly after the
+  // delegations of a turn, then once more if a thread is still waiting (the coordinator's answer may not
+  // be stored yet). An older backend without the route: ignored, the next pass starts it.
+  let kickTimer = null, kickRetry = null;
+  function kickSupervisor() {
+    clearTimeout(kickTimer);
+    kickTimer = setTimeout(() => {
+      if (disposed) return;
+      rest('/projects/' + projectId + '/supervisor/kick', {method: 'POST', body: {}}).catch(() => {});
+      clearTimeout(kickRetry);
+      kickRetry = setTimeout(() => {
+        if (disposed) return;
+        const waiting = Object.values(state.project?.threads || {}).some(r => r && isExternal(r) && ((r.status === 'creating' && !r.run) || (r.pending_followups || []).length));
+        if (waiting) rest('/projects/' + projectId + '/supervisor/kick', {method: 'POST', body: {}}).catch(() => {});
+      }, KICK_RETRY_MS);
+    }, KICK_DEBOUNCE_MS);
+  }
   async function rest(path, opts) {
     scope();
     const out = await ctx.rest(path, opts);
@@ -3319,6 +3339,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
           }).catch(() => { key = ''; });
         }
         noteDelegation({key: key || undefined, bot: coordinatorBot(), title: d.title, handoff: engine});
+        kickSupervisor();
       }
       return;
     }
@@ -3679,6 +3700,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         r.auto_rounds = 0;
         r.updated_at = now();
       });
+      kickSupervisor();
       return ref;
     },
     cancelRun: async key => {
@@ -4883,9 +4905,9 @@ export function ThreadPeek({threadKey, title, record, statusKey, bot, gist, prs 
         threadKey && onOpenThread ? jsx(Button, {size: 'xs', variant: 'secondary', ...ND, onClick: () => onOpenThread(threadKey), children: t('report.open')}) : null]}) : null]});
 }
 
-// « ⌒ Title of the thread »: a quiet link that opens the thread; hovering (or focusing) it shows the
+// « Title of the thread » (discussion icon, never a spinner-like glyph): a quiet link that opens the thread; hovering (or focusing) it shows the
 // bubble above. On touch, the first tap shows the bubble, the button in it opens the thread.
-export function ThreadLink({threadKey, title, onOpenThread, tone, ...peek}) {
+export function ThreadLink({threadKey, title, onOpenThread, tone, dot, ...peek}) {
   const [show, setShow] = useState(false);
   const timer = useRef(null);
   const enter = () => { clearTimeout(timer.current); setShow(true); };
@@ -4897,7 +4919,8 @@ export function ThreadLink({threadKey, title, onOpenThread, tone, ...peek}) {
       jsx('a', {href: '#', 'aria-label': t('card.mentionAria', {title}), 'aria-haspopup': 'dialog', 'aria-expanded': show,
         onClick: e => { e.preventDefault(); if (e.nativeEvent?.pointerType === 'touch' && !show) return setShow(true); if (can) onOpenThread(threadKey); },
         style: {...S.caption, color: tone ? TONE_COLOR[tone] : 'var(--ui-text-secondary)', textDecoration: 'none', display: 'inline-flex', gap: 6, alignItems: 'center', cursor: can ? 'pointer' : 'default', maxWidth: '100%'}, ...ND,
-        children: [jsx('span', {'aria-hidden': true, style: {color: 'var(--ui-text-quaternary)'}, children: '⌒'}, 'arc'), jsx('span', {style: {overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: title}, 'title')]}),
+        children: [jsx(Icon, {name: 'comment-discussion', size: 12, style: {color: 'var(--ui-text-quaternary)', flexShrink: 0}}, 'icon'), jsx('span', {style: {overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: title}, 'title'),
+          dot ? jsx(Dot, {...statusOf(peek.record?.review || peek.record?.status), title: statusOf(peek.record?.review || peek.record?.status).label}, 'dot') : null]}),
       show ? jsx(ThreadPeek, {threadKey, title, onOpenThread, ...peek}) : null]});
 }
 
@@ -4905,20 +4928,23 @@ export function ThreadLink({threadKey, title, onOpenThread, tone, ...peek}) {
 // <bot> · titre » + état du fil + Ouvrir le fil), à la place du bloc JSON qui s'écrivait puis s'effaçait.
 // Raison « en cours » d'un fil (tour en cours, carte Kanban en cours), fournie par la page projet.
 export const LiveCtx = createContext(null);
-export function DelegationCard({threadKey, title, onOpenThread, bot, statusKey, ...peek}) {
+// ONE presentation per delegation (no second link under it, no banner above the composer): a single
+// compact row « → Delegated to <who> · ⌒ Title  ● state  Open ». <who> = the engine for a thread on an
+// external engine (it runs in the coordinator's name), else the Hermes agent.
+export function DelegationCard({threadKey, title, onOpenThread, bot, engine, statusKey, ...peek}) {
   const why = useContext(LiveCtx)?.(threadKey) || '';
   const st = why ? {tone: 'warn', label: why} : statusOf(statusKey || 'creating');
   const can = !!(threadKey && onOpenThread);
-  return jsxs('div', {'data-testid': 'delegation-card', 'data-thread': threadKey || '', role: 'group', 'aria-label': t('deleg.card', {bot: botLabel(bot), title}),
-    style: {display: 'flex', alignItems: 'center', gap: 8, width: '100%', maxWidth: 520, boxSizing: 'border-box', margin: '4px 0', padding: '6px 10px', borderRadius: 10,
+  const who = engine && engine !== NATIVE_HARNESS ? engineLabel(engine) : botLabel(bot);
+  return jsxs('div', {'data-testid': 'delegation-card', 'data-thread': threadKey || '', role: 'group', 'aria-label': t('deleg.card', {bot: who, title}),
+    style: {display: 'flex', alignItems: 'center', gap: 8, width: '100%', maxWidth: 520, boxSizing: 'border-box', margin: '4px 0', padding: '4px 10px', borderRadius: 8,
       border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', background: 'color-mix(in srgb, var(--ui-bg-elevated) 50%, transparent)'}, children: [
       jsx(Icon, {name: 'arrow-right', size: 12, style: S.muted}),
-      jsxs('span', {style: {...S.col, flex: 1, minWidth: 0, gap: 0}, children: [
-        jsx('span', {style: {...S.caption, ...S.muted}, children: t('deleg.to', {bot: botLabel(bot)}) + (why ? ' · ' + bucketLabel('running') : '')}),
-        jsx(ThreadLink, {threadKey, title, onOpenThread, bot, statusKey, ...peek})]}),
+      jsx('span', {style: {...S.caption, ...S.muted, whiteSpace: 'nowrap'}, children: t('deleg.to', {bot: who})}),
+      jsx('span', {style: {flex: 1, minWidth: 0, overflow: 'hidden'}, children: jsx(ThreadLink, {threadKey, title, onOpenThread, bot, statusKey, ...peek})}),
       jsx(Dot, {tone: st.tone, title: st.label}),
       can ? jsx(Button, {variant: 'link', size: 'xs', ...ND, style: NO_DRAG, onClick: () => onOpenThread(threadKey), children: t('deleg.open')})
-        : jsx('span', {style: {...S.caption, ...S.muted}, children: t('deleg.starting')})]});
+        : jsx('span', {style: {...S.caption, ...S.muted, whiteSpace: 'nowrap'}, children: t('deleg.starting')})]});
 }
 
 // Consigne longue dans un fil : une ligne cliquable (en-tête + début du texte), dépliée pour tout lire.
@@ -4981,15 +5007,22 @@ function CoordinatorLinks({text, project, prsOf, onOpenThread}) {
   const threads = project.threads || {}, chantiers = project.chantiers || {};
   const links = [], keys = [];
   for (const d of parseDelegations(text)) {
-    const key = d.chantier ? chantiers[projectSlug(d.chantier)] : '';
+    // The thread of this delegation: by its chantier, else by the directive's ref (a placeholder the
+    // plugin wrote before the chantier is known), else by its title while it is being created.
+    const ref = delegationRef(d), wanted = (d.title || '').trim();
+    const key = (d.chantier ? chantiers[projectSlug(d.chantier)] : '')
+      || (Object.entries(threads).find(([, r]) => r && r.ref === ref) || [])[0]
+      || (wanted ? (Object.entries(threads).find(([, r]) => r && r.title === wanted && (r.status === 'creating' || r.status === 'active')) || [])[0] : '') || '';
     if (key && keys.includes(key)) continue;
     const rec = key ? threads[key] : null;
     if (key) keys.push(key);
-    links.push(jsx(DelegationCard, {threadKey: rec ? key : '', title: rec?.title || d.title || d.chantier || summarize(d.task, 60), onOpenThread, record: rec, bot: d.bot,
+    links.push(jsx(DelegationCard, {threadKey: rec ? key : '', title: rec?.title || d.title || d.chantier || summarize(d.task, 60), onOpenThread, record: rec, bot: rec?.delegated_bot || d.bot,
+      engine: rec ? (isExternal(rec) ? rec.harness : NATIVE_HARNESS) : projectEngine(project)[0],
       statusKey: rec?.status || 'creating', gist: rec?.summary || summarize(d.task, 400), prs: rec ? prsOf(key) : []}, 'd' + links.length));
   }
+  // A thread already shown by a delegation card is never linked a second time under it.
   for (const n of mentionedThreads(stripDelegations(text), threads, keys))
-    links.push(jsx(ThreadLink, {threadKey: n.key, title: n.title, onOpenThread, record: threads[n.key], gist: threads[n.key]?.summary || '', prs: prsOf(n.key)}, n.key));
+    links.push(jsx(ThreadLink, {threadKey: n.key, title: n.title, onOpenThread, dot: true, record: threads[n.key], gist: threads[n.key]?.summary || '', prs: prsOf(n.key)}, n.key));
   if (!links.length) return null;
   return jsx('div', {'data-testid': 'thread-mentions', 'aria-label': t('card.mentions'), style: {display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 2, marginTop: 6}, children: links});
 }
@@ -5413,26 +5446,34 @@ export function useProjectKanban(p) {
   }, [active, key]);
 }
 
-// Ligne de fil : géométrie des lignes de session de la barre latérale (pastille de statut, titre,
-// âge à droite, survol `--ui-row-hover-background`), sur deux lignes pour garder le résumé.
-function ThreadRow({rec, onOpen, live}) {
+// Ligne de fil, façon Claude Projects : icône d'état à gauche, titre, UNE phrase d'état (première
+// ligne du résumé), puce de PR si le fil en cite une, âge à droite. Pas de mur de texte ni de badges :
+// le moteur est celui du projet (badge seulement s'il diffère), l'agent est une option d'apparence.
+const ROW_ICON = {waiting: ['comment', 'var(--ui-yellow)'], blocked: ['error', 'var(--ui-red)'], review: ['pass', 'var(--ui-accent)'],
+  running: ['loading', 'var(--ui-text-tertiary, var(--ui-text-secondary))'], done: ['circle-large-outline', 'var(--ui-text-quaternary)'], closed: ['check', 'var(--ui-text-quaternary)']};
+export const rowLine = text => (String(text || '').replace(/```[\s\S]*?```/g, ' ').split(/\n+/).map(x => x.trim()).find(Boolean) || '');
+function ThreadRow({rec, onOpen, live, bucket, engine}) {
   const st = live ? {tone: 'warn', label: live} : statusOf(rec.review || rec.status);
   const [hover, setHover] = useState(false);
   const look = useContext(AppearanceCtx);
   const compact = look.density === 'compact';
+  const [icon, color] = ROW_ICON[bucket] || ROW_ICON.done;
+  const pr = prLinks(rec.summary || '')[0];
+  const line = live || rowLine(rec.summary) || st.label;
   return jsxs('button', {type: 'button', onClick: onOpen, ...ND, onMouseEnter: () => setHover(true), onMouseLeave: () => setHover(false),
-    'data-density': look.density,
-    style: {all: 'unset', ...NO_DRAG, boxSizing: 'border-box', cursor: 'pointer', width: '100%', display: 'flex', alignItems: 'flex-start', gap: 8, padding: compact ? '3px 8px' : '6px 8px', borderRadius: 6,
+    'data-density': look.density, 'data-testid': 'thread-row', title: st.label,
+    style: {all: 'unset', ...NO_DRAG, boxSizing: 'border-box', cursor: 'pointer', width: '100%', display: 'flex', alignItems: 'flex-start', gap: 10, padding: compact ? '4px 10px' : '8px 10px', borderRadius: 8,
       background: hover ? 'var(--ui-row-hover-background, var(--chrome-action-hover))' : 'transparent', color: 'var(--ui-text-secondary)'}, children: [
-    jsx(Dot, {tone: st.tone, title: st.label}),
-    jsxs('span', {style: {...S.col, flex: 1, gap: 2}, children: [
+    jsx('span', {'data-tone': st.tone, style: {display: 'inline-flex', paddingTop: 2, color, flexShrink: 0}, children: jsx(Icon, {name: icon, size: 14, spin: bucket === 'running'})}),
+    jsxs('span', {style: {...S.col, flex: 1, minWidth: 0, gap: 2}, children: [
       jsxs('span', {style: {display: 'flex', gap: 6, alignItems: 'center', minWidth: 0}, children: [
         jsx('span', {style: {fontSize: 13, fontWeight: 500, color: 'var(--ui-text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: rec.title || t('row.thread')}),
         rec.unread ? jsx('span', {'aria-label': t('row.newResult'), title: t('row.newResult'), style: {display: 'inline-flex'}, children: jsx(Dot, {tone: 'good'})}) : null,
         look.rowAgent ? jsx(Tag, {size: 'xs', children: botLabel(rec.bot)}) : null,
-        isExternal(rec) ? jsx(Tag, {size: 'xs', 'data-testid': 'engine-tag', children: engineLabel(rec.harness)}) : null
+        isExternal(rec) && rec.harness !== engine ? jsx(Tag, {size: 'xs', 'data-testid': 'engine-tag', children: engineLabel(rec.harness)}) : null
       ]}),
-      look.rowSummary ? jsx('span', {style: {...S.small, ...S.muted, overflow: 'hidden', textOverflow: 'ellipsis', display: '-webkit-box', WebkitLineClamp: compact ? 1 : 2, WebkitBoxOrient: 'vertical'}, children: rec.summary || st.label}) : null
+      look.rowSummary ? jsx('span', {style: {...S.small, ...S.muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: line}) : null,
+      pr && !compact ? jsxs('span', {'data-testid': 'row-pr', style: {...S.caption, ...S.muted, display: 'inline-flex', gap: 4, alignItems: 'center'}, children: [jsx(Icon, {name: 'git-pull-request', size: 12}), pr.label]}) : null
     ]}),
     look.rowAge ? jsx('span', {style: {fontSize: 11, fontVariantNumeric: 'tabular-nums', color: 'var(--ui-text-quaternary)', flexShrink: 0, paddingTop: 2}, children: ago(rec.updated_at)}) : null
   ]});
@@ -5613,7 +5654,9 @@ export function groupDelegations(items) {
   return out;
 }
 function DelegationNotices({items, p, onOpen, onDismiss}) {
-  const groups = groupDelegations(items);
+  // A delegation that went through is shown once, by its card in the coordinator's message. The banner
+  // above the composer is kept for what has no card: a refused delegation.
+  const groups = groupDelegations(items).filter(g => g.last?.error);
   if (!groups.length) return null;
   return jsx('div', {'aria-label': t('deleg.aria'), 'data-testid': 'delegation-notices', style: {padding: '6px 16px', display: 'flex', flexDirection: 'column', gap: 4, flexShrink: 0}, children: groups.map(g => {
     const d = g.last, rec = g.key ? p?.state?.project?.threads?.[g.key] : null;
@@ -5638,7 +5681,8 @@ function DelegationNotices({items, p, onOpen, onDismiss}) {
 // Liste des fils. `view` (facultatif) = vue personnalisée : restreint aux états cochés.
 function ThreadList({p, onOpen, view}) {
   const [q, setQ] = useState('');
-  const [openClosed, setOpenClosed] = useState(false);
+  // Every group folds, like Claude Projects (« Ready for review · 1 ⌄ »); Resolved starts folded.
+  const [fold, setFold] = useState({closed: true});
   const groups = view && view.buckets && view.buckets.length ? GROUPS.filter(g => view.buckets.includes(g)) : GROUPS;
   const shown = LIST_GROUPS.filter(g => groups.includes(g) || (g === 'waiting' && groups.includes('blocked')));
   const all = Object.entries(p.state.project?.threads || {}).filter(([, r]) => r)
@@ -5655,13 +5699,12 @@ function ThreadList({p, onOpen, view}) {
         const rows = all.filter(([k, r]) => listBucket(liveBucket(p, k, r)) === group);
         if (!rows.length) return null;
         const label = bucketLabel(group);
-        const folded = group === 'closed' && !openClosed && !q.trim();
+        const folded = !!fold[group] && !q.trim();
         return jsxs('section', {'aria-label': label, 'data-bucket': group, children: [
-          group === 'closed'
-            ? jsx('button', {type: 'button', ...ND, 'aria-expanded': !folded, 'data-testid': 'closed-toggle', onClick: () => setOpenClosed(o => !o),
-                style: {all: 'unset', ...NO_DRAG, cursor: 'pointer', display: 'block', width: '100%'}, children: jsx(SectionLabel, {children: (folded ? '▸ ' : '▾ ') + label + ' · ' + rows.length})})
-            : jsx(SectionLabel, {children: label + ' · ' + rows.length}),
-          ...(folded ? [] : rows.map(([k, r]) => jsx(ThreadRow, {rec: r, live: liveReason(p, k), onOpen: () => onOpen(k)}, k)))
+          jsx('button', {type: 'button', ...ND, 'aria-expanded': !folded, 'data-testid': group === 'closed' ? 'closed-toggle' : 'group-toggle', onClick: () => setFold(f => ({...f, [group]: !f[group]})),
+            style: {all: 'unset', ...NO_DRAG, cursor: 'pointer', display: 'block', width: '100%'}, children: jsx(SectionLabel, {children: jsxs('span', {style: {display: 'inline-flex', alignItems: 'center', gap: 4}, children: [
+              label + ' · ' + rows.length, jsx(Icon, {name: folded ? 'chevron-right' : 'chevron-down', size: 12})]})})}),
+          ...(folded ? [] : rows.map(([k, r]) => jsx(ThreadRow, {rec: r, live: liveReason(p, k), bucket: liveBucket(p, k, r), engine: projectEngine(p.state.project)[0], onOpen: () => onOpen(k)}, k)))
         ]}, group);
       }),
       // Pas de bouton « nouveau fil » : les fils sont ouverts par le coordinateur depuis la conversation.
@@ -6544,6 +6587,7 @@ export function CoordinatorBotPicker({p, setNotice}) {
 // Thread run by an external engine: its state, provider session and result, read from the run the
 // supervisor keeps. Follow-ups go through the coordinator (same chantier → same provider session).
 const RUN_STATES = ['queued', 'starting', 'running', 'completed', 'failed', 'canceled', 'interrupted', 'blocked_auth', 'blocked_quota', 'harness_unavailable', 'unknown'];
+const DECLARED_TONE = {done: 'muted', waiting: 'warn', blocked: 'bad', review: 'good'};
 export function ExternalThreadView({p, k, onBack, setNotice}) {
   const rec = p.record(k);
   const [run, setRun] = useState(null);
@@ -6554,8 +6598,12 @@ export function ExternalThreadView({p, k, onBack, setNotice}) {
     const timer = setTimeout(() => setTick(x => x + 1), 5000);
     return () => { off = true; clearTimeout(timer); };
   }, [k, rec?.run, rec?.status, tick]);
-  const state = run?.state || (rec?.harness_block ? rec.harness_block.state : '');
+  const state = run?.state || (rec?.harness_block ? rec.harness_block.state : '') || (rec?.status === 'creating' ? 'starting' : '');
   const session = run?.session_id || rec?.harness_session?.session_id || '';
+  // The answer as text: the ```hermes-status``` block (and any other plugin block) is never shown raw,
+  // its state and note become one readable line.
+  const raw = run?.result || run?.error?.message || rec?.summary || '';
+  const declared = parseThreadStatus(raw), shown = stripDelegations(raw);
   return jsxs('div', {'data-testid': 'external-thread', style: {...S.col, flex: 1, overflow: 'auto'}, children: [
     jsxs('div', {style: {...S.bar, padding: '6px 8px'}, children: [
       jsx(Ghost, {icon: 'arrow-left', label: t('thread.back'), onClick: onBack}),
@@ -6570,11 +6618,14 @@ export function ExternalThreadView({p, k, onBack, setNotice}) {
       session ? jsx('div', {style: S.muted, children: t('ext.session', {id: session})}) : null,
       rec?.continues_from ? jsx('div', {style: S.muted, children: t('ext.continues', {title: p.record(rec.continues_from)?.title || rec.continues_from})}) : null,
       run?.cancel_marked && !['completed', 'failed', 'canceled', 'interrupted'].includes(state) ? jsx('div', {style: S.muted, children: t('ext.cancelAsked')}) : null,
-      run?.result || run?.error?.message || rec?.summary ? jsx('div', {'data-testid': 'run-result', style: {whiteSpace: 'pre-wrap'}, children: run?.result || run?.error?.message || rec?.summary}) : null,
+      declared ? jsxs('div', {'data-testid': 'run-declared', style: {display: 'flex', gap: 4, alignItems: 'flex-start'}, children: [
+        jsx(Dot, {tone: DECLARED_TONE[declared.state], title: t('ext.decl.' + declared.state)}),
+        jsx('span', {children: declared.note ? t('ext.declared', {state: t('ext.decl.' + declared.state), note: declared.note}) : t('ext.decl.' + declared.state)})]}) : null,
+      shown ? jsx('div', {'data-testid': 'run-result', children: jsx(Markdown, {text: shown})}) : null,
       ...(rec?.pending_followups || []).filter(x => x && typeof x.task === 'string').map((x, i) =>
         jsxs('div', {'data-testid': 'ext-queued', style: {...S.muted, whiteSpace: 'pre-wrap', borderLeft: '2px solid var(--ui-stroke-secondary)', paddingLeft: 8}, children: [
           jsx('div', {style: S.caption, children: x.from === 'person' ? t('ext.queuedYou') : t('ext.queuedCoord')}), x.task]}, x.ref || i)),
-      rec?.harness_session?.session_id ? null : jsx('div', {style: S.muted, children: t('ext.followUp')})
+      rec?.harness_session?.session_id || rec?.status === 'creating' ? null : jsx('div', {style: S.muted, children: t('ext.followUp')})
     ]}),
     rec?.harness_session?.session_id ? jsx(ExternalInput, {p, k, engine: engineLabel(rec?.harness), busy: rec?.status === 'active', setNotice}) : null
   ]});

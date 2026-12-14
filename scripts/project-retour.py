@@ -749,6 +749,7 @@ def already_reported(db, session_id, key, ref):
 # second pass started while one is still running (slow send, overlapping cron ticks) does nothing.
 LEASE_FILE, STATUS_FILE, LEASE_SECONDS = 'supervisor.lease', 'supervisor.status.json', 300
 INFLIGHT_SECONDS = 600          # a delegation claimed by someone (Desktop or a pass) is theirs for this long
+EXT_STARTS_PER_PASS = 4        # external-engine directives started per project and pass (concurrency still applies)
 NEW_THREAD_SETTLE = 180.0       # an open Desktop creates a thread within seconds: only older directives here
 # Hermes prints the id as 'Session: <id>' (older CLIs, /new) or 'session_id: <id>' at the END of a -Q
 # turn (Hermes 1.0.x, hermes_cli/cli_single_query.py): accept both.
@@ -2247,8 +2248,16 @@ def _pass(a, root, summary):
             continue                                     # paused project: reports, relaunches and bot tasks wait for resume
         try:
             reconcile_creating(pid, pj, proj, now, a.dry_run)
-            if external_threads(pid, pj, proj, conf, lang, now, a.dry_run):
-                summary['external_runs'] = summary.get('external_runs', 0) + 1
+            # Several threads delegated together all start in this pass (bounded), not one per pass:
+            # three threads used to wait up to three passes (6 minutes).
+            started = 0
+            while started < EXT_STARTS_PER_PASS and external_threads(pid, pj, proj, conf, lang, now, a.dry_run):
+                started += 1
+                if a.dry_run:
+                    break
+                proj = json.loads(pj.read_text(encoding='utf-8'))
+            if started:
+                summary['external_runs'] = summary.get('external_runs', 0) + started
                 continue
             proj = json.loads(pj.read_text(encoding='utf-8'))
             if follow_ups(pid, pj, proj, 60.0, now, a.dry_run, conf):

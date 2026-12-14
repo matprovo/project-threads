@@ -1945,7 +1945,8 @@ test('thread report row: the coordinator chat shows « Retour du fil » with a b
   const row=await waitFor(()=>v.getByTestId('thread-report'));
   assert.equal(row.getAttribute('aria-label'),'Retour du fil « Export CSV » (Alice) · terminé');
   const link=within(row).getByTestId('thread-link');
-  assert.match(link.textContent,/⌒\s*Export CSV/);
+  assert.match(link.textContent,/^\s*Export CSV/);
+  assert.ok(!/⌒/.test(link.textContent),'no spinner-like glyph');
   assert.match(within(row).getByTestId('report-answer').textContent,/Export corrigé\./,'the thread\'s answer is shown as text');
   assert.ok(!/THREAD REPORT|Réponse finale du fil/.test(row.textContent),'no raw envelope');
   assert.equal(within(row).queryByTestId('thread-peek'),null);
@@ -1958,6 +1959,7 @@ test('thread report row: the coordinator chat shows « Retour du fil » with a b
   // the coordinator's own message names the thread → a link to it, too
   const mentions=await waitFor(()=>v.getByTestId('thread-mentions'));
   assert.equal(within(mentions).getByTestId('thread-link').getAttribute('data-thread'),'thread-bbbb2222');
+  assert.ok(within(mentions).getByTestId('thread-link').querySelector('[data-tone]'),'a named thread shows its state dot, not a spinner');
   fireEvent.click(within(peek).getByRole('button',{name:'Ouvrir le fil'}));
   await waitFor(()=>v.getByRole('button',{name:'Retour aux fils'}));
   v.unmount();pc.dispose();
@@ -2891,4 +2893,15 @@ test('garde de rendu : un composant qui plante (MenuItem hors Menu) affiche un e
     fireEvent.click(within(box).getByRole('button', {name: 'Réessayer'}));
     assert.ok(v.getByText('revenu'));
   } finally { console.error = err; }
+});
+
+test('chat du coordinateur : une délégation = une seule carte (pas de « ⌒ Titre » en plus), pas de bandeau si elle a réussi', () => {
+  const text='J’ouvre le fil « Test de retour » sur Claude Code.\n```hermes-delegate\n{"chantier":"retour","title":"Test de retour","task":"Liste le dossier."}\n```';
+  const project={defaults:{harness:'claude-code'},threads:{'thread-r1':{title:'Test de retour',status:'creating',harness:'claude-code',bot:'default',ref:mod.delegationRef({bot:'',chantier:'retour',task:'Liste le dossier.'})}},chantiers:{}};
+  const view={messages:[{role:'assistant',content:text}],live:''};
+  const v=render(React.createElement(mod.Transcript,{view,name:'Coordinateur',project,onOpenThread(){}}));
+  assert.equal(v.getAllByTestId('delegation-card').length,1);
+  assert.equal(v.getAllByTestId('thread-link').length,1,'the card\'s own link only');
+  assert.equal(v.getByTestId('delegation-card').getAttribute('data-thread'),'thread-r1','found by its ref before the chantier is known');
+  v.unmount();
 });
