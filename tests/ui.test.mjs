@@ -1945,7 +1945,8 @@ test('thread report row: the coordinator chat shows « Retour du fil » with a b
   const row=await waitFor(()=>v.getByTestId('thread-report'));
   assert.equal(row.getAttribute('aria-label'),'Retour du fil « Export CSV » (Alice) · terminé');
   const link=within(row).getByTestId('thread-link');
-  assert.match(link.textContent,/⌒\s*Export CSV/);
+  assert.match(link.textContent,/^\s*Export CSV/);
+  assert.ok(!/⌒/.test(link.textContent),'no spinner-like glyph');
   assert.match(within(row).getByTestId('report-answer').textContent,/Export corrigé\./,'the thread\'s answer is shown as text');
   assert.ok(!/THREAD REPORT|Réponse finale du fil/.test(row.textContent),'no raw envelope');
   assert.equal(within(row).queryByTestId('thread-peek'),null);
@@ -1958,6 +1959,7 @@ test('thread report row: the coordinator chat shows « Retour du fil » with a b
   // the coordinator's own message names the thread → a link to it, too
   const mentions=await waitFor(()=>v.getByTestId('thread-mentions'));
   assert.equal(within(mentions).getByTestId('thread-link').getAttribute('data-thread'),'thread-bbbb2222');
+  assert.ok(within(mentions).getByTestId('thread-link').querySelector('[data-tone]'),'a named thread shows its state dot, not a spinner');
   fireEvent.click(within(peek).getByRole('button',{name:'Ouvrir le fil'}));
   await waitFor(()=>v.getByRole('button',{name:'Retour aux fils'}));
   v.unmount();pc.dispose();

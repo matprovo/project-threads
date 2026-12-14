@@ -460,6 +460,7 @@ export const MESSAGES = {
     'prompt.externalThreads': 'In this project every thread runs on {engine}, in your name ({coord}): there is no agent to choose, so never put a "bot" or "harness" field in the block and never hand work to an agent by name. The thread reports back to you here when its turn ends. When you delegate, say which thread you open, e.g. “I am opening the thread “Title” on {engine}.”',
     'ext.noRun': 'No run for this thread yet.',
     'ext.state': '{engine}: {state}',
+    'ext.declared': '{state} — {note}', 'ext.decl.done': 'Done', 'ext.decl.waiting': 'Waiting on you', 'ext.decl.blocked': 'Blocked', 'ext.decl.review': 'Ready for review',
     'ext.session': 'Provider session: {id}',
     'ext.continues': 'Continues the thread “{title}” (other engine, its sessions are kept).',
     'ext.cancelAsked': 'Stop requested: applied by the background task within a minute or two.',
@@ -1521,6 +1522,7 @@ export const MESSAGES = {
     'prompt.externalThreads': 'Dans ce projet, chaque fil tourne sur {engine}, en ton nom ({coord}) : il n’y a aucun agent à choisir, donc ne mets jamais de champ "bot" ni "harness" dans le bloc et ne confie jamais un travail à un agent par son nom. Le fil te fait son rapport ici à la fin de son tour. Quand tu délègues, dis quel fil tu ouvres, par ex. « J’ouvre le fil « Titre » sur {engine}. »',
     'ext.noRun': 'Pas encore d’exécution pour ce fil.',
     'ext.state': '{engine} : {state}',
+    'ext.declared': '{state} — {note}', 'ext.decl.done': 'Terminé', 'ext.decl.waiting': 'Attend ta réponse', 'ext.decl.blocked': 'Bloqué', 'ext.decl.review': 'Prêt pour revue',
     'ext.session': 'Session du fournisseur : {id}',
     'ext.continues': 'Suite du fil « {title} » (autre moteur, ses sessions sont conservées).',
     'ext.cancelAsked': 'Arrêt demandé : appliqué par la tâche de fond d’ici une à deux minutes.',
@@ -4883,9 +4885,9 @@ export function ThreadPeek({threadKey, title, record, statusKey, bot, gist, prs 
         threadKey && onOpenThread ? jsx(Button, {size: 'xs', variant: 'secondary', ...ND, onClick: () => onOpenThread(threadKey), children: t('report.open')}) : null]}) : null]});
 }
 
-// « ⌒ Title of the thread »: a quiet link that opens the thread; hovering (or focusing) it shows the
+// « Title of the thread » (discussion icon, never a spinner-like glyph): a quiet link that opens the thread; hovering (or focusing) it shows the
 // bubble above. On touch, the first tap shows the bubble, the button in it opens the thread.
-export function ThreadLink({threadKey, title, onOpenThread, tone, ...peek}) {
+export function ThreadLink({threadKey, title, onOpenThread, tone, dot, ...peek}) {
   const [show, setShow] = useState(false);
   const timer = useRef(null);
   const enter = () => { clearTimeout(timer.current); setShow(true); };
@@ -4897,7 +4899,8 @@ export function ThreadLink({threadKey, title, onOpenThread, tone, ...peek}) {
       jsx('a', {href: '#', 'aria-label': t('card.mentionAria', {title}), 'aria-haspopup': 'dialog', 'aria-expanded': show,
         onClick: e => { e.preventDefault(); if (e.nativeEvent?.pointerType === 'touch' && !show) return setShow(true); if (can) onOpenThread(threadKey); },
         style: {...S.caption, color: tone ? TONE_COLOR[tone] : 'var(--ui-text-secondary)', textDecoration: 'none', display: 'inline-flex', gap: 6, alignItems: 'center', cursor: can ? 'pointer' : 'default', maxWidth: '100%'}, ...ND,
-        children: [jsx('span', {'aria-hidden': true, style: {color: 'var(--ui-text-quaternary)'}, children: '⌒'}, 'arc'), jsx('span', {style: {overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: title}, 'title')]}),
+        children: [jsx(Icon, {name: 'comment-discussion', size: 12, style: {color: 'var(--ui-text-quaternary)', flexShrink: 0}}, 'icon'), jsx('span', {style: {overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: title}, 'title'),
+          dot ? jsx(Dot, {...statusOf(peek.record?.review || peek.record?.status), title: statusOf(peek.record?.review || peek.record?.status).label}, 'dot') : null]}),
       show ? jsx(ThreadPeek, {threadKey, title, onOpenThread, ...peek}) : null]});
 }
 
@@ -4999,7 +5002,7 @@ function CoordinatorLinks({text, project, prsOf, onOpenThread}) {
   }
   // A thread already shown by a delegation card is never linked a second time under it.
   for (const n of mentionedThreads(stripDelegations(text), threads, keys))
-    links.push(jsx(ThreadLink, {threadKey: n.key, title: n.title, onOpenThread, record: threads[n.key], gist: threads[n.key]?.summary || '', prs: prsOf(n.key)}, n.key));
+    links.push(jsx(ThreadLink, {threadKey: n.key, title: n.title, onOpenThread, dot: true, record: threads[n.key], gist: threads[n.key]?.summary || '', prs: prsOf(n.key)}, n.key));
   if (!links.length) return null;
   return jsx('div', {'data-testid': 'thread-mentions', 'aria-label': t('card.mentions'), style: {display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 2, marginTop: 6}, children: links});
 }
@@ -6556,6 +6559,7 @@ export function CoordinatorBotPicker({p, setNotice}) {
 // Thread run by an external engine: its state, provider session and result, read from the run the
 // supervisor keeps. Follow-ups go through the coordinator (same chantier → same provider session).
 const RUN_STATES = ['queued', 'starting', 'running', 'completed', 'failed', 'canceled', 'interrupted', 'blocked_auth', 'blocked_quota', 'harness_unavailable', 'unknown'];
+const DECLARED_TONE = {done: 'muted', waiting: 'warn', blocked: 'bad', review: 'good'};
 export function ExternalThreadView({p, k, onBack, setNotice}) {
   const rec = p.record(k);
   const [run, setRun] = useState(null);
@@ -6568,6 +6572,10 @@ export function ExternalThreadView({p, k, onBack, setNotice}) {
   }, [k, rec?.run, rec?.status, tick]);
   const state = run?.state || (rec?.harness_block ? rec.harness_block.state : '') || (rec?.status === 'creating' ? 'starting' : '');
   const session = run?.session_id || rec?.harness_session?.session_id || '';
+  // The answer as text: the ```hermes-status``` block (and any other plugin block) is never shown raw,
+  // its state and note become one readable line.
+  const raw = run?.result || run?.error?.message || rec?.summary || '';
+  const declared = parseThreadStatus(raw), shown = stripDelegations(raw);
   return jsxs('div', {'data-testid': 'external-thread', style: {...S.col, flex: 1, overflow: 'auto'}, children: [
     jsxs('div', {style: {...S.bar, padding: '6px 8px'}, children: [
       jsx(Ghost, {icon: 'arrow-left', label: t('thread.back'), onClick: onBack}),
@@ -6582,7 +6590,10 @@ export function ExternalThreadView({p, k, onBack, setNotice}) {
       session ? jsx('div', {style: S.muted, children: t('ext.session', {id: session})}) : null,
       rec?.continues_from ? jsx('div', {style: S.muted, children: t('ext.continues', {title: p.record(rec.continues_from)?.title || rec.continues_from})}) : null,
       run?.cancel_marked && !['completed', 'failed', 'canceled', 'interrupted'].includes(state) ? jsx('div', {style: S.muted, children: t('ext.cancelAsked')}) : null,
-      run?.result || run?.error?.message || rec?.summary ? jsx('div', {'data-testid': 'run-result', style: {whiteSpace: 'pre-wrap'}, children: run?.result || run?.error?.message || rec?.summary}) : null,
+      declared ? jsxs('div', {'data-testid': 'run-declared', style: {display: 'flex', gap: 4, alignItems: 'flex-start'}, children: [
+        jsx(Dot, {tone: DECLARED_TONE[declared.state], title: t('ext.decl.' + declared.state)}),
+        jsx('span', {children: declared.note ? t('ext.declared', {state: t('ext.decl.' + declared.state), note: declared.note}) : t('ext.decl.' + declared.state)})]}) : null,
+      shown ? jsx('div', {'data-testid': 'run-result', children: jsx(Markdown, {text: shown})}) : null,
       ...(rec?.pending_followups || []).filter(x => x && typeof x.task === 'string').map((x, i) =>
         jsxs('div', {'data-testid': 'ext-queued', style: {...S.muted, whiteSpace: 'pre-wrap', borderLeft: '2px solid var(--ui-stroke-secondary)', paddingLeft: 8}, children: [
           jsx('div', {style: S.caption, children: x.from === 'person' ? t('ext.queuedYou') : t('ext.queuedCoord')}), x.task]}, x.ref || i)),

@@ -129,6 +129,12 @@ test('external thread view: engine, state, provider session, result, stop reques
   await waitFor(()=>assert.equal(v2.getByTestId('run-result').textContent,'Export corrigé.'));
   assert.equal(v2.queryByText('Arrêter ce fil'),null);
   cleanup();
+  const p3={...p,record:()=>done,runInfo:async()=>({state:'completed',result:'OK – retour reçu\n\n```hermes-status\n{"state":"done","note":"Dossier listé en lecture seule."}\n```',cancelable:false})};
+  const v3=render(React.createElement(mod.ExternalThreadView,{p:p3,k:'thread-x',onBack(){},setNotice(){}}));
+  await waitFor(()=>assert.match(v3.getByTestId('run-result').textContent,/OK – retour reçu/));
+  assert.ok(!/hermes-status|"state"/.test(v3.getByTestId('external-thread').textContent),'the status block is never shown raw');
+  assert.equal(v3.getByTestId('run-declared').textContent,'Terminé — Dossier listé en lecture seule.');
+  cleanup();
 });
 
 test('external thread: the person writes directly; queued for the SAME engine session, shown as waiting, never sent twice', async () => {
