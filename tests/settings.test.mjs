@@ -117,6 +117,21 @@ test('Harnesses: real registry, native always on, default engine only among enab
   await waitFor(()=>assert.ok(b.calls.some(c=>c[1]==='/harnesses/probe'&&c[0]==='POST')));
 });
 
+test('Harnesses: engines installed but not enabled are offered in one click, default engine unchanged',async()=>{
+  const reg={contract:1,updated_at:'2026-12-14T02:00:00Z',implemented:['claude-code','codex','hermes-native'],load_errors:{},engines:{
+    'claude-code':{installed:true,version:'2.1.337',auth:{state:'ok'},capabilities:{},probed_at:'2026-12-14T02:00:00Z'},
+    codex:{installed:true,version:'0.154.0',auth:{state:'ok'},capabilities:{},probed_at:'2026-12-14T02:00:00Z'}}};
+  const b=backend({settings:{harnesses:{enabled:['hermes-native'],default:'hermes-native'}},harnesses:reg});
+  const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'harnesses'}));
+  const banner=await waitFor(()=>v.getByTestId('detected-engines'));
+  assert.match(banner.textContent,/Claude Code 2\.1\.337/);
+  assert.match(banner.textContent,/Codex 0\.154\.0/);
+  fireEvent.click(v.getByTestId('detected-engines-enable'));
+  await waitFor(()=>assert.deepEqual(b.doc().harnesses.enabled,['hermes-native','claude-code','codex']));
+  assert.equal(b.doc().harnesses.default,'hermes-native','default engine untouched');
+  await waitFor(()=>assert.equal(v.queryByTestId('detected-engines'),null));
+});
+
 test('Harnesses: a backend without the contract shows only Hermes Native, with the reason, never invented states',async()=>{
   const b=backend({harnesses:null});
   const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'harnesses'}));
