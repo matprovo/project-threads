@@ -131,6 +131,20 @@ test('Harnesses: engines installed but not enabled are offered in one click, def
   await waitFor(()=>assert.equal(v.queryByTestId('detected-engines'),null));
 });
 
+test('another agent active: a "Plugin not found" 404 is retried on Hermes root profile through the native bridge',async()=>{
+  const calls=[];
+  const ctx={rest:async(path)=>{if(path==='/boom')throw Error('500: kaput');throw Error('Error invoking remote method \'hermes:api\': Error: 404: {"detail":"Plugin not found"}');}};
+  const h={state:{connectionId:{get:()=>'local'}}};
+  const bridge=()=>({api:async req=>{calls.push(req);return {plugin:'hermes-projects',version:'9.9.9'};}});
+  mod.withRootProfileFallback(ctx,h,bridge);
+  const out=await ctx.rest('/settings',{method:'PUT',body:{x:1}});
+  assert.equal(out.version,'9.9.9');
+  assert.deepEqual(calls[0],{connectionId:'local',profile:'default',priority:'foreground',path:'/api/plugins/hermes-projects/settings',method:'PUT',body:{x:1}});
+  await assert.rejects(()=>ctx.rest('/boom'),/500/,'other errors are not retried');
+  assert.equal(calls.length,1);
+  assert.equal(mod.withRootProfileFallback(ctx,h,bridge),ctx,'wrapped once');
+});
+
 test('Harnesses: a backend without the contract shows only Hermes Native, with the reason, never invented states',async()=>{
   const b=backend({harnesses:null});
   const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'harnesses'}));
