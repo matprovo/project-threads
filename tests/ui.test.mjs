@@ -1011,6 +1011,9 @@ test('coordinator composer shows model + reasoning like the real chat and switch
   // Modèle : le ModelCatalogMenu natif s'ouvre ; un choix change le modèle SANS recréer la session.
   fireEvent.click(within(bar).getByTestId('model-pill'));
   const menu = await waitFor(() => bar.querySelector('[data-model-menu]'));
+  // Desktop 1.0 : le menu natif exige son Menu parent (doublure stricte) ; la page ne plante pas.
+  assert.equal(v.queryByTestId('render-guard'), null);
+  assert.equal(v.queryByTestId('model-menu-failed'), null);
   assert.equal(menu.__controller.current.model, 'gpt-x');
   assert.equal(menu.__controller.current.provider, 'prov');
   await React.act(async () => { assert.equal(await menu.__controller.select('autre', 'prov'), true); });

@@ -729,6 +729,7 @@ export const MESSAGES = {
     'env.repoHint': 'The URL and branch are saved with the project and attached to the coordinator’s context ({name} sees them). Leaving the URL empty detaches the repository.',
     'env.limit': 'Current limit: Hermes does not clone the repository per thread like Claude cloud. A thread works in the project folder above — point it at the folder where you already cloned the repository. (Native per-project worktree: coming later.)',
     // thread view
+    'model.menuFailed': 'The model menu could not open in this version of Hermes Desktop.',
     'model.refused': 'Model switch refused by Hermes.',
     'model.aria': 'Model: {model} (change it without leaving this conversation)',
     'model.label': 'Model',
@@ -1755,6 +1756,7 @@ export const MESSAGES = {
     'env.detach': 'Détacher le dépôt',
     'env.repoHint': 'L’URL et la branche sont enregistrées avec le projet et jointes au contexte du coordonnateur ({name} les voit). Laisser l’URL vide détache le dépôt.',
     'env.limit': 'Limite actuelle : Hermes ne clone pas le dépôt par fil comme Claude cloud. Un fil travaille dans le dossier du projet ci-dessus — fais-le pointer vers le dossier où tu as déjà cloné le dépôt. (Worktree natif par projet : câblage à venir.)',
+    'model.menuFailed': 'Le menu des modèles n’a pas pu s’ouvrir dans cette version de Hermes Desktop.',
     'model.refused': 'Changement de modèle refusé par Hermes.',
     'model.aria': 'Modèle : {model} (le changer sans quitter cette conversation)',
     'model.label': 'Modèle',
@@ -4312,6 +4314,13 @@ class Safe extends Component {
   static getDerivedStateFromError() { return {failed: true}; }
   render() { return this.state.failed ? jsx('div', {style: {whiteSpace: 'pre-wrap'}, children: this.props.text}) : this.props.children; }
 }
+// Garde locale : un composant du kit qui échoue n'affiche que son repli, jamais la page entière.
+class LocalGuard extends Component {
+  constructor(p) { super(p); this.state = {failed: false}; }
+  static getDerivedStateFromError() { return {failed: true}; }
+  componentDidCatch(error) { try { console.error('[hermes-projects] component error', error); } catch {} }
+  render() { return this.state.failed ? (this.props.fallback ?? null) : this.props.children; }
+}
 const Prose = ({text}) => jsx(Safe, {text, children: jsx(MessageTextContent, {text, media: false})});
 // Garde de rendu : une erreur dans un composant (kit natif qui change d'une version de Hermes à l'autre,
 // donnée inattendue) affiche un encart avec « Réessayer » au lieu de faire tomber toute la page.
@@ -6253,13 +6262,26 @@ export function ComposerModelBar({p, k, setNotice}) {
   const effort = view?.effort || '';
   const close = () => setOpen('');
   const levelAria = t('effort.aria', {level: effortLabel(effort, view?.effortWire)});
+  // Desktop 1.0 : le ModelCatalogMenu natif rend des MenuItem qui exigent leur Menu parent ; on l'ouvre
+  // donc dans le DropdownMenu du kit, comme le fait le Kanban natif. Builds sans DropdownMenu : repli.
+  const nativeMenu = !!(sdk.DropdownMenu && sdk.DropdownMenuTrigger && sdk.DropdownMenuContent);
   return jsxs('div', {'data-testid': 'composer-model-bar', style: {position: 'relative', display: 'inline-flex', alignItems: 'center', gap: 2, minWidth: 0}, children: [
-    jsx(Pill, {testid: 'model-pill', label: model || t('model.label'), aria: t('model.aria', {model: model || t('model.unknown')}), disabled, expanded: open === 'model',
-      onClick: () => setOpen(o => o === 'model' ? '' : 'model')}),
+    nativeMenu
+      ? jsx(LocalGuard, {fallback: jsx('span', {'data-testid': 'model-menu-failed', style: {...S.caption, ...S.muted}, children: t('model.menuFailed')}), children:
+          jsxs(sdk.DropdownMenu, {open: open === 'model', onOpenChange: v => setOpen(v ? 'model' : ''), children: [
+            jsx(sdk.DropdownMenuTrigger, {asChild: true, children: jsxs(Button, {variant: 'ghost', type: 'button', className: PILL_CLASS, 'aria-label': t('model.aria', {model: model || t('model.unknown')}),
+              title: t('model.aria', {model: model || t('model.unknown')}), 'data-testid': 'model-pill', disabled, ...ND, style: {...PILL, ...NO_DRAG}, children: [
+                jsx('span', {style: {overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 600, color: 'var(--ui-text-secondary)'}, children: model || t('model.label')}),
+                jsx(Icon, {name: 'chevron-down', size: 10, style: {opacity: 0.5}})]})}),
+            jsx(sdk.DropdownMenuContent, {align: 'start', className: 'w-72 p-0', children:
+              jsx(ModelMenuCloseContext.Provider, {value: close, children: jsx(ModelCatalogMenu, {controller: modelController(p, k, setNotice)})})})]})})
+      : jsx(Pill, {testid: 'model-pill', label: model || t('model.label'), aria: t('model.aria', {model: model || t('model.unknown')}), disabled, expanded: open === 'model',
+          onClick: () => setOpen(o => o === 'model' ? '' : 'model')}),
     model ? jsx(Pill, {testid: 'reasoning-pill', label: effortLabel(effort, view?.effortWire), aria: levelAria, disabled, expanded: open === 'effort',
       onClick: () => setOpen(o => o === 'effort' ? '' : 'effort')}) : null,
-    jsx(Popover, {open: open === 'model', onClose: close,
-      children: jsx(ModelMenuCloseContext.Provider, {value: close, children: jsx(ModelCatalogMenu, {controller: modelController(p, k, setNotice)})})}),
+    nativeMenu ? null : jsx(Popover, {open: open === 'model', onClose: close,
+      children: jsx(LocalGuard, {fallback: jsx('div', {'data-testid': 'model-menu-failed', style: {padding: 10, ...S.caption, ...S.muted}, children: t('model.menuFailed')}),
+        children: jsx(ModelMenuCloseContext.Provider, {value: close, children: jsx(ModelCatalogMenu, {controller: modelController(p, k, setNotice)})})})}),
     jsx(Popover, {open: open === 'effort', onClose: close, width: 208, children: jsxs('div', {role: 'menu', 'aria-label': t('effort.title'), style: {padding: 4, display: 'flex', flexDirection: 'column'}, children: [
       jsx('div', {style: {padding: '6px 8px 4px', fontSize: 11, color: 'var(--ui-text-quaternary)'}, children: t('effort.title')}),
       ...EFFORT_LEVELS().map(lv => {
