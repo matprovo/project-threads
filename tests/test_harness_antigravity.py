@@ -181,10 +181,11 @@ class Resolution(AgyBase):
     def test_default_switch_and_security(self):
         conf = {'harnesses': {'enabled': ['antigravity'], 'default': 'antigravity', 'engines': {'antigravity': {'binary': FAKE}}}}
         av = {'antigravity': self.ad().status()}
-        r = H.resolve(conf, {}, 'bravo', None, av)
-        self.assertEqual((r['harness'], r['resolved_by']), ('antigravity', 'global'))
-        r = H.resolve(conf, {'security': {'network': 'none'}, 'access': {}}, 'bravo', 'antigravity', av)
-        self.assertEqual((r['decision'], r['refused']['harness']), ('fail', 'antigravity'), 'network cannot be enforced: refused')
+        r = H.resolve(conf, {'defaults': {'harness': 'antigravity'}}, 'bravo', None, av)
+        self.assertEqual((r['harness'], r['resolved_by']), ('antigravity', 'project'))
+        self.assertEqual(H.seed_engine(conf), 'antigravity', 'the install default seeds new projects')
+        r = H.resolve(conf, {'defaults': {'harness': 'antigravity'}, 'security': {'network': 'none'}}, 'bravo', None, av)
+        self.assertEqual((r['decision'], r['refused']['harness']), ('ask', 'antigravity'), 'network cannot be enforced: waits, never replaced')
 
 
 if __name__ == '__main__':

@@ -185,35 +185,31 @@ def project_harness(project) -> dict:
 # Resolution: allowed (security first), then preferred (most specific first).
 # ---------------------------------------------------------------------------------------------------
 
-def preferred(conf, project, bot, requested=None):
-    """(harness, level) of the first preference: thread > agent (project) > project > agent (global) > global > native.
-    The engine chosen for a PROJECT applies whatever agent the coordinator picks; an install-wide agent
-    preference only fills in when the project has none. Pure; mirrored by preferredHarness() in plugin.js."""
-    g, p = harness_settings(conf), project_harness(project)
-    if isinstance(requested, str) and HARNESS_ID.match(requested):
-        return requested, 'thread'
-    if bot in p['agent_prefs']:
-        return p['agent_prefs'][bot], 'agent'
-    if p['default']:
-        return p['default'], 'project'
-    a = g['agents'].get(bot) or {}
-    if a.get('harness'):
-        return a['harness'], 'agent'
-    if g['default'] != NATIVE:
-        return g['default'], 'global'
-    return NATIVE, 'default'
+def project_engine(project):
+    """(harness, level) of the ONE engine of a project: project.json defaults.harness, else Hermes Native.
+    Every new thread of the project runs on it; an existing thread keeps the engine it was born with.
+    The install default only seeds NEW projects (see seed_engine); it is never read here."""
+    p = project_harness(project)
+    return (p['default'], 'project') if p['default'] else (NATIVE, 'default')
 
 
-def allowed(conf, project, bot) -> list[str]:
-    """Configured allowed set (before detection): global ∩ project ∩ agent. Native is always in it."""
-    g, p = harness_settings(conf), project_harness(project)
-    out = list(g['enabled'])
-    if p['allowed'] is not None:
-        out = [h for h in out if h in p['allowed'] or h == NATIVE]
-    a = g['agents'].get(bot) or {}
-    if a.get('harnesses') is not None:
-        out = [h for h in out if h in a['harnesses'] or h == NATIVE]
-    return out
+def seed_engine(conf) -> str:
+    """Engine written into a new project's defaults.harness: the install default (settings), else native."""
+    return harness_settings(conf)['default']
+
+
+def preferred(conf, project, bot=None, requested=None):
+    """(harness, level) for a NEW thread of this project. One engine per project: neither the thread,
+    the message, the agent nor the coordinator chooses it (`bot`/`requested` are ignored, kept for
+    callers). Mirrored by preferredHarness() in plugin.js."""
+    return project_engine(project)
+
+
+def allowed(conf, project=None, bot=None) -> list[str]:
+    """Engines enabled on this install (Hermes Native always). The project then picks ONE of them;
+    the old per-project and per-agent allow-lists (access.harnesses, agents.<bot>.harnesses) are kept
+    in the files for rollback but no longer read."""
+    return list(harness_settings(conf)['enabled'])
 
 
 def effective_permission(conf, project, bot, requested=None) -> str:
@@ -237,34 +233,28 @@ def security_gaps(project, manifest) -> list[str]:
 
 
 def resolve(conf, project, bot, requested=None, availability=None) -> dict:
-    """Which harness runs this thread. `availability` maps harness id → status entry (detect/auth/manifest),
-    as returned by availability(); an engine missing from it is 'not_probed'.
+    """Which harness runs a NEW thread of this project: always the project's engine. `availability` maps
+    harness id → status entry (detect/auth/manifest), as returned by availability(); an engine missing
+    from it is 'not_probed'.
 
-    Returns {harness, resolved_by, permission, skipped:[{harness, reason}], refused: {harness, reason}|None,
-    decision: 'run'|'ask'|'fail'}. decision 'ask'/'fail' leaves harness None: the thread waits for the person
-    (or fails) with the reason, nothing is replaced in silence."""
+    Returns {harness, resolved_by, permission, skipped:[], refused: {harness, reason}|None,
+    decision: 'run'|'ask'|'fail'}. No fallback to another engine, ever: when the project's engine is not
+    ready the thread waits for the person ('ask', or 'fail' when the project says so) with the reason."""
     _load_engines()
     availability = availability or {}
     g, p = harness_settings(conf), project_harness(project)
     configured = allowed(conf, project, bot)
-    policy = p['on_unavailable'] or g['on_unavailable']
-    want, by = preferred(conf, project, bot, requested)
-    chain = [(want, by)]
-    rest = []
-    if bot in p['agent_prefs']:
-        rest.append((p['agent_prefs'][bot], 'agent'))
-    if p['default']:
-        rest.append((p['default'], 'project'))
-    if (g['agents'].get(bot) or {}).get('harness'):
-        rest.append((g['agents'][bot]['harness'], 'agent'))
-    if g['default'] != NATIVE:
-        rest.append((g['default'], 'global'))
-    rest.append((NATIVE, 'default'))
-    for item in rest:
-        if item[0] not in [c[0] for c in chain]:
-            chain.append(item)
-    skipped = []
+    policy = 'fail' if (p['on_unavailable'] or g['on_unavailable']) == 'fail' else 'ask'
+    want, by = project_engine(project)
     perm = effective_permission(conf, project, bot)
+
+    def engine_permission(h):
+        # The effective level is a CEILING: the engine runs at the highest level it supports under it.
+        if h == NATIVE:
+            return perm
+        levels = (((availability.get(h) or {}).get('manifest') or {}).get('capabilities') or {}).get('permission.levels') or []
+        ok = [lv for lv in PERMISSION_LEVELS[:PERMISSION_LEVELS.index(perm) + 1] if lv in levels]
+        return ok[-1] if ok else None
 
     def unavailable(h):
         if h == NATIVE:
@@ -288,27 +278,11 @@ def resolve(conf, project, bot, requested=None, availability=None) -> dict:
             return 'permission_level'
         return None
 
-    def engine_permission(h):
-        # The effective level is a CEILING: the engine runs at the highest level it supports under it.
-        if h == NATIVE:
-            return perm
-        levels = (((availability.get(h) or {}).get('manifest') or {}).get('capabilities') or {}).get('permission.levels') or []
-        ok = [lv for lv in PERMISSION_LEVELS[:PERMISSION_LEVELS.index(perm) + 1] if lv in levels]
-        return ok[-1] if ok else None
-
-    for i, (h, how) in enumerate(chain):
-        why = unavailable(h)
-        if why is None:
-            return {'harness': h, 'resolved_by': how, 'permission': engine_permission(h), 'skipped': skipped, 'refused': None, 'decision': 'run'}
-        if how == 'thread':
-            # Explicit choice: refused with its reason, never replaced.
-            return {'harness': None, 'resolved_by': how, 'permission': perm, 'skipped': skipped,
-                    'refused': {'harness': h, 'reason': why}, 'decision': 'fail'}
-        skipped.append({'harness': h, 'reason': why})
-        if policy != 'next':
-            return {'harness': None, 'resolved_by': how, 'permission': perm, 'skipped': skipped,
-                    'refused': {'harness': h, 'reason': why}, 'decision': policy}
-    return {'harness': NATIVE, 'resolved_by': 'default', 'permission': perm, 'skipped': skipped, 'refused': None, 'decision': 'run'}
+    why = unavailable(want)
+    if why is None:
+        return {'harness': want, 'resolved_by': by, 'permission': engine_permission(want), 'skipped': [], 'refused': None, 'decision': 'run'}
+    return {'harness': None, 'resolved_by': by, 'permission': perm, 'skipped': [],
+            'refused': {'harness': want, 'reason': why}, 'decision': policy}
 
 
 # ---------------------------------------------------------------------------------------------------

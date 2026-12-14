@@ -152,9 +152,9 @@ class Interchangeable(CodexBase):
         av = {'codex': self.ad().status()}
         r = H.resolve(conf, {'defaults': {'harness': 'codex'}}, 'bravo', None, av)
         self.assertEqual((r['harness'], r['permission']), ('codex', 'workspace-write'))
-        r = H.resolve({**conf, 'harnesses': {**conf['harnesses'], 'permission': 'full'}}, {}, 'bravo', 'codex', av)
+        r = H.resolve({**conf, 'harnesses': {**conf['harnesses'], 'permission': 'full'}}, {'defaults': {'harness': 'codex'}}, 'bravo', None, av)
         self.assertEqual((r['harness'], r['permission']), ('codex', 'workspace-write'), 'a ceiling: Codex runs at its highest level under it')
-        r = H.resolve(conf, {'security': {'permission': 'read-only'}}, 'bravo', 'codex', av)
+        r = H.resolve(conf, {'defaults': {'harness': 'codex'}, 'security': {'permission': 'read-only'}}, 'bravo', None, av)
         self.assertEqual(r['permission'], 'read-only')
 
 

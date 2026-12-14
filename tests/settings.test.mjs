@@ -248,39 +248,41 @@ function projectFixture(project){
   return {ctx,files,calls,project:()=>JSON.parse(files['project.json'].text)};
 }
 
-test('project engines: policy validated, narrows the install, previews the next thread, never touches existing threads',async()=>{
-  assert.throws(()=>mod.cleanHarnessPolicy({allowed:['claude-code'],default:'codex'}),/allowed engines/);
+test('project engine: ONE engine for new threads, chosen in the project, never retroactive, legacy keys kept for rollback',async()=>{
+  assert.throws(()=>mod.cleanHarnessPolicy({default:'Bad!'}),/engine/);
   assert.throws(()=>mod.cleanHarnessPolicy({security:{network:'some'}}),/security/);
-  assert.deepEqual(mod.cleanHarnessPolicy({allowed:['claude-code']}).allowed,['hermes-native','claude-code'],'native always allowed');
   const f=projectFixture();
   const p=mod.createProjects(sdk.host,f.ctx);await p.load();
   mod.applySettings({harnesses:{enabled:['hermes-native','claude-code','codex'],default:'codex'}});
-  // install default (codex) is previewed for an agent without preference
-  assert.deepEqual(mod.previewHarness(p.state.project,'ops'),{harness:'codex',level:'global',allowed:true});
+  // an existing project without an engine stays on Hermes Native: the install default only seeds new projects
+  assert.deepEqual(mod.previewHarness(p.state.project),{harness:'hermes-native',level:'default',allowed:true});
+  // legacy per-agent / allow-list keys written by an older version stay in the file but are not read
+  await p.saveHarnessPolicy({allowed:['claude-code','codex'],default:'',agent_prefs:{scout:'claude-code'},security:{}});
   const before=JSON.stringify(f.project().threads);
-  await p.saveHarnessPolicy({allowed:['claude-code'],default:'claude-code',agent_prefs:{scout:'hermes-native'},security:{network:'none',permission:'read-only'}});
+  await p.saveHarnessPolicy({default:'codex',security:{permission:'read-only'}});
   const saved=f.project();
-  assert.deepEqual(saved.access.harnesses,['hermes-native','claude-code']);
-  assert.equal(saved.defaults.harness,'claude-code');
-  assert.equal(saved.agent_prefs.scout.harness,'hermes-native');
-  assert.deepEqual(saved.security,{permission:'read-only',network:'none'});
+  assert.equal(saved.defaults.harness,'codex');
+  assert.deepEqual(saved.access.harnesses,['hermes-native','claude-code','codex'],'old allow-list kept (rollback)');
+  assert.equal(saved.agent_prefs.scout.harness,'claude-code','old agent preference kept (rollback)');
+  assert.deepEqual(mod.preferredHarness({},saved,'scout'),['codex','project'],'…but the project engine wins for every agent');
   assert.equal(JSON.stringify(saved.threads),before,'existing threads keep their engine and session');
-  assert.deepEqual(mod.previewHarness(saved,'ops'),{harness:'claude-code',level:'project',allowed:true});
-  // a global default the project excludes is NOT reintroduced
-  const narrowed={...saved,defaults:{}};
-  assert.deepEqual(mod.previewHarness(narrowed,'ops'),{harness:'codex',level:'global',allowed:false});
-  // clearing returns to the install settings, keys removed (additive, reversible)
-  await p.saveHarnessPolicy({allowed:null,default:'',agent_prefs:{scout:''},security:{}});
-  const cleared=f.project();
-  for(const k of ['access','defaults','agent_prefs','security'])assert.ok(!(k in cleared),k+' removed');
-  // UI: the tab lists only engines the install enabled, with the preview line
+  // UI: one radio group, the install's enabled engines, a note on what a change does
   const v=render(React.createElement(mod.SettingsEngines,{ctx:f.ctx,p,setNotice(){}}));
-  const def=v.getByLabelText(/Project default engine/);
-  assert.deepEqual(optVals(def),['','hermes-native','claude-code','codex']);
-  assert.match(v.getByTestId('pe-preview-ops').textContent,/next thread: Codex \(install\)/);
-  fireEvent.change(v.getByLabelText('Engine for Scout in this project'),{target:{value:'claude-code'}});
+  const radios=v.getAllByRole('radio');
+  assert.deepEqual(radios.map(r=>r.value),['hermes-native','claude-code','codex']);
+  assert.deepEqual(radios.filter(r=>r.checked).map(r=>r.value),['codex'],'exactly one engine');
+  assert.equal(v.queryByLabelText(/Engine for Scout/),null,'no per-agent engine');
+  fireEvent.click(radios[1]);
+  assert.match(v.getByTestId('pe-change-note').textContent,/new threads run on Claude Code/);
   fireEvent.click(v.getByTestId('pe-save'));
-  await waitFor(()=>assert.equal(f.project().agent_prefs?.scout?.harness,'claude-code'));
+  await waitFor(()=>assert.equal(f.project().defaults?.harness,'claude-code'));
+  assert.equal(JSON.stringify(f.project().threads),before);
+  // back to Hermes Native removes the key (additive, reversible)
+  cleanup();
+  const v2=render(React.createElement(mod.SettingsEngines,{ctx:f.ctx,p,setNotice(){}}));
+  fireEvent.click(v2.getAllByRole('radio')[0]);
+  fireEvent.click(v2.getByTestId('pe-save'));
+  await waitFor(()=>assert.ok(!f.project().defaults?.harness));
   mod.applySettings({});
   p.dispose();
 });

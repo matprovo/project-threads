@@ -27,9 +27,11 @@ test('preferredHarness matches the shared vectors', () => {
   for (const c of CASES.preferred) assert.deepEqual(mod.preferredHarness(c.conf, c.project, c.bot, c.requested), c.expect, c.name);
 });
 
-test('public settings shape (agents under harnesses) gives the same preference', () => {
-  const conf = {harnesses: {default: 'hermes-native', agents: {bravo: {harness: 'claude-code'}}}};
-  assert.deepEqual(mod.preferredHarness(conf, {}, 'bravo', null), ['claude-code', 'agent']);
+test('one engine per project: agent preferences and the install default never pick a thread engine', () => {
+  const conf = {harnesses: {default: 'codex', agents: {bravo: {harness: 'claude-code'}}}};
+  assert.deepEqual(mod.preferredHarness(conf, {}, 'bravo', 'antigravity'), ['hermes-native', 'default']);
+  assert.deepEqual(mod.preferredHarness(conf, {defaults: {harness: 'codex'}}, 'bravo', 'claude-code'), ['codex', 'project']);
+  assert.deepEqual(mod.projectEngine({defaults: {harness: 'antigravity'}}), ['antigravity', 'project']);
 });
 
 test('settings keep Hermes Native enabled and default', () => {
@@ -67,14 +69,14 @@ const until=async(fn,ms=3000)=>{const t=Date.now();for(;;){let r;try{r=await fn(
 const SETTINGS={labels:{},default_bots:['alice'],harnesses:{enabled:['hermes-native','claude-code'],default:'claude-code',on_unavailable:'ask',agents:{}}};
 
 test('external engine: the Desktop hands the directive to the supervisor, creates no Hermes thread', async () => {
-  const f=fixture(SETTINGS,{bots:['alice']});Object.assign(sdk.host,f.h);
+  const f=fixture(SETTINGS,{bots:['alice'],defaults:{harness:'claude-code'}});Object.assign(sdk.host,f.h);
   const p=mod.createProjects(sdk.host,f.ctx,(()=>{let i=0;return ()=>'extkey-'+(++i);})());
   await p.load();await p.openMain();
   await p.send('main','Salut');
   const first=f.sessions[p.record('main').session_id].messages[0].content;
   assert.match(first,/N’ajoute jamais de champ "harness"/,'one engine per project: the coordinator never picks one');
   // The coordinator knows the engine a new thread will use and that the bot does not choose it.
-  assert.match(first,/un nouveau fil tourne sur Claude Code/);
+  assert.match(first,/chaque nouveau fil tourne sur Claude Code, quel que soit le bot choisi/);
   assert.match(first,/ne choisis jamais un bot parce que son nom évoque un moteur/);
   assert.match(first,/tourne en TON nom/);
   const before=f.calls.filter(c=>c[1]==='session.create').length;

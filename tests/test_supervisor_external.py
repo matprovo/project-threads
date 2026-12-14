@@ -26,6 +26,17 @@ class External(TS.Supervisor):
 
     def settings(self, extra):
         (self.root / 'settings.json').write_text(json.dumps({'labels': {'alice': 'Alice', 'default': 'Coordo'}, 'language': 'fr', **extra}))
+        # One engine per project: these tests choose it in the project's settings (the install default
+        # only seeds new projects). Changing it here = the person changing the project's engine.
+        default = (extra.get('harnesses') or {}).get('default')
+        if default:
+            self.engine(default)
+
+    def engine(self, harness):
+        pj = self.root / 'projects' / 'demo' / 'project.json'
+        p = json.loads(pj.read_text())
+        p['defaults'] = {**(p.get('defaults') or {}), 'harness': harness}
+        pj.write_text(json.dumps(p))
 
     def fake(self, cfg):
         (self.tmp / 'fake-claude.json').write_text(json.dumps(cfg))
@@ -52,7 +63,7 @@ class External(TS.Supervisor):
         self.assertEqual(self.creates(), [], 'no Hermes Native thread for an external directive')
         (key, rec), = self.proj()['threads'].items()
         # Credited to the project's coordinator (the CLI answers in its name); the named bot is kept.
-        self.assertEqual((rec['harness'], rec['bot'], rec['delegated_bot'], rec['resolved_by'], rec['permission']), ('claude-code', 'default', 'alice', 'global', 'workspace-write'))
+        self.assertEqual((rec['harness'], rec['bot'], rec['delegated_bot'], rec['resolved_by'], rec['permission']), ('claude-code', 'default', 'alice', 'project', 'workspace-write'))
         self.assertIsNone(rec['session_id'], 'no fake Hermes session for an external thread')
         sid = rec['harness_session']['session_id']
         self.assertEqual(self.proj()['chantiers'], {'export-csv': key})
@@ -122,31 +133,64 @@ class External(TS.Supervisor):
         self.assertEqual(self.runs(), [], 'nothing launched')
         self.assertEqual(self.creates(), [], 'never replaced by another engine in silence')
 
-    def test_fallback_next_hands_the_directive_to_hermes_native(self):
+    def test_no_fallback_even_with_the_old_next_policy(self):
+        # One engine per project: an engine that is not there makes the thread wait, it never moves on.
         self.settings({'harnesses': {'enabled': ['claude-code'], 'default': 'claude-code', 'on_unavailable': 'next',
                                      'engines': {'claude-code': {'binary': str(self.tmp / 'absent')}}}})
         self.directive()
         self._placeholder(self._ref())
         self.run_script()
-        self.assertEqual(self.proj()['main']['harness_routes'].popitem()[1], 'hermes-native')
-        self.assertNotIn('thread-desk0001', self.proj().get('threads', {}), 'the placeholder gives way to the native thread')
-        self.run_script()
-        self.assertEqual(len(self.creates()), 1, 'the native path created the thread')
+        self.assertNotIn('harness_routes', self.proj()['main'])
         (key, rec), = self.proj()['threads'].items()
-        self.assertNotIn('harness', rec)
+        self.assertEqual((key, rec['harness'], rec['review']), ('thread-desk0001', 'claude-code', 'awaiting_input'))
+        self.run_script()
+        self.assertEqual(self.creates(), [], 'never handed to Hermes Native')
+
+    def test_placeholder_adopted_after_the_project_engine_changed(self):
+        # The Desktop showed the thread on Claude Code, then the person moved the project to Hermes Native
+        # before the supervisor's pass: the thread stays on the engine it was shown with.
+        self.directive()
+        self._placeholder(self._ref())
+        self.engine('hermes-native')
+        self.run_script()
+        (key, rec), = self.proj()['threads'].items()
+        self.assertEqual((key, rec['harness'], rec['created_by']), ('thread-desk0001', 'claude-code', 'supervisor'))
+        self.assertEqual(self.creates(), [])
+        self.wait_run()
+
+    def test_second_directive_before_the_pass_folds_into_one_thread(self):
+        self.directive()
+        self._placeholder(self._ref())
+        self.run_script()
+        self.wait_run()
+        self.run_script()
+        from importlib import util
+        spec = util.spec_from_file_location('retour_y', TS.SCRIPT)
+        m = util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        ref2 = m.delegation_ref(m.parse_delegations(FOLLOW)[0])
+        pj = self.root / 'projects' / 'demo' / 'project.json'
+        p = json.loads(pj.read_text())
+        p['threads']['thread-desk0002'] = {'session_id': None, 'bot': 'alice', 'harness': 'claude-code', 'status': 'creating',
+                                           'title': 'Export', 'summary': '', 'created_by': 'desktop', 'ref': ref2, 'chantier': 'export-csv'}
+        pj.write_text(json.dumps(p))
+        self.directive(text=FOLLOW)
+        self.run_script()
+        self.assertEqual(list(self.proj()['threads']), ['thread-desk0001'], 'one chantier, one thread')
+        self.wait_run(2)
 
     def test_api_billing_is_refused_in_subscription_mode(self):
         self.fake({'auth': {'authMethod': 'api_key'}})
         self.directive(text='```hermes-delegate\n{"bot":"alice","harness":"claude-code","task":"Fais X."}\n```')
         self.run_script()
         (key, rec), = self.proj()['threads'].items()
-        self.assertEqual((rec['status'], rec['harness_block']['category']), ('error', 'auth_blocked'))
+        self.assertEqual((rec['status'], rec['review'], rec['harness_block']['category']), ('idle', 'awaiting_input', 'auth_blocked'))
         self.assertEqual(self.runs(), [])
 
 
 class Interchangeable(External):
-    """Same contract, three engines: switching the default engine touches no existing thread; an explicit
-    switch on a workstream opens a NEW thread linked to the old one, each provider keeps its session."""
+    """Same contract, three engines: changing the project's engine touches no existing thread, each
+    provider keeps its session, and neither the coordinator nor a message can pick another engine."""
 
     def test_switch_default_engine_and_explicit_switch_on_a_chantier(self):
         self.settings({'harnesses': {'enabled': ['claude-code', 'codex'], 'default': 'claude-code',
@@ -167,18 +211,16 @@ class Interchangeable(External):
         k2 = next(k for k, r in self.proj()['threads'].items() if k != k1)
         self.assertEqual(self.proj()['threads'][k2]['harness'], 'codex')
         self.assertEqual(self.proj()['threads'][k1]['harness_session']['session_id'], claude_sid, 'old thread untouched')
-        # explicit switch on the first workstream: a new codex thread continues it, the Claude one is kept
+        # a "harness" field written by the coordinator is ignored: the open Claude thread goes on, same session
         self.run_script()
         self.directive(text='```hermes-delegate\n{"bot":"alice","chantier":"Export CSV","harness":"codex","task":"Termine avec Codex."}\n```')
         self.run_script()
         threads = self.proj()['threads']
-        k3 = next(k for k in threads if k not in (k1, k2))
-        self.assertEqual((threads[k3]['harness'], threads[k3]['continues_from']), ('codex', k1))
-        self.assertEqual(self.proj()['chantiers']['export-csv'], k3)
-        self.assertEqual(threads[k1]['harness_session']['session_id'], claude_sid)
+        self.assertEqual(set(threads), {k1, k2}, 'no new thread, no engine switch on an open thread')
+        self.assertEqual(self.proj()['chantiers']['export-csv'], k1)
         self.wait_run(3)
-        codex_calls = [json.loads(l) for l in (self.tmp / 'codex-argv.log').read_text().splitlines() if '"exec"' in l and '--json' in l]
-        self.assertNotIn('resume', codex_calls[-1]['argv'], 'a new provider session, explicitly a continuation')
+        argv = self.runs()[-1]['argv']
+        self.assertEqual(argv[argv.index('--resume') + 1], claude_sid)
 
     def test_move_to_antigravity_by_changing_only_the_default(self):
         engines = {'claude-code': {'binary': FAKE_CLAUDE}, 'codex': {'binary': FAKE_CODEX}, 'antigravity': {'binary': FAKE_AGY}}

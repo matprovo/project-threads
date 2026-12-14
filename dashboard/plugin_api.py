@@ -1542,6 +1542,11 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                             'coordinator_bot': coord, 'threads': {}, 'main': None}
                     if workdir:
                         seed['workdir'] = workdir
+                    # One engine per project: a new project starts on the install's default engine
+                    # (Hermes Native unless changed in Settings ▸ Harnesses). Existing projects are not touched.
+                    engine = (cfg.get('harnesses') or {}).get('default') or 'hermes-native'
+                    if engine and engine != 'hermes-native':
+                        seed['defaults'] = {'harness': engine}
                     _write(pfd, 'project.json', json.dumps(seed, indent=2), None)
                     _write(pfd, 'CONTEXT.md', '# ' + name + '\n', None)
                     files = {n: _read(pfd, n) if n != 'MEMORY.md' else None for n in sorted(FILES)}

@@ -41,37 +41,30 @@ export function applySettings(raw) {
   return SETTINGS;
 }
 // Harness contract (scripts/pt_harness.py is the authority; same vectors: tests/harness_cases.json).
-// The Desktop only needs the PREFERENCE (thread > agent in project > project > agent > global > Hermes
-// Native: the engine chosen for a project applies whatever agent the coordinator picks): an external engine runs on the service side (the supervisor), never in the Desktop.
+// ONE engine per project: project.json defaults.harness, else Hermes Native. Every NEW thread of the
+// project runs on it; an existing thread keeps the engine it was born with. Neither the message, the
+// thread, the agent nor the coordinator picks it, and nothing falls back to another engine. The install
+// default only seeds new projects. An external engine runs on the service side (the supervisor).
 export const NATIVE_HARNESS = 'hermes-native';
 const HARNESS_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
-export function preferredHarness(conf, project, bot, requested) {
-  const ok = v => typeof v === 'string' && HARNESS_ID.test(v);
-  const c = conf && typeof conf === 'object' ? conf : {}, p = project && typeof project === 'object' ? project : {};
-  const hs = c.harnesses && typeof c.harnesses === 'object' ? c.harnesses : {};
-  const agents = (c.agents && typeof c.agents === 'object' ? c.agents : null) || (hs.agents && typeof hs.agents === 'object' ? hs.agents : {});
-  if (ok(requested)) return [requested, 'thread'];
-  const inProject = p.agent_prefs && typeof p.agent_prefs === 'object' ? p.agent_prefs[bot] : null;
-  if (inProject && ok(inProject.harness)) return [inProject.harness, 'agent'];
-  if (p.defaults && ok(p.defaults.harness)) return [p.defaults.harness, 'project'];
-  if (agents[bot] && ok(agents[bot].harness)) return [agents[bot].harness, 'agent'];
-  if (ok(hs.default) && hs.default !== NATIVE_HARNESS) return [hs.default, 'global'];
-  return [NATIVE_HARNESS, 'default'];
+export function projectEngine(project) {
+  const p = project && typeof project === 'object' ? project : {};
+  const h = p.defaults && typeof p.defaults === 'object' ? p.defaults.harness : null;
+  return typeof h === 'string' && HARNESS_ID.test(h) ? [h, 'project'] : [NATIVE_HARNESS, 'default'];
 }
+// Kept with its old signature for callers: conf, bot and requested are ignored.
+export function preferredHarness(conf, project) { return projectEngine(project); }
 // A thread run by an external engine (Claude Code, Codex, …): no Hermes session, its provider session
 // lives in harness_session and its turns are run by the supervisor (scripts/project-retour.py).
 export const isExternal = rec => !!rec && typeof rec.harness === 'string' && rec.harness !== NATIVE_HARNESS;
 const ENGINE_LABELS = {'hermes-native': 'Hermes', 'claude-code': 'Claude Code', codex: 'Codex', antigravity: 'Antigravity'};
 export const engineLabel = id => ENGINE_LABELS[id] || String(id || '');
 const externalEngines = () => (SETTINGS.harnesses?.enabled || []).filter(h => h !== NATIVE_HARNESS);
-// Ce que le coordinateur doit savoir des moteurs : celui d'un nouveau fil dans ce projet, les bots qui
-// font exception (préférence d'agent), et que le bot ne choisit pas le moteur.
+// Ce que le coordinateur doit savoir des moteurs : un seul, celui du projet, qu'il ne choisit pas.
 export function coordinatorEngines(project, bots, coord = '') {
-  const engine = preferredHarness(SETTINGS, project, '', null)[0];
-  const odd = (bots || []).filter(b => typeof b === 'string').map(b => [b, preferredHarness(SETTINGS, project, b, null)[0]]).filter(([, h]) => h !== engine);
-  return t('prompt.harnesses', {engine: engineLabel(engine), bot: project?.default_bot || t('prompt.botPlaceholder'),
-    exceptions: odd.length ? t('prompt.harnessExceptions', {list: odd.map(([b, h]) => botLabel(b) + ' → ' + engineLabel(h)).join(', ')}) : '',
-    list: [NATIVE_HARNESS, ...externalEngines()].join(', ')}) + (coord ? ' ' + t('prompt.harnessOwner', {coord: botLabel(coord)}) : '');
+  const engine = projectEngine(project)[0];
+  return t('prompt.harnesses', {engine: engineLabel(engine), bot: project?.default_bot || t('prompt.botPlaceholder'), exceptions: '',
+    list: engineLabel(engine)}) + (coord && engine !== NATIVE_HARNESS ? ' ' + t('prompt.harnessOwner', {coord: botLabel(coord)}) : '');
 }
 // Politique de moteurs d'un projet, validée avant écriture (mêmes valeurs que scripts/pt_harness.py
 // project_harness). allowed = null : tous les moteurs activés globalement ; Hermes Native y est toujours.
@@ -102,16 +95,12 @@ export function cleanHarnessPolicy(policy) {
   }
   return {allowed, default: def, agent_prefs, security};
 }
-// Ce que le prochain fil d'un agent utiliserait : préférence (contrat), puis filtre de sécurité connu
-// côté Desktop (moteurs activés ∩ autorisés du projet). Le superviseur reste l'autorité (détection,
-// connexion, capacités) : ceci n'est qu'un aperçu.
-export function previewHarness(project, bot) {
-  const conf = {harnesses: SETTINGS.harnesses};
-  const [pref, level] = preferredHarness(conf, project, bot);
-  const allowedP = Array.isArray(project?.access?.harnesses) ? project.access.harnesses : null;
+// Le moteur du prochain fil du projet (un seul pour tout le projet) et s'il est activé sur cette
+// installation. Le superviseur reste l'autorité (détection, connexion, capacités) : ceci est un aperçu.
+export function previewHarness(project) {
+  const [pref, level] = projectEngine(project);
   const enabled = SETTINGS.harnesses?.enabled || [NATIVE_HARNESS];
-  const ok = pref === NATIVE_HARNESS || (enabled.includes(pref) && (!allowedP || allowedP.includes(pref)));
-  return {harness: pref, level, allowed: ok};
+  return {harness: pref, level, allowed: pref === NATIVE_HARNESS || enabled.includes(pref)};
 }
 export const settings = () => SETTINGS;
 // Coordinator profile when a project names none: this install's settings.json default_coordinator_bot,
@@ -444,7 +433,7 @@ export const MESSAGES = {
     'deleg.handoff': 'Thread opened on {engine} (agent {bot}): the Project Threads background task starts it within 2 minutes',
     'ext.waitingStart': 'Starting on {engine}: the Project Threads background task launches it within 2 minutes.',
     'deleg.untitled': 'New thread',
-    'prompt.harnesses': 'Execution engine: each thread has a bot (the Hermes agent it is credited to) and an engine (what actually runs it). The engine is set in the project settings, NOT by you or by the bot: in this project, a new thread runs on {engine}{exceptions}. Never add a "harness" field and never pick a bot because its name evokes an engine; pick the bot for the work (by default {bot}). When you delegate, just say which thread you open and on which engine, e.g. “I am opening the thread “Title” on {engine}.”',
+    'prompt.harnesses': 'Execution engine: each thread has a bot (the Hermes agent it is credited to) and an engine (what actually runs it). The engine is set in the project settings, NOT by you or by the bot: in this project, every new thread runs on {engine}, whatever bot you pick; threads already open keep their engine. Never add a "harness" field and never pick a bot because its name evokes an engine; pick the bot for the work (by default {bot}). When you delegate, just say which thread you open and on which engine, e.g. “I am opening the thread “Title” on {engine}.”',
     'prompt.harnessExceptions': ' (except {list})',
     'prompt.harnessOwner': 'A thread on an engine other than Hermes runs in YOUR name ({coord}): it answers and signs as {coord}, whatever bot the block names.',
     'ext.noRun': 'No run for this thread yet.',
@@ -1087,11 +1076,15 @@ export const MESSAGES = {
     'ps.diag.exportBtn': 'Export',
     'ps.diag.download': 'Download',
     'settings.engines': 'Engines',
-    'pe.intro': 'Engines this project may use, its default and its security requirements. They narrow the install settings (Settings ▸ Plugins ▸ Project Threads), never widen them. An existing thread keeps the engine it started with.',
+    'pe.intro': 'One engine runs every new thread of this project, whatever agent the coordinator picks. Another project can use another engine. An existing thread keeps the engine and session it started with.',
+    'pe.engine': 'Engine for new threads',
+    'pe.threadsOn': '{n} thread(s)',
+    'pe.notEnabled': 'not enabled on this install',
+    'pe.changeNote': 'After saving, new threads run on {to}. The {n} existing thread(s) stay on their engine with their session and history; {running} running now continue as they are. Nothing switches engine on its own.',
     'pe.allowed': 'Allowed engines',
     'pe.restrict': 'Restrict this project to some engines',
     'pe.onlyNative': 'Only Hermes Native is enabled on this install. Enable other engines in Settings ▸ Plugins ▸ Project Threads ▸ Harnesses.',
-    'pe.detected': 'Installed on the machine that runs the sessions but not enabled yet: {list}. Enable them to choose them here, for a project, an agent or a thread. The default engine does not change and no existing thread is touched.',
+    'pe.detected': 'Installed on the machine that runs the sessions but not enabled yet: {list}. Enable them to choose one for a project. The default engine does not change and no existing thread is touched.',
     'pe.enableAll': 'Enable them',
     'pe.enableOne': 'Enable it',
     'pe.default': 'Project default engine',
@@ -1126,7 +1119,7 @@ export const MESSAGES = {
     'pe.on_unavailable.next': 'Next level',
     'pe.on_unavailable.fail': 'Fail',
     'pe.securityHint': 'An engine that cannot enforce a requirement is not eligible for this project. These requirements add to Hermes’ and the engine’s own protections.',
-    'pe.save': 'Save engines',
+    'pe.save': 'Save',
     'pe.noRetro': 'Saving changes only the next threads. Running and finished threads, and their sessions, are not touched.',
     'pe.err.badEngine': 'Unknown engine id.',
     'pe.err.defaultNotAllowed': 'The project default must be one of its allowed engines.',
@@ -1431,7 +1424,7 @@ export const MESSAGES = {
     'deleg.handoff': 'Fil ouvert sur {engine} (agent {bot}) : la tâche de fond Project Threads le démarre d’ici 2 minutes',
     'ext.waitingStart': 'Démarrage sur {engine} : la tâche de fond Project Threads le lance d’ici 2 minutes.',
     'deleg.untitled': 'Nouveau fil',
-    'prompt.harnesses': 'Moteur d’exécution : chaque fil a un bot (l’agent Hermes à qui il est attribué) et un moteur (ce qui fait réellement le travail). Le moteur se règle dans les réglages du projet, PAS par toi ni par le bot : dans ce projet, un nouveau fil tourne sur {engine}{exceptions}. N’ajoute jamais de champ "harness" et ne choisis jamais un bot parce que son nom évoque un moteur ; choisis le bot selon le travail (par défaut {bot}). Quand tu délègues, dis simplement quel fil tu ouvres et sur quel moteur, par ex. « J’ouvre le fil « Titre » sur {engine}. »',
+    'prompt.harnesses': 'Moteur d’exécution : chaque fil a un bot (l’agent Hermes à qui il est attribué) et un moteur (ce qui fait réellement le travail). Le moteur se règle dans les réglages du projet, PAS par toi ni par le bot : dans ce projet, chaque nouveau fil tourne sur {engine}, quel que soit le bot choisi ; les fils déjà ouverts gardent le leur. N’ajoute jamais de champ "harness" et ne choisis jamais un bot parce que son nom évoque un moteur ; choisis le bot selon le travail (par défaut {bot}). Quand tu délègues, dis simplement quel fil tu ouvres et sur quel moteur, par ex. « J’ouvre le fil « Titre » sur {engine}. »',
     'prompt.harnessExceptions': ' (sauf {list})',
     'prompt.harnessOwner': 'Un fil sur un autre moteur que Hermes tourne en TON nom ({coord}) : il répond et signe comme {coord}, quel que soit le bot nommé dans le bloc.',
     'ext.noRun': 'Pas encore d’exécution pour ce fil.',
@@ -2068,11 +2061,15 @@ export const MESSAGES = {
     'ps.diag.exportBtn': 'Exporter',
     'ps.diag.download': 'Télécharger',
     'settings.engines': 'Moteurs',
-    'pe.intro': 'Moteurs que ce projet peut utiliser, son défaut et ses exigences de sécurité. Ils restreignent les réglages de l’installation (Réglages ▸ Plugins ▸ Project Threads), sans jamais les élargir. Un fil existant garde le moteur avec lequel il a commencé.',
+    'pe.intro': 'Un seul moteur exécute tous les nouveaux fils de ce projet, quel que soit l’agent choisi par le coordinateur. Un autre projet peut utiliser un autre moteur. Un fil existant garde le moteur et la session avec lesquels il a commencé.',
+    'pe.engine': 'Moteur des nouveaux fils',
+    'pe.threadsOn': '{n} fil(s)',
+    'pe.notEnabled': 'pas activé sur cette installation',
+    'pe.changeNote': 'Après l’enregistrement, les nouveaux fils tourneront sur {to}. Les {n} fil(s) existant(s) restent sur leur moteur avec leur session et leur historique ; les {running} en cours continuent tels quels. Rien ne change de moteur tout seul.',
     'pe.allowed': 'Moteurs autorisés',
     'pe.restrict': 'Limiter ce projet à certains moteurs',
     'pe.onlyNative': 'Seul Hermes Native est activé sur cette installation. Active d’autres moteurs dans Réglages ▸ Plugins ▸ Project Threads ▸ Moteurs.',
-    'pe.detected': 'Installés sur la machine des sessions mais pas encore activés : {list}. Active-les pour pouvoir les choisir ici, pour un projet, un agent ou un fil. Le moteur par défaut ne change pas et aucun fil existant n’est touché.',
+    'pe.detected': 'Installés sur la machine des sessions mais pas encore activés : {list}. Active-les pour pouvoir en choisir un pour un projet. Le moteur par défaut ne change pas et aucun fil existant n’est touché.',
     'pe.enableAll': 'Les activer',
     'pe.enableOne': 'L’activer',
     'pe.default': 'Moteur par défaut du projet',
@@ -2107,7 +2104,7 @@ export const MESSAGES = {
     'pe.on_unavailable.next': 'Niveau suivant',
     'pe.on_unavailable.fail': 'Échouer',
     'pe.securityHint': 'Un moteur incapable d’appliquer une exigence n’est pas éligible pour ce projet. Ces exigences s’ajoutent aux protections propres de Hermes et du moteur.',
-    'pe.save': 'Enregistrer les moteurs',
+    'pe.save': 'Enregistrer',
     'pe.noRetro': 'Enregistrer ne change que les prochains fils. Les fils en cours ou terminés, et leurs sessions, ne sont pas touchés.',
     'pe.err.badEngine': 'Identifiant de moteur inconnu.',
     'pe.err.defaultNotAllowed': 'Le défaut du projet doit faire partie de ses moteurs autorisés.',
@@ -2477,7 +2474,7 @@ export function parseDelegations(text, re = DELEGATE_RE) {
     if (!d || typeof d !== 'object' || typeof d.bot !== 'string' || typeof d.task !== 'string' || !d.task.trim()) continue;
     const item = {bot: d.bot, task: String(d.task), title: typeof d.title === 'string' ? d.title.trim() : '', chantier: typeof d.chantier === 'string' ? d.chantier.trim() : ''};
     if (typeof d.mandate === 'string' && MANDATE_ID.test(d.mandate.trim())) item.mandate = d.mandate.trim();  // not part of delegationRef
-    if (typeof d.harness === 'string' && HARNESS_ID.test(d.harness.trim())) item.harness = d.harness.trim();  // explicit engine (not part of the ref)
+    // A "harness" field in a block is ignored: the project's settings choose the engine, never the coordinator.
     out.push(item);
   }
   return out;
@@ -3094,8 +3091,14 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     // on the service side, never here. The Desktop only says so, once.
     const route = state.project.main?.harness_routes?.[ref];
     const chantierRec = d.chantier ? record(state.project.chantiers?.[projectSlug(d.chantier)]) : null;
-    const engine = route || (isExternal(chantierRec) && chantierRec.review !== 'resolved' && chantierRec.status !== 'resolved' && (!d.harness || d.harness === chantierRec.harness)
-      ? chantierRec.harness : preferredHarness(SETTINGS, state.project, d.bot, d.harness)[0]);
+    // A thread keeps the engine it was born with: an open chantier thread, or the placeholder already
+    // shown for this directive (even if the project's engine changed since), else the project's engine.
+    const shown = Object.values(state.project.threads || {}).find(r => r && r.ref === ref && isExternal(r));
+    const openChantier = chantierRec && chantierRec.review !== 'resolved' && chantierRec.status !== 'resolved' ? chantierRec : null;
+    const pendingChantier = !openChantier && d.chantier ? Object.entries(state.project.threads || {}).find(([, r]) => r && r.created_by === 'desktop' && r.status === 'creating'
+      && !r.run && r.chantier && r.chantier === projectSlug(d.chantier) && isExternal(r)) : null;
+    const engine = route || (shown ? shown.harness : openChantier ? (isExternal(openChantier) ? openChantier.harness : NATIVE_HARNESS)
+      : pendingChantier ? pendingChantier[1].harness : projectEngine(state.project)[0]);
     if (engine !== NATIVE_HARNESS) {
       if (!handedOff.has(ref)) {
         handedOff.add(ref);
@@ -3104,6 +3107,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         let key = '';
         const known = Object.entries(state.project.threads || {}).find(([, r]) => r && r.ref === ref);
         if (known) key = known[0];
+        else if (pendingChantier) key = pendingChantier[0];   // same chantier, not started yet: one thread, not two
         else if (!(chantierRec && isExternal(chantierRec)) && !doneRefs().includes(ref) && (state.project.bots || []).includes(d.bot)) {
           key = 'thread-' + id();
           const title = (d.title || summarize(d.task, 60) || t('deleg.untitled')).trim();
@@ -3943,7 +3947,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const clean = cleanHarnessPolicy(policy);
       await update(p => {
         const access = {...(p.access && typeof p.access === 'object' ? p.access : {})};
-        if (clean.allowed === null) delete access.harnesses; else access.harnesses = clean.allowed;
+        // One engine per project: the old allow-list is left as it is (rollback) unless a caller sets it.
+        if (policy && 'allowed' in policy) { if (clean.allowed === null) delete access.harnesses; else access.harnesses = clean.allowed; }
         if (Object.keys(access).length) p.access = access; else delete p.access;
         const defaults = {...(p.defaults && typeof p.defaults === 'object' ? p.defaults : {})};
         if (clean.default) defaults.harness = clean.default; else delete defaults.harness;
@@ -5706,57 +5711,51 @@ function DeleteProjectDialog({ctx, p, name, onClose, onDeleted}) {
   ]})});
 }
 
-// Moteurs du projet : restreint les moteurs de l'installation, fixe un défaut de projet et des
-// préférences par agent, et des exigences de sécurité. Un réglage global ne peut jamais réintroduire
-// un moteur que le projet exclut. Changer ces réglages ne modifie aucun fil existant.
+// Moteur du projet : UN SEUL pour tous ses nouveaux fils, choisi ici parmi les moteurs activés sur
+// l'installation. Changer de moteur ne touche aucun fil existant (chacun garde le moteur et la session
+// avec lesquels il est né), n'interrompt rien et ne bascule jamais en silence vers un autre moteur.
 export function SettingsEngines({ctx, p, setNotice}) {
   const project = p.state.project || {};
   const [, repaint] = useState(0);
   const enabled = SETTINGS.harnesses?.enabled || [NATIVE_HARNESS];
-  const [restrict, setRestrict] = useState(Array.isArray(project.access?.harnesses));
-  const [allowed, setAllowed] = useState(() => Array.isArray(project.access?.harnesses) ? project.access.harnesses.slice() : enabled.slice());
-  const [def, setDef] = useState(project.defaults?.harness || '');
-  const [prefs, setPrefs] = useState(() => Object.fromEntries((project.bots || []).map(b => [b, project.agent_prefs?.[b]?.harness || ''])));
-  const [sec, setSec] = useState(() => Object.fromEntries(Object.keys(PROJECT_SECURITY).map(k => [k, project.security?.[k] || ''])));
+  const current = projectEngine(project)[0];
+  const [def, setDef] = useState(current);
+  const [sec, setSec] = useState(() => Object.fromEntries(Object.keys(PROJECT_SECURITY).filter(k => k !== 'on_unavailable').map(k => [k, project.security?.[k] || ''])));
   const [saved, setSaved] = useState(''), [error, setError] = useState('');
-  const pool = restrict ? enabled.filter(h => allowed.includes(h) || h === NATIVE_HARNESS) : enabled;
-  const draft = {...project, access: {...(project.access || {}), ...(restrict ? {harnesses: [...new Set([NATIVE_HARNESS, ...allowed])]} : {harnesses: undefined})},
-    defaults: {...(project.defaults || {}), harness: def || undefined}, agent_prefs: Object.fromEntries(Object.entries(prefs).filter(([, h]) => h).map(([b, h]) => [b, {harness: h}]))};
-  if (!restrict) delete draft.access.harnesses;
+  const choices = [...new Set([NATIVE_HARNESS, ...enabled, current])];
+  const threads = Object.values(project.threads || {}).filter(r => r && typeof r === 'object');
+  const byEngine = {};
+  for (const r of threads) { const h = isExternal(r) ? r.harness : NATIVE_HARNESS; byEngine[h] = (byEngine[h] || 0) + 1; }
+  const running = threads.filter(r => r.status === 'active' || r.status === 'creating').length;
   const save = async () => {
     setError('');
-    try { await p.saveHarnessPolicy({allowed: restrict ? allowed : null, default: def, agent_prefs: prefs, security: sec}); setSaved(t('saved')); }
+    try { await p.saveHarnessPolicy({default: def === NATIVE_HARNESS ? '' : def, security: sec}); setSaved(t('saved')); }
     catch (e) { setError(e.message || String(e)); }
   };
   const seg = (k, label) => jsxs('label', {style: {...S.field, flexDirection: 'row', alignItems: 'center', gap: 8}, children: [jsx('span', {style: {flex: 1}, children: label}),
     jsx(Choice, {'aria-label': label, value: sec[k], style: {width: 'auto'}, onChange: e => { setSaved(''); setSec(x => ({...x, [k]: e.target.value})); }, children: [
       jsx('option', {value: '', children: t('pe.inherit')}, ''), ...PROJECT_SECURITY[k].map(v => jsx('option', {value: v, children: t('pe.' + k + '.' + v)}, v))]})]});
+  const changed = def !== current;
   return jsx(ScrollPane, {gap: 16, label: t('settings.engines'), children: [
     jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [jsx('h2', {style: S.h2, children: t('settings.engines')}), saved ? jsx('span', {role: 'status', style: {...S.small, ...S.muted}, children: saved}) : null]}),
     jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.intro')}),
     ctx ? jsx(DetectedEngines, {ctx, onEnabled: () => repaint(x => x + 1)}) : null,
-    jsxs('section', {'aria-label': t('pe.allowed'), 'data-testid': 'pe-allowed', style: {...S.col, gap: 6}, children: [
-      jsx(SectionLabel, {style: {padding: '4px 0'}, children: t('pe.allowed')}),
-      jsxs('label', {style: {display: 'flex', alignItems: 'center', gap: 8, ...S.small}, children: [jsx(Check, {label: t('pe.restrict'), checked: restrict, onChange: () => { setSaved(''); setRestrict(v => !v); }}), t('pe.restrict')]}),
-      restrict ? jsx('div', {style: {display: 'flex', flexWrap: 'wrap', gap: 12, paddingLeft: 24}, children: enabled.map(h => jsxs('label', {style: {display: 'inline-flex', alignItems: 'center', gap: 6, ...S.small}, children: [
-        jsx(Check, {label: harnessLabel(h), checked: h === NATIVE_HARNESS || allowed.includes(h), disabled: h === NATIVE_HARNESS,
-          onChange: () => { setSaved(''); setAllowed(a => a.includes(h) ? a.filter(x => x !== h) : [...a, h]); }}), harnessLabel(h)]}, h))}) : null,
-      enabled.length <= 1 ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.onlyNative')}) : null]}),
-    jsxs('label', {style: S.field, children: [t('pe.default'),
-      jsx(Choice, {'aria-label': t('pe.default'), value: def, style: {maxWidth: 280}, onChange: e => { setSaved(''); setDef(e.target.value); }, children: [
-        jsx('option', {value: '', children: t('pe.inheritGlobal', {engine: harnessLabel(SETTINGS.harnesses?.default || NATIVE_HARNESS)})}, ''),
-        ...pool.map(h => jsx('option', {value: h, children: harnessLabel(h)}, h))]}),
-      jsx('span', {style: {...S.small, ...S.muted}, children: t('pe.defaultHint')})]}),
-    (project.bots || []).length ? jsxs('section', {'aria-label': t('pe.agents'), style: {...S.col, gap: 6}, children: [
-      jsx(SectionLabel, {style: {padding: '4px 0'}, children: t('pe.agents')}),
-      ...(project.bots || []).map(b => { const pv = previewHarness(draft, b); return jsxs('div', {'data-testid': 'pe-agent-' + b, style: {display: 'flex', alignItems: 'center', gap: 8, ...S.small, flexWrap: 'wrap'}, children: [
-        jsx('span', {style: {minWidth: 110}, children: botLabel(b)}),
-        jsx(Choice, {'aria-label': t('pe.agentPref', {bot: botLabel(b)}), value: prefs[b] || '', style: {width: 'auto'}, onChange: e => { setSaved(''); setPrefs(x => ({...x, [b]: e.target.value})); }, children: [
-          jsx('option', {value: '', children: t('pe.inherit')}, ''), ...pool.map(h => jsx('option', {value: h, children: harnessLabel(h)}, h))]}),
-        jsx('span', {'data-testid': 'pe-preview-' + b, style: {color: pv.allowed ? 'var(--ui-text-tertiary)' : 'var(--ui-yellow)'}, children: t(pv.allowed ? 'pe.next' : 'pe.nextRefused', {engine: harnessLabel(pv.harness), level: t('pe.level.' + pv.level)})})]}, b); })]}) : null,
+    jsxs('section', {'aria-label': t('pe.engine'), 'data-testid': 'pe-engine', role: 'radiogroup', style: {...S.col, gap: 6}, children: [
+      jsx(SectionLabel, {style: {padding: '4px 0'}, children: t('pe.engine')}),
+      ...choices.map(h => {
+        const on = enabled.includes(h) || h === NATIVE_HARNESS;
+        return jsxs('label', {'data-testid': 'pe-choice-' + h, style: {display: 'flex', alignItems: 'center', gap: 8, ...S.small, opacity: 1}, children: [
+          jsx('input', {type: 'radio', name: 'pt-project-engine', value: h, checked: def === h, disabled: !on && h !== current, onChange: () => { setSaved(''); setDef(h); }, style: {accentColor: 'var(--ui-accent, currentColor)'}}),
+          jsx('span', {style: {flex: 1, color: on ? 'var(--ui-text-primary)' : 'var(--ui-text-tertiary)'}, children: harnessLabel(h)}),
+          byEngine[h] ? jsx('span', {style: {color: 'var(--ui-text-tertiary)'}, children: t('pe.threadsOn', {n: byEngine[h]})}) : null,
+          on ? null : jsx('span', {style: {color: 'var(--ui-yellow)'}, children: t('pe.notEnabled')})]}, h);
+      }),
+      enabled.length <= 1 ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.onlyNative')}) : null,
+      changed ? jsx('p', {'data-testid': 'pe-change-note', role: 'note', style: {...S.small, margin: 0, color: 'var(--ui-text-secondary)'}, children:
+        t('pe.changeNote', {from: harnessLabel(current), to: harnessLabel(def), n: threads.length, running})}) : null]}),
     jsxs('section', {'aria-label': t('pe.security'), style: {...S.col, gap: 8}, children: [
       jsx(SectionLabel, {style: {padding: '4px 0'}, children: t('pe.security')}),
-      seg('permission', t('pe.permission')), seg('network', t('pe.network')), seg('data', t('pe.data')), seg('approvals', t('pe.approvals')), seg('on_unavailable', t('pe.unavailable')),
+      seg('permission', t('pe.permission')), seg('network', t('pe.network')), seg('data', t('pe.data')), seg('approvals', t('pe.approvals')),
       jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.securityHint')})]}),
     error ? jsx('p', {role: 'alert', style: {margin: 0, color: 'var(--ui-red)', ...S.small}, children: error}) : null,
     jsx('div', {children: jsx(Button, {size: 'sm', ...ND, style: NO_DRAG, 'data-testid': 'pe-save', onClick: save, children: t('pe.save')})}),
