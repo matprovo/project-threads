@@ -625,3 +625,15 @@ test('engine model and reasoning: catalog from the engine, typed id validated, s
   mod.applySettings({});
   p.dispose();
 });
+
+test('dropdowns follow the APP theme, not the system one (dark Hermes on a light system stays readable)',()=>{
+  const {JSDOM}=require('jsdom');
+  const mk=html=>new JSDOM(html).window.document;
+  assert.equal(mod.appScheme(mk('<html style="color-scheme: dark"><body></body></html>')),'dark');
+  assert.equal(mod.appScheme(mk('<html data-theme="light"><body></body></html>')),'light');
+  assert.equal(mod.appScheme(mk('<html class="dark"><body></body></html>')),'dark');
+  assert.equal(mod.appScheme(mk('<html><body style="background-color: rgb(20, 20, 22)"></body></html>')),'dark');
+  assert.equal(mod.appScheme(mk('<html><body style="background-color: rgb(250, 250, 250)"></body></html>')),'light');
+  assert.equal(mod.appScheme(mk('<html><body></body></html>')),'light dark','unknown: browser default');
+  assert.equal(mod.appScheme(null),'light dark');
+});

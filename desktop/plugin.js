@@ -4229,9 +4229,29 @@ function choiceOptions(children) {
   walk(children);
   return out;
 }
+// Thème de l'APPLICATION (pas celui du système) : la liste déroulante native suit le color-scheme
+// donné, et « light dark » suivrait le système, d'où une flèche ou une liste illisible quand Hermes
+// est sombre sur un système clair. On lit ce que Hermes pose (color-scheme, classe dark, data-theme),
+// sinon la luminance réelle du fond de la page.
+export function appScheme(doc = typeof document !== 'undefined' ? document : null) {
+  try {
+    const root = doc?.documentElement, win = doc?.defaultView;
+    if (!root || !win) return 'light dark';
+    const declared = (win.getComputedStyle(root).colorScheme || '').trim();
+    if (declared === 'dark' || declared === 'light') return declared;
+    const attr = (root.getAttribute('data-theme') || doc.body?.getAttribute('data-theme') || '').toLowerCase();
+    if (attr === 'dark' || attr === 'light') return attr;
+    if (root.classList.contains('dark') || doc.body?.classList.contains('dark')) return 'dark';
+    if (root.classList.contains('light') || doc.body?.classList.contains('light')) return 'light';
+    const bg = win.getComputedStyle(doc.body || root).backgroundColor || '';
+    const m = bg.match(/rgba?\(\s*(\d+)[ ,]+(\d+)[ ,]+(\d+)(?:[ ,/]+([\d.]+))?/);
+    if (m && (m[4] === undefined || Number(m[4]) > 0)) return (0.2126 * m[1] + 0.7152 * m[2] + 0.0722 * m[3]) / 255 < 0.5 ? 'dark' : 'light';
+  } catch {}
+  return 'light dark';
+}
 function Choice({children, value, onChange, disabled, style, ...rest}) {
   const options = choiceOptions(children);
-  return jsx('select', {...ND, ...rest, value, onChange, disabled, style: {...S.input, colorScheme: 'light dark', ...style},
+  return jsx('select', {...ND, ...rest, value, onChange, disabled, 'data-scheme': appScheme(), style: {...S.input, colorScheme: appScheme(), ...style},
     children: options.map(o => jsx('option', {value: o.value, disabled: o.disabled, style: OPTION_STYLE, children: o.label}, o.value))});
 }
 function Check({label, checked, onChange, disabled}) {
@@ -5230,6 +5250,10 @@ function ThreadRow({rec, onOpen, live}) {
 // Thread states (stable ids, stored in custom views). Labels come from the catalogue (bucket.*).
 export const GROUPS = ['waiting', 'blocked', 'review', 'running', 'done', 'closed'];
 export const bucketLabel = id => t('bucket.' + id);
+// Les 5 états montrés dans le panneau, comme Claude Projects. Un fil bloqué a besoin de toi : il est
+// rangé sous « Attend ta réponse » (pastille rouge), sans section de plus. « Résolus » est replié.
+export const LIST_GROUPS = ['waiting', 'review', 'running', 'done', 'closed'];
+export const listBucket = b => b === 'blocked' ? 'waiting' : b;
 // Views saved by versions ≤ 0.6.2 stored the French labels: they are migrated to the ids.
 const LEGACY_BUCKETS = {'Attend ta réponse': 'waiting', 'Bloqués': 'blocked', 'À réviser': 'review', 'En cours': 'running', 'Terminés': 'done', 'Clos': 'closed'};
 
@@ -5423,7 +5447,9 @@ function DelegationNotices({items, p, onOpen, onDismiss}) {
 // Liste des fils. `view` (facultatif) = vue personnalisée : restreint aux états cochés.
 function ThreadList({p, onOpen, view}) {
   const [q, setQ] = useState('');
+  const [openClosed, setOpenClosed] = useState(false);
   const groups = view && view.buckets && view.buckets.length ? GROUPS.filter(g => view.buckets.includes(g)) : GROUPS;
+  const shown = LIST_GROUPS.filter(g => groups.includes(g) || (g === 'waiting' && groups.includes('blocked')));
   const all = Object.entries(p.state.project?.threads || {}).filter(([, r]) => r)
     .filter(([k, r]) => groups.includes(liveBucket(p, k, r)))
     .filter(([, r]) => !q.trim() || (r.title + ' ' + r.summary + ' ' + botLabel(r.bot)).toLowerCase().includes(q.trim().toLowerCase()))
@@ -5434,13 +5460,17 @@ function ThreadList({p, onOpen, view}) {
       ? jsx(sdk.SearchField, {'aria-label': t('list.search'), placeholder: t('list.search'), value: q, onChange: setQ})
       : jsx(Field, {'aria-label': t('list.search'), placeholder: t('list.search'), value: q, onChange: e => setQ(e.target.value), style: {width: '100%'}})}),
     jsxs('div', {style: {flex: 1, overflowY: 'auto', padding: '0 6px 12px'}, children: [
-      ...groups.map(group => {
-        const rows = all.filter(([k, r]) => liveBucket(p, k, r) === group);
+      ...shown.map(group => {
+        const rows = all.filter(([k, r]) => listBucket(liveBucket(p, k, r)) === group);
         if (!rows.length) return null;
         const label = bucketLabel(group);
+        const folded = group === 'closed' && !openClosed && !q.trim();
         return jsxs('section', {'aria-label': label, 'data-bucket': group, children: [
-          jsx(SectionLabel, {children: label + ' · ' + rows.length}),
-          ...rows.map(([k, r]) => jsx(ThreadRow, {rec: r, live: liveReason(p, k), onOpen: () => onOpen(k)}, k))
+          group === 'closed'
+            ? jsx('button', {type: 'button', ...ND, 'aria-expanded': !folded, 'data-testid': 'closed-toggle', onClick: () => setOpenClosed(o => !o),
+                style: {all: 'unset', ...NO_DRAG, cursor: 'pointer', display: 'block', width: '100%'}, children: jsx(SectionLabel, {children: (folded ? '▸ ' : '▾ ') + label + ' · ' + rows.length})})
+            : jsx(SectionLabel, {children: label + ' · ' + rows.length}),
+          ...(folded ? [] : rows.map(([k, r]) => jsx(ThreadRow, {rec: r, live: liveReason(p, k), onOpen: () => onOpen(k)}, k)))
         ]}, group);
       }),
       // Pas de bouton « nouveau fil » : les fils sont ouverts par le coordinateur depuis la conversation.

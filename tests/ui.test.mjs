@@ -192,6 +192,29 @@ test('Claude-like journey: cards → project, Agent principal centre, thread rig
   v.unmount();pc.dispose();
 });
 
+test('panel: the 5 Claude Projects states, a blocked thread sits under « Attend ta réponse », « Résolus » folded',async()=>{
+  const now=new Date().toISOString();
+  const th=(title,o)=>({title,bot:'alice',status:'idle',updated_at:now,summary:title+' résumé',...o});
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const pj=JSON.parse(f.files['project.json'].text);
+  pj.threads={a:th('Fil attente',{review:'awaiting_input'}),b:th('Fil bloqué',{review:'blocked'}),c:th('Fil revue',{review:'ready_review'}),
+    d:th('Fil actif',{status:'active'}),e:th('Fil inactif',{}),g:th('Fil résolu',{review:'resolved'})};
+  f.files['project.json'].text=JSON.stringify(pj);
+  const pc=mod.createProjects(sdk.host,f.ctx);
+  const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx,controller:pc}));
+  fireEvent.click(await waitFor(()=>v.getByRole('button',{name:'Ouvrir Projet d’origine'})));
+  await waitFor(()=>v.getByText('Fil inactif'));
+  const sections=[...v.container.querySelectorAll('section[data-bucket]')].map(x=>x.getAttribute('data-bucket'));
+  assert.deepEqual(sections,['waiting','review','running','done','closed']);
+  assert.deepEqual(mod.LIST_GROUPS,['waiting','review','running','done','closed']);
+  const waiting=v.getByRole('region',{name:'Attend ta réponse'});
+  assert.ok(within(waiting).getByText('Fil bloqué'));assert.ok(within(waiting).getByText('Fil attente'));
+  assert.equal(v.queryByText('Fil résolu'),null,'resolved folded by default');
+  fireEvent.click(v.getByTestId('closed-toggle'));
+  await waitFor(()=>v.getByText('Fil résolu'));
+  v.unmount();pc.dispose();
+});
+
 test('sanitizeViews keeps valid named views, drops unknown states, trims and caps',()=>{
   const out=mod.sanitizeViews([
     {name:'  À voir ',buckets:['review','inexistant','Bloqués']},   // 'Bloqués' = libellé ≤ 0.6.2, migré
