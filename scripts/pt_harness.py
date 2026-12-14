@@ -186,18 +186,19 @@ def project_harness(project) -> dict:
 # ---------------------------------------------------------------------------------------------------
 
 def preferred(conf, project, bot, requested=None):
-    """(harness, level) of the first preference: thread > agent (project) > agent (global) > project > global > native.
-    Pure; mirrored by preferredHarness() in plugin.js."""
+    """(harness, level) of the first preference: thread > agent (project) > project > agent (global) > global > native.
+    The engine chosen for a PROJECT applies whatever agent the coordinator picks; an install-wide agent
+    preference only fills in when the project has none. Pure; mirrored by preferredHarness() in plugin.js."""
     g, p = harness_settings(conf), project_harness(project)
     if isinstance(requested, str) and HARNESS_ID.match(requested):
         return requested, 'thread'
     if bot in p['agent_prefs']:
         return p['agent_prefs'][bot], 'agent'
+    if p['default']:
+        return p['default'], 'project'
     a = g['agents'].get(bot) or {}
     if a.get('harness'):
         return a['harness'], 'agent'
-    if p['default']:
-        return p['default'], 'project'
     if g['default'] != NATIVE:
         return g['default'], 'global'
     return NATIVE, 'default'
@@ -252,10 +253,10 @@ def resolve(conf, project, bot, requested=None, availability=None) -> dict:
     rest = []
     if bot in p['agent_prefs']:
         rest.append((p['agent_prefs'][bot], 'agent'))
-    if (g['agents'].get(bot) or {}).get('harness'):
-        rest.append((g['agents'][bot]['harness'], 'agent'))
     if p['default']:
         rest.append((p['default'], 'project'))
+    if (g['agents'].get(bot) or {}).get('harness'):
+        rest.append((g['agents'][bot]['harness'], 'agent'))
     if g['default'] != NATIVE:
         rest.append((g['default'], 'global'))
     rest.append((NATIVE, 'default'))
