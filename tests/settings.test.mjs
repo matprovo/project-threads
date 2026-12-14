@@ -695,3 +695,22 @@ test('Project settings: ticking « Can hand tasks to projects » adds the skill 
   await waitFor(()=>assert.ok(b.calls.some(c=>c[1]==='/bots/skill'&&c[2].enabled===false)));
   assert.ok(v.getByTestId('ps-skill-note'));
 });
+
+test('création de projet : le moteur se choisit dans le formulaire (Native + moteurs activés), envoyé au serveur', async () => {
+  mod.applySettings({harnesses: {enabled: ['hermes-native', 'claude-code'], default: 'hermes-native'}});
+  let got = null;
+  const v = render(React.createElement(() => { const [val, setVal] = React.useState(''); got = val; return React.createElement(mod.NewProjectEngine, {value: val, onChange: setVal}); }));
+  const sel = v.getByTestId('new-project-engine');
+  assert.deepEqual([...sel.options].map(o => o.value), ['hermes-native', 'claude-code']);
+  assert.equal(sel.value, 'hermes-native');
+  fireEvent.change(sel, {target: {value: 'claude-code'}});
+  await waitFor(() => assert.equal(got, 'claude-code'));
+  v.unmount();
+  const bodies = [];
+  const ctx = {rest: async (path, o) => { bodies.push(o.body); return {project: o.body.id}; }};
+  await mod.createProject(ctx, 'CRM deux', '', 'claude-code');
+  assert.equal(bodies[0].engine, 'claude-code');
+  await mod.createProject(ctx, 'Autre', '');
+  assert.equal('engine' in bodies[1], false, 'empty = install default');
+  mod.applySettings({});
+});

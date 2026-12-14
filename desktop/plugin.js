@@ -11,7 +11,7 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-export const VERSION = '0.9.2';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.9.3';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -588,6 +588,10 @@ export const MESSAGES = {
     'import.shown': 'Imported session: {title} ({n} messages)',
     'import.prompt': 'The person brings the work of an existing Hermes session into this project: « {title} » ({n} messages, transcript below, most recent last). Pick up where it left off: sum up in 3 to 5 lines where it stands, then give setup recommendations — what to keep in the project instructions or memory (hermes-memory blocks) and the threads to start, as hermes-suggest blocks. Do not start a thread before the person agrees.',
     'import.withSession': 'Then bring in an existing Hermes session',
+    'gallery.engine': 'Engine',
+    'pe.backendOld': 'The plugin server on the host is version {host}, this window is {app}: engines enabled on the host may not show here. Update the plugin on the host and restart its gateway.',
+    'gallery.engineHint': 'Every thread of the project runs on this engine. You can change it later in the project settings (new threads only).',
+    'gallery.engineOnlyNative': 'Only Hermes Native is enabled. To offer Claude Code, Codex or Antigravity, enable them in Settings ▸ Plugins ▸ Project Threads ▸ Harnesses.',
     'notif.title': 'Notifications',
     'notif.hint': 'System notifications (when you are away from Hermes; also governed by Hermes Settings → Notifications → Plugin notifications).',
     'notif.default': 'When {name} replies, or a thread fails',
@@ -1643,6 +1647,10 @@ export const MESSAGES = {
     'import.shown': 'Session importée : {title} ({n} messages)',
     'import.prompt': 'La personne amène dans ce projet le travail d’une session Hermes existante : « {title} » ({n} messages, transcription ci-dessous, la plus récente en dernier). Reprends là où elle s’est arrêtée : résume en 3 à 5 lignes où elle en est, puis donne des recommandations de mise en place — ce qu’il faut garder dans les instructions ou la mémoire du projet (blocs hermes-memory) et les fils à lancer, en blocs hermes-suggest. Ne lance aucun fil avant l’accord de la personne.',
     'import.withSession': 'Puis y amener une session Hermes existante',
+    'gallery.engine': 'Moteur',
+    'pe.backendOld': 'Le serveur du plugin sur l’hôte est en {host}, cette fenêtre en {app} : les moteurs activés sur l’hôte peuvent ne pas apparaître ici. Mets à jour le plugin sur l’hôte et redémarre son gateway.',
+    'gallery.engineHint': 'Chaque fil du projet tourne sur ce moteur. Tu pourras le changer plus tard dans les réglages du projet (nouveaux fils seulement).',
+    'gallery.engineOnlyNative': 'Seul Hermes Native est activé. Pour proposer Claude Code, Codex ou Antigravity, active-les dans Réglages ▸ Plugins ▸ Project Threads ▸ Harnesses.',
     'notif.title': 'Notifications',
     'notif.hint': 'Notifications du système (quand tu n’es pas dans Hermes ; réglées aussi par Hermes → Réglages → Notifications → Notifications des plugins).',
     'notif.default': 'Quand {name} répond, ou qu’un fil échoue',
@@ -6104,6 +6112,11 @@ export function SettingsEngines({ctx, p, setNotice}) {
   return jsx(ScrollPane, {gap: 16, label: t('settings.engines'), children: [
     jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [jsx('h2', {style: S.h2, children: t('settings.engines')}), saved ? jsx('span', {role: 'status', style: {...S.small, ...S.muted}, children: saved}) : null]}),
     jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.intro')}),
+    // The window and the plugin server on the host can differ (the gateway keeps the backend it loaded
+    // at its start): then the engines enabled on the host are not visible here. Say it, with the fix.
+    p.state.backend?.version && p.state.backend.version !== VERSION
+      ? jsx('p', {'data-testid': 'pe-backend-old', role: 'note', style: {...S.small, margin: 0, color: 'var(--ui-yellow, var(--ui-text-secondary))'}, children: t('pe.backendOld', {host: p.state.backend.version, app: VERSION})})
+      : null,
     ctx ? jsx(DetectedEngines, {ctx, onEnabled: () => repaint(x => x + 1)}) : null,
     jsxs('section', {'aria-label': t('pe.engine'), 'data-testid': 'pe-engine', role: 'radiogroup', style: {...S.col, gap: 6}, children: [
       jsx(SectionLabel, {style: {padding: '4px 0'}, children: t('pe.engine')}),
@@ -7106,12 +7119,27 @@ export async function projectsCatalog(ctx) {
   return {canCreate: true, workdir: info.workdir === true, lifecycle: info.lifecycle === true, machine: typeof info.machine === 'string' ? info.machine : '', projects: (rows.projects || []).filter(row => SLUG.test(row.id))};
 }
 
-export async function createProject(ctx, name, workdir = '') {
+// Engine of a new project, chosen in the creation form: Hermes Native or an engine enabled in
+// Settings ▸ Harnesses. Empty value = the install default. Changed later in the project settings.
+export function NewProjectEngine({value, onChange, disabled}) {
+  const enabled = (SETTINGS.harnesses?.enabled || [NATIVE_HARNESS]).filter(h => HARNESS_ID.test(h));
+  const def = SETTINGS.harnesses?.default || NATIVE_HARNESS;
+  const choices = [...new Set([NATIVE_HARNESS, ...enabled])];
+  return jsxs('div', {style: {...S.col, gap: 4}, children: [
+    jsxs('label', {style: S.field, children: [t('gallery.engine'),
+      jsx(Choice, {'aria-label': t('gallery.engine'), 'data-testid': 'new-project-engine', value: value || def, disabled, onChange: e => onChange(e.target.value),
+        children: choices.map(h => jsx('option', {value: h, children: harnessLabel(h)}, h))})]}),
+    jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: choices.length > 1 ? t('gallery.engineHint') : t('gallery.engineOnlyNative')})]});
+}
+export async function createProject(ctx, name, workdir = '', engine = '') {
   name = String(name).trim();
   const id = projectSlug(name);
   if (!id || id === PROJECT_ID || name.length > 120) throw Error(t('err.invalidName'));
   workdir = String(workdir || '').trim();
-  const receipt = await ctx.rest('/projects', {method: 'POST', body: workdir ? {id, name, workdir} : {id, name}});
+  const body = {id, name};
+  if (workdir) body.workdir = workdir;
+  if (engine && HARNESS_ID.test(engine)) body.engine = engine;
+  const receipt = await ctx.rest('/projects', {method: 'POST', body});
   if (receipt?.project !== id) throw Error(t('err.createProjectUnconfirmed'));
   return {id, name, coordinator: coordinatorName()};
 }
@@ -7152,6 +7180,7 @@ function ProjectsPageBody({ctx, controller}) {
   const [newName, setName] = useState(''), [creating, setCreating] = useState(false), [form, setForm] = useState(false);
   const [newFolder, setFolder] = useState('');
   const [withSession, setWithSession] = useState(false);
+  const [newEngine, setEngine] = useState('');
   const [, repin] = useState(0), [pinNote, setPinNote] = useState('');
   const [wanted, setWanted] = useState(() => requestedProject());
   const [showArchived, setShowArchived] = useState(false), [reload, setReload] = useState(0);
@@ -7195,7 +7224,7 @@ function ProjectsPageBody({ctx, controller}) {
     e.preventDefault();
     if (busy.current) return;
     busy.current = true; setCreating(true); setError('');
-    try { const entry = await createProject(ctx, newName, rows?.workdir ? newFolder : ''); if (withSession) ctx.storage?.set?.('openImport:' + entry.id, true); setName(''); setFolder(''); setWithSession(false); setForm(false); setOpened(entry); }
+    try { const entry = await createProject(ctx, newName, rows?.workdir ? newFolder : '', newEngine); if (withSession) ctx.storage?.set?.('openImport:' + entry.id, true); setName(''); setFolder(''); setWithSession(false); setForm(false); setOpened(entry); }
     catch (err) { setError((err?.status === 409 || /(^|\D)409\b/.test(String(err?.message || ''))) ? t('err.projectExists') : workdirError(err)); }
     finally { busy.current = false; setCreating(false); }
   };
@@ -7262,6 +7291,7 @@ function ProjectsPageBody({ctx, controller}) {
         jsxs('label', {style: S.field, children: [t('gallery.projectName'), jsx(Field, {'aria-label': t('gallery.projectName'), autoFocus: true, required: true, maxLength: 120, value: newName, onChange: e => setName(e.target.value)})]}),
         rows.workdir ? jsxs('label', {style: S.field, children: [t('gallery.folder'), jsx(FolderField, {ctx, value: newFolder, onChange: setFolder, label: t('gallery.folderAria'), disabled: creating})]}) : null,
         rows.workdir ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('gallery.folderHint', {machine: rows.machine || t('wd.thisHost')})}) : null,
+        jsx(NewProjectEngine, {value: newEngine, onChange: setEngine, disabled: creating}),
         jsxs('label', {style: {display: 'flex', alignItems: 'center', gap: 8, ...S.small}, children: [jsx(Check, {label: t('import.withSession'), checked: withSession, onChange: () => setWithSession(v => !v), disabled: creating}), t('import.withSession')]}),
         error ? jsx('p', {role: 'alert', style: {margin: 0, color: 'var(--ui-red)', ...S.small}, children: error}) : null,
         jsxs('div', {style: {display: 'flex', gap: 8, justifyContent: 'flex-end'}, children: [

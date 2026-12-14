@@ -579,6 +579,9 @@ class NewProject(BaseModel):
     # Optional working folder chosen by the person (an existing folder, e.g. a repository they
     # already have). Empty = the folder managed by this plugin (<data>/projects/<id>).
     workdir: str = Field(default='', max_length=WORKDIR_LIMIT)
+    # The project's ONE engine, chosen at creation (empty = the install default). Must be Hermes
+    # Native or an engine enabled in Settings ▸ Harnesses; changed later in the project settings.
+    engine: str = Field(default='', max_length=40)
 
 
 class CheckFolder(BaseModel):
@@ -1687,7 +1690,12 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                         seed['workdir'] = workdir
                     # One engine per project: a new project starts on the install's default engine
                     # (Hermes Native unless changed in Settings ▸ Harnesses). Existing projects are not touched.
-                    engine = (cfg.get('harnesses') or {}).get('default') or 'hermes-native'
+                    hs = public_harness_settings(cfg)
+                    engine = (hs.get('default') or 'hermes-native')
+                    if body.engine:
+                        if body.engine != 'hermes-native' and body.engine not in (hs.get('enabled') or []):
+                            raise HTTPException(422, 'engine.notEnabled')
+                        engine = body.engine
                     if engine and engine != 'hermes-native':
                         seed['defaults'] = {'harness': engine}
                     _write(pfd, 'project.json', json.dumps(seed, indent=2), None)
