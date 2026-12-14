@@ -32,7 +32,7 @@ const REGISTRY={contract:1,updated_at:'2026-12-13T20:00:00Z',implemented:['claud
   codex:{installed:false,auth:{state:'unknown',login:'codex login'},capabilities:{}}}};
 
 function backend({settings={}, sha='s0', harnesses=REGISTRY, conflictOnce=false}={}){
-  const calls=[];let doc=JSON.parse(JSON.stringify(settings)), rev=sha, n=0, clash=conflictOnce, inbox=false;
+  const calls=[];let doc=JSON.parse(JSON.stringify(settings)), rev=sha, n=0, clash=conflictOnce, inbox=false, skill=new Set();
   const meta=()=>({settings:JSON.parse(JSON.stringify(doc)),sha256:rev,exists:true,valid:true,schema_version:doc.schema_version||1,latest_schema:2,backups:{v1:true,previous:false}});
   const store={};
   const ctx={storage:{get:(k,d)=>(k in store?store[k]:d),set:(k,v)=>{store[k]=v;}},register:(c)=>calls.push(['register',c]),
@@ -47,6 +47,8 @@ function backend({settings={}, sha='s0', harnesses=REGISTRY, conflictOnce=false}
       if(path==='/settings/export')return {plugin:'hermes-projects',settings:{nested:{password:'[redacted]'}}};
       if(path==='/harnesses'){if(!harnesses){const e=Error('404 Not Found');e.status=404;throw e;}return harnesses;}
       if(path==='/harnesses/probe')return harnesses;
+      if(path.startsWith('/bots/skill?'))return {skill:'project-threads-mandate',available:true,profiles:['default','ops','scout'].map(x=>({profile:x,available:true,installed:skill.has(x)}))};
+      if(path==='/bots/skill'){if(o.body.enabled)skill.add(o.body.profile);else skill.delete(o.body.profile);return {profile:o.body.profile,available:true,installed:skill.has(o.body.profile)};}
       if(path==='/inbox/enabled'){inbox=!!o.body.enabled;return {enabled:inbox,source:'file'};}
       throw Error('unexpected '+path);}};
   const routes=['default','ops','scout'].map(p=>({connectionId:'local',profile:p,targetProfile:p}));
@@ -679,4 +681,17 @@ test('Project settings: the bot inbox is turned on and off with a switch, no com
   await waitFor(()=>assert.ok(b.calls.some(c=>c[0]==='POST'&&c[1]==='/inbox/enabled'&&c[2].enabled===true)));
   await waitFor(()=>{const x=v.getByLabelText('Bot inbox');assert.equal(x.checked??(x.getAttribute('aria-checked')==='true'),true);});
   assert.doesNotMatch(v.container.textContent,/inbox\.token|token_urlsafe/);
+});
+
+test('Project settings: ticking « Can hand tasks to projects » adds the skill to that bot profile, unticking removes it',async()=>{
+  const b=backend();
+  const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'projects'}));
+  const box=await waitFor(()=>v.getByLabelText('Can hand tasks to projects — ops'));
+  assert.equal(box.checked,false);
+  fireEvent.click(box);
+  await waitFor(()=>assert.ok(b.calls.some(c=>c[0]==='POST'&&c[1]==='/bots/skill'&&c[2].profile==='ops'&&c[2].enabled===true)));
+  await waitFor(()=>assert.equal(v.getByLabelText('Can hand tasks to projects — ops').checked,true));
+  fireEvent.click(v.getByLabelText('Can hand tasks to projects — ops'));
+  await waitFor(()=>assert.ok(b.calls.some(c=>c[1]==='/bots/skill'&&c[2].enabled===false)));
+  assert.ok(v.getByTestId('ps-skill-note'));
 });

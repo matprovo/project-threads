@@ -400,6 +400,12 @@ def restore_settings(dir_fd: int, which: str, expected: str | None) -> dict:
         return settings_doc(dir_fd)
 
 
+class BotSkill(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    profile: str = Field(max_length=64)
+    enabled: bool
+
+
 class InboxEnabled(BaseModel):
     model_config = ConfigDict(extra='forbid')
     enabled: bool
@@ -1179,6 +1185,71 @@ def inbox_token(data_root: Path) -> str | None:
     return tok or None
 
 
+SKILL_NAME = 'project-threads-mandate'
+SKILL_SRC = Path(__file__).resolve().parent.parent / 'skills' / SKILL_NAME / 'SKILL.md'
+
+
+def hermes_root_home() -> Path:
+    env = os.environ.get('HERMES_HOME', '').strip()
+    if not env or not os.path.isabs(env):
+        return Path.home() / '.hermes'
+    p = Path(env)
+    return p.parent.parent if p.parent.name == 'profiles' and not p.name.startswith('.') else p
+
+
+def profile_home(profile: str) -> Path | None:
+    """`default` = the root Hermes home; any other profile = <root>/profiles/<name> (must exist)."""
+    if not _PROFILE_RE.fullmatch(profile or ''):
+        return None
+    root = hermes_root_home()
+    home = root if profile == 'default' else root / 'profiles' / profile
+    return home if home.is_dir() and not home.is_symlink() else None
+
+
+def bot_skill_state(profile: str) -> dict:
+    home = profile_home(profile)
+    if home is None:
+        return {'profile': profile, 'available': False, 'installed': False}
+    dst = home / 'skills' / SKILL_NAME / 'SKILL.md'
+    src = SKILL_SRC.read_text(encoding='utf-8') if SKILL_SRC.is_file() else None
+    cur = dst.read_text(encoding='utf-8') if dst.is_file() and not dst.is_symlink() else None
+    return {'profile': profile, 'available': src is not None, 'installed': cur is not None,
+            'current': cur is not None and cur == src, 'edited': cur is not None and src is not None and cur != src
+            and not cur.lstrip().startswith('---\nname: ' + SKILL_NAME)}
+
+
+def set_bot_skill(profile: str, enabled: bool) -> dict:
+    """Adds or removes ONLY the plugin's own skill file in that profile's skills folder. A copy the
+    person edited by hand is never overwritten nor removed."""
+    home = profile_home(profile)
+    if home is None:
+        raise HTTPException(404, 'profile.unknown')
+    if not SKILL_SRC.is_file():
+        raise HTTPException(503, 'skill.missing')
+    src = SKILL_SRC.read_text(encoding='utf-8')
+    d = home / 'skills' / SKILL_NAME
+    dst = d / 'SKILL.md'
+    if d.is_symlink() or dst.is_symlink():
+        raise HTTPException(409, 'skill.unsafe')
+    cur = dst.read_text(encoding='utf-8') if dst.is_file() else None
+    if enabled:
+        if cur is not None and cur != src and not cur.lstrip().startswith('---\nname: ' + SKILL_NAME):
+            raise HTTPException(409, 'skill.edited')
+        d.mkdir(parents=True, exist_ok=True)
+        tmp = d / '.SKILL.md.tmp'
+        tmp.write_text(src, encoding='utf-8')
+        os.replace(tmp, dst)
+    elif cur is not None:
+        if cur != src and not cur.lstrip().startswith('---\nname: ' + SKILL_NAME):
+            raise HTTPException(409, 'skill.edited')
+        dst.unlink()
+        try:
+            d.rmdir()
+        except OSError:
+            pass
+    return bot_skill_state(profile)
+
+
 def set_inbox_enabled(data_root: Path, enabled: bool) -> dict:
     """Turned on and off from the plugin settings, no command to type. On: a random secret is written to
     <data root>/inbox.token (0600), or a previously turned-off one is put back. Off: the file is renamed
@@ -1408,6 +1479,15 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
         if HX is None:
             raise HTTPException(503, 'harness module missing')
         return HX.public_status(base.parent)
+
+    @router.get('/bots/skill')
+    def bots_skill(profiles: str = ''):
+        names = [x for x in profiles.split(',') if _PROFILE_RE.fullmatch(x)][:64]
+        return {'skill': SKILL_NAME, 'available': SKILL_SRC.is_file(), 'profiles': [bot_skill_state(n) for n in names]}
+
+    @router.post('/bots/skill')
+    def bots_skill_set(body: BotSkill):
+        return set_bot_skill(body.profile, body.enabled)
 
     @router.post('/inbox/enabled')
     def inbox_enabled(body: InboxEnabled):

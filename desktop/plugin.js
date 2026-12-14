@@ -1028,6 +1028,11 @@ export const MESSAGES = {
     'ps.role.engineHint': 'What runs a project’s new threads: Hermes Native or one external CLI, ONE per project.',
     'ps.role.model': 'Model',
     'ps.role.modelHint': 'Native threads: the agent’s Hermes model. External engine: the model and level chosen in the project, never the coordinator’s.',
+    'ps.skill.label': 'Can hand tasks to projects',
+    'ps.skill.hint': 'Adds the « hand to a project » skill to this bot’s Hermes profile; unticking removes it.',
+    'ps.skill.note': 'A ticked bot knows how to hand a task to a project when you (or another bot) ask it in its Bot Chat: no command for you to type. It needs the bot inbox switched on below. Only this skill file is added to its profile; nothing else changes.',
+    'ps.skill.edited': 'The skill in {bot}’s profile was edited by hand: it is left as it is.',
+    'ps.skill.missing': 'This installation has no copy of the skill: update the plugin.',
     'ps.projects.agents': 'Agents offered to new projects',
     'ps.projects.perProject': 'Settings of one project: open it, then the gear. Nothing here changes an existing project.',
     'ps.agents.intro': 'Profiles discovered from your Hermes roster on this connection. Models, skills and tools of a profile are set in Hermes.',
@@ -2067,6 +2072,11 @@ export const MESSAGES = {
     'ps.role.engineHint': 'Ce qui exécute les nouveaux fils d’un projet : Hermes Native ou un CLI externe, UN seul par projet.',
     'ps.role.model': 'Modèle',
     'ps.role.modelHint': 'Fils natifs : le modèle Hermes de l’agent. Moteur externe : le modèle et le niveau choisis dans le projet, jamais ceux du coordinateur.',
+    'ps.skill.label': 'Peut confier aux projets',
+    'ps.skill.hint': 'Ajoute la compétence « confier à un projet » au profil Hermes de ce bot ; décocher la retire.',
+    'ps.skill.note': 'Un bot coché sait confier une tâche à un projet quand tu le lui demandes (ou un autre bot) dans son Bot Chat : aucune commande à taper. Il faut que la boîte d’entrée des bots soit activée plus bas. Seul ce fichier de compétence est ajouté à son profil ; rien d’autre ne change.',
+    'ps.skill.edited': 'La compétence dans le profil de {bot} a été modifiée à la main : elle est laissée telle quelle.',
+    'ps.skill.missing': 'Cette installation n’a pas la compétence : mets le plugin à jour.',
     'ps.projects.agents': 'Agents proposés aux nouveaux projets',
     'ps.projects.perProject': 'Réglages d’un projet : ouvre-le, puis la roue dentée. Rien ici ne modifie un projet existant.',
     'ps.agents.intro': 'Profils découverts dans ton roster Hermes sur cette connexion. Modèles, skills et outils d’un profil se règlent dans Hermes.',
@@ -7696,6 +7706,24 @@ function PSProjects({ctx}) {
   const toggleIn = (key, bot, on) => save(d => { const cur = new Set(Array.isArray(d[key]) ? d[key] : []); if (on) cur.add(bot); else cur.delete(bot); return {...d, [key]: [...cur]}; });
   const [roots, setRoots] = useState(null);
   const current = (Array.isArray(doc.media_roots) ? doc.media_roots : []).join('\n');
+  // Compétence « confier à un projet » : la case d'un bot ajoute (ou retire) le fichier de compétence du
+  // plugin dans SON profil Hermes ; le bot sait alors déposer une tâche tout seul quand on le lui demande.
+  const [skills, setSkills] = useState({}), [skillErr, setSkillErr] = useState('');
+  const rosterKey = st.roster.join(',');
+  useEffect(() => {
+    if (!rosterKey || !ctx?.rest) return;
+    let off = false;
+    Promise.resolve(ctx.rest('/bots/skill?profiles=' + encodeURIComponent(rosterKey))).then(r => {
+      if (off || !r || !Array.isArray(r.profiles)) return;
+      const m = {}; for (const x of r.profiles) m[x.profile] = x; setSkills(m);
+    }).catch(() => {});
+    return () => { off = true; };
+  }, [rosterKey]);
+  const setSkill = async (bot, on) => {
+    setSkillErr('');
+    try { const r = await ctx.rest('/bots/skill', {method: 'POST', body: {profile: bot, enabled: on}}); setSkills(m => ({...m, [bot]: r})); }
+    catch (e) { const x = errText(e); setSkillErr(/skill\.edited/.test(x) ? t('ps.skill.edited', {bot: botLabel(bot)}) : /skill\.missing/.test(x) ? t('ps.skill.missing') : x); }
+  };
   return jsx(PageFrame, {page: 'projects', store, intro: t('ps.projects.intro'), children: [
     jsx(Heading, {children: t('ps.projects.roles')}),
     jsx('dl', {'data-testid': 'ps-roles', style: {display: 'grid', gridTemplateColumns: 'max-content 1fr', gap: '4px 12px', margin: '4px 0 6px', ...S.small}, children: ['host', 'coordinator', 'agents', 'engine', 'model'].flatMap(k => [
@@ -7715,8 +7743,12 @@ function PSProjects({ctx}) {
               onChange: e => setEdit(x => ({...x, [bot]: e.target.value})),
               onBlur: () => { const v = edit[bot]; if (v !== undefined && v.trim() !== (labels[bot] || '')) save(d => setPath(d, ['labels', bot], v.trim())); setEdit(x => { const n = {...x}; delete n[bot]; return n; }); }})]}),
           jsxs('label', {style: {display: 'inline-flex', alignItems: 'center', gap: 6}, children: [jsx(Check, {label: t('ps.agents.offered') + ' — ' + bot, checked: offered.includes(bot), disabled: !st.meta, onChange: () => toggleIn('default_bots', bot, !offered.includes(bot))}), t('ps.agents.offered')]}),
-          jsxs('label', {style: {display: 'inline-flex', alignItems: 'center', gap: 6}, children: [jsx(Check, {label: t('ps.agents.hidden') + ' — ' + bot, checked: hiddenList.includes(bot), disabled: !st.meta, onChange: () => toggleIn('hidden_bots', bot, !hiddenList.includes(bot))}), t('ps.agents.hidden')]})]})]}, bot);
+          jsxs('label', {style: {display: 'inline-flex', alignItems: 'center', gap: 6}, children: [jsx(Check, {label: t('ps.agents.hidden') + ' — ' + bot, checked: hiddenList.includes(bot), disabled: !st.meta, onChange: () => toggleIn('hidden_bots', bot, !hiddenList.includes(bot))}), t('ps.agents.hidden')]}),
+          skills[bot]?.available ? jsxs('label', {'data-testid': 'ps-skill-' + bot, title: t('ps.skill.hint'), style: {display: 'inline-flex', alignItems: 'center', gap: 6}, children: [
+            jsx(Check, {label: t('ps.skill.label') + ' — ' + bot, checked: !!skills[bot].installed, onChange: () => setSkill(bot, !skills[bot].installed)}), t('ps.skill.label')]}) : null]})]}, bot);
     }),
+    skillErr ? jsx(Note, {tone: 'warn', children: skillErr}) : null,
+    jsx(Note, {testid: 'ps-skill-note', children: t('ps.skill.note')}),
     jsx(Note, {children: t('ps.agents.nativeNote')}),
     jsx(Heading, {children: t('ps.sec.data')}),
     jsx(Toggle, {testid: 'ps-inbox', label: t('ps.sec.inbox'), description: t('ps.sec.inboxHint'), checked: !!st.status?.inbox_enabled, disabled: !st.meta,
