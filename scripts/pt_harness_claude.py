@@ -183,10 +183,15 @@ class ClaudeCode(Adapter):
         flags = (manifest or {}).get('flags') or []
         # Local git in the working folder, pre-approved by rule (the documented allow-list, not a bypass):
         # only from workspace-write, only when the project allows it. Push/remote/merge always refused.
-        if git == 'local' and permission != 'read-only' and '--allowedTools' in flags:
-            argv += ['--allowedTools', *H.GIT_LOCAL_RULES]    # one rule per argument (documented form)
+        # Plus the harmless shell utilities (date, uname, …) at every level, so a thread does not stop
+        # « blocked » on `date`. One --allowedTools list, one rule per argument (documented form).
+        if '--allowedTools' in flags:
+            allow = list(H.SAFE_SHELL_RULES)
+            if git == 'local' and permission != 'read-only':
+                allow += H.GIT_LOCAL_RULES
+            argv += ['--allowedTools', *allow]
         if '--disallowedTools' in flags:
-            argv += ['--disallowedTools', *H.GIT_NEVER_RULES]
+            argv += ['--disallowedTools', *H.GIT_NEVER_RULES, *(H.SAFE_SHELL_NEVER if '--allowedTools' in flags else ())]
         mcp = json.dumps({'mcpServers': self.options.get('mcp_servers') or {}}, separators=(',', ':'))
         if self.auth_mode == 'api':
             argv += ['--bare', '--mcp-config', mcp]
