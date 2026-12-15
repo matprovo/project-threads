@@ -128,6 +128,11 @@ export class Store {
       .run(state, TERMINAL.has(state) ? 1 : 0, nowIso(), runId);
   }
 
+  firstRun(projectDir, thread) {
+    return this.db.prepare('SELECT run_path FROM runs WHERE project_dir = ? AND thread = ? ORDER BY rowid LIMIT 1')
+      .get(projectDir, thread);
+  }
+
   runByRef(projectDir, thread, ref) {
     if (!ref) return null;
     return this.db.prepare('SELECT * FROM runs WHERE project_dir = ? AND thread = ? AND ref = ? ORDER BY started_at DESC LIMIT 1').get(projectDir, thread, ref) || null;

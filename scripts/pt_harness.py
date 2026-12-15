@@ -814,13 +814,65 @@ class AccountRefused(HarnessError):
         self.code = err.code
 
 
-def check_account(harness: str, pdir=None, thread=None) -> None:
-    """Raises AccountRefused for an engine that may run only on a Hermes-chosen account it cannot get."""
-    CA = account_module()
+def runner_identity(root):
+    """Return only non-secret metadata from the runner for this installation."""
+    rc = runner_client()
     try:
-        CA.check(harness, pdir, thread)
+        if rc.serves('claude-code', root):
+            row = rc.request('GET', '/claude-account', root=root, timeout=11)
+            if isinstance(row, dict):
+                if row.get('error') == 'claude_account.unavailable':
+                    return {'error': row['error']}
+                if (all(isinstance(row.get(k), str) and 0 < len(row[k]) <= 128 for k in ('profile', 'id'))
+                        and re.fullmatch('[0-9a-f]{64}', str(row.get('binding') or ''))):
+                    return {k: row[k] for k in ('profile', 'id', 'binding')}
+    except rc.RunnerError:
+        pass
+    return None
+
+
+def check_account(harness: str, pdir=None, thread=None):
+    """A new thread uses project defaults. An existing thread NEVER inherits a new default."""
+    CA = account_module()
+    if not CA.needs_account(harness):
+        return None
+    expected = None
+    if pdir is not None:
+        try:
+            project = json.loads((Path(pdir) / 'project.json').read_text(encoding='utf-8'))
+            if thread is None:
+                expected = (project.get('defaults') or {}).get('claude_binding')
+            else:
+                rec = (project.get('threads') or {}).get(thread) or {}
+                if rec.get('harness') == harness and rec.get('transport') == 'acp':
+                    expected = rec.get('claude_binding')
+        except (OSError, ValueError, AttributeError):
+            pass
+    try:
+        return CA.check(harness, expected, runner_identity(Path(pdir).resolve().parent.parent) if expected else None)
     except CA.AccountError as e:
         raise AccountRefused(e) from None
+
+
+def resolve_project(conf, project, bot, pdir):
+    # A machine-level cache cannot grant an account. Recheck per project at delegation time.
+    av = availability(conf, Path(pdir).resolve().parent.parent)
+    engine = project_engine(project)[0]
+    if not account_module().needs_account(engine):
+        return resolve(conf, project, bot, None, av)
+    opts = harness_settings(conf)['engines'].get(engine) or {}
+    try:
+        binding = check_account(engine, pdir)
+        if opts.get('auth_mode') == 'api' or transport_for(engine, conf) != 'acp':
+            raise AccountRefused(account_module().AccountError('claude_account.unsupported'))
+    except AccountRefused as exc:
+        return dict(resolve(conf, project, bot, None, av), decision='fail', harness=None,
+                    refused={'harness': engine, 'reason': exc.code})
+    status = av.get(engine) or {}
+    caps = {'permission.levels': list(PERMISSION_LEVELS), 'approvals.delegated': True,
+            'network.restrict': 'partial', 'model.local': False}
+    av[engine] = dict(status, auth={'state': 'ok'}, manifest={'capabilities': caps})
+    return dict(resolve(conf, project, bot, None, av), claude_binding=binding)
 
 
 def transport_for(harness: str, conf=None, root: Path | None = None) -> str:
@@ -844,8 +896,12 @@ def _start_acp(pdir: Path, ad: Adapter, manifest: dict, run: dict, prompt: str, 
     save_run(pdir, run)
     body = {'run_path': str(run_path(pdir, run['id'])), 'project_dir': str(Path(pdir).resolve()), 'thread': run['thread'],
             'harness': ad.id, 'cwd': run['cwd'], 'session_id': run.get('session_id') if run.get('resumed') else None,
-            'prompt': prompt, 'permission': run['permission'], 'model': run.get('model'), 'env': ad.env(),
+            'prompt': prompt, 'permission': run['permission'], 'model': run.get('model'),
+            'env': None if run.get('claude_binding') else ad.env(),
             'engine_binary': ad.binary() if hasattr(ad, 'binary') else None, 'ref': ref, 'from': sender or 'coordinator'}
+    if run.get('claude_binding'):
+        body.pop('env')
+        body.pop('engine_binary')
     if user_text:
         body['user_text'] = user_text
     try:
@@ -888,7 +944,9 @@ def start(pdir: Path, ad: Adapter, manifest: dict, *, thread: str, bot: str, pro
     # Before anything is written (no run record, no process, no session): an engine that may run only on
     # the account chosen in Hermes is refused when that account cannot be given to it. Print or acp, new or
     # resumed: the same rule.
-    check_account(ad.id, pdir, thread)
+    binding = check_account(ad.id, pdir, thread)
+    if binding and (transport != 'acp' or ad.options.get('auth_mode') == 'api'):
+        raise AccountRefused(account_module().AccountError('claude_account.unsupported'))
     resume = bool(session_id)
     if transport == 'acp':
         rid = 'r-' + uuid.uuid4().hex[:12]
@@ -897,6 +955,8 @@ def start(pdir: Path, ad: Adapter, manifest: dict, *, thread: str, bot: str, pro
                'session_id': session_id if resume else None, 'resumed': resume, 'cwd': str(cwd), 'permission': permission,
                'mandate': mandate, 'git': git, 'model': model if model and MODEL_RE.match(model) else None, 'effort': None,
                'state': 'starting', 'started_at': now_iso(), 'pid': None, 'last_event_seq': 0, 'result': None, 'error': None}
+        if binding:
+            run['claude_binding'] = binding
         save_run(pdir, run)
         return _start_acp(pdir, ad, manifest, run, prompt, user_text=user_text, sender=sender, ref=ref)
     sid = session_id or str(uuid.uuid4())

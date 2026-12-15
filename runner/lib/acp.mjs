@@ -121,6 +121,9 @@ export class AcpSession {
       } else {
         throw new AcpError('session_not_resumable', 'this engine cannot resume a session (no session/resume nor session/load)');
       }
+      if (res?.sessionId != null && res.sessionId !== sessionId) {
+        throw new AcpError('session_not_resumable', 'engine returned a different session id on resume');
+      }
       this.sessionId = sessionId;
     } else {
       res = await this.conn.agent.request('session/new', {cwd, mcpServers, ...(meta ? {_meta: meta} : {})});

@@ -2,35 +2,62 @@
 
 ## Claude Code on Hermes stable 1.0.4
 
-**Claude Code launches and resumes are blocked in this build.** Project Threads keeps the existing
-thread, its session and history. Jarvis stays on its Hermes model. The project has one engine for
-new threads. No other engine or terminal account takes over.
+**Stock stable still refuses Claude Code launches and resumes.** The optional bridge below is
+a Project Threads proposal. It is not a released Hermes API. Installing Project Threads does
+not patch the provider or sign anyone in. Jarvis stays on its Hermes model.
 
-In project settings select Claude Code and use **Test connection**. It only reads the following signals.
+Project settings → Claude Code → **Test connection** reads three independent signals. It never
+selects an account, updates the project, starts an ACP session or sends a prompt.
 
-- **CLI detected** checks the executable on the host.
-- **Connected Hermes account** shows the single active account reported by the focused session’s
-  connection and profile. Open **Settings → Providers → Claude Code (subscription)** to reconnect.
-  A missing or ambiguous owner prevents lookup. A standby account is never selected.
-- **ACP runner ready** means the service answered and reported the adapter installed. This check
-  does not start a turn or verify a session. An unavailable diagnostic endpoint gives an unknown result.
+- CLI detected means the executable exists on the host.
+- Connected account comes from the [Hermes CLI login API](https://github.com/NousResearch/hermes-agent/pull/169055/files)
+  for the focused Desktop connection and profile. Only one active row is acceptable.
+  To reconnect, use Settings → Providers → Claude Code (subscription).
+- Runner ready means the service answered and its adapter is installed. This alone does not
+  establish an identity. A missing or ambiguous profile, missing bridge or mismatched account
+  prevents linking.
 
-The plugin’s `GET /claude-connection` returns only `{cli, runner}`. The Desktop reads the account list
-through [Hermes' CLI login API](https://github.com/NousResearch/hermes-agent/pull/169055/files)
-at `GET /api/providers/oauth/claude-subscription-directsdk-experimental/accounts`. The Claude provider
-0.5.3 on the test host returns 400. [Provider 0.5.5](https://github.com/NousResearch/hermes-official-plugins/pull/845)
-adds account management. Neither the list nor `external_process_pool_key(provider)` provides a supported
-way to launch a third-party ACP adapter on a chosen account ID. The latter may rotate accounts and
-return a credential. Project Threads uses neither token files nor private sign-in directories.
+### Proposed provider extension for isolated tests
 
-Until Hermes supports binding a runner to a chosen account, `scripts/pt_claude_account.py` and the runner
-reject Claude turns with `claude_account.unsupported`. A supervisor directive can record a refusal
-(`harness_block.state = blocked_auth`). Sending to the thread via HTTP returns 409 before altering its
-queue, interrupting work or creating a run. The runner checks its own socket too.
+On our stable 1.0.4 host the installed provider 0.5.3 returns HTTP 400 for the accounts route.
+[Provider 0.5.5](https://github.com/NousResearch/hermes-official-plugins/pull/845) adds account
+management but no public handoff of a particular login to an external adapter.
+`external_process_pool_key` can rotate accounts or return credentials and is unsuitable here.
 
-Before enabling this path, use a test project in Desktop. Start a thread from Jarvis, send a follow-up,
-close and reopen Desktop, verify the exact same account, ACP session ID and history, and count one
-result in the main chat. An unavailable account must leave the thread unchanged.
+`integrations/claude-subscription-directsdk-0.5.5.patch` targets the provider at
+`a42a3b2208a9ea3ab20e9a48b9878ed18a51f9d2`. It proposes `resolve_cli_account()` on the registered
+provider. Only the provider resolves the active Settings-managed directory and checks the
+subscription there with its own CLI. Setup tokens, terminal logins and API billing are excluded.
+The runner requests this capability in its host Hermes interpreter, using its own profile.
+The local CLI status is an offline check. It cannot guarantee server acceptance.
+
+The adapter receives the resolved executable and CLAUDE_CONFIG_DIR in an allowlisted environment.
+The socket and GET /claude-connection expose only profile, account ID and a fingerprint,
+or an error, alongside the two health signals. No path or credential is accepted from Desktop.
+After saving the project engine, **Use this account for new threads** is available only when
+both sides agree. It saves the fingerprint in defaults. New threads pin their own copy.
+Changing defaults never rebinds existing threads. Legacy threads with no binding stay blocked.
+
+Before sending, the supervisor and runner check the binding. The runner rechecks after waiting
+for capacity and compares the recorded session and first run on resume. An absent capability
+(`claude_account.unsupported`), unavailable login, different identity or unverifiable session
+stops the request. A failed resume never falls back to creating a session.
+
+Run the optional offline integration test with the stable Hermes source checkout’s interpreter,
+runner dependencies installed and a pristine copy of the provider directory. The test applies
+the patch to a temporary copy only.
+
+```sh
+PT_TEST_CLAUDE_PROVIDER=/path/to/claude-subscription-directsdk \
+  /path/to/hermes-agent/.venv/bin/python -B tests/test_claude_bridge.py -v
+```
+
+This test uses the real provider, supervisor, socket and runner with synthetic CLI, ACP and
+coordinator responses. It exercises one report across repeated passes, a runner restart,
+same-session follow-up and account change or sign-out. Desktop acceptance still requires an
+authorized test account and isolated project. Delegate from Jarvis, send a follow-up, reopen
+Desktop and verify the same account, ACP session ID, history and exactly one result per turn
+in the main chat. Confirm an unavailable account leaves the thread unchanged.
 
 ## ACP design
 

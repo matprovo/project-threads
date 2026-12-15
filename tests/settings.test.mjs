@@ -824,3 +824,34 @@ test('création de projet : le moteur se choisit dans le formulaire (Native + mo
   assert.equal('engine' in bodies[1], false, 'empty = install default');
   mod.applySettings({});
 });
+
+test('Claude binding requires the same profile and active row, diagnostics do not save it',async()=>{
+  const h={state:{profile:{get:()=> 'review'},connectionId:{get:()=> 'host-A'}}};
+  const binding='a'.repeat(64);
+  const row={id:'row-a',profile:'review',binding};
+  const saved=[];
+  const bridge=()=>({api:async req=>{
+    assert.equal(req.method,'GET');
+    assert.equal(req.connectionId,'host-A');
+    return req.path.endsWith('/accounts') ?
+      {provider:'claude-subscription-directsdk-experimental',accounts:[{id:'row-a',state:'active',label:'Demo'}]} :
+      {cli:true,runner:true,identity:row};
+  }});
+  const v=render(React.createElement(mod.ClaudeConnection,{h,bridge,project:{defaults:{}},onBind:x=>saved.push(x)}));
+  const button=()=>v.queryByRole('button',{name:'Use this account for new threads'});
+  await waitFor(()=>assert.ok(button()));
+  assert.deepEqual(saved,[]);
+  fireEvent.click(button());
+  await waitFor(()=>assert.deepEqual(saved,[binding]));
+  assert.match(v.container.textContent,/Demo · Connected/);
+  for(const change of [{profile:'other'},{profile:'review',id:'row-b'},{id:'row-a',binding:'short'},
+                        {error:'claude_account.unavailable'}]){
+    Object.assign(row,change);
+    fireEvent.click(v.getByRole('button',{name:'Test connection'}));
+    await waitFor(()=>assert.match(v.container.textContent,/cannot verify the original account/));
+    assert.equal(button(),null);
+    assert.doesNotMatch(v.container.textContent,/Demo · Connected/);
+  }
+  assert.match(v.container.textContent,/Demo · Login unavailable/);
+  assert.deepEqual(saved,[binding]);
+});

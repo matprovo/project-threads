@@ -1210,7 +1210,10 @@ export const MESSAGES = {
     'pe.nativeModel': 'Hermes Native threads use the model of the agent’s Hermes profile, set in Hermes as usual.',
     'cc.changeNote': 'Saving selects Claude Code for new threads. Launch is blocked. Existing threads keep their engine, session and history.',
     'cc.cli': 'CLI detected',
-    'cc.account': 'Connected Hermes account',
+    'cc.account': 'Hermes account',
+    'cc.verified': 'Connected',
+    'cc.unverified': 'Connection unverified',
+    'cc.loginUnavailable': 'Login unavailable',
     'cc.runner': 'ACP runner ready',
     'cc.checking': 'Checking…',
     'cc.yes': 'Yes',
@@ -1224,6 +1227,11 @@ export const MESSAGES = {
     'cc.noSelection': 'No unique active account',
     'cc.binding': 'Hermes cannot bind this profile’s Claude Code account to the Project Threads runner. New turns and resumes are blocked. Existing sessions are preserved.',
     'cc.coordinator': 'Do not issue a delegation or announce a thread launch. Explain the block if asked to delegate.',
+    'cc.attach': 'Use this account for new threads',
+    'cc.bound': 'This account is linked to new threads. Existing threads keep their original account.',
+    'cc.ready': 'Hermes and the runner report the same account.',
+    'cc.mismatch': 'The runner cannot verify the original account. Check Settings → Providers. No replacement session was requested.',
+    'cc.pending': 'The supervisor will verify the account before starting the thread.',
     'cc.test': 'Test connection',
     'cc.providers': 'Settings → Providers',
     'pe.model.title': 'Model and reasoning',
@@ -2296,7 +2304,10 @@ export const MESSAGES = {
     'pe.nativeModel': 'Les fils Hermes Native utilisent le modèle du profil Hermes de l’agent, réglé dans Hermes comme d’habitude.',
     'cc.changeNote': 'L’enregistrement choisit Claude Code pour les nouveaux fils. Le lancement est bloqué. Les fils existants gardent leur moteur, leur session et leur historique.',
     'cc.cli': 'CLI détecté',
-    'cc.account': 'Compte Hermes connecté',
+    'cc.account': 'Compte Hermes',
+    'cc.verified': 'Connecté',
+    'cc.unverified': 'Connexion non vérifiée',
+    'cc.loginUnavailable': 'Connexion indisponible',
     'cc.runner': 'Runner ACP prêt',
     'cc.checking': 'Vérification…',
     'cc.yes': 'Oui',
@@ -2310,6 +2321,11 @@ export const MESSAGES = {
     'cc.noSelection': 'Aucun compte actif unique',
     'cc.binding': 'Hermes ne peut pas transmettre le compte Claude Code de ce profil au runner Project Threads. Lancement et reprise bloqués. Les sessions existantes sont conservées.',
     'cc.coordinator': 'Ne délègue pas et n’annonce aucun lancement de fil. Explique le blocage si une délégation est demandée.',
+    'cc.attach': 'Utiliser ce compte pour les nouveaux fils',
+    'cc.bound': 'Ce compte est lié aux nouveaux fils. Les fils existants gardent leur compte d’origine.',
+    'cc.ready': 'Hermes et le runner indiquent le même compte.',
+    'cc.mismatch': 'Le runner ne peut pas vérifier le compte d’origine. Vérifie Settings → Providers. Aucune session de remplacement demandée.',
+    'cc.pending': 'Le superviseur vérifiera le compte avant de démarrer le fil.',
     'cc.test': 'Tester la connexion',
     'cc.providers': 'Settings → Providers',
     'pe.model.title': 'Modèle et raisonnement',
@@ -2888,10 +2904,15 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     scope();
     return out;
   }
-  async function writeFile(name, text) {
+  async function writeFile(name, text, owner) {
     if (!qualified) throw Error(t('err.notLoaded'));
     const previous = state.files[name];
-    const out = await rest('/projects/' + projectId + '/files/' + name, {method: 'PUT', body: {text, expected_sha256: previous?.sha256 ?? null}});
+    const path = '/projects/' + projectId + '/files/' + name;
+    const opts = {method: 'PUT', body: {text, expected_sha256: previous?.sha256 ?? null}};
+    scope();
+    const out = owner ? await desktopBridge().api({...owner, ...opts, priority: 'foreground',
+      path: '/api/plugins/hermes-projects' + path}) : await rest(path, opts);
+    scope();
     state.files[name] = out;
     return out;
   }
@@ -2941,13 +2962,13 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   // Serialized compare-and-swap on project.json. A revision conflict (another Desktop, or the
   // Desktop-closed report job writing the same file) re-reads and re-applies the change, a few times
   // with a short pause: a plain conflict is never shown to the person.
-  function update(mutate) {
+  function update(mutate, owner) {
     const run = queue.then(async () => {
       for (let attempt = 0; ; attempt++) {
         const next = clone(state.project);
         mutate(next);
         try {
-          await writeFile('project.json', JSON.stringify(next, null, 2));
+          await writeFile('project.json', JSON.stringify(next, null, 2), owner);
           state.project = next;
           return next;
         } catch (e) {
@@ -3088,7 +3109,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     let extra = '';
     if (forCoordinator) {
       const engine = projectEngine(state.project)[0];
-      if (engine === 'claude-code') {
+      if (engine === 'claude-code' && !state.project?.defaults?.claude_binding) {
         extra = '\n\n' + t('cc.binding') + ' ' + t('cc.coordinator');
       } else if (engine !== NATIVE_HARNESS) {
         // One external engine for the project: no agent to pick. The block carries no "bot", the agent
@@ -3367,7 +3388,11 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     if (intended === 'claude-code' || route === 'claude-code') {
       if (!handedOff.has(ref)) {
         handedOff.add(ref);
-        noteDelegation({bot: coordinatorBot(), title: d.title, error: t('cc.binding')});
+        const existing = shown || openChantier || pendingChantier?.[1];
+        const binding = existing ? existing.claude_binding : state.project.defaults?.claude_binding;
+        if (intended === 'claude-code' && binding && (!route || route === intended)) {
+          noteDelegation({bot: coordinatorBot(), title: d.title, verifying: true});
+        } else noteDelegation({bot: coordinatorBot(), title: d.title, error: t('cc.binding')});
       }
       return;
     }
@@ -3759,10 +3784,20 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     // Live thread (transport "acp"): direct chat through the backend, which goes to the runner.
     liveEvents: async (key, since) => rest('/projects/' + projectId + '/threads/' + encodeURIComponent(key) + '/events', {method: 'POST', body: {since: since || {}}}),
     liveSend: async (key, text, interrupt) => {
-      if (record(key)?.harness === 'claude-code') throw Error(t('cc.binding'));
+      const rec = record(key);
       const msg = String(text || '').trim().slice(0, 20000);
       if (!msg) return null;
-      return rest('/projects/' + projectId + '/threads/' + encodeURIComponent(key) + '/messages', {method: 'POST', body: {text: msg, interrupt: !!interrupt, ref: 'person-' + id()}});
+      const path = '/projects/' + projectId + '/threads/' + encodeURIComponent(key) + '/messages';
+      const body = {text: msg, interrupt: !!interrupt, ref: 'person-' + id()};
+      if (rec?.harness === 'claude-code') {
+        if (!rec.claude_binding || rec.transport !== 'acp') throw Error(t('cc.binding'));
+        const data = await verifiedClaudeConnection(h, desktopBridge);
+        if (rec.claude_binding !== data.binding) throw Error(t('cc.mismatch'));
+        scope();
+        return desktopBridge().api({...data.scope, path: '/api/plugins/hermes-projects' + path,
+          priority: 'foreground', method: 'POST', body});
+      }
+      return rest(path, {method: 'POST', body});
     },
     liveApprove: async (key, run, request_id, decision) => rest('/projects/' + projectId + '/threads/' + encodeURIComponent(key) + '/approvals', {method: 'POST', body: {run, request_id, decision}}),
     liveInterrupt: async key => rest('/projects/' + projectId + '/threads/' + encodeURIComponent(key) + '/interrupt', {method: 'POST', body: {}}),
@@ -4283,6 +4318,16 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     // de projet (Environnement) ; aucun clone n'est fait ici. Vide = détacher le dépôt.
     // Moteurs du projet (contrat d'adaptateurs) : moteurs autorisés, défaut du projet, préférence par
     // agent, exigences de sécurité. Ne touche aucun fil existant : son moteur est figé à sa création.
+    async bindClaudeAccount(binding) {
+      const data = await verifiedClaudeConnection(h, desktopBridge);
+      if (!binding || data.binding !== binding) throw Error(t('cc.mismatch'));
+      await update(p => {
+        const current = claudeScope(h);
+        if (projectEngine(p)[0] !== 'claude-code' || current.connectionId !== data.scope.connectionId ||
+            current.profile !== data.scope.profile) throw Error(t('cc.mismatch'));
+        p.defaults.claude_binding = binding;
+      }, data.scope);
+    },
     async saveHarnessPolicy(policy) {
       const clean = cleanHarnessPolicy(policy);
       await update(p => {
@@ -4292,6 +4337,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         if (Object.keys(access).length) p.access = access; else delete p.access;
         const defaults = {...(p.defaults && typeof p.defaults === 'object' ? p.defaults : {})};
         if (clean.default !== undefined && policy && 'default' in policy) { if (clean.default) defaults.harness = clean.default; else delete defaults.harness; }
+        if (defaults.harness !== 'claude-code') delete defaults.claude_binding;
         if (clean.options) {
           const all = {...(defaults.harness_options && typeof defaults.harness_options === 'object' ? defaults.harness_options : {})};
           const o = {};
@@ -5706,7 +5752,7 @@ function DelegationNotices({items, p, onOpen, onDismiss}) {
     const bucket = rec ? liveBucket(p, g.key, rec) : '';
     const tone = d.error ? 'bad' : bucket === 'running' ? 'warn' : bucket === 'waiting' || bucket === 'blocked' ? 'bad' : bucket ? 'good' : 'muted';
     const state = d.error ? t('deleg.refused', {bot: botLabel(d.bot), reason: d.error})
-      : d.handoff ? t('deleg.handoff', {bot: botLabel(d.bot), engine: engineLabel(d.handoff)})
+      : d.verifying ? t('cc.pending') : d.handoff ? t('deleg.handoff', {bot: botLabel(d.bot), engine: engineLabel(d.handoff)})
       : [pending ? t('deleg.pendingShort') : bucket ? bucketLabel(bucket) : t('deleg.handedShort'),
          g.followups ? t('deleg.followups', {n: g.followups}) : ''].filter(Boolean).join(' · ');
     return jsxs('div', {role: 'note', 'data-deleg': g.key || g.id, style: {...S.small, display: 'flex', gap: 8, alignItems: 'center', minWidth: 0, background: 'var(--ui-bg-card, var(--ui-bg-elevated))', border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', borderRadius: 8, padding: '3px 6px 3px 10px'}, children: [
@@ -6186,7 +6232,12 @@ export async function readClaudeConnection(bridge, scope) {
   const state = unsupported ? 'unsupported' : !Array.isArray(rows) ? 'unavailable' : row ? 'active'
     : !rows.length ? 'empty' : rows.every(r => r?.state === 'signed_out') ? 'signedOut'
     : rows.every(r => r?.state === 'rate_limited') ? 'limited' : 'noSelection';
+  const identity = info?.identity;
+  const matches = scope.connectionId && info?.cli === true && info.runner === true && row && identity?.id === row.id &&
+    identity.profile === scope.profile && typeof identity.binding === 'string' && /^[a-f0-9]{64}$/.test(identity.binding);
   return {cli: info?.cli, runner: info?.runner, state,
+    ...(identity?.error === 'claude_account.unavailable' ? {loginUnavailable: true} : {}),
+    ...(matches ? {binding: identity.binding} : identity ? {mismatch: true} : {}),
     account: row ? (typeof row.label === 'string' && row.label.trim() || row.id) : null};
 }
 
@@ -6201,12 +6252,30 @@ function claudeScope(h) {
   return {connectionId: state?.connectionId?.get?.() || undefined, profile: state?.profile?.get?.()};
 }
 
-export function ClaudeConnection({h = host, bridge = desktopBridge}) {
+async function verifiedClaudeConnection(h, bridge) {
+  const scope = claudeScope(h);
+  const data = await readClaudeConnection(bridge(), scope);
+  const current = claudeScope(h);
+  if (!data.binding || !scope.connectionId || scope.connectionId !== current.connectionId || scope.profile !== current.profile)
+    throw Error(t('cc.mismatch'));
+  return {...data, scope};
+}
+
+export function ClaudeConnection({h = host, bridge = desktopBridge, project, onBind}) {
+  const [saving, setSaving] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const attach = async () => {
+    setSaving(true);
+    try { await onBind(result.binding); }
+    catch { setFailed(true); }
+    finally { setSaving(false); }
+  };
   const [result, setResult] = useState(null);
   const sequence = useRef(0);
   const check = async () => {
     const id = ++sequence.current;
     const scope = claudeScope(h);
+    setFailed(false);
     setResult(null);
     const data = await readClaudeConnection(bridge(), scope);
     const current = claudeScope(h);
@@ -6232,10 +6301,15 @@ export function ClaudeConnection({h = host, bridge = desktopBridge}) {
     jsx(SectionLabel, {children: 'Claude Code'}),
     jsxs('div', {role: 'status', style: {...S.col, gap: 3}, children: [
       jsx('div', {children: t('cc.cli') + ' · ' + signal(result?.cli)}),
-      jsx('div', {children: t('cc.account') + ' · ' + (result?.account || t('cc.' + (result?.state || 'checking')))}),
+      jsx('div', {children: t('cc.account') + ' · ' + (result?.account
+        ? result.account + ' · ' + t(result.binding ? 'cc.verified' : result.loginUnavailable ? 'cc.loginUnavailable' : 'cc.unverified')
+        : t('cc.' + (result?.state || 'checking')))}),
       jsx('div', {children: t('cc.runner') + ' · ' + signal(result?.runner)}),
     ]}),
-    jsx(Note, {tone: 'warn', children: t('cc.binding')}),
+    result?.binding && !failed ? jsx(Note, {children: t(project?.defaults?.claude_binding === result.binding ? 'cc.bound' : 'cc.ready')})
+      : result ? jsx(Note, {tone: 'warn', children: t(result.mismatch || failed ? 'cc.mismatch' : 'cc.binding')}) : null,
+    onBind && result?.binding && project?.defaults?.claude_binding !== result.binding
+      ? jsx(Button, {size: 'sm', ...ND, disabled: saving, onClick: attach, children: t('cc.attach')}) : null,
     jsxs('div', {style: {display: 'flex', flexWrap: 'wrap', gap: 6}, children: [
       jsx(Button, {size: 'sm', ...ND, disabled: !result, onClick: check, children: t('cc.test')}),
       typeof h?.navigate === 'function' ? jsx(Button, {size: 'sm', ...ND, onClick: () => h.navigate('/settings?tab=providers'), children: t('cc.providers')})
@@ -6295,7 +6369,8 @@ export function SettingsEngines({ctx, p, setNotice}) {
       enabled.length <= 1 ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.onlyNative')}) : null,
       changed ? jsx('p', {'data-testid': 'pe-change-note', role: 'note', style: {...S.small, margin: 0, color: 'var(--ui-text-secondary)'}, children:
         def === 'claude-code' ? t('cc.changeNote') : t('pe.changeNote', {from: harnessLabel(current), to: harnessLabel(def), n: threads.length, running})}) : null]}),
-    def === 'claude-code' ? jsx(ClaudeConnection, {}) : null,
+    def === 'claude-code' ? jsx(ClaudeConnection, {project,
+      onBind: current === def && p.bindClaudeAccount ? binding => p.bindClaudeAccount(binding) : undefined}) : null,
     def !== NATIVE_HARNESS ? jsx(EngineModel, {ctx, harness: def, value: cur, onChange: setCur}) : jsx('p', {'data-testid': 'pe-native-model', style: {...S.small, ...S.muted, margin: 0}, children: t('pe.nativeModel')}),
     // Agents exist only for Hermes Native: with an external engine every thread runs in the
     // coordinator's name, so there is nothing to choose (the list is kept for a return to Native).
@@ -6653,7 +6728,7 @@ function EnginePill({ctx, p, engine, open, onToggle, onClose, setNotice}) {
     jsx(Pill, {testid: 'engine-pill', label, aria: t('eng.aria', {engine: harnessLabel(engine)}), expanded: open, onClick: onToggle}),
     jsx(Popover, {open, onClose, width: 340, children: jsxs('div', {'data-testid': 'engine-pop', style: {padding: 12, ...S.col, gap: 8}, children: [
       jsx('p', {style: {...S.small, margin: 0, color: 'var(--ui-text-secondary)'}, children: t('eng.what', {engine: harnessLabel(engine)})}),
-      engine === 'claude-code' ? jsx(Note, {tone: 'warn', children: t('cc.binding')}) : null,
+      engine === 'claude-code' && !p.state.project?.defaults?.claude_binding ? jsx(Note, {tone: 'warn', children: t('cc.binding')}) : null,
       jsx(EngineModel, {ctx, harness: engine, value: cur, onChange: v => { setOk(''); setCur(c => ({...c, ...v})); }}),
       jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [
         jsx(Button, {size: 'sm', ...ND, style: NO_DRAG, 'data-testid': 'engine-save', disabled: cur.model === (saved.model || '') && cur.effort === (saved.effort || ''), onClick: save, children: t('save')}),
@@ -6911,7 +6986,7 @@ export function LiveThreadView({p, k, onBack, setNotice}) {
         busy && state !== 'waiting_approval' ? jsx('div', {role: 'status', style: {...S.caption, ...S.muted, margin: '8px 0'}, children: t('live.working', {engine})}) : null,
         ...(data.queue || []).map((x, i) => jsxs('div', {'data-testid': 'live-queued', style: {...S.muted, whiteSpace: 'pre-wrap', borderLeft: '2px solid var(--ui-stroke-secondary)', paddingLeft: 8, margin: '6px 0'}, children: [
           jsx('div', {style: S.caption, children: x.from === 'person' ? t('ext.queuedYou') : t('ext.queuedCoord')}), x.task]}, x.ref || i))]})}),
-    rec?.harness === 'claude-code' ? jsx(Note, {tone: 'warn', children: t('cc.binding')}) : jsx(LiveInput, {p, k, engine, busy, setNotice, onSent: () => setTick(x => x + 1)})]});
+    rec?.harness === 'claude-code' && !rec.claude_binding ? jsx(Note, {tone: 'warn', children: t('cc.binding')}) : jsx(LiveInput, {p, k, engine, busy, setNotice, onSent: () => setTick(x => x + 1)})]});
 }
 function LiveInput({p, k, engine, busy, setNotice, onSent}) {
   const [text, setText] = useState(''), [sending, setSending] = useState(false);

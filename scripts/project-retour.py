@@ -1313,7 +1313,7 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
             ph = _placeholder(proj, ref)
             shown = thread_harness(proj['threads'][ph]) if ph else NATIVE
             basis = dict(proj, defaults={**(proj.get('defaults') if isinstance(proj.get('defaults'), dict) else {}), 'harness': shown}) if shown != NATIVE else proj
-            res = HX.resolve(conf, basis, d['bot'], None, HX.availability(conf, data_root()))
+            res = HX.resolve_project(conf, basis, d['bot'], pj.parent)
             if res['decision'] == 'run' and res['harness'] != NATIVE:
                 try:
                     HX.check_account(res['harness'], pj.parent, None)
@@ -1347,6 +1347,8 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
             rec = {'session_id': None, 'bot': owner, 'delegated_bot': d['bot'] or owner, 'harness': harness, 'status': 'creating', 'title': title, 'summary': '',
                    'cwd': workdir, 'created_at': stamp, 'updated_at': stamp, 'created_by': 'supervisor', 'ref': ref,
                    'chantier': slug, 'report_pending': True, 'resolved_by': res['resolved_by'], 'permission': res['permission']}
+            if res.get('claude_binding') and res['decision'] == 'run':
+                rec['claude_binding'] = res['claude_binding']
             if old_key:
                 rec['continues_from'] = old_key
             # Live thread on the runner (ACP) when it serves this engine: chat, approvals, its own worktree.

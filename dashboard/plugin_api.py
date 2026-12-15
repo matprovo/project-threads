@@ -2285,8 +2285,8 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
 
     @router.get('/claude-connection')
     def claude_connection():
-        """Is Claude Code installed here, and is the runner up with its ACP adapter? Nothing is started,
-        written or read from an account: an executable is looked up (stat only) and the runner's health read."""
+        """Read installation and runner state, plus the provider's safe identity if supported.
+        No turn, account selection or project write."""
         cli = runner = False
         if HX is not None:
             try:
@@ -2297,7 +2297,12 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                 runner = bool(HX.runner_client().serves('claude-code', base.parent))
             except Exception:
                 runner = False
-        return {'cli': cli, 'runner': runner}
+        result = {'cli': cli, 'runner': runner}
+        if runner and cli:
+            identity = HX.runner_identity(base.parent)
+            if identity:
+                result['identity'] = identity
+        return result
 
     @router.get('/projects/{project}/mandates/{mandate}')
     def mandate_get(project: str, mandate: str):

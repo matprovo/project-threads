@@ -1,6 +1,6 @@
 """Claude Code may run only on the account chosen in Hermes (Settings -> Providers -> Claude Code
 (subscription)). Hermes 1.0.4 has no public interface that runs another program on a chosen account id,
-so every Claude Code turn is refused, explicitly, BEFORE anything is written: no run, no queue change, no
+so without the provider extension every Claude Code turn is refused, explicitly, BEFORE anything is written: no run, no queue change, no
 interrupt, no new session, no other transport. Tested on the REAL scripts (no test override of the rule).
 Synthetic data only; the fake `claude` CLI would log any call."""
 import ast
@@ -205,6 +205,29 @@ class Backend(unittest.TestCase):
         for method in ('put', 'post', 'delete'):
             r = getattr(self.c, method)('/projects/recette/claude-account', **({} if method == 'delete' else {'json': {'id': 'x', 'login_dir': '/tmp'}}))
             self.assertIn(r.status_code, (404, 405))
+
+
+class AccountBinding(unittest.TestCase):
+    def test_existing_thread_never_inherits_a_new_project_account(self):
+        from unittest.mock import patch
+        env = Env()
+        pj = env.pdir / 'project.json'
+        a, b = 'a' * 64, 'b' * 64
+        env.proj['defaults']['claude_binding'] = b
+        pj.write_text(json.dumps(env.proj))
+        with patch.object(H, 'runner_identity', return_value={'binding': b}):
+            self.assertEqual(H.check_account('claude-code', env.pdir), b)
+            with self.assertRaises(H.AccountRefused):  # legacy thread without a binding
+                H.check_account('claude-code', env.pdir, env.key)
+            env.proj['threads'][env.key]['claude_binding'] = a
+            pj.write_text(json.dumps(env.proj))
+            with self.assertRaises(H.AccountRefused) as error:
+                H.check_account('claude-code', env.pdir, env.key)
+            self.assertEqual(error.exception.code, 'claude_account.mismatch')
+        with patch.object(H, 'runner_identity', return_value={'binding': a}):
+            self.assertEqual(H.check_account('claude-code', env.pdir, env.key), a)
+            with self.assertRaises(H.AccountRefused):
+                H.check_account('claude-code', env.pdir)
 
 
 class SupervisorRefuses(TS.Supervisor):

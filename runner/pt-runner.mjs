@@ -15,6 +15,7 @@
 // PT_MAX_PER_ENGINE (default 2), PT_IDLE_CLOSE_S (default 1200), PT_WATCHDOG_S (default 1200),
 // PT_APPROVAL_TIMEOUT_S (default 900), PT_PYTHON (default python3), PT_RUNNER_ADAPTERS (JSON, tests).
 import crypto from 'node:crypto';
+import {resolveClaude, publicIdentity, adapterEnvironment} from './lib/claude-identity.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -33,10 +34,8 @@ const THREAD_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$/;
 const HARNESS_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,99}$/;
 const BODY_MAX = 512 * 1024;
-// Engines that may run ONLY on the account chosen in Hermes (Settings -> Providers). Hermes offers no public way
-// to hand that account to this process (scripts/pt_claude_account.py), so their turns are refused here too,
-// whatever the request carries: no account, folder, token or key is ever accepted from the socket.
-const ACCOUNT_HARNESSES = new Set(['claude-code']);
+// Kept outside the request: the caller cannot supply the provider result.
+const identityFor = new WeakMap();
 
 const int = (v, d) => { const n = parseInt(v, 10); return Number.isFinite(n) && n > 0 ? n : d; };
 
@@ -58,7 +57,9 @@ export function adapterTable(env = process.env) {
     },
   };
   if (env.PT_RUNNER_ADAPTERS) {
-    for (const [k, v] of Object.entries(JSON.parse(env.PT_RUNNER_ADAPTERS))) table[k] = {meta: () => null, env: {}, ...v};
+    for (const [k, v] of Object.entries(JSON.parse(env.PT_RUNNER_ADAPTERS))) {
+      if (k !== 'claude-code') table[k] = {meta: () => null, env: {}, ...v};
+    }
   }
   return table;
 }
@@ -132,7 +133,7 @@ export class Runner {
 
   validate(b) {
     if (typeof b?.harness !== 'string') throw httpError(422, 'invalid engine');
-    if (ACCOUNT_HARNESSES.has(b.harness)) throw httpError(409, 'claude_account.unsupported');
+
     const projectDir = path.resolve(String(b.project_dir || ''));
     if (!within(projectDir, this.root)) throw httpError(403, 'project_dir outside the data root');
     const runPath = path.resolve(String(b.run_path || ''));
@@ -145,8 +146,34 @@ export class Runner {
     return {projectDir, runPath, key: this.store.threadKey(projectDir, b.thread)};
   }
 
-  startTurn(b) {
+  async startTurn(b) {
     const {projectDir, runPath, key} = this.validate(b);
+    if (b.harness === 'claude-code') {
+      const identity = await resolveClaude(this.env);
+      if (identity.error) throw httpError(409, identity.error);
+      const rec = readJson(path.join(projectDir, 'project.json'))?.threads?.[b.thread];
+      const run = readJson(runPath);
+      if (!rec || rec.harness !== 'claude-code' || rec.transport !== 'acp' ||
+          !run || run.thread !== b.thread || run.harness !== rec.harness ||
+          run.claude_binding !== identity.binding || rec.claude_binding !== identity.binding ||
+          b.env || b.engine_binary || b.account || b.cwd !== rec.cwd || run.cwd !== rec.cwd) {
+        throw httpError(409, 'claude_account.mismatch');
+      }
+      const saved = this.store.session(key);
+      const previous = this.store.firstRun(projectDir, b.thread);
+      const prior = previous && readJson(previous.run_path);
+      const current = this.threads.get(key);
+      const pinned = rec.harness_session?.session_id;
+      if (previous && prior?.claude_binding !== identity.binding ||
+          current && current.binding !== identity.binding ||
+          saved && (saved.harness !== b.harness || !previous || !saved.session_id || saved.cwd !== b.cwd) ||
+          !saved && (previous || rec.run || pinned || b.session_id || run.resumed) ||
+          saved && (b.session_id !== saved.session_id || run.session_id !== saved.session_id ||
+                    pinned && pinned !== saved.session_id)) {
+        throw httpError(409, 'claude_account.session_mismatch');
+      }
+      identityFor.set(b, identity);
+    }
     if (b.ref) {
       const prev = this.store.runByRef(projectDir, b.thread, b.ref);
       if (prev) return {status: 200, body: {run_id: prev.run_id, state: prev.state, duplicate: true}};
@@ -158,6 +185,7 @@ export class Runner {
     this.store.recordRun({run_id: writer.run.id, project_dir: projectDir, thread: b.thread, run_path: runPath, ref: b.ref || null,
       state: 'starting', instance: this.instance});
     const entry = t || {harness: b.harness, acp: null, token: null, idleTimer: null};
+    if (b.harness === 'claude-code') entry.binding = identityFor.get(b).binding;
     entry.run = writer;
     clearTimeout(entry.idleTimer);
     this.threads.set(key, entry);
@@ -174,9 +202,10 @@ export class Runner {
     entry.token = token;
     this.tokens.set(token, key);
     const port = 20000 + (parseInt(crypto.createHash('sha256').update(key).digest('hex').slice(0, 6), 16) % 10000);
-    const env = {...(b.env && typeof b.env === 'object' ? b.env : {}), ...a.env, THREAD_PORT: String(port),
-      PATH: [path.dirname(process.execPath), b.env?.PATH || process.env.PATH || '/usr/bin:/bin'].join(':')};
-    if (b.engine_binary && b.harness === 'claude-code') env.CLAUDE_CODE_EXECUTABLE = b.engine_binary;
+    const env = b.harness === 'claude-code' ? adapterEnvironment(this.env, identityFor.get(b))
+      : {...(b.env && typeof b.env === 'object' ? b.env : {}), ...a.env};
+    env.THREAD_PORT = String(port);
+    env.PATH = [path.dirname(process.execPath), env.PATH || process.env.PATH || '/usr/bin:/bin'].join(':');
     const acp = new AcpSession({command: a.command, args: a.args || [], env, cwd: b.cwd, log: l => this.log(l),
       emit: (kind, data) => entry.run?.event(kind, data),
       onPermission: params => {
@@ -185,13 +214,13 @@ export class Runner {
         return this.broker.request(params, {runId: w.run.id, thread: key, emit: (k, d) => w.event(k, d),
           setState: s => { if (!TERMINAL.has(w.run.state)) w.save({state: s}); }});
       }});
+    entry.acp = acp;  // _turn must close it even if opening the requested session fails.
     const init = await acp.start();
     const saved = this.store.session(key);
     const sessionId = b.session_id || saved?.session_id || null;
     const mcpServers = [{name: 'project-threads', command: process.execPath, args: [path.join(HERE, 'mcp-project-threads.mjs')],
       env: [{name: 'PT_RUNNER_SOCK', value: this.sock}, {name: 'PT_MCP_TOKEN', value: token}]}];
     const opened = await acp.open({sessionId, cwd: b.cwd, mcpServers, meta: a.meta({model: b.model}), permission: b.permission});
-    entry.acp = acp;
     this.store.saveSession(key, {project_dir: path.dirname(path.dirname(writer.runPath)), harness: b.harness, session_id: opened.sessionId,
       cwd: b.cwd, protocol: init.protocolVersion, mode: opened.mode, adapter_version: init.agentInfo?.version || null});
     writer.event('status', {state: sessionId ? 'session.resumed' : 'session.started', session_id: opened.sessionId,
@@ -211,6 +240,12 @@ export class Runner {
       if (writer.run.cancel_requested) throw new AcpError('canceled', 'stopped before it started');
       writer.save({state: 'starting', started_at: nowIso()});
       this.store.setRunState(writer.run.id, 'starting');
+      // A different login could have become active while this turn waited for a slot.
+      if (b.harness === 'claude-code') {
+        const fresh = await resolveClaude(this.env);
+        if (fresh.error || fresh.binding !== entry.binding) throw new AcpError('auth', fresh.error || 'claude_account.mismatch');
+        identityFor.set(b, fresh);
+      }
       const acp = await this._ensureSession(key, entry, b, writer);
       // Session id saved from the first event on (never --continue / --last).
       writer.save({state: 'running', session_id: acp.sessionId, harness_version: acp.agentInfo?.version || writer.run.harness_version,
@@ -240,7 +275,7 @@ export class Runner {
       writer.flush();
       const category = e.category || (e.code === -32002 ? 'session_not_resumable' : 'harness_crash');
       const state = category === 'canceled' ? 'canceled' : category === 'harness_unavailable' ? 'harness_unavailable'
-        : /auth|login|sign in|unauthori[sz]ed/i.test(e.message) ? 'blocked_auth' : /usage limit|rate limit|quota/i.test(e.message) ? 'blocked_quota' : 'failed';
+        : category === 'auth' || /auth|login|sign in|unauthori[sz]ed/i.test(e.message) ? 'blocked_auth' : /usage limit|rate limit|quota/i.test(e.message) ? 'blocked_quota' : 'failed';
       writer.event('error', {message: redact(e.message, 1000), category, retryable: false});
       writer.save({state, ended_at: nowIso(), error: {category, message: redact(e.message, 1000)}});
       if (entry.acp && (entry.acp.closed || state !== 'canceled')) { entry.acp.close(); entry.acp = null; }
@@ -330,6 +365,9 @@ export class Runner {
 
   async handle(req) {
     const url = new URL(req.url, 'http://runner');
+    if (req.method === 'GET' && url.pathname === '/claude-account') {
+      return {status: 200, body: publicIdentity(await resolveClaude(this.env))};
+    }
     if (req.method === 'GET' && url.pathname === '/health') return {status: 200, body: this.health()};
     if (req.method !== 'POST') return {status: 404, body: {error: 'not found'}};
     const b = await readBody(req);

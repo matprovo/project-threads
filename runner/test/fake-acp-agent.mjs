@@ -102,6 +102,8 @@ const app = agent()
       await say(ok ? `allowed (${r.outcome.optionId})` : `denied (${r.outcome.outcome === 'selected' ? r.outcome.optionId : 'cancelled'})`);
       return {stopReason: 'end_turn'};
     };
+    // The supervisor's project context can contain words like "push" or "permission".
+    if (text.endsWith('PT-BRIDGE-TEST')) { await say('PT-BRIDGE-RESULT'); return {stopReason: 'end_turn'}; }
     if (/merge/.test(text)) return ask('gh pr merge 1');
     if (/push/.test(text)) return ask('git push origin threads/x');
     if (/permission/.test(text)) return ask('echo hi');
