@@ -286,6 +286,12 @@ export const MESSAGES = {
     'status.error': 'Error',
     'status.interrupted': 'Interrupted',
     'bucket.waiting': 'Waiting on you',
+    'decision.title': 'Needs your decision',
+    'decision.route': 'For this reply, use only the existing thread with chantier={slug}.',
+    'decision.permission': 'Permission required',
+    'decision.open': 'Open this thread to review the permission request.',
+    'decision.reply': 'Reply',
+    'decision.stale': 'This request has changed. Check the thread before replying.',
     'bucket.blocked': 'Blocked',
     'bucket.review': 'Ready for review',
     'bucket.running': 'In progress',
@@ -318,7 +324,7 @@ export const MESSAGES = {
     'report.status.waiting': 'stopped to ask a question',
     'report.status.blocked': 'stopped, blocked',
     'report.status.review': 'finished, ready for review',
-    'report.next.waiting': 'The thread is waiting for an answer: {note} If the answer is already settled (project context, memory, an earlier decision of the person) and the autonomy policy lets you decide it, answer the thread yourself now with a hermes-delegate block on the same “chantier”. Otherwise relay this question to the person in one sentence, naming the thread; when they answer, pass the answer to the thread (same “chantier”).',
+    'report.next.waiting': 'The thread is waiting for an answer: {note} Within project policy, decide a reversible formatting choice (headings, bullets, section order) or apply a prior explicit decision for this case. Respond through a hermes-delegate block on the same “chantier”. A personal preference, business decision, permission, access, expense or external action requires the person. Never grant technical approval on their behalf. In all other cases, relay this question to the person in one sentence, naming the thread; when they answer, pass the answer to the thread (same “chantier”).',
     'report.next.blocked': 'The thread is blocked: {note} Unblock it if you can: give it the missing information or another approach (same “chantier”), or delegate the missing piece to another allowed bot. If only the person can unblock it (an access, a sign-in, a decision, an irreversible step), tell them exactly what to do, in one sentence.',
     'report.next.review': 'The thread says its deliverable is ready for review: {note} Apply the project autonomy policy to it (for example, merge it yourself when the policy allows it and CI is green). Otherwise tell the person what to review, with the link.',
     'report.noNote': '(no detail given)',
@@ -1396,6 +1402,12 @@ export const MESSAGES = {
     'status.error': 'En erreur',
     'status.interrupted': 'Interrompu',
     'bucket.waiting': 'Attend ta réponse',
+    'decision.title': 'Décision requise',
+    'decision.route': 'Pour cette réponse, utilise uniquement le fil existant avec chantier={slug}.',
+    'decision.permission': 'Autorisation requise',
+    'decision.open': 'Ouvre ce fil pour examiner la demande de permission.',
+    'decision.reply': 'Répondre',
+    'decision.stale': 'Cette demande a changé. Vérifie le fil avant de répondre.',
     'bucket.blocked': 'Bloqués',
     'bucket.review': 'Prêts pour revue',
     'bucket.running': 'En cours',
@@ -1424,10 +1436,10 @@ export const MESSAGES = {
     // retour fil → coordinateur (le coordinateur résume le travail délégué dans le chat principal)
     'report.status.done': 'terminé',
     'report.status.error': 'échoué',
-    'report.status.waiting': 's’est arrêté pour poser une question',
-    'report.status.blocked': 's’est arrêté, bloqué',
+    'report.status.waiting': 'posé une question',
+    'report.status.blocked': 'signalé un blocage',
     'report.status.review': 'terminé, prêt pour revue',
-    'report.next.waiting': 'Le fil attend une réponse : {note} Si la réponse est déjà tranchée (contexte du projet, mémoire, décision antérieure de la personne) et que la politique d’autonomie te laisse décider, réponds toi-même au fil maintenant avec un bloc hermes-delegate sur le même « chantier ». Sinon, relaie cette question à la personne en une phrase en nommant le fil ; quand elle répond, transmets la réponse au fil (même « chantier »).',
+    'report.next.waiting': 'Le fil attend une réponse : {note} Selon la politique du projet, tranche toi-même un simple choix de présentation réversible (titres, puces, ordre des rubriques) ou applique une décision explicite déjà prise pour ce cas. Réponds alors au même fil avec un bloc hermes-delegate sur le même « chantier ». Une préférence réservée à la personne, une décision métier, une permission, un accès, une dépense ou une action externe nécessitent sa décision. Ne donne jamais de GO technique à sa place. Pour tout autre cas, relaie cette question à la personne en une phrase en nommant le fil ; quand elle répond, transmets la réponse au fil (même « chantier »).',
     'report.next.blocked': 'Le fil est bloqué : {note} Débloque-le si tu peux : donne-lui l’information manquante ou une autre approche (même « chantier »), ou délègue la pièce manquante à un autre bot autorisé. Si seule la personne peut le débloquer (un accès, une connexion, une décision, une étape irréversible), dis-lui exactement quoi faire, en une phrase.',
     'report.next.review': 'Le fil indique que son livrable est prêt pour revue : {note} Applique-lui la politique d’autonomie du projet (par exemple, fusionne toi-même quand la politique le permet et que la CI est verte). Sinon, dis à la personne quoi réviser, avec le lien.',
     'report.noNote': '(aucun détail donné)',
@@ -2666,7 +2678,12 @@ export function threadsOverview(threads, exceptKey, nowMs = Date.now()) {
 }
 // A retry of one turn is a duplicate. A new turn with the same answer is not.
 const reportIdentity = (text, turn) => reportRef(typeof turn === 'string' && turn ? 'turn:' + turn : text);
-export function wrapThreadReport({key, bot, title, status, text, overview, turn}) {
+function threadTarget(project, key) {
+  const entries = Object.entries(project?.chantiers || {}).filter(([, value]) => value === key);
+  const slug = entries.length === 1 ? entries[0][0] : '';
+  return slug && projectSlug(slug) === slug ? slug : '';
+}
+export function wrapThreadReport({key, bot, title, status, text, overview, turn, chantier}) {
   let st = REPORT_STATUS.includes(status) ? status : 'done';
   const declared = st === 'done' ? parseThreadStatus(text) : null;
   if (declared && declared.state !== 'done') st = declared.state;
@@ -2675,8 +2692,9 @@ export function wrapThreadReport({key, bot, title, status, text, overview, turn}
   const name = String(title || '').replace(/[\]\r\n]/g, ' ').trim().slice(0, 80) || t('thread.newTitle');
   const answer = defangEnvelopes(String(stripDelegations(text || '')).trim());
   const next = REPORT_STATUS.indexOf(st) >= 2 ? ' ' + t('report.next.' + st, {note: defangEnvelopes(declared?.note || '') || t('report.noNote')}) : '';
+  const route = st === 'waiting' && chantier && projectSlug(chantier) === chantier ? ' ' + t('decision.route', {slug: chantier}) : '';
   const view = overview ? '\n\n' + defangEnvelopes(overview) + '\n' + t('report.wrapUp') : '';
-  const body = t('report.prompt', {title: name, bot: botLabel(b), status: t('report.status.' + st)}) + next + view
+  const body = t('report.prompt', {title: name, bot: botLabel(b), status: t('report.status.' + st)}) + next + route + view
     + '\n\n' + t('report.answer') + '\n' + (answer ? (answer.length > REPORT_MAX ? answer.slice(0, REPORT_MAX) + '…' : answer) : t('report.empty'));
   return '[THREAD REPORT thread=' + k + ' bot=' + b + ' status=' + st + ' ref=' + reportIdentity(text, turn) + ' title=' + name + ']\n' + body + '\n[/THREAD REPORT]' + (st === 'done' ? '\n\n' + t('report.replyHere') : '');
 }
@@ -2944,6 +2962,20 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   // Bound Claude threads have no Desktop placeholder. Watch the directive until the
   // supervisor records it, including when the complete turn falls between two polls.
   const pendingClaude = new Set();
+  const checkingApprovals = new Set();
+  function checkApproval(key) {
+    const rec = record(key);
+    if (!rec || rec.transport !== 'acp' || rec.status !== 'active' || !rec.run || checkingApprovals.has(key)) return;
+    checkingApprovals.add(key);
+    // project.json can stay unchanged for the entire permission prompt. Keep only the run ID.
+    api.runInfo(key).then(info => {
+      if (disposed || closing || record(key)?.run !== rec.run || info?.id !== rec.run || info.thread !== key) return;
+      const current = info.state === 'waiting_approval' ? rec.run : null;
+      if ((state.approvals?.[key] || null) === current) return;
+      state.approvals = {...state.approvals, [key]: current};
+      emit();
+    }).catch(() => {}).finally(() => checkingApprovals.delete(key));
+  }
   const waitingExternal = () => pendingClaude.size > 0 || Object.values(state.project?.threads || {}).some(r => r && isExternal(r) && ((r.status === 'creating' && !r.run) || (r.pending_followups || []).length));
   const sameScope = () => connection && h.state.connectionId.get() === connection && (h.state.profile.get() ?? null) === activeProfile;
   let closing = false, closeTimer, offProfile, offConnection, finishingMain, kickStarted = false;
@@ -3223,7 +3255,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       if (!r.summary_private && r.summary) r.delegated_summary = r.summary;
       r.summary_private = true;
     }
-    r.summary = summarize(text);
+    const declared = parseThreadStatus(text);
+    r.summary = (declared?.state === 'waiting' && declared.note) || summarize(text);
   }
   // What the coordinator knows of the threads when its context is (re)sent — a new or restarted
   // coordinator conversation picks the work up from here. Not part of the context hash: a thread
@@ -3975,6 +4008,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       return run.then(async changed => {
         if (!disposed) {
           const accepted = doneRefs().filter(ref => pendingClaude.delete(ref));
+          keys.forEach(checkApproval);
           if (!changed && !accepted.length) return false;
           const finished = keys.filter(k => record(k) && !watched(record(k)));
           // The supervisor already sent the report. Reread the durable sessions,
@@ -4353,7 +4387,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         state.reportsPending = loadReports().length; emit();
         return 0;
       }
-      const envelope = wrapThreadReport({...item, overview: threadsOverview(state.project?.threads, item.key)});
+      const envelope = wrapThreadReport({...item, chantier: threadTarget(state.project, item.key), overview: threadsOverview(state.project?.threads, item.key)});
       trackReceipt({session: main.stored, size: envelope.length, digest: reportRef(envelope)});
       try { await api.send('main', envelope, [], [], {auto: true}); }
       catch (e) { state.error = t('err.reportSend', {reason: e.message || e}); emit(); return 0; }
@@ -5733,7 +5767,10 @@ function Composer({placeholder, disabled, onSend, attachments, onDrop, hint, con
     window.addEventListener('paste', onWin, true);
     return () => window.removeEventListener('paste', onWin, true);
   }, [capturePaste]);
-  useEffect(() => { if (reply) boxRef.current?.querySelector?.('textarea')?.focus?.(); }, [reply?.key]);
+  useEffect(() => {
+    if (reply?.option) setTextRaw(previous => previous || reply.option);
+    if (reply) boxRef.current?.querySelector?.('textarea')?.focus?.();
+  }, [reply?.key]);
   const ring = sdk.composerSurfaceRing || '';
   const ready = text.trim() || uploads.length;
   return jsx('div', {ref: boxRef, style: {padding: '8px 16px 14px', flexShrink: 0}, children: jsxs('div', {'data-slot': 'composer-surface', 'data-plugin-composer': '', 'data-drop-over': over ? '' : undefined, className: cn('relative', ring),
@@ -5806,6 +5843,7 @@ export function threadCardIds(p, key) {
   return threadWork(rec, p.state.views?.[key], p.state.project, linked).kanban;
 }
 export function liveBucket(p, key, rec, nowMs = Date.now()) {
+  if (activeApprovals(p, key, rec)) return 'waiting';
   const base = threadBucket(rec, nowMs);
   if (base !== 'done') return base;
   if (p?.state?.views?.[key]?.running) return 'running';
@@ -5813,6 +5851,7 @@ export function liveBucket(p, key, rec, nowMs = Date.now()) {
   return threadCardIds(p, key).some(id => KANBAN_BUSY.has(cards[id]?.status)) ? 'running' : base;
 }
 export function liveReason(p, key) {
+  if (activeApprovals(p, key, p.state.project?.threads?.[key])) return t('decision.permission');
   if (p?.state?.views?.[key]?.running) return t('tm.liveTurn');
   const cards = p?.state?.kanban || {};
   const c = threadCardIds(p, key).map(id => cards[id]).find(x => KANBAN_BUSY.has(x?.status));
@@ -6084,6 +6123,7 @@ function ThreadList({p, onOpen, view}) {
   // Every group folds, like Claude Projects (« Ready for review · 1 ⌄ »); Resolved starts folded.
   const [fold, setFold] = useState({closed: true});
   const groups = view && view.buckets && view.buckets.length ? GROUPS.filter(g => view.buckets.includes(g)) : GROUPS;
+  const questions = new Map(pendingDecisions(p).map(item => [item.key, item.question]));
   const shown = LIST_GROUPS.filter(g => groups.includes(g) || (g === 'waiting' && groups.includes('blocked')));
   const all = Object.entries(p.state.project?.threads || {}).filter(([, r]) => r)
     .filter(([k, r]) => groups.includes(liveBucket(p, k, r)))
@@ -6104,7 +6144,7 @@ function ThreadList({p, onOpen, view}) {
           jsx('button', {type: 'button', ...ND, 'aria-expanded': !folded, 'data-testid': group === 'closed' ? 'closed-toggle' : 'group-toggle', onClick: () => setFold(f => ({...f, [group]: !f[group]})),
             style: {all: 'unset', ...NO_DRAG, cursor: 'pointer', display: 'block', width: '100%'}, children: jsx(SectionLabel, {children: jsxs('span', {style: {display: 'inline-flex', alignItems: 'center', gap: 4}, children: [
               label + ' · ' + rows.length, jsx(Icon, {name: folded ? 'chevron-right' : 'chevron-down', size: 12})]})})}),
-          ...(folded ? [] : rows.map(([k, r]) => jsx(ThreadRow, {rec: r, live: liveReason(p, k), bucket: liveBucket(p, k, r), engine: projectEngine(p.state.project)[0], onOpen: () => onOpen(k)}, k)))
+          ...(folded ? [] : rows.map(([k, r]) => jsx(ThreadRow, {rec: r, live: questions.get(k) || liveReason(p, k), bucket: liveBucket(p, k, r), engine: projectEngine(p.state.project)[0], onOpen: () => onOpen(k)}, k)))
         ]}, group);
       }),
       // Pas de bouton « nouveau fil » : les fils sont ouverts par le coordinateur depuis la conversation.
@@ -7842,6 +7882,73 @@ function ContextPanel({ctx, p, attachments, onAttach, setNotice, onOpenThread}) 
   ]});
 }
 
+// Read only the shared report. Never quote private thread history or permission payloads here.
+export function decisionQuestion(raw) {
+  const header = String(raw || '').split(/\r?\n/)[1] || '';
+  for (const template of MARK('report.next.waiting')) {
+    const prefix = template.split('{note}')[0];
+    const i = header.indexOf(prefix);
+    if (i < 0) continue;
+    const note = header.slice(i + prefix.length).split(/ (?:Selon la politique du projet,|Within project policy,|Si la réponse est déjà tranchée|If the answer is already settled)/)[0].trim();
+    if (note.length <= STATUS_NOTE_MAX && !MARK('report.noNote').includes(note)) return note;
+  }
+  return '';
+}
+
+// Offer only explicit short alternatives. These are editable drafts, never approval commands.
+export function decisionChoices(question) {
+  const pair = /(?:^|[:：])\s*«?([\p{L}\p{N}][\p{L}\p{N} .’-]{0,31}?)»?\s+(?:ou|or)\s+«?([\p{L}\p{N}][\p{L}\p{N} .’-]{0,31}?)»?\s*\?$/iu.exec(question);
+  return pair && pair[1] !== pair[2] ? [pair[1], pair[2]] : [];
+}
+
+function activeApprovals(p, key, rec) {
+  return rec?.transport === 'acp' && rec.status === 'active' && rec.run && p.state.approvals?.[key] === rec.run;
+}
+
+export function pendingDecisions(p) {
+  const pending = [];
+  const threads = p.state.project?.threads || {};
+  for (const [key, rec] of Object.entries(threads)) {
+    if (activeApprovals(p, key, rec) && rec.report_pending && !rec.summary_private)
+      pending.push({key, title: rec.title || key, approval: true});
+  }
+  if (!Object.values(threads).some(r => r && threadBucket(r) === 'waiting')) return pending;
+  const latest = new Set();
+  const messages = p.state.views.main?.messages || [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role !== 'user') continue;
+    const raw = textOf(m);
+    if (!raw.trimStart().startsWith('[THREAD REPORT ')) continue;
+    const report = unwrapThreadReport(raw);
+    if (!report?.key || latest.has(report.key)) continue;
+    const key = report.key, rec = threads[key];
+    latest.add(key);
+    if (report.status !== 'waiting' || !rec || rec.summary_private || rec.report_pending || rec.pending_followups?.length ||
+        threadBucket(rec) !== 'waiting') continue;
+    const question = decisionQuestion(raw) || rowLine(report.answer);
+    if (question) pending.push({key, title: rec.title || report.title || key, question, target: threadTarget(p.state.project, key), run: rec.run, id: m.id || reportRef(raw)});
+  }
+  return pending;
+}
+
+function DecisionPanel({items, onOpen, onReply, disabled}) {
+  if (!items.length) return null;
+  return jsx('section', {'aria-label': t('decision.title'), style: {margin: '6px 16px', maxHeight: 184, overflowY: 'auto', flexShrink: 0},
+    children: items.map(item => jsxs('div', {'data-testid': 'decision-card',
+      style: {...S.small, border: '1px solid var(--ui-stroke-secondary)', borderRadius: 12, padding: '10px 14px', marginBottom: 4, background: 'var(--ui-bg-elevated)', overflowWrap: 'anywhere'},
+      children: [
+        jsxs('div', {style: {display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8}, children: [
+          jsx('strong', {style: {color: 'var(--ui-yellow)'}, children: item.approval ? t('decision.permission') : t('decision.title')}),
+          jsx(Button, {variant: 'link', size: 'xs', onClick: () => onOpen(item.key), children: item.title})]}),
+        item.approval ? jsx('div', {children: t('decision.open')}) : jsxs('div', {children: [
+          jsx('div', {style: {margin: '6px 0'}, children: item.question}),
+          jsx('div', {style: {display: 'flex', gap: 6, flexWrap: 'wrap'}, children:
+            [...decisionChoices(item.question), ''].map(option => jsx(Button, {variant: option ? 'outline' : 'ghost', size: 'xs',
+              disabled, onClick: () => onReply(item, option), children: option || t('decision.reply')}, option))})]})
+      ]}, item.key))});
+}
+
 function ProjectView({ctx, p, onBack}) {
   const [, paint] = useState(0);
   const [panel, setPanel] = useState(() => appearance(ctx).panel);
@@ -7890,8 +7997,8 @@ function ProjectView({ctx, p, onBack}) {
   // Turns stopped by a usage limit continue on their own (Settings → General → Usage limits).
   useEffect(() => { const h = setInterval(() => { Promise.resolve(p.resumeLimited?.()).catch(() => {}); }, 60000); return () => clearInterval(h); }, [p]);
   const st = p.state, main = st.views.main;
-  const threads = Object.values(st.project?.threads || {}).filter(Boolean);
-  const waiting = threads.filter(r => ['waiting', 'blocked'].includes(threadBucket(r))).length;
+  const waiting = Object.entries(st.project?.threads || {}).filter(([k,r]) => r && ['waiting', 'blocked'].includes(liveBucket(p,k,r))).length;
+  const decisions = pendingDecisions(p);
   const toggleAttach = a => setAttachments(list => list.some(x => x.folder === a.folder && x.path === a.path) ? list.filter(x => !(x.folder === a.folder && x.path === a.path)) : [...list, a]);
   const drop = a => setAttachments(list => list.filter(x => !(x.folder === a.folder && x.path === a.path)));
   const showPanel = v => { if (!v) setExpanded(false); setPanel(v); ctx.storage?.set?.('panel', v); };
@@ -7967,6 +8074,9 @@ function ProjectView({ctx, p, onBack}) {
           jsx(Button, {variant: 'outline', size: 'xs', disabled: !!st.busy.main, onClick: openMain, children: t('page.retry')}),
           p.isPilot ? null : jsx(Button, {variant: 'link', size: 'xs', onClick: () => setSettingsOpen(true), children: t('page.pickCoordinator')})]}) : null,
         mainStatus === 'uncertain' ? jsxs('div', {role: 'alert', style: {padding: '8px 16px', ...S.small}, children: [t('page.mainUnconfirmed'), jsx(Button, {variant: 'link', size: 'xs', onClick: () => p.recreateMain().catch(e => setNotice(e.message)), children: t('page.newConversation')})]}) : null,
+        main && !st.project?.paused && !reply ? jsx(DecisionPanel, {items: decisions, onOpen: openThread, disabled: main.running || main.uncertain,
+          onReply: (item, option) => setReply({key: Date.now(), name: item.title, mode: 'quote', decision: item, option,
+            snippet: item.title + (item.target ? ' (chantier=' + item.target + ')' : '') + ' — ' + item.question})}) : null,
         main && !st.project?.paused ? jsx(SuggestedThreads, {p, setNotice}) : null,
         jsx(DelegationNotices, {items: st.delegations, p, onOpen: openThread, onDismiss: i => p.dismissDelegation(i)}),
         st.project?.paused ? jsx(PausedBanner, {p, setNotice}) : jsx(Composer, {placeholder: t('page.writeTo', {name: master}), disabled: !main || main.running || main.uncertain, attachments: open ? [] : attachments, onDrop: drop,
@@ -7978,6 +8088,8 @@ function ProjectView({ctx, p, onBack}) {
           onSend: async (text, uploads) => {
             try {
               if (reply?.mode === 'aside') { if (!text.trim()) return false; await p.askAside('main', text, reply); setReply(null); return true; }
+              if (reply?.decision && !pendingDecisions(p).some(d => d.key === reply.decision.key && d.target === reply.decision.target && d.id === reply.decision.id && d.run === reply.decision.run))
+                throw Error(t('decision.stale'));
               const body = reply ? quoteBlock(reply.snippet) + '\n\n' + text : text;
               await p.send('main', body, open ? [] : attachments, uploads); if (!open) setAttachments([]); setReply(null); return true;
             } catch (e) { setNotice(e.message || String(e)); return false; } }})

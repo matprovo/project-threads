@@ -3237,3 +3237,64 @@ test('le départ avant la réponse du coordinateur garde seulement le tour lié,
     } finally {if(connection.get()!==old)connection.set(old);}
   }
 });
+
+test('décision du fil : la question partagée prime sur la salutation, le choix reste un brouillon',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const key='thread-aaaa1111', question='Quel nom préfères-tu : Noroît ou Alizé ?';
+  const entry={key,bot:'alice',title:'Choix de recette',status:'done',
+    text:'Bonjour.\n```hermes-status\n'+JSON.stringify({state:'waiting',note:question})+'\n```'};
+  const raw=mod.wrapThreadReport(entry);
+  assert.equal(mod.decisionQuestion(raw),question);
+  assert.deepEqual(mod.decisionChoices(question),['Noroît','Alizé']);
+  assert.deepEqual(mod.decisionChoices('Choix : /deploy ou /reset ?'),[]);
+  const pj=JSON.parse(f.files['project.json'].text);
+  pj.threads={[key]:{title:entry.title,bot:'alice',transport:'acp',harness:'claude-code',run:'r-one',
+    status:'idle',review:'awaiting_input',summary:'Bonjour.',updated_at:new Date().toISOString()}};
+  f.files['project.json'].text=JSON.stringify(pj);
+  const p=mod.createProjects(sdk.host,f.ctx);
+  const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx,controller:p}));
+  fireEvent.click(await waitFor(()=>v.getByRole('button',{name:'Ouvrir Projet d’origine'})));
+  await waitFor(()=>assert.ok(p.state.views.main?.loaded));
+  const main=p.state.views.main;
+  main.messages.push({id:23,role:'user',content:raw},{role:'assistant',content:question});
+  const r=p.state.project.threads[key];
+  assert.equal(mod.pendingDecisions(p).length,1);
+  for(const skip of [{summary_private:true},{report_pending:true},{review:'resolved'},{status:'active'}]){
+    const save={...r};Object.assign(r,skip);assert.deepEqual(mod.pendingDecisions(p),[]);
+    for(const k of Object.keys(skip))r[k]=save[k];
+  }
+  v.rerender(React.createElement(mod.ProjectsPage,{ctx:f.ctx,controller:p}));
+  const card=await waitFor(()=>v.getByTestId('decision-card'));
+  assert.ok(within(card).getByText(question));
+  const waiting=v.getByRole('region',{name:'Attend ta réponse'});
+  assert.ok(within(waiting).getByText(question));
+  fireEvent.click(within(card).getByRole('button',{name:'Noroît'}));
+  await waitFor(()=>assert.ok(v.getByDisplayValue('Noroît')));
+  assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,0);
+  main.messages.push({role:'user',content:mod.wrapThreadReport({...entry,text:'Fini.'})});
+  assert.deepEqual(mod.pendingDecisions(p),[]);
+  v.unmount();p.dispose();
+});
+
+test('permission ACP en cours : remonte sans rapport et sans accorder de droit ni partager le contenu privé',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const key='thread-aaaa1111', pj=JSON.parse(f.files['project.json'].text);
+  pj.threads={[key]:{title:'Étape',bot:'alice',transport:'acp',harness:'claude-code',run:'r-one',status:'active',report_pending:true}};
+  f.files['project.json'].text=JSON.stringify(pj);
+  const rest=f.ctx.rest;let pending=true, approvals=0;
+  f.ctx.rest=async(path,o)=>{
+    if(path.endsWith('/runs/r-one'))return {thread:key,id:'r-one',state:pending?'waiting_approval':'running',events:[{input:'PRIVATE_INPUT'}]};
+    if(path.endsWith('/approvals'))approvals++;
+    return rest(path,o);
+  };
+  const p=mod.createProjects(sdk.host,f.ctx);await p.load();
+  await p.pollExternal();const r=p.state.project.threads[key];
+  await until(()=>mod.liveBucket(p,key,r)==='waiting');
+  assert.deepEqual(mod.pendingDecisions(p),[{key,title:'Étape',approval:true}]);
+  r.report_pending=false;assert.deepEqual(mod.pendingDecisions(p),[]);
+  r.run='r-two';assert.equal(mod.liveBucket(p,key,r),'running');
+  r.run='r-one';pending=false;await p.pollExternal();
+  await until(()=>mod.liveBucket(p,key,r)==='running');
+  assert.equal(approvals,0);assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,0);
+  p.dispose();
+});
