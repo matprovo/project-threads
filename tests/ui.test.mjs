@@ -3081,3 +3081,36 @@ test('chat du coordinateur : une délégation = une seule carte (pas de « ⌒ T
   assert.equal(v.getByTestId('delegation-card').getAttribute('data-thread'),'thread-r1','found by its ref before the chantier is known');
   v.unmount();
 });
+
+test('ACP thread: expand without losing the draft, reopen the project and forget the selection on Back', async () => {
+  const f=fixture(); Object.assign(sdk.host,f.h);
+  const store=new Map();
+  f.ctx.storage={get:(k,d)=>store.has(k)?store.get(k):d,set:(k,v)=>store.set(k,v)};
+  const project=JSON.parse(f.files['project.json'].text);
+  const key='thread-0123456789ab';
+  project.threads={[key]:{harness:'codex',transport:'acp',bot:'default',title:'Fil du soir',status:'idle',updated_at:new Date().toISOString()}};
+  f.files['project.json'].text=JSON.stringify(project);
+  const rest=f.ctx.rest;
+  f.ctx.rest=async(path,opts)=>path.endsWith('/threads/'+key+'/events')?{runs:[],queue:[]}:rest(path,opts);
+  const {v,field}=await openPilot(f);
+  fireEvent.change(field,{target:{value:'Message principal'}});
+  fireEvent.click((await v.findAllByText('Fil du soir'))[0]);
+  const input=within(await v.findByTestId('live-input')).getByRole('textbox');
+  fireEvent.change(input,{target:{value:'Réponse privée'}});
+  fireEvent.click(v.getByRole('button',{name:'Agrandir le fil'}));
+  assert.equal(input.closest('aside').style.width,'100%');
+  assert.equal(field.closest('section[aria-label]').style.display,'none');
+  fireEvent.click(v.getByRole('button',{name:'Afficher le chat du projet'}));
+  assert.equal(field.value,'Message principal');
+  assert.equal(within(v.getByTestId('live-input')).getByRole('textbox').value,'Réponse privée');
+  await waitFor(()=>assert.ok([...store.values()].includes(key)));
+  assert.ok(!JSON.stringify([...store]).includes('Réponse privée'));
+  v.unmount();
+  const next=await openPilot(f);
+  assert.ok(await next.v.findByTestId('live-thread'));
+  fireEvent.click(next.v.getByRole('button',{name:'Retour aux fils'}));
+  assert.equal(next.v.queryByTestId('live-thread'),null);
+  assert.ok(![...store.values()].includes(key));
+  assert.ok(!f.calls.some(call=>call[1]==='prompt.submit'));
+  cleanup();
+});

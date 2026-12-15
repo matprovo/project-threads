@@ -491,10 +491,11 @@ export const MESSAGES = {
     'live.byYou': 'by you', 'live.byPolicy': 'by policy', 'live.byTimeout': 'no answer in time',
     'live.waitingApproval': 'waiting for your approval', 'live.turn': '1 turn', 'live.turns': '{n} turns',
     'live.readError': 'Cannot refresh this thread. Retrying… {error}',
+    'live.forwarded': 'From project chat', 'live.forwardedMany': '{n} messages from project chat',
     'live.empty': 'No message yet. Write to {engine} below.', 'live.working': '{engine} is working…',
     'live.hint': 'Sent to {engine} right away, in this same session.',
     'live.hintBusy': '{engine} is working: your message waits for the end of this turn, or interrupt it.',
-    'live.interruptSend': 'Interrupt and send', 'live.queue': 'Queue',
+    'live.interruptSend': 'Interrupt and send', 'live.queue': 'Queue', 'live.toBottom': 'Jump to latest messages',
     'ext.st.finishing': 'finished, sending the result', 'ext.elapsed': '{state} · {s} s',
     'ext.cronOnly': 'This backend cannot start it right away (not reloaded since 0.9.4): the Project Threads background task starts it at its next pass, within about 3 minutes.',
     'ext.st.queued': 'queued', 'ext.st.starting': 'starting', 'ext.st.running': 'running', 'ext.st.completed': 'finished',
@@ -612,7 +613,6 @@ export const MESSAGES = {
     'import.shown': 'Imported session: {title} ({n} messages)',
     'import.prompt': 'The person brings the work of an existing Hermes session into this project: « {title} » ({n} messages, transcript below, most recent last). Pick up where it left off: sum up in 3 to 5 lines where it stands, then give setup recommendations — what to keep in the project instructions or memory (hermes-memory blocks) and the threads to start, as hermes-suggest blocks. Do not start a thread before the person agrees.',
     'import.withSession': 'Then bring in an existing Hermes session',
-    'gallery.engine': 'Engine',
     'pe.backendOld': 'The plugin server on the host is version {host}, this window is {app}: engines enabled on the host may not show here. Update the plugin on the host and restart its gateway.',
     'gallery.engineHint': 'Every thread of the project runs on this engine. You can change it later in the project settings (new threads only).',
     'gallery.engineOnlyNative': 'Only Hermes Native is enabled. To offer Claude Code, Codex or Antigravity, enable them in Settings ▸ Plugins ▸ Project Threads ▸ Harnesses.',
@@ -898,6 +898,7 @@ export const MESSAGES = {
     'page.coordinatorHint': '{name} · coordinator',
     'page.toYou': '{n} for you',
     'page.hidePanel': 'Hide panel',
+    'page.expandThread': 'Expand thread', 'page.restoreThread': 'Show project chat',
     'gallery.tagline': 'A Claude-like project system for Hermes',
     'gallery.projectName': 'Project name',
     'gallery.creating': 'Creating…',
@@ -1597,10 +1598,11 @@ export const MESSAGES = {
     'live.byYou': 'par toi', 'live.byPolicy': 'par la règle', 'live.byTimeout': 'pas de réponse à temps',
     'live.waitingApproval': 'attend ton approbation', 'live.turn': '1 tour', 'live.turns': '{n} tours',
     'live.readError': 'Impossible d’actualiser ce fil. Nouvelle tentative en cours… {error}',
+    'live.forwarded': 'Depuis le chat du projet', 'live.forwardedMany': '{n} messages du chat du projet',
     'live.empty': 'Aucun message pour l’instant. Écris à {engine} ci-dessous.', 'live.working': '{engine} travaille…',
     'live.hint': 'Envoyé tout de suite à {engine}, dans cette même session.',
     'live.hintBusy': '{engine} travaille : ton message attend la fin de ce tour, ou interromps-le.',
-    'live.interruptSend': 'Interrompre et envoyer', 'live.queue': 'Mettre en file',
+    'live.interruptSend': 'Interrompre et envoyer', 'live.queue': 'Mettre en file', 'live.toBottom': 'Aller aux derniers messages',
     'ext.st.finishing': 'terminé, envoi du résultat', 'ext.elapsed': '{state} · {s} s',
     'ext.cronOnly': 'Ce backend ne peut pas le lancer tout de suite (pas rechargé depuis la 0.9.4) : la tâche de fond Project Threads le lance à son prochain passage, d’ici 3 minutes environ.',
     'ext.st.queued': 'en file', 'ext.st.starting': 'démarrage', 'ext.st.running': 'en cours', 'ext.st.completed': 'terminé',
@@ -1716,7 +1718,6 @@ export const MESSAGES = {
     'import.shown': 'Session importée : {title} ({n} messages)',
     'import.prompt': 'La personne amène dans ce projet le travail d’une session Hermes existante : « {title} » ({n} messages, transcription ci-dessous, la plus récente en dernier). Reprends là où elle s’est arrêtée : résume en 3 à 5 lignes où elle en est, puis donne des recommandations de mise en place — ce qu’il faut garder dans les instructions ou la mémoire du projet (blocs hermes-memory) et les fils à lancer, en blocs hermes-suggest. Ne lance aucun fil avant l’accord de la personne.',
     'import.withSession': 'Puis y amener une session Hermes existante',
-    'gallery.engine': 'Moteur',
     'pe.backendOld': 'Le serveur du plugin sur l’hôte est en {host}, cette fenêtre en {app} : les moteurs activés sur l’hôte peuvent ne pas apparaître ici. Mets à jour le plugin sur l’hôte et redémarre son gateway.',
     'gallery.engineHint': 'Chaque fil du projet tourne sur ce moteur. Tu pourras le changer plus tard dans les réglages du projet (nouveaux fils seulement).',
     'gallery.engineOnlyNative': 'Seul Hermes Native est activé. Pour proposer Claude Code, Codex ou Antigravity, active-les dans Réglages ▸ Plugins ▸ Project Threads ▸ Harnesses.',
@@ -1998,6 +1999,7 @@ export const MESSAGES = {
     'page.coordinatorHint': '{name} · coordonnateur',
     'page.toYou': '{n} à vous',
     'page.hidePanel': 'Masquer le panneau',
+    'page.expandThread': 'Agrandir le fil', 'page.restoreThread': 'Afficher le chat du projet',
     'gallery.tagline': 'Un système de projets façon Claude pour Hermes',
     'gallery.projectName': 'Nom du projet',
     'gallery.creating': 'Création…',
@@ -4136,7 +4138,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       emit();
       return state.project?.main?.session_id || '';
     },
-    openThread: key => guard(key, async () => {
+    openThread: (key, {restore = false} = {}) => guard(key, async () => {
       if (isExternal(record(key))) {                         // no Hermes session to resume: the view reads the run
         if (record(key)?.unread) await update(p => { p.threads[key].unread = false; });
         for (const k of Object.keys(state.views)) state.views[k].focused = false;
@@ -4144,9 +4146,9 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         return null;
       }
       const v = await refresh(key);
-      if (record(key)?.unread) await update(p => { p.threads[key].unread = false; });
+      if (!restore && record(key)?.unread) await update(p => { p.threads[key].unread = false; });
       for (const k of Object.keys(state.views)) state.views[k].focused = k === key;
-      if (record(key)?.status === 'awaiting_input') await update(p => { p.threads[key].status = 'idle'; });
+      if (!restore && record(key)?.status === 'awaiting_input') await update(p => { p.threads[key].status = 'idle'; });
       return v;
     }),
     closeThread() { for (const k of Object.keys(state.views)) state.views[k].focused = false; emit(); },
@@ -7107,10 +7109,12 @@ export function liveRows(runs) {
       if (e?.kind === 'message.delta' || e?.kind === 'thought.delta') {
         const kind = e.kind === 'message.delta' ? 'text' : 'thought';
         if (last && last.kind === kind && last.run === run.id) { last.text += d.text || ''; continue; }
-        last = {kind, run: run.id, key: run.id + ':' + e.seq, text: d.text || ''};
+        last = {kind, run: run.id, key: run.id + ':' + e.seq, at: e.at, text: d.text || ''};
         rows.push(last);
         continue;
       }
+      // Usage and status metadata can interrupt a streamed Markdown fence.
+      if (e?.kind === 'usage' || e?.kind === 'status') continue;
       last = null;
       if (e?.kind === 'tool') {
         if (tools[d.id]) { Object.assign(tools[d.id].tool, Object.fromEntries(Object.entries(d).filter(([, v]) => v != null))); continue; }
@@ -7120,7 +7124,7 @@ export function liveRows(runs) {
         rows.push({kind: 'approval', run: run.id, key: run.id + ':' + e.seq, req: d, resolved: resolved[d.request_id] || null,
           open: !resolved[d.request_id] && run.state === 'waiting_approval'});
       } else if (['user.message', 'plan', 'progress', 'question', 'result.submitted', 'error'].includes(e?.kind)) {
-        rows.push({kind: e.kind, run: run.id, key: run.id + ':' + e.seq, data: d});
+        rows.push({kind: e.kind, run: run.id, key: run.id + ':' + e.seq, at: e.at, data: d});
       } else if (e?.kind === 'mode' && d.forced) {
         rows.push({kind: 'mode', run: run.id, key: run.id + ':' + e.seq, data: d});
       }
@@ -7142,11 +7146,11 @@ export function liveMeta(runs) {
 const TOOL_ICON = {completed: 'check', failed: 'error', in_progress: 'loading', pending: 'circle-outline'};
 function LiveTool({tool}) {
   const diffs = Array.isArray(tool.diffs) ? tool.diffs : [];
-  return jsxs('details', {'data-testid': 'live-tool', style: {margin: '6px 0', ...S.small}, children: [
-    jsxs('summary', {style: {cursor: 'pointer', display: 'flex', gap: 6, alignItems: 'center'}, children: [
-      jsx(Icon, {name: TOOL_ICON[tool.status] || 'tools', spin: tool.status === 'in_progress'}),
+  return jsxs('details', {'data-testid': 'live-tool', style: {margin: '2px 0', ...S.caption, ...S.muted, minWidth: 0}, children: [
+    jsxs('summary', {style: {cursor: 'pointer', display: 'flex', gap: 6, alignItems: 'center', minWidth: 0, padding: '2px 0'}, children: [
+      jsx(Icon, {name: TOOL_ICON[tool.status] || 'tools', size: 12, spin: tool.status === 'in_progress', style: tool.status === 'failed' ? {color: 'var(--ui-red)'} : undefined}),
       jsx('span', {style: {flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: tool.title || tool.kind || t('live.tool')}),
-      ...diffs.map((x, i) => jsx('code', {style: {...S.caption, ...S.muted}, children: (x.path || '').split('/').pop() + ' +' + (x.added || 0) + ' −' + (x.removed || 0)}, i))]}),
+      ...diffs.map((x, i) => jsx('code', {style: {...S.caption, ...S.muted, maxWidth: '42%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: (x.path || '').split('/').pop() + ' +' + (x.added || 0) + ' −' + (x.removed || 0)}, i))]}),
     ...diffs.map((x, i) => jsxs('div', {style: {margin: '4px 0 4px 20px'}, children: [
       jsx('code', {style: {...S.caption, ...S.muted}, children: x.path}),
       jsx('pre', {'data-testid': 'live-diff', style: {margin: 0, padding: 6, maxHeight: 240, overflow: 'auto', whiteSpace: 'pre-wrap', ...S.caption, background: 'var(--ui-bg-secondary, transparent)', borderRadius: 4},
@@ -7168,19 +7172,64 @@ function LiveApproval({row, onDecide}) {
       : jsx('div', {'data-testid': 'live-approval-outcome', style: {...S.caption, ...S.muted, marginTop: 4},
           children: resolved ? t('live.decided.' + (String(resolved.decision).startsWith('allow') ? 'allow' : 'deny'), {by: resolved.by === 'policy' ? t('live.byPolicy') : resolved.by === 'timeout' ? t('live.byTimeout') : t('live.byYou')}) : t('live.notAnswered')})]});
 }
+// Conversation look of the native Threads panel: instructions (coordinator, person) in rounded bubbles
+// on the right, the engine's answers on the left without background, long ones folded.
+const LIVE_WRAP = {minWidth: 0, overflowWrap: 'anywhere', wordBreak: 'break-word'};
+export const LIVE_BUBBLE = {...LIVE_WRAP, boxSizing: 'border-box', maxWidth: '85%', padding: '8px 12px', borderRadius: 12,
+  background: 'var(--ui-chat-bubble-background, var(--ui-bg-elevated))'};
+export const LIVE_LONG_TEXT = 2400;
+// Hour only from the runner's real event time; nothing shown without it.
+export function liveTime(at) {
+  const d = at ? new Date(at) : null;
+  return d && !isNaN(d) ? d.toLocaleTimeString(getLocale() === 'fr' ? 'fr-CA' : undefined, {hour: '2-digit', minute: '2-digit'}) : '';
+}
+// The full text always stays in the DOM (selection, search, tests); folding only clips its height.
+function LiveFold({long, children}) {
+  const [open, setOpen] = useState(false);
+  if (!long) return children;
+  const fade = open ? null : {maxHeight: 168, overflow: 'hidden', WebkitMaskImage: 'linear-gradient(currentColor 65%, transparent)', maskImage: 'linear-gradient(currentColor 65%, transparent)'};
+  return jsxs('div', {'data-testid': 'live-fold', 'data-open': open, style: {minWidth: 0}, children: [
+    jsx('div', {style: fade, children}),
+    jsx(Button, {variant: 'link', size: 'xs', 'aria-expanded': open, ...ND, style: {...NO_DRAG, padding: 0, height: 'auto', marginTop: 4},
+      onClick: () => setOpen(v => !v), children: t(open ? 'tr.collapse' : 'tr.expand')})]});
+}
+// Keep approvals, private messages and answers in place. Only adjacent project forwards share a caption.
+function conversationRows(rows) {
+  const groups = [];
+  for (const row of rows) {
+    if (row.kind !== 'user.message' || row.data?.from === 'person') { groups.push(row); continue; }
+    const last = groups[groups.length - 1];
+    if (last?.kind === 'forwarded') last.items.push(row);
+    else groups.push({kind: 'forwarded', key: row.key, items: [row]});
+  }
+  return groups;
+}
 function LiveRow({row, speaker, coordinator, streaming, onDecide}) {
   const d = row.data || {};
-  const label = txt => jsx('div', {style: {...S.muted, ...S.caption, marginBottom: 4}, children: txt});
+  const label = (txt, at) => {
+    const time = liveTime(at);
+    return jsxs('div', {style: {...S.muted, ...S.caption, marginBottom: 4, display: 'flex', gap: 6, alignItems: 'baseline'}, children: [
+      jsx('span', {children: txt}), time ? jsx('time', {dateTime: at, style: {color: 'var(--ui-text-quaternary, var(--ui-text-tertiary))'}, children: time}) : null]});
+  };
   switch (row.kind) {
-    case 'user.message': return jsxs('div', {'data-testid': 'live-user', style: {margin: '18px 0 6px'}, children: [label(d.from === 'person' ? t('live.you') : coordinator || t('live.coordinator')),
-      jsx('div', {style: {whiteSpace: 'pre-wrap', overflowWrap: 'anywhere'}, children: d.text})]});
+    case 'forwarded':
+    case 'user.message': {
+      const forwarded = row.kind === 'forwarded', items = forwarded ? row.items : [row];
+      const caption = items.length > 1 ? t('live.forwardedMany', {n: items.length}) : t('live.forwarded');
+      return jsxs('div', {style: {display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4, margin: '16px 0 4px'}, children: [
+        label(forwarded ? coordinator || t('live.coordinator') : t('live.you'), items[0].at),
+        ...items.map(item => jsx('div', {'data-testid': 'live-user', 'data-from': forwarded ? 'coordinator' : 'person', style: LIVE_BUBBLE,
+          children: jsx(LiveFold, {long: isLongPrompt(item.data.text), children: jsx('div', {style: {whiteSpace: 'pre-wrap'}, children: item.data.text})})}, item.key)),
+        forwarded ? jsx('span', {style: {...S.caption, ...S.muted}, children: caption}) : null]});
+    }
     case 'text': {
       const text = streaming ? liveText(row.text).text : stripDelegations(row.text);
-      return text ? jsxs('div', {style: {margin: '14px 0 6px'}, children: [
-        label(speaker), jsx('div', {'data-testid': 'live-text', children: jsx(Markdown, {text})})]}) : null;
+      return text ? jsxs('div', {style: {margin: '14px 0 4px', minWidth: 0}, children: [
+        label(speaker, row.at),
+        jsx(LiveFold, {long: !streaming && text.length > LIVE_LONG_TEXT, children: jsx('div', {'data-testid': 'live-text', style: LIVE_WRAP, children: jsx(Markdown, {text})})})]}) : null;
     }
-    case 'thought': return jsxs('details', {style: {margin: '4px 0', ...S.caption, ...S.muted}, children: [jsx('summary', {style: {cursor: 'pointer'}, children: t('live.thought')}),
-      jsx('div', {style: {whiteSpace: 'pre-wrap'}, children: row.text})]});
+    case 'thought': return jsxs('details', {style: {margin: '2px 0', ...S.caption, ...S.muted}, children: [jsx('summary', {style: {cursor: 'pointer', padding: '2px 0'}, children: t('live.thought')}),
+      jsx('div', {style: {whiteSpace: 'pre-wrap', ...LIVE_WRAP, paddingLeft: 14}, children: row.text})]});
     case 'tool': return jsx(LiveTool, {tool: row.tool});
     case 'approval': return jsx(LiveApproval, {row, onDecide});
     case 'plan': return jsxs('div', {style: {margin: '6px 0', ...S.small}, children: [label(t('live.plan')),
@@ -7229,39 +7278,62 @@ export function LiveThreadView({p, k, onBack, setNotice}) {
   const state = current?.state || '';
   const branch = data.thread?.branch || rec?.worktree?.branch;
   useEffect(() => { ensureTextSelectable(); }, []);
+  // Follow new messages only while the reader is at the bottom; reading history stops the follow.
+  const scroller = useRef(null), stick = useRef(true);
+  const [away, setAway] = useState(false);
+  const toBottom = () => { const el = scroller.current; if (el) el.scrollTop = el.scrollHeight; stick.current = true; setAway(false); };
+  const onScroll = e => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48; setAway(!stick.current); };
+  useEffect(() => { stick.current = true; setAway(false); }, [k]);
+  useEffect(() => { if (stick.current) toBottom(); }, [data]);
   return jsxs('div', {'data-testid': 'live-thread', style: {...S.col, flex: 1, minHeight: 0}, children: [
     jsxs('div', {style: {...S.bar, padding: '6px 8px'}, children: [
       jsx(Ghost, {icon: 'arrow-left', label: t('thread.back'), onClick: onBack}),
       jsxs('div', {style: {...S.col, flex: 1}, children: [
         jsx('strong', {style: {fontSize: 13, fontWeight: 600}, children: rec?.title || t('row.thread')}),
-        jsx('span', {'data-testid': 'live-meta', style: {...S.small, ...S.muted}, children: [engine, current?.model, branch, state === 'waiting_approval' ? t('live.waitingApproval') : (RUN_STATES.includes(state) ? t('ext.st.' + state) : ''),
+        jsx('span', {'data-testid': 'live-meta', style: {...S.small, ...S.muted, overflowWrap: 'anywhere'}, children: [engine, current?.model, branch, state === 'waiting_approval' ? t('live.waitingApproval') : (RUN_STATES.includes(state) ? t('ext.st.' + state) : ''),
           meta.turns === 1 ? t('live.turn') : meta.turns ? t('live.turns', {n: meta.turns}) : '', meta.cost].filter(Boolean).join(' · ')})]}),
       busy ? jsx(Ghost, {icon: 'debug-stop', onClick: () => p.liveInterrupt(k).then(() => setTick(x => x + 1)).catch(e => setNotice(e.message)), children: t('thread.stop')}) : null]}),
-    jsx('div', {'data-selectable-text': 'true', [TEXT_SCOPE]: '', style: {flex: 1, overflowY: 'auto', minHeight: 0, ...SELECTABLE, ...CONVERSATION_SCOPE}, children:
-      jsxs('div', {style: {...S.column, padding: '8px 24px 24px', fontSize: 'var(--conversation-text-font-size, 0.8125rem)', lineHeight: 'var(--conversation-line-height, 1.125rem)'}, children: [
+    jsxs('div', {style: {position: 'relative', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column'}, children: [
+    jsx('div', {ref: scroller, onScroll, 'data-testid': 'live-scroll', 'data-selectable-text': 'true', [TEXT_SCOPE]: '', style: {flex: 1, overflowY: 'auto', overflowX: 'hidden', minHeight: 0, ...SELECTABLE, ...CONVERSATION_SCOPE}, children:
+      jsxs('div', {style: {...S.column, boxSizing: 'border-box', padding: '8px 20px 24px', fontSize: 'var(--conversation-text-font-size, 0.8125rem)', lineHeight: 'var(--conversation-line-height, 1.125rem)'}, children: [
         readError ? jsx('div', {role: 'alert', style: S.small, children: t('live.readError', {error: readError})}) : null,
         rows.length || readError ? null : jsx('p', {style: {...S.muted, ...S.caption, marginTop: 40, textAlign: 'center'}, children: t('live.empty', {engine})}),
-        ...rows.map(row => jsx(LiveRow, {row, speaker: speakerName(rec?.harness), coordinator: p.coordinatorLabel,
+        ...conversationRows(rows).map(row => jsx(LiveRow, {row, speaker: speakerName(rec?.harness), coordinator: p.coordinatorLabel,
           streaming: busy && current.id === row.run, onDecide: decide}, row.key)),
-        busy && state !== 'waiting_approval' ? jsx('div', {role: 'status', style: {...S.caption, ...S.muted, margin: '8px 0'}, children: t('live.working', {engine})}) : null,
-        ...(data.queue || []).map((x, i) => jsxs('div', {'data-testid': 'live-queued', style: {...S.muted, whiteSpace: 'pre-wrap', borderLeft: '2px solid var(--ui-stroke-secondary)', paddingLeft: 8, margin: '6px 0'}, children: [
-          jsx('div', {style: S.caption, children: x.from === 'person' ? t('ext.queuedYou') : t('ext.queuedCoord')}), x.task]}, x.ref || i))]})}),
-    rec?.harness === 'claude-code' && !rec.claude_binding ? jsx(Note, {tone: 'warn', children: t('cc.binding')}) : jsx(LiveInput, {p, k, engine, busy, setNotice, onSent: () => setTick(x => x + 1)})]});
+        busy && state !== 'waiting_approval' ? jsxs('div', {role: 'status', style: {...S.caption, ...S.muted, display: 'flex', alignItems: 'center', gap: 6, margin: '8px 0'},
+          children: [jsx(Icon, {name: 'loading', spin: true, size: 12}), t('live.working', {engine: speakerName(rec?.harness)})]}) : null,
+        ...(data.queue || []).map((x, i) => jsxs('div', {'data-testid': 'live-queued', style: {display: 'flex', flexDirection: 'column', alignItems: 'flex-end', margin: '12px 0 4px', opacity: .7}, children: [
+          jsx('div', {style: {...S.caption, ...S.muted, marginBottom: 4}, children: x.from === 'person' ? t('ext.queuedYou') : t('ext.queuedCoord')}),
+          jsx('div', {style: {...LIVE_BUBBLE, whiteSpace: 'pre-wrap', background: 'transparent', border: '1px dashed var(--ui-stroke-secondary)'}, children: x.task})]}, x.ref || i))]})}),
+    away ? jsx(Ghost, {icon: 'arrow-down', label: t('live.toBottom'), 'data-testid': 'live-to-bottom', onClick: toBottom,
+      style: {position: 'absolute', right: 16, bottom: 12, width: 32, height: 32, borderRadius: 999, background: 'var(--ui-bg-elevated)', border: '1px solid var(--ui-stroke-secondary)', boxShadow: 'var(--portal-shadow-popover, none)'}}) : null]}),
+    rec?.harness === 'claude-code' && !rec.claude_binding ? jsx(Note, {tone: 'warn', children: t('cc.binding')}) : jsx(LiveInput, {p, k, engine, busy, setNotice, onSent: () => { stick.current = true; setTick(x => x + 1); }})]});
 }
 function LiveInput({p, k, engine, busy, setNotice, onSent}) {
   const [text, setText] = useState(''), [sending, setSending] = useState(false);
   const send = async interrupt => {
     if (!text.trim() || sending) return;
     setSending(true);
-    try { await p.liveSend(k, text, interrupt); setText(''); onSent(); } catch (e) { setNotice(e.message || String(e)); } finally { setSending(false); }
+    try { await p.liveSend(k, text, interrupt); setText(cur => cur === text ? '' : cur); onSent(); } catch (e) { setNotice(e.message || String(e)); } finally { setSending(false); }
   };
-  return jsxs('div', {'data-testid': 'live-input', style: {...S.col, gap: 6, padding: '8px 16px 12px', borderTop: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
-    jsx(Textarea, {'aria-label': t('ext.inputAria', {engine}), rows: 3, value: text, placeholder: t('ext.inputPlaceholder', {engine}), onChange: e => setText(e.target.value),
-      onKeyDown: e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(false); } }, style: {...S.input, width: '100%'}}),
-    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [
-      jsx('span', {style: {...S.caption, ...S.muted, flex: 1}, children: busy ? t('live.hintBusy', {engine}) : t('live.hint', {engine})}),
-      busy ? jsx(Button, {size: 'sm', variant: 'ghost', disabled: !text.trim() || sending, ...ND, style: NO_DRAG, onClick: () => send(true), children: t('live.interruptSend')}) : null,
-      jsx(Button, {size: 'sm', disabled: !text.trim() || sending, ...ND, style: NO_DRAG, onClick: () => send(false), children: busy ? t('live.queue') : t('ext.send')})]})]});
+  // Auto height: one line at rest, grows with the text up to a cap, then scrolls.
+  const box = useRef(null);
+  useEffect(() => { const el = box.current?.querySelector?.('textarea'); if (!el) return; el.style.height = 'auto'; el.style.height = Math.min(el.scrollHeight || 28, 180) + 'px'; }, [text]);
+  const ring = sdk.composerSurfaceRing || '';
+  const off = !text.trim() || sending;
+  const sendLabel = busy ? t('live.queue') : t('ext.send');
+  return jsx('div', {ref: box, 'data-testid': 'live-input', style: {padding: '6px 12px 12px', flexShrink: 0}, children: jsxs('div', {'data-slot': 'composer-surface', className: cn('relative', ring),
+    style: {...S.column, display: 'flex', gap: 6, flexWrap: busy ? 'wrap' : 'nowrap', alignItems: 'flex-end', boxSizing: 'border-box', borderRadius: 'var(--portal-radius-composer, 16px)', background: 'var(--composer-fill, var(--ui-bg-elevated))', padding: '6px 6px 6px 12px', boxShadow: 'var(--portal-shadow-composer, none)', ...(ring ? null : {border: '1px solid var(--ui-stroke-secondary)'})}, children: [
+    jsx(Textarea, {title: t(busy ? 'live.hintBusy' : 'live.hint', {engine}), 'aria-label': t('ext.inputAria', {engine}), rows: 1, value: text, placeholder: t('ext.inputPlaceholder', {engine}), onChange: e => setText(e.target.value),
+      onKeyDown: e => { if (e.nativeEvent?.isComposing) return; if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(false); } },
+      style: {flex: busy ? '1 0 100%' : 1, minWidth: 0, boxSizing: 'border-box', width: '100%', resize: 'none', border: 0, background: 'transparent', boxShadow: 'none', outline: 'none', padding: '4px 0', lineHeight: '20px', minHeight: 28, maxHeight: 180, overflowY: 'auto', fontSize: 'var(--conversation-text-font-size, 13px)', color: 'var(--ui-text-primary)', ...NO_DRAG}}),
+    jsxs('div', {style: {display: 'flex', alignItems: 'center', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 6, marginLeft: 'auto'}, children: [
+      p.transcribe && dictationSupport() ? jsx(DictationButton, {disabled: sending, transcribe: blob => p.transcribe(k, blob), onError: setNotice,
+        onText: said => setText(cur => cur.trim() ? cur.replace(/\s+$/, '') + ' ' + said : said)}) : null,
+      busy ? jsx(Button, {size: 'xs', variant: 'ghost', disabled: off, ...ND, style: NO_DRAG, onClick: () => send(true), children: t('live.interruptSend')}) : null,
+      sdk.PRIMARY_ICON_BTN
+        ? jsx(Button, {variant: 'ghost', size: 'icon', 'aria-label': sendLabel, title: sendLabel, className: sdk.PRIMARY_ICON_BTN, ...ND, style: {...NO_DRAG, width: 28, height: 28}, disabled: off, onClick: () => send(false), children: jsx(Icon, {name: 'arrow-up'})})
+        : jsx(Button, {size: 'sm', disabled: off, ...ND, style: NO_DRAG, onClick: () => send(false), children: sendLabel})]})]})});
 }
 
 function ThreadView({p, k, onBack, onMain, attachments, onDrop, setNotice}) {
@@ -7640,7 +7712,20 @@ function ProjectView({ctx, p, onBack}) {
   const [panel, setPanel] = useState(() => appearance(ctx).panel);
   const [tab, setTab] = useState(() => appearance(ctx).defaultTab);
   const [width, setWidth] = useState(() => appearance(ctx).threadsWidth);
-  const [open, setOpen] = useState(null);
+  // Only keep a validated thread key, scoped to the same backend, profile and project.
+  const [selectionKey] = useState(() => 'threadSelection:' + JSON.stringify([
+    host.state?.connectionId?.get?.() || '', host.state?.profile?.get?.() || '', p.projectId]));
+  const [open, setOpen] = useState(() => {
+    if (tab !== 'threads') return null;
+    const key = ctx.storage?.get?.(selectionKey, '');
+    return typeof key === 'string' && THREAD_KEY.test(key) && p.state.project?.threads?.[key] ? key : null;
+  });
+  const [expanded, setExpanded] = useState(false);
+  const fullThread = expanded && panel && tab === 'threads' && !!open;
+  const closeThread = () => {
+    setExpanded(false); setOpen(null); p.closeThread();
+    ctx.storage?.set?.(selectionKey, '');
+  };
   const [addView, setAddView] = useState(false);
   const [notice, setNotice] = useState('');
   const [attachments, setAttachments] = useState([]);
@@ -7674,11 +7759,22 @@ function ProjectView({ctx, p, onBack}) {
   const waiting = threads.filter(r => ['waiting', 'blocked'].includes(threadBucket(r))).length;
   const toggleAttach = a => setAttachments(list => list.some(x => x.folder === a.folder && x.path === a.path) ? list.filter(x => !(x.folder === a.folder && x.path === a.path)) : [...list, a]);
   const drop = a => setAttachments(list => list.filter(x => !(x.folder === a.folder && x.path === a.path)));
-  const showPanel = v => { setPanel(v); ctx.storage?.set?.('panel', v); };
-  const openThread = async k => { setOpen(k); setTab('threads'); showPanel(true); try { await p.openThread(k); } catch (e) { setNotice(e.message || String(e)); } };
+  const showPanel = v => { if (!v) setExpanded(false); setPanel(v); ctx.storage?.set?.('panel', v); };
+  const openThread = async k => {
+    setOpen(k); setTab('threads'); showPanel(true);
+    ctx.storage?.set?.(selectionKey, k);
+    try {
+      await p.openThread(k);
+    } catch (e) { setNotice(e.message || String(e)); }
+  };
+  // A restored ACP view reads its events directly. Native threads also need their transcript.
+  useEffect(() => {
+    if (open && !st.lastDelegationOpen && !isExternal(p.record(open)))
+      p.openThread(open, {restore: true}).catch(e => setNotice(e.message || String(e)));
+  }, [p]);
   // A coordinator delegation opens its thread on the right automatically.
   useEffect(() => { if (st.lastDelegationOpen) { const k = st.lastDelegationOpen; p.ackDelegationOpen(); openThread(k); } }, [st.lastDelegationOpen]);
-  const selectTab = id => { setTab(id); if (id !== 'threads') { setOpen(null); p.closeThread(); } };
+  const selectTab = id => { setTab(id); if (id !== 'threads') closeThread(); };
   const tabBtn = (id, label, icon, extra) => jsx(Tab, {value: id, current: knownTabRef(), onChange: selectTab, icon, children: [label, extra]}, id);
   const views = st.project?.views || [];
   // Si l'onglet pointe vers une vue supprimée ailleurs, on retombe sur Threads (sans setState en rendu).
@@ -7690,6 +7786,10 @@ function ProjectView({ctx, p, onBack}) {
   const mainPane = useRef(null);
   // Navigate inside this project without moving either draft or submitting a message.
   const returnToMain = () => {
+    if (fullThread) { setExpanded(false); requestAnimationFrame(() => focusMain()); return; }
+    focusMain();
+  };
+  const focusMain = () => {
     const pane = mainPane.current;
     if (!pane) return;
     const report = [...pane.querySelectorAll('[data-report-key]')].reverse().find(el => el.dataset.reportKey === open);
@@ -7719,7 +7819,7 @@ function ProjectView({ctx, p, onBack}) {
     ]}),
     notice ? jsxs('div', {role: 'alert', style: {padding: '4px 8px 4px 14px', ...S.small, display: 'flex', gap: 8, alignItems: 'center', color: 'var(--ui-text-secondary)', background: 'color-mix(in srgb, var(--ui-yellow) 10%, transparent)', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [jsx(Icon, {name: 'warning', style: {color: 'var(--ui-yellow)'}}), jsx('span', {style: {flex: 1}, children: notice}), jsx(Ghost, {icon: 'close', label: t('close'), onClick: () => setNotice('')})]}) : null,
     jsxs('div', {style: {display: 'flex', flex: 1, minHeight: 0}, children: [
-      jsxs('section', {ref: mainPane, tabIndex: -1, 'aria-label': master, style: {...S.col, flex: 1, minWidth: 0}, children: [
+      jsxs('section', {ref: mainPane, tabIndex: -1, 'aria-label': master, style: {...S.col, flex: 1, minWidth: 0, ...(fullThread ? {display: 'none'} : {})}, children: [
         Object.keys(st.project?.threads || {}).length ? jsx(ProjectOverview,{p,onOpen:openThread}) : null,
         main ? (() => { const w = coordinatorCardLinks(main, st.project); return w.cards.length ? jsx(ThreadKanban, {p, view: main, project: st.project, ids: w.cards.slice(-12), links: w.links, onOpenThread: openThread, title: t('kb.coordTitle', {name: master}), testid: 'coordinator-kanban'}) : null; })() : null,
         jsx(Transcript, {view: main, name: master, onOpenThread: openThread, project: st.project, empty: main ? t('page.mainEmpty') : st.mainError ? t('page.mainBlocked', {name: master}) : t('page.opening', {name: master}),
@@ -7747,8 +7847,8 @@ function ProjectView({ctx, p, onBack}) {
               await p.send('main', body, open ? [] : attachments, uploads); if (!open) setAttachments([]); setReply(null); return true;
             } catch (e) { setNotice(e.message || String(e)); return false; } }})
       ]}),
-      panel ? jsxs('aside', {'aria-label': t('page.threadsContext'), style: {...S.col, position: 'relative', width, maxWidth: '60%', flexShrink: 0, borderLeft: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', background: 'var(--ui-sidebar-surface-background, transparent)'}, children: [
-        jsx(ResizeHandle, {width, min: minW, max: maxW, onResize: applyWidth}),
+      panel ? jsxs('aside', {'aria-label': t('page.threadsContext'), style: {...S.col, position: 'relative', width: fullThread ? '100%' : width, maxWidth: fullThread ? '100%' : '60%', minWidth: 0, flexShrink: 0, borderLeft: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', background: 'var(--ui-sidebar-surface-background, transparent)'}, children: [
+        fullThread ? null : jsx(ResizeHandle, {width, min: minW, max: maxW, onResize: applyWidth}),
         jsxs('div', {style: {...S.bar, padding: '4px 6px 4px 8px', gap: 4}, children: [
           jsx(TabBar, {value: knownTab, onChange: selectTab, label: t('page.threadsContext'), style: {flex: '0 1 auto'}, children: [
             tabBtn('threads', t('page.threads'), 'list-unordered', waiting ? jsx(Tag, {variant: 'solid', 'aria-label': t('page.toYou', {n: waiting}), children: waiting}) : null),
@@ -7762,14 +7862,17 @@ function ProjectView({ctx, p, onBack}) {
           // « + » = AJOUTER UNE VUE (pas un fil : les fils viennent du coordinateur).
           jsx(Ghost, {icon: 'add', label: t('view.add'), 'aria-expanded': addView, onClick: () => setAddView(v => !v), children: t('view.tab')}),
           jsx('span', {style: {flex: 1}}),
+          open && knownTab === 'threads' ? jsx(Ghost, {icon: fullThread ? 'screen-normal' : 'screen-full',
+            label: t(fullThread ? 'page.restoreThread' : 'page.expandThread'), 'aria-pressed': fullThread,
+            onClick: () => setExpanded(v => !v)}) : null,
           jsx(Ghost, {icon: 'layout-sidebar-right-off', label: t('page.hidePanel'), onClick: () => showPanel(false)})
         ]}),
-        addView ? jsx(AddViewMenu, {p, setNotice, onClose: () => setAddView(false), onCreated: id => { setAddView(false); if (id) { setOpen(null); p.closeThread(); setTab(id); } }}) : null,
+        addView ? jsx(AddViewMenu, {p, setNotice, onClose: () => setAddView(false), onCreated: id => { setAddView(false); if (id) { closeThread(); setTab(id); } }}) : null,
         knownTab === 'context' ? jsx(ContextPanel, {ctx, p, attachments, onAttach: toggleAttach, setNotice, onOpenThread: openThread}) :
           currentView?.kind === 'schedules' ? jsx(SchedulesPanel, {p, setNotice}, currentView.id) :
-            open && isExternal(p.record(open)) && p.record(open)?.transport === 'acp' ? jsx(LiveThreadView, {p, k: open, setNotice, onBack: () => { setOpen(null); p.closeThread(); }}) :
-            open && isExternal(p.record(open)) ? jsx(ExternalThreadView, {p, k: open, setNotice, onBack: () => { setOpen(null); p.closeThread(); }}) :
-            open ? jsx(ThreadView, {p, k: open, onMain: returnToMain, attachments, onDrop: drop, setNotice, onBack: () => { setOpen(null); p.closeThread(); }}) :
+            open && isExternal(p.record(open)) && p.record(open)?.transport === 'acp' ? jsx(LiveThreadView, {p, k: open, setNotice, onBack: closeThread}, open) :
+            open && isExternal(p.record(open)) ? jsx(ExternalThreadView, {p, k: open, setNotice, onBack: closeThread}) :
+            open ? jsx(ThreadView, {p, k: open, onMain: returnToMain, attachments, onDrop: drop, setNotice, onBack: closeThread}) :
               jsx(ThreadList, {p, onOpen: openThread, view: currentView})
       ]}) : null
     ]}),

@@ -366,3 +366,56 @@ test('a transient events 404 stays local and clears when the thread recovers', a
     assert.deepEqual(notices,[]);
   } finally {cleanup();}
 });
+
+test('ACP conversation distinguishes sender, time, folded messages, tools and scroll position', async () => {
+  const events=[
+    {seq:1,kind:'user.message',at:'2026-12-15T17:27:46Z',data:{text:'Long '.repeat(650),from:'coordinator'}},
+    {seq:2,kind:'tool',data:{id:'test',status:'completed',title:'Review',output:'OK'}},
+    {seq:3,kind:'message.delta',data:{text:'Merci'}},
+    {seq:4,kind:'user.message',data:{from:'person',text:'En privé'}},
+  ];
+  const p={record:()=>({harness:'codex',transport:'acp',title:'Test'}),coordinatorLabel:'Jarvis',
+    liveEvents:async()=>({runs:[{run:{id:'r1',state:'completed'},events}]})};
+  const v=render(React.createElement(mod.LiveThreadView,{p,k:'thread-x',onBack(){},setNotice(){}}));
+  try {
+    const rows=await v.findAllByTestId('live-user');
+    assert.deepEqual(rows.map(r=>r.dataset.from),['coordinator','person']);
+    assert.equal(v.container.querySelectorAll('time').length,1);
+    assert.equal(v.container.querySelector('time').dateTime,events[0].at);
+    assert.equal(v.getByTestId('live-tool').open,false);
+    assert.equal(v.getByTestId('live-fold').dataset.open,'false');
+    fireEvent.click(v.getByText('Tout afficher'));
+    assert.equal(v.getByTestId('live-fold').dataset.open,'true');
+    fireEvent.click(v.getByText('Réduire'));
+    const scroll=v.getByTestId('live-scroll');
+    Object.defineProperties(scroll,{scrollHeight:{value:1400},clientHeight:{value:300}});
+    scroll.scrollTop=50;fireEvent.scroll(scroll);
+    assert.equal(scroll.scrollTop,50);
+    fireEvent.click(v.getByTestId('live-to-bottom'));
+    assert.ok(scroll.scrollTop>=1100);
+    assert.equal(v.queryByTestId('live-to-bottom'),null);
+  } finally {cleanup();}
+});
+
+test('group adjacent forwards only and keep internal blocks hidden across usage events',async()=>{
+  const events=[
+    {seq:1,kind:'user.message',data:{text:'A',from:'coordinator'}},
+    {seq:2,kind:'user.message',data:{text:'B',from:'coordinator'}},
+    {seq:3,kind:'user.message',data:{text:'C',from:'person'}},
+    {seq:4,kind:'user.message',data:{text:'D',from:'coordinator'}},
+    {seq:5,kind:'message.delta',data:{text:'210\n\n```hermes-st'}},
+    {seq:6,kind:'usage',data:{used:500}},
+    {seq:7,kind:'message.delta',data:{text:'atus\n{"state":"done"}\n```'}}
+  ];
+  const p={record:()=>({harness:'antigravity',transport:'acp',title:'Test'}),coordinatorLabel:'Jarvis',
+    liveEvents:async()=>({runs:[{run:{id:'r1',state:'completed'},events}]})};
+  const v=render(React.createElement(mod.LiveThreadView,{p,k:'thread-x',onBack(){},setNotice(){}}));
+  try {
+    await v.findByText('2 messages du chat du projet');
+    assert.equal(v.getAllByText('Jarvis').length,2);
+    assert.ok(v.getByText('Toi'));
+    assert.ok(v.getByText('Gems'));
+    assert.equal(v.getByTestId('live-text').textContent,'210');
+    assert.deepEqual(v.getAllByTestId('live-user').map(e=>e.textContent),['A','B','C','D']);
+  } finally {cleanup();}
+});
