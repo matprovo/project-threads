@@ -18,7 +18,7 @@ S=$(mktemp -d); git clone -q https://github.com/matprovo/project-threads "$S" &&
 cp $S/dashboard/plugin_api.py $S/dashboard/manifest.json $P/dashboard/
 cp $S/plugin.yaml $P/plugin.yaml
 mkdir -p $P/scripts $P/desktop $P/runner
-cp $S/scripts/pt_mandates.py $S/scripts/pt_harness*.py $S/scripts/pt_runner_client.py $S/scripts/pt_threads.py \
+cp $S/scripts/pt_mandates.py $S/scripts/pt_harness*.py $S/scripts/pt_claude_account.py $S/scripts/pt_runner_client.py $S/scripts/pt_threads.py \
    $S/scripts/pt_worktree.py $S/scripts/install-runner.sh $S/scripts/project-inbox.py $S/scripts/project-retour.py $P/scripts/
 chmod 755 $P/scripts/install-runner.sh
 (cd $S/runner && tar -cf - --exclude=node_modules --exclude=test .) | (cd $P/runner && tar -xf -)
