@@ -1231,6 +1231,7 @@ export const MESSAGES = {
     'cc.unavailable': 'Account list unavailable for this profile',
     'cc.unsupported': 'This Claude provider does not expose Hermes accounts',
     'cc.empty': 'No account',
+    'cc.connect': 'Connect Claude Code in Settings → Providers, then test the connection again. No thread started.',
     'cc.signedOut': 'Signed out',
     'cc.limited': 'Usage limit reached',
     'cc.noSelection': 'No unique active account',
@@ -2329,6 +2330,7 @@ export const MESSAGES = {
     'cc.unavailable': 'Liste des comptes indisponible pour ce profil',
     'cc.unsupported': 'Ce fournisseur Claude ne donne pas accès aux comptes Hermes',
     'cc.empty': 'Aucun compte',
+    'cc.connect': 'Connecte Claude Code dans Settings → Providers, puis teste la connexion de nouveau. Aucun fil lancé.',
     'cc.signedOut': 'Déconnecté',
     'cc.limited': 'Limite d’utilisation atteinte',
     'cc.noSelection': 'Aucun compte actif unique',
@@ -6509,6 +6511,7 @@ export function ClaudeConnection({h = host, bridge = desktopBridge, project, onB
     refresh();
     return () => { ++sequence.current; for (const stop of stops) stop?.(); };
   }, [h, bridge]);
+  const needsLogin = result?.state === 'empty' && result.loginUnavailable && !project?.defaults?.claude_binding;
   const signal = v => t(!result ? 'cc.checking' : v === true ? 'cc.yes' : v === false ? 'cc.no' : 'cc.unknown');
   return jsxs('section', {'data-testid': 'claude-connection', 'aria-label': 'Claude Code', style: {...S.col, gap: 6}, children: [
     jsx(SectionLabel, {children: 'Claude Code'}),
@@ -6520,7 +6523,7 @@ export function ClaudeConnection({h = host, bridge = desktopBridge, project, onB
       jsx('div', {children: t('cc.runner') + ' · ' + signal(result?.runner)}),
     ]}),
     result?.binding && !failed ? jsx(Note, {children: t(project?.defaults?.claude_binding === result.binding ? 'cc.bound' : 'cc.ready')})
-      : result ? jsx(Note, {tone: 'warn', children: t(result.mismatch || failed ? 'cc.mismatch' : 'cc.binding')}) : null,
+      : result ? jsx(Note, {tone: 'warn', children: t(needsLogin ? 'cc.connect' : result.mismatch || failed ? 'cc.mismatch' : 'cc.binding')}) : null,
     onBind && result?.binding && project?.defaults?.claude_binding !== result.binding
       ? jsx(Button, {size: 'sm', ...ND, disabled: saving, onClick: attach, children: t('cc.attach')}) : null,
     jsxs('div', {style: {display: 'flex', flexWrap: 'wrap', gap: 6}, children: [

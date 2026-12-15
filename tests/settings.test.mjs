@@ -161,6 +161,21 @@ test('Claude diagnostics use only the current profile, never select a standby ro
   for(const c of calls)assert.deepEqual([c.connectionId,c.profile,c.method,c.body],['conn-A','review','GET',undefined]);
 });
 
+test('an empty Hermes profile has no original Claude account to compare',async()=>{
+  const h={state:{profile:{get:()=> 'default'},connectionId:{get:()=> 'local'}}};
+  const bridge=()=>({api:async ({path,method})=>{
+    assert.equal(method,'GET');
+    return path.endsWith('/accounts')
+      ? {provider:'claude-subscription-directsdk-experimental',accounts:[]}
+      : {cli:true,runner:true,identity:{error:'claude_account.unavailable'}};
+  }});
+  const v=render(React.createElement(mod.ClaudeConnection,{h,bridge,project:{defaults:{harness:'claude-code'}}}));
+  await waitFor(()=>assert.match(v.container.textContent,/No account/));
+  assert.doesNotMatch(v.container.textContent,/original account/);
+  assert.match(v.container.textContent,/Connect Claude Code in Settings → Providers/);
+  assert.equal(v.queryByRole('button',{name:'Use this account for new threads'}),null);
+});
+
 test('Claude binding requires the same profile and active row, diagnostics do not save it',async()=>{
   const h={state:{profile:{get:()=> 'review'},connectionId:{get:()=> 'host-A'}}};
   const binding='a'.repeat(64);
