@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 if 'pt_harness' not in sys.modules:
@@ -87,10 +88,10 @@ class Detection(ClaudeBase):
 
     def test_missing_binary(self):
         conf = {'harnesses': {'engines': {'claude-code': {}}}}
-        # HOME isolated too: on a machine where Claude Code is really installed (~/.local/bin, npm, nvm),
-        # the usual install locations under the real HOME would find it.
-        st = H.adapter('claude-code', conf, {'PATH': str(self.home), 'HOME': str(self.home)}).status()
+        with patch.object(H, 'search_dirs', return_value=[str(self.home)]):
+            st = H.adapter('claude-code', conf, {'PATH': str(self.home)}).status()
         self.assertFalse(st['detect']['installed'])
+        self.assertEqual(st['detect']['reason'], 'not_found')
         self.assertEqual(st['auth']['state'], 'unknown')
 
 

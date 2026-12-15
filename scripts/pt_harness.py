@@ -317,6 +317,11 @@ def resolve(conf, project, bot, requested=None, availability=None) -> dict:
             return 'permission_level'
         return None
 
+    # Terminal authentication is never evidence of a Hermes-bound identity.
+    reason = ((availability.get(want) or {}).get('auth') or {}).get('reason')
+    if reason == 'claude_account.unsupported' and want == 'claude-code':
+        return {'harness': None, 'resolved_by': by, 'permission': perm, 'skipped': [],
+                'refused': {'harness': want, 'reason': reason}, 'decision': 'fail'}
     why = unavailable(want)
     if why is None:
         return {'harness': want, 'resolved_by': by, 'permission': engine_permission(want), 'skipped': [], 'refused': None, 'decision': 'run'}
@@ -663,6 +668,24 @@ def availability(conf, root: Path, max_age=STATUS_MAX_AGE, force=False, env=None
         opts = g['engines'].get(hid) or {}
         sig = json.dumps(opts, sort_keys=True)
         c = cached.get(hid)
+        # Check before probing, including on re-detect. A legacy cache can still claim
+        # that the terminal is signed in, even with auth_mode=api. Only stat the CLI.
+        try:
+            check_account(hid)
+        except AccountRefused as exc:
+            ad = adapter(hid, conf, env)
+            binary = ad.binary()
+            detected = {'installed': True, 'binary': binary, 'version': None} if binary else ad.not_found()
+            detected.pop('login', None)
+            auth = {'state': 'blocked', 'reason': exc.code, 'method': None}
+            if (not force and c and c.get('detect') == detected and c.get('auth') == auth
+                    and c.get('options_sig') == sig):
+                out[hid] = c
+                continue
+            out[hid] = {'detect': detected, 'auth': auth, 'manifest': ad.manifest(detected, auth, {}),
+                        'probed_at': now_iso(), 'options_sig': sig}
+            changed = True
+            continue
         try:
             fresh = c and c.get('options_sig') == sig and time.time() - _epoch(c.get('probed_at')) < max_age
         except (TypeError, ValueError):
@@ -695,6 +718,9 @@ def public_status(root: Path) -> dict:
         if not isinstance(e, dict):
             continue
         a = e.get('auth') or {}
+        # Never present a cached terminal login as the connected Hermes account.
+        if hid == 'claude-code' and a.get('reason') != 'claude_account.unsupported':
+            continue
         m = e.get('manifest') or {}
         d = e.get('detect') or {}
         engines[hid] = {'installed': bool(d.get('installed')), 'version': d.get('version'),

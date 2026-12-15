@@ -236,6 +236,9 @@ test('claude-code: refused at the socket before anything, whatever the request c
       assert.equal(r.status, 409);
       assert.equal(r.body.error, 'claude_account.unsupported');
     }
+    const malformed = await call(r0.sock, 'POST', '/turns', {run_path: runPath, project_dir: pdir,
+      thread: 't-claude', harness: ['claude-code'], cwd, prompt: 'hello'});
+    assert.equal(malformed.status, 422);
     assert.equal(fs.readFileSync(runPath, 'utf8'), before, 'run record untouched');
     assert.equal(r0.store.session(r0.store.threadKey(path.resolve(pdir), 't-claude')), null, 'no session');
     assert.equal(r0.threads.size, 0, 'no engine started');

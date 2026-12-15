@@ -1235,6 +1235,16 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                 if dry:
                     log('%s/%s: [dry-run] suite prête (%s)' % (pid, old_key, ref))
                     return 0
+                # Check before folding a placeholder or appending to the busy legacy queue.
+                try:
+                    HX.check_account(thread_harness(old), pj.parent, old_key)
+                except HX.AccountRefused as e:
+                    def blocked_existing(p, k=old_key, r=ref, code=e.code):
+                        _finish_delegation(p, r)
+                        p['threads'][k]['harness_block'] = {'state': 'blocked_auth', 'category': code, 'decision': 'fail'}
+                    write_project(pj, blocked_existing)
+                    continue
+
                 def fold(p, k=old_key, r=ref):
                     # The Desktop may have shown this follow-up as its own placeholder before the
                     # chantier was known: one chantier, one thread.
@@ -1340,8 +1350,8 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
             if old_key:
                 rec['continues_from'] = old_key
             # Live thread on the runner (ACP) when it serves this engine: chat, approvals, its own worktree.
-            rec['transport'] = HX.transport_for(harness, conf, data_root()) if res['decision'] == 'run' else 'print'
-            if rec['transport'] == 'acp' and WT is not None and (proj.get('security') or {}).get('worktrees', 'on') != 'off':
+            rec['transport'] = HX.transport_for(harness, conf, data_root())
+            if res['decision'] == 'run' and rec['transport'] == 'acp' and WT is not None and (proj.get('security') or {}).get('worktrees', 'on') != 'off':
                 try:
                     wt = WT.create(workdir, data_root(), pid, key, title)
                 except WT.WorktreeError as e:

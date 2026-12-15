@@ -131,6 +131,7 @@ export class Runner {
   // -- turns -------------------------------------------------------------------------------------
 
   validate(b) {
+    if (typeof b?.harness !== 'string') throw httpError(422, 'invalid engine');
     if (ACCOUNT_HARNESSES.has(b.harness)) throw httpError(409, 'claude_account.unsupported');
     const projectDir = path.resolve(String(b.project_dir || ''));
     if (!within(projectDir, this.root)) throw httpError(403, 'project_dir outside the data root');

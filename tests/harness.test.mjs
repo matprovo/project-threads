@@ -99,30 +99,6 @@ test('external engine: the Desktop hands the directive to the supervisor, create
   p.dispose();
 });
 
-test('Claude blocked: no launch promise, placeholder or native session even on a repeated directive',async()=>{
-  const f=fixture(SETTINGS,{bots:['alice'],defaults:{harness:'claude-code'}});
-  Object.assign(sdk.host,f.h);
-  const p=mod.createProjects(sdk.host,f.ctx);
-  try{
-    await p.load();await p.openMain();await p.send('main','Salut');
-    const first=f.sessions[p.record('main').session_id].messages[0].content;
-    assert.match(first,/compte Claude Code/);
-    assert.doesNotMatch(first,/chaque fil tourne|hermes-delegate/);
-    const count=()=>f.calls.filter(c=>c[1]==='session.create').length;
-    const before=count();
-    const send=seq=>f.emit({type:'message.complete',session_id:p.state.views.main.runtime,profile:'default',seq,
-      payload:{text:'```hermes-delegate\n{"chantier":"export","title":"Export","task":"Corrige."}\n```'}});
-    send(5);
-    await until(()=>p.state.delegations?.some(d=>/compte Claude Code/.test(d.error)));
-    send(6);
-    await new Promise(z=>setTimeout(z,50));
-    assert.equal(count(),before);
-    assert.equal(Object.keys(p.state.project.threads||{}).length,0);
-    assert.equal(p.state.delegations.length,1);
-    assert.ok(!p.state.delegations[0].handoff);
-  }finally{p.dispose();}
-});
-
 test('Hermes Native stays the default: same directive creates a real Hermes thread', async () => {
   const f=fixture({labels:{},default_bots:['alice']},{bots:['alice']});Object.assign(sdk.host,f.h);
   const p=mod.createProjects(sdk.host,f.ctx,(()=>{let i=0;return ()=>'natkey-'+(++i);})());
@@ -213,6 +189,30 @@ test('liveRows: a past approval shows its outcome; gated actions offer no "alway
   assert.equal(rows[0].open,false);assert.equal(rows[0].resolved.by,'timeout');
   assert.equal(rows[1].text,'ab');
   assert.equal(mod.liveMeta([{run:{id:'r1'},events:[{kind:'usage',data:{cost:{amount:0.5,currency:'USD'}}}]}]).cost,'0.50 USD');
+});
+
+test('Claude blocked: no launch promise, placeholder or native session even on a repeated directive',async()=>{
+  const f=fixture(SETTINGS,{bots:['alice'],defaults:{harness:'claude-code'}});
+  Object.assign(sdk.host,f.h);
+  const p=mod.createProjects(sdk.host,f.ctx);
+  try{
+    await p.load();await p.openMain();await p.send('main','Salut');
+    const first=f.sessions[p.record('main').session_id].messages[0].content;
+    assert.match(first,/compte Claude Code/);
+    assert.doesNotMatch(first,/chaque fil tourne|hermes-delegate/);
+    const count=()=>f.calls.filter(c=>c[1]==='session.create').length;
+    const before=count();
+    const send=seq=>f.emit({type:'message.complete',session_id:p.state.views.main.runtime,profile:'default',seq,
+      payload:{text:'```hermes-delegate\n{"chantier":"export","title":"Export","task":"Corrige."}\n```'}});
+    send(5);
+    await until(()=>p.state.delegations?.some(d=>/compte Claude Code/.test(d.error)));
+    send(6);
+    await new Promise(z=>setTimeout(z,50));
+    assert.equal(count(),before);
+    assert.equal(Object.keys(p.state.project.threads||{}).length,0);
+    assert.equal(p.state.delegations.length,1);
+    assert.ok(!p.state.delegations[0].handoff);
+  }finally{p.dispose();}
 });
 
 test('Claude ACP and legacy threads remain readable and refuse a follow-up without an account binding',async()=>{

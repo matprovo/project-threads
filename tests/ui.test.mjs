@@ -2676,8 +2676,8 @@ test('project memory: the coordinator remembers, new threads start with it, Cont
   await until(() => pc.state.views[key] && pc.state.views[key].running === false);
   f.emit({type: 'message.complete', session_id: pc.state.views[key].runtime, profile: 'alice', seq: 1, payload: {text: 'Fait.\n```hermes-memory\n{"remember":"Le build se lance avec make build."}\n```'}});
   await until(() => /make build/.test(f.files['MEMORY.md']?.text || ''));
-  // Context tab: list, add, forget
-  fireEvent.click(v.getByRole('button', {name: 'Retour aux fils'}));
+  // The model sees the memory update before React finishes opening the delegated thread.
+  fireEvent.click(await v.findByRole('button', {name: 'Retour aux fils'}));
   fireEvent.click(v.getByRole('tab', {name: /^Context/}));
   const sec = await waitFor(() => v.getByRole('region', {name: 'Mémoire du projet · MEMORY.md'}));
   assert.equal(within(sec).getAllByTestId('memory-item').length, 2);

@@ -78,6 +78,25 @@ class Rule(unittest.TestCase):
             H.check_account('claude-code')
         self.assertEqual((cm.exception.category, cm.exception.code), ('auth', CODE))
 
+    def test_legacy_terminal_status_is_never_used_or_refreshed(self):
+        env = Env()
+        root = env.root
+        conf = env.conf
+        opts = conf['harnesses']['engines']['claude-code']
+        opts['auth_mode'] = 'api'
+        cached = {'options_sig': json.dumps(opts, sort_keys=True), 'probed_at': H.now_iso(),
+                  'detect': {'installed': True}, 'auth': {'state': 'ok', 'method': 'api_key'}}
+        (root / H.STATUS_FILE).write_text(json.dumps({'engines': {'claude-code': cached}}))
+        self.assertNotIn('claude-code', H.public_status(root)['engines'])
+        for force in (False, True):
+            av = H.availability(conf, root, force=force, env={'HOME': str(root), 'PATH': os.environ['PATH']})
+            self.assertEqual(av['claude-code']['auth']['reason'], CODE)
+            self.assertTrue(av['claude-code']['detect']['installed'])
+            self.assertFalse((root / 'claude-argv.log').exists())
+            item = H.public_status(root)['engines']['claude-code']
+            self.assertFalse(item['login'])
+            self.assertEqual(item['auth']['state'], 'blocked')
+
     def test_no_private_hermes_function_no_token_no_folder(self):
         src = (SCRIPTS / 'pt_claude_account.py').read_text(encoding='utf-8')
         tree = ast.parse(src)
@@ -204,6 +223,26 @@ class SupervisorRefuses(TS.Supervisor):
         p['defaults'] = {'harness': 'claude-code'}
         pj.write_text(json.dumps(p))
 
+    def test_existing_busy_thread_cannot_queue_or_lose_its_identity(self):
+        self.directive()
+        for transport in ('print', 'acp'):
+            with self.subTest(transport=transport):
+                rec = {'harness': 'claude-code', 'transport': transport, 'status': 'active',
+                       'bot': 'default', 'chantier': 'export-csv',
+                       'harness_session': {'session_id': 'prior', 'account_id': 'original'},
+                       'pending_followups': [{'ref': 'prior', 'task': 'Prior message'}]}
+                self.write({'thread-prior': rec}, refs=[], chantiers={'export-csv': 'thread-prior'})
+                self.assertEqual(self.run_script(), 0)
+                p = self.proj()
+                self.assertEqual(list(p['threads']), ['thread-prior'])
+                saved = p['threads']['thread-prior']
+                self.assertEqual(saved['pending_followups'], rec['pending_followups'])
+                self.assertEqual(saved['harness_session'], rec['harness_session'])
+                self.assertEqual(saved['harness_block']['category'], CODE)
+                self.assertEqual(len(p['main']['delegated_refs']), 1)
+                self.assertNotIn('run', saved)
+                self.assertEqual(self.creates(), [])
+
     def test_new_thread_states_the_refusal_and_starts_nothing(self):
         self.directive()
         self.assertEqual(self.run_script(), 0)
@@ -215,9 +254,10 @@ class SupervisorRefuses(TS.Supervisor):
         self.assertNotIn('run', rec)
         self.assertFalse(rec.get('session_id'))
         self.assertFalse((self.root / 'projects' / 'demo' / 'runs').exists() and any((self.root / 'projects' / 'demo' / 'runs').iterdir()))
-        log = self.tmp / 'claude-argv.log'      # engine detection (--version/--help) may run; never a turn
+        self.assertEqual(rec['transport'], 'acp')
+        log = self.tmp / 'claude-argv.log'
         calls = [json.loads(l)['argv'] for l in log.read_text().splitlines()] if log.exists() else []
-        self.assertEqual([a for a in calls if '-p' in a or '--resume' in a], [], 'no Claude Code turn')
+        self.assertEqual(calls, [], 'no terminal login probe or Claude Code turn')
         self.assertEqual(self.creates(), [], 'no Hermes session either')
         self.assertEqual(len(p['main']['delegated_refs']), 1, 'the directive is consumed once, never retried')
         self.run_script()

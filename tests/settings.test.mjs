@@ -135,6 +135,105 @@ test('Harnesses: engines installed but not enabled are offered in one click, def
   await waitFor(()=>assert.equal(v.queryByTestId('detected-engines'),null));
 });
 
+test('Claude diagnostics use only the current profile, never select a standby row or pass through credentials',async()=>{
+  const scope={connectionId:'conn-A',profile:'review'};
+  const calls=[];
+  let accounts=[{state:'ready',id:'standby',label:'Other account'}];
+  const bridge={api:async req=>{
+    calls.push(req);
+    if(req.path==='/api/plugins/hermes-projects/claude-connection')return {cli:true,runner:false};
+    if(req.path==='/api/providers/oauth/claude-subscription-directsdk-experimental/accounts')return {provider:'claude-subscription-directsdk-experimental',accounts};
+    throw Error('unexpected endpoint');
+  }};
+  const check=()=>mod.readClaudeConnection(bridge,scope);
+  assert.deepEqual(await check(),{state:'noSelection',cli:true,runner:false,account:null});
+  accounts.push({id:'row-a',label:'Account A',state:'active',privateField:'hidden'});
+  assert.deepEqual(await check(),{state:'active',cli:true,runner:false,account:'Account A'});
+  accounts.push({id:'row-b',state:'active'});
+  assert.equal((await check()).state,'noSelection');
+  accounts=[{id:'row-b',state:'signed_out'}];
+  assert.equal((await check()).state,'signedOut');
+  accounts=[{id:'row-b',state:'rate_limited'}];
+  assert.equal((await check()).state,'limited');
+  accounts=[];
+  assert.equal((await check()).state,'empty');
+  assert.equal(calls.length,12);
+  for(const c of calls)assert.deepEqual([c.connectionId,c.profile,c.method,c.body],['conn-A','review','GET',undefined]);
+});
+
+test('Claude account unavailable: no login or profile fallback, retry reads only and links to Providers',async()=>{
+  const calls=[],routes=[];
+  const h={state:{profile:{get:()=> 'review'},connectionId:{get:()=> 'remote'}},navigate:x=>routes.push(x)};
+  const api=async req=>{
+    calls.push(req);
+    if(req.path.endsWith('/accounts'))throw Error('400 private error');
+    return {cli:true,runner:true};
+  };
+  const v=render(React.createElement(mod.ClaudeConnection,{h,bridge:()=>({api})}));
+  await waitFor(()=>assert.match(v.container.textContent,/Account list unavailable/));
+  assert.match(v.container.textContent,/CLI detected · Yes/);
+  assert.match(v.container.textContent,/ACP runner ready · Yes/);
+  assert.match(v.container.textContent,/cannot bind/);
+  assert.doesNotMatch(v.container.textContent,/private error|claude auth login/);
+  fireEvent.click(v.getByRole('button',{name:'Test connection'}));
+  await waitFor(()=>assert.equal(calls.length,4));
+  assert.ok(calls.every(c=>c.method==='GET'&&c.profile==='review'&&c.connectionId==='remote'));
+  fireEvent.click(v.getByRole('button',{name:'Settings → Providers'}));
+  assert.deepEqual(routes,['/settings?tab=providers']);
+});
+
+test('profile switch invalidates a late account list from the previous profile',async()=>{
+  let notify,release,current='one';
+  const h={state:{profile:{get:()=>current,listen:fn=>{notify=fn;return ()=>{};}}}};
+  const bridge=()=>({api:async ({path,profile})=>{
+    if(!path.endsWith('/accounts'))return {cli:true,runner:false};
+    if(profile==='one')await new Promise(r=>{release=r;});
+    return {provider:'claude-subscription-directsdk-experimental',accounts:[{state:'active',id:'row-'+profile}]};
+  }});
+  const v=render(React.createElement(mod.ClaudeConnection,{h,bridge}));
+  await waitFor(()=>assert.ok(release));
+  current='two';notify();
+  await waitFor(()=>assert.match(v.container.textContent,/row-two/));
+  release();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.doesNotMatch(v.container.textContent,/row-one/);
+  assert.match(v.container.textContent,/row-two/);
+});
+
+test('unsupported provider and missing profile fail closed without a root-profile request',async()=>{
+  let count=0;
+  const bridge={api:async ({path})=>{
+    count++;
+    if(path.endsWith('/accounts'))throw Object.assign(new Error('no login'),{status:400});
+    return {cli:true,runner:false};
+  }};
+  assert.equal((await mod.readClaudeConnection(bridge,{})).state,'unavailable');
+  assert.equal(count,0);
+  const verdict=await mod.readClaudeConnection(bridge,{profile:'default'});
+  assert.deepEqual(verdict,{state:'unsupported',account:null,cli:true,runner:false});
+  assert.equal(count,2);
+});
+
+test('Claude uses the focused session owner and never falls through to the window on ambiguous owners',async()=>{
+  let owner={connectionId:'remote-A',profile:'default'},notify;
+  const calls=[];
+  const h={state:{connectionId:{get:()=> 'local'},profile:{get:()=>'default'},
+    focusedSessionOwner:{get:()=>owner,listen:fn=>{notify=fn;return ()=>{};}}}};
+  const api=async req=>{
+    calls.push(req);
+    return req.path.endsWith('/accounts')?{provider:'claude-subscription-directsdk-experimental',
+      accounts:[{state:'active',id:req.connectionId}]}:{cli:true,runner:false};
+  };
+  const v=render(React.createElement(mod.ClaudeConnection,{h,bridge:()=>({api})}));
+  await waitFor(()=>assert.match(v.container.textContent,/remote-A/));
+  owner={connectionId:'remote-B',profile:'default'};notify();
+  await waitFor(()=>assert.match(v.container.textContent,/remote-B/));
+  owner=null;notify();
+  await waitFor(()=>assert.match(v.container.textContent,/Account list unavailable/));
+  assert.doesNotMatch(v.container.textContent,/remote-A|remote-B/);
+  assert.deepEqual(calls.map(c=>c.connectionId),['remote-A','remote-A','remote-B','remote-B']);
+});
+
 test('another agent active: a "Plugin not found" 404 is retried on Hermes root profile through the native bridge',async()=>{
   const calls=[];
   const ctx={rest:async(path)=>{if(path==='/boom')throw Error('500: kaput');throw Error('Error invoking remote method \'hermes:api\': Error: 404: {"detail":"Plugin not found"}');}};
@@ -724,103 +823,4 @@ test('création de projet : le moteur se choisit dans le formulaire (Native + mo
   await mod.createProject(ctx, 'Autre', '');
   assert.equal('engine' in bodies[1], false, 'empty = install default');
   mod.applySettings({});
-});
-
-test('Claude diagnostics use only the current profile, never select a standby row or pass through credentials',async()=>{
-  const scope={connectionId:'conn-A',profile:'review'};
-  const calls=[];
-  let accounts=[{state:'ready',id:'standby',label:'Other account'}];
-  const bridge={api:async req=>{
-    calls.push(req);
-    if(req.path==='/api/plugins/hermes-projects/claude-connection')return {cli:true,runner:false};
-    if(req.path==='/api/providers/oauth/claude-subscription-directsdk-experimental/accounts')return {provider:'claude-subscription-directsdk-experimental',accounts};
-    throw Error('unexpected endpoint');
-  }};
-  const check=()=>mod.readClaudeConnection(bridge,scope);
-  assert.deepEqual(await check(),{state:'noSelection',cli:true,runner:false,account:null});
-  accounts.push({id:'row-a',label:'Account A',state:'active',privateField:'hidden'});
-  assert.deepEqual(await check(),{state:'active',cli:true,runner:false,account:'Account A'});
-  accounts.push({id:'row-b',state:'active'});
-  assert.equal((await check()).state,'noSelection');
-  accounts=[{id:'row-b',state:'signed_out'}];
-  assert.equal((await check()).state,'signedOut');
-  accounts=[{id:'row-b',state:'rate_limited'}];
-  assert.equal((await check()).state,'limited');
-  accounts=[];
-  assert.equal((await check()).state,'empty');
-  assert.equal(calls.length,12);
-  for(const c of calls)assert.deepEqual([c.connectionId,c.profile,c.method,c.body],['conn-A','review','GET',undefined]);
-});
-
-test('Claude account unavailable: no login or profile fallback, retry reads only and links to Providers',async()=>{
-  const calls=[],routes=[];
-  const h={state:{profile:{get:()=> 'review'},connectionId:{get:()=> 'remote'}},navigate:x=>routes.push(x)};
-  const api=async req=>{
-    calls.push(req);
-    if(req.path.endsWith('/accounts'))throw Error('400 private error');
-    return {cli:true,runner:true};
-  };
-  const v=render(React.createElement(mod.ClaudeConnection,{h,bridge:()=>({api})}));
-  await waitFor(()=>assert.match(v.container.textContent,/Account list unavailable/));
-  assert.match(v.container.textContent,/CLI detected · Yes/);
-  assert.match(v.container.textContent,/ACP runner ready · Yes/);
-  assert.match(v.container.textContent,/cannot bind/);
-  assert.doesNotMatch(v.container.textContent,/private error|claude auth login/);
-  fireEvent.click(v.getByRole('button',{name:'Test connection'}));
-  await waitFor(()=>assert.equal(calls.length,4));
-  assert.ok(calls.every(c=>c.method==='GET'&&c.profile==='review'&&c.connectionId==='remote'));
-  fireEvent.click(v.getByRole('button',{name:'Settings → Providers'}));
-  assert.deepEqual(routes,['/settings?tab=providers']);
-});
-
-test('profile switch invalidates a late account list from the previous profile',async()=>{
-  let notify,release,current='one';
-  const h={state:{profile:{get:()=>current,listen:fn=>{notify=fn;return ()=>{};}}}};
-  const bridge=()=>({api:async ({path,profile})=>{
-    if(!path.endsWith('/accounts'))return {cli:true,runner:false};
-    if(profile==='one')await new Promise(r=>{release=r;});
-    return {provider:'claude-subscription-directsdk-experimental',accounts:[{state:'active',id:'row-'+profile}]};
-  }});
-  const v=render(React.createElement(mod.ClaudeConnection,{h,bridge}));
-  await waitFor(()=>assert.ok(release));
-  current='two';notify();
-  await waitFor(()=>assert.match(v.container.textContent,/row-two/));
-  release();
-  await new Promise(resolve=>setImmediate(resolve));
-  assert.doesNotMatch(v.container.textContent,/row-one/);
-  assert.match(v.container.textContent,/row-two/);
-});
-
-test('unsupported provider and missing profile fail closed without a root-profile request',async()=>{
-  let count=0;
-  const bridge={api:async ({path})=>{
-    count++;
-    if(path.endsWith('/accounts'))throw Object.assign(new Error('no login'),{status:400});
-    return {cli:true,runner:false};
-  }};
-  assert.equal((await mod.readClaudeConnection(bridge,{})).state,'unavailable');
-  assert.equal(count,0);
-  const verdict=await mod.readClaudeConnection(bridge,{profile:'default'});
-  assert.deepEqual(verdict,{state:'unsupported',account:null,cli:true,runner:false});
-  assert.equal(count,2);
-});
-
-test('Claude uses the focused session owner and never falls through to the window on ambiguous owners',async()=>{
-  let owner={connectionId:'remote-A',profile:'default'},notify;
-  const calls=[];
-  const h={state:{connectionId:{get:()=> 'local'},profile:{get:()=>'default'},
-    focusedSessionOwner:{get:()=>owner,listen:fn=>{notify=fn;return ()=>{};}}}};
-  const api=async req=>{
-    calls.push(req);
-    return req.path.endsWith('/accounts')?{provider:'claude-subscription-directsdk-experimental',
-      accounts:[{state:'active',id:req.connectionId}]}:{cli:true,runner:false};
-  };
-  const v=render(React.createElement(mod.ClaudeConnection,{h,bridge:()=>({api})}));
-  await waitFor(()=>assert.match(v.container.textContent,/remote-A/));
-  owner={connectionId:'remote-B',profile:'default'};notify();
-  await waitFor(()=>assert.match(v.container.textContent,/remote-B/));
-  owner=null;notify();
-  await waitFor(()=>assert.match(v.container.textContent,/Account list unavailable/));
-  assert.doesNotMatch(v.container.textContent,/remote-A|remote-B/);
-  assert.deepEqual(calls.map(c=>c.connectionId),['remote-A','remote-A','remote-B','remote-B']);
 });
