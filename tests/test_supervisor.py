@@ -212,6 +212,22 @@ class Supervisor(Base):
         self.assertEqual(self.creates(), [])
         self.assertIn('passe précédente encore en cours', (self.root / 'retour.log').read_text())
 
+    def test_a_kick_waits_for_the_running_pass_instead_of_being_dropped(self):
+        # A kick (or a finished external turn) that lands during another pass used to be dropped until
+        # the next cron pass, minutes later: with --wait-lease it runs right after that pass.
+        import subprocess, threading
+        self.directive()
+        holder = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        lease = {'holder': 'supervisor', 'pid': holder.pid, 'host': os.uname().nodename,
+                 'heartbeat_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
+        (self.root / 'supervisor.lease').write_text(json.dumps(lease))
+        threading.Timer(1.0, lambda: (holder.kill(), holder.wait())).start()
+        t0 = time.monotonic()
+        self.run_script('--once-project', 'demo', '--wait-lease', '20')
+        self.assertLess(time.monotonic() - t0, 15)
+        self.assertEqual(len(self.creates()), 1, 'started once the other pass ended')
+        self.assertNotIn('passe précédente encore en cours', (self.root / 'retour.log').read_text())
+
     def test_prompt_markers_match_the_desktop_catalogue(self):
         from importlib import util
         spec = util.spec_from_file_location('retour_p', SCRIPT)

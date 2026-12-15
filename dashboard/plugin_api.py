@@ -2111,6 +2111,12 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                 return None
             return fh.read(limit).decode('utf-8', 'replace')
 
+    def _exists(rfd, name):
+        try:
+            return stat.S_ISREG(os.stat(name, dir_fd=rfd, follow_symlinks=False).st_mode)
+        except OSError:
+            return False
+
     @router.get('/projects/{project}/runs/{run}')
     def run_get(project: str, run: str):
         if HX is None or not RUN_RE.fullmatch(run):
@@ -2130,6 +2136,11 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                     events.append(json.loads(line))
                 except ValueError:
                     pass
+            # Between two supervisor passes the record lags: the wrapper's own pid/exit files say
+            # whether the engine already runs or already ended (shown, never written back).
+            live = getattr(HX, 'live_state', None)
+            if live is not None:
+                rec = {**rec, 'state': live(rec, _exists(rfd, run + '.pid'), _exists(rfd, run + '.exit'))}
             out = HX.public_run(rec, events)
             out['cancel_marked'] = _read_small(rfd, run + '.cancel') is not None
             return out
@@ -2153,7 +2164,7 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
             return {'run': run, 'cancel': 'requested'}
         return with_runs(_pid(project), mark)
 
-    # Start now instead of waiting for the next supervisor pass (cron every 2 minutes): the Desktop asks
+    # Start now instead of waiting for the next supervisor pass (cron every 2-3 minutes): the Desktop asks
     # right after it hands a thread to an external engine, or queues a message for one. It runs the SAME
     # one-shot pass as the cron (scripts/project-retour.py --once-project), detached: the supervisor
     # lease and the delegation registry keep a thread from starting twice; the cron stays the safety net.
@@ -2172,7 +2183,9 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
             _KICKS[pid] = now
         env = {**os.environ, 'HERMES_PROJECTS_HOME': str(base.parent)}
         try:
-            proc = _spawn([sys.executable, str(script), '--once-project', pid], env)
+            # --wait-lease: a kick that lands during another pass (a cron pass, or the one a finished turn
+            # started) waits for it instead of being dropped until the next cron pass.
+            proc = _spawn([sys.executable, str(script), '--once-project', pid, '--wait-lease', str(KICK_WAIT_LEASE)], env)
         except OSError as e:
             return {'started': False, 'reason': 'spawn-failed', 'error': str(e)[:200]}
         threading.Thread(target=proc.wait, daemon=True).start()     # reaped, never a zombie
@@ -2191,6 +2204,7 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
 
 
 KICK_GAP = 5.0
+KICK_WAIT_LEASE = 180
 _KICKS: dict = {}
 _KICK_LOCK = threading.Lock()
 

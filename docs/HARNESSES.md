@@ -80,6 +80,26 @@ Hermes du coordinateur n'est jamais modifié.
 - Backend : `GET /api/plugins/hermes-projects/harnesses` (lecture du cache), `POST …/harnesses/probe`
   (sondage forcé, aucune tâche lancée).
 
+## Délai entre la délégation et le résultat (0.9.5)
+
+Mesuré sur le GX10 (0.9.4, projet de recette, 7 tours Claude Code le 14 déc.) : le moteur lui-même
+répondait en **2 à 12 s**, mais un tour attendait jusqu'à ~3 min avant d'être lancé (passe cron) puis
+~3 min de plus, déjà fini, avant d'être réglé et rapporté (passe cron suivante).
+
+- **Lancement** : le Desktop demande une passe tout de suite (`POST …/supervisor/kick`, relancée à 6, 15
+  et 40 s tant que le fil attend). Une passe déjà en cours ne fait plus perdre la demande : `--wait-lease`
+  attend sa fin au lieu d'abandonner jusqu'au cron. Sans la route (backend pas rechargé), le fil le dit.
+- **Fin du tour** : le wrapper (`pt_harness.py exec`) lance lui-même la passe du projet dès que le moteur
+  sort (`on_exit`, jamais montré au Desktop) : réglage + rapport au coordinateur sans attendre le cron.
+- **Pendant le tour** : la route du run lit les fichiers du wrapper (`.pid`, `.exit`) et montre « en
+  cours » puis « terminé, envoi du résultat » au lieu de « démarrage » ; rien n'est réécrit.
+- **Desktop** : relit `project.json` (seul) toutes les 3 s tant qu'un fil externe démarre ou tourne, et
+  affiche le temps écoulé.
+- **Détection des moteurs** (`--version`, `auth status`, `--help`, ~4-5 s mesurés) : refaite par la passe
+  cron avant que le cache n'expire, donc plus sur le chemin d'une délégation. Mêmes garde-fous
+  (abonnement, connexion), cache toujours ≤ 10 min.
+- Le cron reste le filet de sécurité ; un seul passage à la fois (bail du superviseur).
+
 ## Claude Code CLI (`claude-code`)
 
 Module `scripts/pt_harness_claude.py`. Niveau « run » : un processus `claude -p --output-format stream-json --verbose`

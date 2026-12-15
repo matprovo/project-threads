@@ -11,8 +11,12 @@ const {host, ROUTES_AREA, SIDEBAR_NAV_AREA, Button, Textarea, Codicon, MessageTe
 import {Component, createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {jsx, jsxs} from 'react/jsx-runtime';
 
-const KICK_DEBOUNCE_MS = 1500, KICK_RETRY_MS = 15000;
-export const VERSION = '0.9.4';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+// Retries stay above the backend's 5 s gap between two kicks of a project (a closer one is dropped).
+const KICK_DEBOUNCE_MS = 1000, KICK_RETRY_MS = [6000, 15000, 40000];
+// While an external thread starts or runs, project.json is reread this often (the supervisor writes the
+// run, its end and the result there; the Desktop used to see them only at its next own write).
+export const EXTERNAL_POLL_MS = 3000;
+export const VERSION = '0.9.5';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -475,6 +479,8 @@ export const MESSAGES = {
     'ext.notExternal': 'This thread does not run on an external engine.',
     'ext.noSessionYet': 'The engine has not started this thread yet: write to the coordinator for now.',
     'ext.followUp': 'To continue, write to the coordinator: the same workstream resumes this same session.',
+    'ext.st.finishing': 'finished, sending the result', 'ext.elapsed': '{state} · {s} s',
+    'ext.cronOnly': 'This backend cannot start it right away (not reloaded since 0.9.4): the Project Threads background task starts it at its next pass, within about 3 minutes.',
     'ext.st.queued': 'queued', 'ext.st.starting': 'starting', 'ext.st.running': 'running', 'ext.st.completed': 'finished',
     'ext.st.failed': 'failed', 'ext.st.canceled': 'stopped', 'ext.st.interrupted': 'interrupted', 'ext.st.blocked_auth': 'sign-in required',
     'ext.st.blocked_quota': 'usage limit reached', 'ext.st.harness_unavailable': 'engine unavailable', 'ext.st.unknown': 'unknown state',
@@ -1537,6 +1543,8 @@ export const MESSAGES = {
     'ext.notExternal': 'Ce fil ne tourne pas sur un moteur externe.',
     'ext.noSessionYet': 'Le moteur n’a pas encore démarré ce fil : écris au coordinateur pour l’instant.',
     'ext.followUp': 'Pour continuer, écris au coordinateur : le même chantier reprend cette même session.',
+    'ext.st.finishing': 'terminé, envoi du résultat', 'ext.elapsed': '{state} · {s} s',
+    'ext.cronOnly': 'Ce backend ne peut pas le lancer tout de suite (pas rechargé depuis la 0.9.4) : la tâche de fond Project Threads le lance à son prochain passage, d’ici 3 minutes environ.',
     'ext.st.queued': 'en file', 'ext.st.starting': 'démarrage', 'ext.st.running': 'en cours', 'ext.st.completed': 'terminé',
     'ext.st.failed': 'échec', 'ext.st.canceled': 'arrêté', 'ext.st.interrupted': 'interrompu', 'ext.st.blocked_auth': 'connexion requise',
     'ext.st.blocked_quota': 'limite d’usage atteinte', 'ext.st.harness_unavailable': 'moteur indisponible', 'ext.st.unknown': 'état inconnu',
@@ -2826,18 +2834,23 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   // Start an external thread NOW (the cron pass stays the safety net): one request shortly after the
   // delegations of a turn, then once more if a thread is still waiting (the coordinator's answer may not
   // be stored yet). An older backend without the route: ignored, the next pass starts it.
-  let kickTimer = null, kickRetry = null;
+  // The answer of the kick is kept (state.kick): when this backend has no kick route (not reloaded since
+  // 0.9.4), the thread view says honestly that the background task starts it at its next pass.
+  let kickTimer = null, kickRetries = [];
+  const waitingExternal = () => Object.values(state.project?.threads || {}).some(r => r && isExternal(r) && ((r.status === 'creating' && !r.run) || (r.pending_followups || []).length));
+  function kickOnce() {
+    return rest('/projects/' + projectId + '/supervisor/kick', {method: 'POST', body: {}})
+      .then(r => { if (r?.started || r?.reason === 'recent') state.kick = {ok: true, at: Date.now()}; else if (r?.reason) state.kick = {ok: false, reason: r.reason, at: Date.now()}; emit(); })
+      .catch(e => { state.kick = {ok: false, reason: /404|not found/i.test(String(e?.status || e?.message || e)) ? 'no-route' : 'error', at: Date.now()}; emit(); });
+  }
   function kickSupervisor() {
     clearTimeout(kickTimer);
     kickTimer = setTimeout(() => {
       if (disposed) return;
-      rest('/projects/' + projectId + '/supervisor/kick', {method: 'POST', body: {}}).catch(() => {});
-      clearTimeout(kickRetry);
-      kickRetry = setTimeout(() => {
-        if (disposed) return;
-        const waiting = Object.values(state.project?.threads || {}).some(r => r && isExternal(r) && ((r.status === 'creating' && !r.run) || (r.pending_followups || []).length));
-        if (waiting) rest('/projects/' + projectId + '/supervisor/kick', {method: 'POST', body: {}}).catch(() => {});
-      }, KICK_RETRY_MS);
+      kickOnce();
+      kickRetries.forEach(clearTimeout);
+      // Again while a thread still waits (the coordinator's answer may not be stored yet at the first one).
+      kickRetries = KICK_RETRY_MS.map(ms => setTimeout(() => { if (!disposed && waitingExternal()) kickOnce(); }, ms));
     }, KICK_DEBOUNCE_MS);
   }
   async function rest(path, opts) {
@@ -3681,6 +3694,23 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     openKanban: () => { if (typeof h?.navigate !== 'function') return false; h.navigate('/kanban'); return true; },
     // External engine run of a thread: read-only state, and a stop request the supervisor applies.
     runInfo: async key => { const r = record(key); return r?.run ? rest('/projects/' + projectId + '/runs/' + r.run) : null; },
+    // While an external thread starts or runs: reread project.json only (never CONTEXT/MEMORY, which an
+    // editor may hold), in the write queue, so the run, its state and its result show within seconds.
+    pollExternal: () => {
+      if (disposed || !qualified || !Object.values(state.project?.threads || {}).some(r => r && isExternal(r) && (r.status === 'creating' || r.status === 'active' || (r.pending_followups || []).length))) return Promise.resolve(false);
+      const run = queue.then(async () => {
+        const f = await rest('/projects/' + projectId + '/files/project.json');
+        if (!f || typeof f.text !== 'string' || f.text === state.files['project.json']?.text) return false;
+        state.files = {...state.files, 'project.json': f};
+        const parsed = parseProject();
+        if (!parsed) return false;
+        state.project = normalize(parsed); emit();
+        return true;
+      });
+      queue = run.catch(() => {});
+      return run.catch(() => false);
+    },
+    kickState: () => state.kick || null,
     // Écrire directement dans un fil sur moteur externe : la consigne est mise en file dans le fil
     // (pending_followups, même file que le coordinateur) ; la tâche de fond la lance en REPRENANT la
     // même session du moteur (--resume), une exécution à la fois, jamais deux fois (retirée de la file
@@ -6586,7 +6616,7 @@ export function CoordinatorBotPicker({p, setNotice}) {
 
 // Thread run by an external engine: its state, provider session and result, read from the run the
 // supervisor keeps. Follow-ups go through the coordinator (same chantier → same provider session).
-const RUN_STATES = ['queued', 'starting', 'running', 'completed', 'failed', 'canceled', 'interrupted', 'blocked_auth', 'blocked_quota', 'harness_unavailable', 'unknown'];
+const RUN_STATES = ['queued', 'starting', 'running', 'finishing', 'completed', 'failed', 'canceled', 'interrupted', 'blocked_auth', 'blocked_quota', 'harness_unavailable', 'unknown'];
 const DECLARED_TONE = {done: 'muted', waiting: 'warn', blocked: 'bad', review: 'good'};
 export function ExternalThreadView({p, k, onBack, setNotice}) {
   const rec = p.record(k);
@@ -6595,10 +6625,18 @@ export function ExternalThreadView({p, k, onBack, setNotice}) {
   useEffect(() => {
     let off = false;
     p.runInfo(k).then(r => { if (!off) setRun(r); }).catch(e => { if (!off) setRun({error: {message: e.message || String(e)}}); });
-    const timer = setTimeout(() => setTick(x => x + 1), 5000);
+    const busy = rec?.status === 'creating' || rec?.status === 'active';
+    const timer = setTimeout(() => setTick(x => x + 1), busy ? 2000 : 5000);
     return () => { off = true; clearTimeout(timer); };
   }, [k, rec?.run, rec?.status, tick]);
+  // The run record may be older than the thread (a settled earlier turn while a new one is queued).
   const state = run?.state || (rec?.harness_block ? rec.harness_block.state : '') || (rec?.status === 'creating' ? 'starting' : '');
+  // Seconds since this turn was handed over, while it starts or runs: the person sees it move.
+  const since = Date.parse(run?.started_at || rec?.created_at || '');
+  const elapsed = ['starting', 'running', 'finishing'].includes(state) && Number.isFinite(since) ? Math.max(0, Math.round((Date.now() - since) / 1000)) : null;
+  const stateText = RUN_STATES.includes(state) ? t('ext.st.' + state) : (state || t('ext.st.unknown'));
+  const kick = p.kickState?.();
+  const cronOnly = state === 'starting' && !rec?.run && kick && kick.ok === false && kick.reason === 'no-route';
   const session = run?.session_id || rec?.harness_session?.session_id || '';
   // The answer as text: the ```hermes-status``` block (and any other plugin block) is never shown raw,
   // its state and note become one readable line.
@@ -6614,7 +6652,8 @@ export function ExternalThreadView({p, k, onBack, setNotice}) {
       run?.cancelable && !run?.cancel_marked ? jsx(Ghost, {icon: 'debug-stop', onClick: () => p.cancelRun(k).then(() => setTick(x => x + 1)).catch(e => setNotice(e.message)), children: t('thread.stop')}) : null
     ]}),
     jsxs('div', {style: {padding: '8px 16px', display: 'flex', flexDirection: 'column', gap: 6, ...S.small}, children: [
-      jsx('div', {role: 'status', 'data-testid': 'run-state', children: t('ext.state', {engine: engineLabel(rec?.harness), state: RUN_STATES.includes(state) ? t('ext.st.' + state) : (state || t('ext.st.unknown'))})}),
+      jsx('div', {role: 'status', 'data-testid': 'run-state', children: t('ext.state', {engine: engineLabel(rec?.harness), state: elapsed == null ? stateText : t('ext.elapsed', {state: stateText, s: elapsed})})}),
+      cronOnly ? jsx('div', {'data-testid': 'run-cron-only', style: S.muted, children: t('ext.cronOnly')}) : null,
       session ? jsx('div', {style: S.muted, children: t('ext.session', {id: session})}) : null,
       rec?.continues_from ? jsx('div', {style: S.muted, children: t('ext.continues', {title: p.record(rec.continues_from)?.title || rec.continues_from})}) : null,
       run?.cancel_marked && !['completed', 'failed', 'canceled', 'interrupted'].includes(state) ? jsx('div', {style: S.muted, children: t('ext.cancelAsked')}) : null,
@@ -7044,6 +7083,8 @@ function ProjectView({ctx, p, onBack}) {
     const h = setInterval(() => { Promise.resolve(p.drainReports?.()).then(n => n ? 0 : p.drainInbox()).catch(() => {}); }, 15000);
     return () => clearInterval(h);
   }, [p, inboxOn]);
+  // External engines: the supervisor writes their run and result in project.json; reread it while one starts or runs.
+  useEffect(() => { const h = setInterval(() => { Promise.resolve(p.pollExternal?.()).catch(() => {}); }, EXTERNAL_POLL_MS); return () => clearInterval(h); }, [p]);
   // Turns stopped by a usage limit continue on their own (Settings → General → Usage limits).
   useEffect(() => { const h = setInterval(() => { Promise.resolve(p.resumeLimited?.()).catch(() => {}); }, 60000); return () => clearInterval(h); }, [p]);
   const st = p.state, main = st.views.main;

@@ -190,6 +190,33 @@ class Runs(unittest.TestCase):
         self.assertEqual(end['state'], 'canceled')
         self.assertEqual(H.cancel(self.pdir, run['id']), 'already_ended')
 
+    def test_finished_turn_starts_the_supervisor_pass_at_once(self):
+        # Measured on the GX10 (0.9.4): a Claude Code turn ended in 2-12 s, then waited ~3 min, finished,
+        # for the next cron pass. The wrapper now starts the pass itself as soon as the engine exits.
+        marker = self.tmp / 'on-exit.txt'
+        hook = [sys.executable, '-c', 'import sys,time; open(sys.argv[1], "w").write(str(time.time()))', str(marker)]
+        run = self.start('ok', on_exit=hook)
+        self.assertNotIn('on_exit', H.public_run(H.load_run(self.pdir, run['id'])), 'never shown to the Desktop')
+        exitf = self.pdir / 'runs' / (run['id'] + '.exit')
+        deadline = time.time() + 15
+        while time.time() < deadline and not marker.exists():
+            time.sleep(0.05)
+        self.assertTrue(marker.exists(), 'the hook ran without any supervisor pass')
+        self.assertTrue(exitf.exists())
+        self.assertLess(float(marker.read_text()) - exitf.stat().st_mtime, 3.0, 'right after the exit record')
+
+    def test_bad_on_exit_is_ignored(self):
+        run = self.start('ok', on_exit='rm -rf /')
+        self.assertNotIn('on_exit', H.load_run(self.pdir, run['id']))
+        self.assertEqual(wait_end(self.pdir, run['id'], self.ad)['state'], 'completed')
+
+    def test_live_state_between_two_passes(self):
+        self.assertEqual(H.live_state({'state': 'starting'}, False, False), 'starting')
+        self.assertEqual(H.live_state({'state': 'starting'}, True, False), 'running')
+        self.assertEqual(H.live_state({'state': 'running'}, True, True), 'finishing')
+        self.assertEqual(H.live_state({'state': 'completed'}, True, True), 'completed')
+        self.assertFalse(H.public_run({'id': 'r-1', 'state': 'finishing'})['cancelable'])
+
     def test_lost_process_is_unknown_and_never_relaunched(self):
         rid = 'r-' + '0' * 12
         H.save_run(self.pdir, {'id': rid, 'state': 'running', 'pid': 999999, 'wrapper_pid': 999998,
