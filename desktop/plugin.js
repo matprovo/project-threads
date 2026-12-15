@@ -7414,7 +7414,8 @@ export function LiveThreadView({p, k, onBack, setNotice}) {
   const rowCount = rows.length + (data.queue || []).length;
   useEffect(() => {
     if (stick.current) toBottom();
-    else if (rowCount > shown.current) setFresh(true);
+    // The first history can paint before this effect runs. Scrolling it is not a new reply.
+    else if (shown.current > 0 && rowCount > shown.current) setFresh(true);
     shown.current = rowCount;
   }, [data]);
   return jsxs('div', {'data-testid': 'live-thread', style: {...S.col, flex: 1, minHeight: 0}, children: [
