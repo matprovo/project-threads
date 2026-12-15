@@ -1897,10 +1897,13 @@ test('thread report: a delegated thread that ends reports back to the coordinato
   assert.match(p.record(key).summary,/Export corrigé/);
   // a turn the person types in the thread is NOT reported
   await p.send(key,'Merci, ajoute un test');
+  assert.equal(JSON.parse(f.files['project.json'].text).threads[key].report_pending,false,'private even after a reload');
   f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:2,payload:{text:'Test ajouté.'}});
   await until(()=>p.record(key).summary==='Test ajouté.');
   await new Promise(z=>setTimeout(z,50));
   assert.equal(mainSess.messages.length,before+1,'no report for a typed turn');
+  assert.equal(p.record(key).summary_private,true);
+  assert.match(p.record(key).delegated_summary,/Export corrigé/);
   // a failed delegated turn reports with status=error
   f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:11,payload:{text:'```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Relance."}\n```'}});
   await until(()=>p.record(key).report_pending===true);
@@ -1909,6 +1912,59 @@ test('thread report: a delegated thread that ends reports back to the coordinato
   f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:3,payload:{status:'error',error:'provider crashed'}});
   await until(()=>mainSess.messages.length===before+2);
   assert.match(mainSess.messages.at(-1).content,/status=error/);assert.match(mainSess.messages.at(-1).content,/provider crashed/);
+  p.dispose();
+});
+
+test('thread report: request the missing result once on receipt, without re-running the thread',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const entry={key:'thread-aaaa1111',bot:'alice',title:'Calcul',status:'done',text:'37 × 13 = 481.',at:'t'};
+  f.ctx.storage.get=(k,d)=>k.startsWith('reports:')?[entry]:d;
+  const p=mod.createProjects(sdk.host,f.ctx,()=>'receipt1234');
+  await p.load();await p.openMain();await p.drainReports();
+  const main=f.sessions[p.record('main').session_id];
+  const ack=seq=>{
+    const text='Calcul — résultat vérifié et consigné.';
+    main.messages.push({role:'assistant',content:text});
+    f.emit({type:'message.complete',session_id:main.rt,profile:'default',seq,payload:{text}});
+  };
+  ack(1);
+  await until(()=>main.messages.length===3);
+  assert.match(main.messages[2].content,/Suivi automatique du projet/);
+  assert.equal(mod.receiptOnly('Résultat vérifié, 481.',entry.text),false);
+  assert.equal(mod.receiptOnly('Vérifié, vert.','Vert.'),false);
+  await until(()=>!p.state.busy.main);
+  ack(2);
+  await new Promise(resolve=>setTimeout(resolve,30));
+  assert.equal(main.messages.length,4);
+  p.dispose();
+});
+
+for (const delivered of [false,true]) test('thread report retry checks durable history after lost acknowledgement, delivered='+delivered,async()=>{
+  const f=fixture(),request=f.h.requestProfile;
+  let failed=false;
+  f.h.requestProfile=async(r,m,params)=>{
+    if(m==='prompt.submit'&&!failed){
+      failed=true;
+      if(delivered) await request(r,m,params);
+      throw Error('offline');
+    }
+    return request(r,m,params);
+  };
+  Object.assign(sdk.host,f.h);
+  const entry={key:'thread-aaaa1111',bot:'alice',title:'Calcul',status:'done',text:'Résultat 42',at:'t'};
+  f.ctx.storage.get=(k,d)=>k.startsWith('reports:')?[entry]:d;
+  const p=mod.createProjects(sdk.host,f.ctx,()=>'retry1234');
+  await p.load();await p.openMain();
+  const main=f.sessions[p.record('main').session_id];
+  await p.drainReports();
+  assert.equal(failed,true);
+  assert.equal(main.messages.length,delivered?1:0);
+  await p.drainReports();
+  assert.equal(main.messages.length,1);
+  assert.equal(p.state.views.main.uncertain,false);
+  assert.match(main.messages[0].content,/Résultat 42/);
+  await p.drainReports();
+  assert.equal(main.messages.length,1);
   p.dispose();
 });
 
@@ -1927,6 +1983,63 @@ test('thread report catch-up: a delegated thread that ended while the project wa
   await until(()=>f.sessions['stored-main'].messages.some(m=>/THREAD REPORT thread=thread-aaaa1111 bot=alice status=done/.test(m.content)));
   assert.equal(f.sessions['stored-main'].messages.filter(m=>/THREAD REPORT/.test(m.content)).length,1,'reported once');
   p.dispose();
+});
+
+test('thread report catch-up keeps a personal turn private on a delegated chantier',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  let n=0;
+  const make=()=>mod.createProjects(sdk.host,f.ctx,()=>'personal-'+(++n));
+  const p=make();
+  await p.load();await p.openMain();
+  const key=await p.newThread('alice','Calcul','Un essai',[]);
+  const main=f.sessions[p.record('main').session_id];
+  const session=f.sessions[p.record(key).session_id];
+  const file=f.files['project.json'], project=JSON.parse(file.text);
+  project.chantiers={calcul:key};
+  file.text=JSON.stringify(project);
+  p.dispose();
+  session.messages.push({role:'assistant',content:'Réponse privée.\n```hermes-memory\n{"remember":"Secret local"}\n```'});
+  const resumed=make();
+  await resumed.load();await resumed.openMain();
+  await until(()=>resumed.record(key).summary==='Réponse privée.');
+  await resumed.drainReports();
+  assert.equal(main.messages.length,0);
+  assert.ok(!f.files['MEMORY.md']?.text?.includes('Secret local'));
+  await resumed.send('main','Bilan ?');
+  assert.match(main.messages.at(-1).content,/Calcul/);
+  assert.ok(!main.messages.at(-1).content.includes('Réponse privée.'),'private summary leaked on context refresh');
+  resumed.dispose();
+});
+
+test('supervisor relaunch: reopening before admission never reports the previous answer',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  let n=0;
+  const make=()=>mod.createProjects(sdk.host,f.ctx,()=>'ticket-'+(++n));
+  const p=make();
+  await p.load();await p.openMain();
+  const key=await p.newThread('alice','Calcul','Question privée',[]);
+  const main=f.sessions[p.record('main').session_id], thread=f.sessions[p.record(key).session_id];
+  p.dispose();
+  thread.messages.push({role:'assistant',content:'Ancienne réponse.'});
+  const project=JSON.parse(f.files['project.json'].text), rec=project.threads[key];
+  Object.assign(rec,{status:'active',report_pending:true,report_turn:'next',relaunch_seq:0});
+  f.files['project.json']={text:JSON.stringify(project),sha256:'claimed'};
+  const reopened=make();
+  await reopened.load();await reopened.openMain();
+  await new Promise(resolve=>setTimeout(resolve,40));
+  assert.equal(main.messages.length,0,'no stale report');
+  assert.equal(reopened.record(key).relaunch_seq,0);
+  await assert.rejects(reopened.send(key,'Nouvelle question'),/en cours/);
+  thread.messages.push({role:'user',content:'Calcule.'},{role:'assistant',content:'42'});
+  main.messages.push({role:'assistant',content:'Calcul terminé, 42.'});
+  delete rec.relaunch_seq;delete rec.report_pending;
+  Object.assign(rec,{status:'idle',summary:'42'});
+  f.files['project.json']={text:JSON.stringify(project),sha256:'settled'};
+  assert.equal(await reopened.pollExternal(),true);
+  assert.equal(reopened.record(key).summary,'42');
+  assert.equal(reopened.state.views.main.messages.at(-1).content,'Calcul terminé, 42.');
+  assert.equal(main.messages.length,1,'supervisor already delivered');
+  reopened.dispose();
 });
 
 test('thread report row: the coordinator chat shows « Retour du fil » with a button that opens the thread on the right',async()=>{
@@ -1955,13 +2068,19 @@ test('thread report row: the coordinator chat shows « Retour du fil » with a b
   assert.match(within(peek).getByTestId('peek-status').textContent,/Terminé/);
   assert.match(peek.textContent,/Export CSV/);assert.match(peek.textContent,/Alice/);
   assert.match(within(peek).getByTestId('peek-gist').textContent,/Export corrigé\./);
-  assert.ok(!/Dis à la personne/.test(v.getByRole('region',{name:'Agent principal'}).textContent),'the instruction to the coordinator is not shown as a user bubble');
+  assert.ok(!/résultat exact/.test(v.getByRole('region',{name:'Agent principal'}).textContent),'the instruction to the coordinator is not shown as a user bubble');
   // the coordinator's own message names the thread → a link to it, too
   const mentions=await waitFor(()=>v.getByTestId('thread-mentions'));
   assert.equal(within(mentions).getByTestId('thread-link').getAttribute('data-thread'),'thread-bbbb2222');
   assert.ok(within(mentions).getByTestId('thread-link').querySelector('[data-tone]'),'a named thread shows its state dot, not a spinner');
   fireEvent.click(within(peek).getByRole('button',{name:'Ouvrir le fil'}));
   await waitFor(()=>v.getByRole('button',{name:'Retour aux fils'}));
+  const draft=await v.findByPlaceholderText(/Alice…/);
+  fireEvent.change(draft,{target:{value:'Brouillon privé'}});
+  fireEvent.click(v.getByRole('button',{name:'Retour à Agent principal'}));
+  assert.equal(document.activeElement,row);
+  assert.equal(draft.value,'Brouillon privé');
+  assert.equal(f.sessions['stored-main'].messages.length,2);
   v.unmount();pc.dispose();
 });
 
@@ -2040,12 +2159,15 @@ test('back-and-forth: coordinator relaunches the same thread automatically, at m
   await until(()=>!p.state.busy[key]&&!p.state.busy.new);
   // the thread ends → report → the coordinator relaunches the same thread, again and again
   for(let i=1;i<=mod.MAX_AUTO_ROUNDS;i++){
-    f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:++tseq,payload:{text:'Étape '+i+' faite.'}});
+    f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:++tseq,payload:{text:'Même réponse.'}});
     await until(()=>p.state.views.main.running===true);
     await coord('Suite.\n```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Étape '+(i+1)+'."}\n```');
     await until(()=>th.messages.some(m=>m.content.includes('Étape '+(i+1)+'.')));
     await until(()=>p.record(key).auto_rounds===i&&!p.state.busy[key]);
   }
+  const reports=f.sessions[p.record('main').session_id].messages.filter(m=>m.content.includes('[THREAD REPORT '));
+  assert.equal(reports.length,mod.MAX_AUTO_ROUNDS,'one delivery per turn even with identical text');
+  assert.equal(new Set(reports.map(m=>m.content.match(/ ref=([0-9a-f]{8}) /)[1])).size,reports.length);
   // limit reached: the next relaunch is not sent, a notice says why
   f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:++tseq,payload:{text:'Encore.'}});
   await until(()=>p.state.views.main.running===true);
@@ -2678,8 +2800,8 @@ test('project memory: the coordinator remembers, new threads start with it, Cont
   await until(() => pc.state.views[key] && pc.state.views[key].running === false);
   f.emit({type: 'message.complete', session_id: pc.state.views[key].runtime, profile: 'alice', seq: 1, payload: {text: 'Fait.\n```hermes-memory\n{"remember":"Le build se lance avec make build."}\n```'}});
   await until(() => /make build/.test(f.files['MEMORY.md']?.text || ''));
-  // Context tab: list, add, forget
-  fireEvent.click(v.getByRole('button', {name: 'Retour aux fils'}));
+  // The delegated thread opens after the project write and the next render.
+  fireEvent.click(await v.findByRole('button', {name: 'Retour aux fils'}));
   fireEvent.click(v.getByRole('tab', {name: /^Context/}));
   const sec = await waitFor(() => v.getByRole('region', {name: 'Mémoire du projet · MEMORY.md'}));
   assert.equal(within(sec).getAllByTestId('memory-item').length, 2);

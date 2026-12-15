@@ -109,7 +109,8 @@ class Command(CodexBase):
 
 class Runs(CodexBase):
     def test_completed_thread_id_from_events_and_resume(self):
-        run, end = self.run_once('ok')
+        run, end = self.run_once('ok', model='example-model')
+        self.assertEqual(end['model'], 'example-model')
         self.assertIsNone(run['session_id'], 'Codex does not take a pre-assigned id')
         self.assertEqual(end['state'], 'completed')
         self.assertTrue(H.UUID_RE.match(end['session_id']))
@@ -119,6 +120,11 @@ class Runs(CodexBase):
         self.assertEqual(end2['session_id'], end['session_id'])
         self.assertIn('resume', self.log()[-1]['argv'])
         self.assertEqual(self.log()[-1]['cwd'], str(self.work))
+
+    def test_authenticated_cli_can_reject_the_model(self):
+        error = '{"error":{"type":"invalid_request_error","code":"model_not_found","subreason":"model_not_in_accessible_catalog"}}'
+        state = self.ad().final_state({'exit_code': 1, 'result': {'is_error': True, 'result': error}})
+        self.assertEqual(state, ('failed', 'model_not_found'))
 
     def test_limit_auth_crash(self):
         _, end = self.run_once('limit')
