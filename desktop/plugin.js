@@ -16,7 +16,7 @@ const KICK_DEBOUNCE_MS = 1000, KICK_RETRY_MS = [6000, 15000, 40000];
 // While an external thread starts or runs, project.json is reread this often (the supervisor writes the
 // run, its end and the result there; the Desktop used to see them only at its next own write).
 export const EXTERNAL_POLL_MS = 3000;
-export const VERSION = '0.9.5';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.9.6';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -3271,10 +3271,21 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   const doneRefs = () => Array.isArray(state.project?.main?.delegated_refs) ? state.project.main.delegated_refs : [];
   const handedOff = new Set();
   // Ledger seed = every directive already in the loaded coordinator conversation (never replayed).
-  const seedRefs = () => (state.views.main?.messages || []).filter(m => m.role === 'assistant').flatMap(m => parseDelegations(textOf(m))).map(delegationRef);
+  // Not a directive still on its way (same rule as scripts/project-retour.py seed_pending): one queued
+  // here and not run yet, one shown as a thread not started (placeholder), or one reserved. After a
+  // restart the ledger is rebuilt on a NEW coordinator conversation: recording those would leave
+  // their thread « creating » forever.
+  const queuedRefs = new Set();
+  const seedRefs = (p = state.project) => {
+    const pending = new Set(queuedRefs);
+    for (const r of Object.values(p?.threads || {})) if (r && r.ref && r.status === 'creating' && !r.run && !r.session_id) pending.add(r.ref);
+    const inf = p?.main?.delegations_inflight;
+    if (inf && typeof inf === 'object') for (const k of Object.keys(inf)) pending.add(k);
+    return (state.views.main?.messages || []).filter(m => m.role === 'assistant').flatMap(m => parseDelegations(textOf(m))).map(delegationRef).filter(r => !pending.has(r));
+  };
   const markDone = ref => update(p => {
     if (!p.main) return;
-    const l = Array.isArray(p.main.delegated_refs) ? p.main.delegated_refs : seedRefs();
+    const l = Array.isArray(p.main.delegated_refs) ? p.main.delegated_refs : seedRefs(p);
     p.main.delegated_refs = [...new Set([...l, ref])].slice(-60);
     const inf = p.main.delegations_inflight;
     if (inf && typeof inf === 'object') { delete inf[ref]; if (!Object.keys(inf).length) delete p.main.delegations_inflight; }
@@ -3437,8 +3448,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     const v = state.views.main;
     if (disposed || !state.project?.main || !v?.loaded) return;
     if (!Array.isArray(state.project.main.delegated_refs)) {
-      const refs = [...new Set(seedRefs())].slice(-60);
-      await update(p => { if (p.main && !Array.isArray(p.main.delegated_refs)) p.main.delegated_refs = refs; });
+      await update(p => { if (p.main && !Array.isArray(p.main.delegated_refs)) p.main.delegated_refs = [...new Set(seedRefs(p))].slice(-60); });
       return;
     }
     for (const k of Object.keys(state.project.threads || {})) if (record(k)?.pending_followups?.length) flushPending(k).catch(() => {});
@@ -3470,6 +3480,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   }
   function runDelegationItems(items) {
     if (!items.length) return;
+    for (const d of items) queuedRefs.add(delegationRef(d));
     delegating = delegating.then(async () => {
       for (const d of items) {
         try { await delegateOne(d); }
@@ -3477,7 +3488,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
           if (disposed) continue;
           noteDelegation({bot: d.bot, title: d.title, error: e.message || String(e)});
           releaseDelegation(delegationRef(d)).catch(() => {});  // failed here: let a retry (or the Desktop-closed job) take it
-        }
+        } finally { queuedRefs.delete(delegationRef(d)); }
       }
     }).catch(() => {});
   }
