@@ -69,26 +69,26 @@ const until=async(fn,ms=3000)=>{const t=Date.now();for(;;){let r;try{r=await fn(
 const SETTINGS={labels:{},default_bots:['alice'],harnesses:{enabled:['hermes-native','claude-code'],default:'claude-code',on_unavailable:'ask',agents:{}}};
 
 test('external engine: the Desktop hands the directive to the supervisor, creates no Hermes thread', async () => {
-  const f=fixture(SETTINGS,{bots:['alice'],defaults:{harness:'claude-code'}});Object.assign(sdk.host,f.h);
+  const f=fixture({...SETTINGS,harnesses:{enabled:['hermes-native','fixture']}},{bots:['alice'],defaults:{harness:'fixture'}});Object.assign(sdk.host,f.h);
   const p=mod.createProjects(sdk.host,f.ctx,(()=>{let i=0;return ()=>'extkey-'+(++i);})());
   await p.load();await p.openMain();
   await p.send('main','Salut');
   const first=f.sessions[p.record('main').session_id].messages[0].content;
   assert.match(first,/ne mets jamais de champ "bot" ni "harness"/,'one engine per project: the coordinator picks neither an engine nor an agent');
   // The coordinator knows the engine a new thread will use and that the bot does not choose it.
-  assert.match(first,/chaque fil tourne sur Claude Code, en ton nom/);
+  assert.match(first,/chaque fil tourne sur fixture, en ton nom/);
   assert.ok(!/Bots autorisés/.test(first),'no agent roster with an external engine');
   assert.ok(!/"bot":"/.test(first),'no bot in the block template');
   const before=f.calls.filter(c=>c[1]==='session.create').length;
   f.emit({type:'message.complete',session_id:p.state.views.main.runtime,profile:'default',seq:5,payload:{text:'```hermes-delegate\n{"bot":"alice","chantier":"export","title":"Export","task":"Corrige."}\n```'}});
-  await until(()=>p.state.delegations?.some(d=>d.handoff==='claude-code'));
+  await until(()=>p.state.delegations?.some(d=>d.handoff==='fixture'));
   await new Promise(z=>setTimeout(z,50));
   assert.equal(f.calls.filter(c=>c[1]==='session.create').length,before,'no native thread');
   // Shown at once on the right: a placeholder (no Hermes session) the supervisor adopts by ref.
   const keys=Object.keys(p.state.project.threads||{});
   assert.equal(keys.length,1);
   const ph=p.record(keys[0]);
-  assert.equal(ph.harness,'claude-code');assert.equal(ph.status,'creating');assert.equal(ph.created_by,'desktop');
+  assert.equal(ph.harness,'fixture');assert.equal(ph.status,'creating');assert.equal(ph.created_by,'desktop');
   assert.equal(ph.session_id,null);assert.equal(ph.bot,'default','credited to the coordinator');assert.equal(ph.delegated_bot,'alice');assert.equal(ph.title,'Export');assert.match(ph.ref,/./);
   assert.ok(mod.isExternal(ph));
   assert.ok(!(p.state.project.main.delegated_refs||[]).length,'not marked done: the supervisor runs and records it');
@@ -97,6 +97,30 @@ test('external engine: the Desktop hands the directive to the supervisor, create
   await new Promise(z=>setTimeout(z,50));
   assert.equal(Object.keys(p.state.project.threads||{}).length,1);
   p.dispose();
+});
+
+test('Claude blocked: no launch promise, placeholder or native session even on a repeated directive',async()=>{
+  const f=fixture(SETTINGS,{bots:['alice'],defaults:{harness:'claude-code'}});
+  Object.assign(sdk.host,f.h);
+  const p=mod.createProjects(sdk.host,f.ctx);
+  try{
+    await p.load();await p.openMain();await p.send('main','Salut');
+    const first=f.sessions[p.record('main').session_id].messages[0].content;
+    assert.match(first,/compte Claude Code/);
+    assert.doesNotMatch(first,/chaque fil tourne|hermes-delegate/);
+    const count=()=>f.calls.filter(c=>c[1]==='session.create').length;
+    const before=count();
+    const send=seq=>f.emit({type:'message.complete',session_id:p.state.views.main.runtime,profile:'default',seq,
+      payload:{text:'```hermes-delegate\n{"chantier":"export","title":"Export","task":"Corrige."}\n```'}});
+    send(5);
+    await until(()=>p.state.delegations?.some(d=>/compte Claude Code/.test(d.error)));
+    send(6);
+    await new Promise(z=>setTimeout(z,50));
+    assert.equal(count(),before);
+    assert.equal(Object.keys(p.state.project.threads||{}).length,0);
+    assert.equal(p.state.delegations.length,1);
+    assert.ok(!p.state.delegations[0].handoff);
+  }finally{p.dispose();}
 });
 
 test('Hermes Native stays the default: same directive creates a real Hermes thread', async () => {
@@ -132,13 +156,13 @@ test('external thread view: engine, state, provider session, result, stop reques
 });
 
 test('external thread: the person writes directly; queued for the SAME engine session, shown as waiting, never sent twice', async () => {
-  const f=fixture({labels:{},default_bots:['alice']},{bots:['alice'],defaults:{harness:'claude-code'},threads:{'thread-x':{bot:'default',harness:'claude-code',status:'idle',title:'Export',auto_rounds:4,
+  const f=fixture({labels:{},default_bots:['alice']},{bots:['alice'],defaults:{harness:'fixture'},threads:{'thread-x':{bot:'default',harness:'fixture',status:'idle',title:'Export',auto_rounds:4,
     harness_session:{session_id:'11111111-2222-4333-8444-555555555555'}}}});
   Object.assign(sdk.host,f.h);
   const p=mod.createProjects(sdk.host,f.ctx);await p.load();
   const pp={...p,record:k=>p.record(k),state:p.state,queueExternal:(k,t)=>p.queueExternal(k,t),runInfo:async()=>({state:'completed',result:'ok',cancelable:false})};
   const v=render(React.createElement(mod.ExternalThreadView,{p:pp,k:'thread-x',onBack(){},setNotice(){}}));
-  const box=await waitFor(()=>v.getByRole('textbox',{name:'Écrire dans ce fil (Claude Code)'}));
+  const box=await waitFor(()=>v.getByRole('textbox',{name:'Écrire dans ce fil (fixture)'}));
   fireEvent.change(box,{target:{value:'Ajoute aussi un test.'}});
   fireEvent.click(v.getByText('Envoyer'));
   await waitFor(()=>{const r=JSON.parse(f.files['project.json'].text).threads['thread-x'];assert.equal(r.pending_followups.length,1);});
@@ -152,7 +176,7 @@ test('external thread: the person writes directly; queued for the SAME engine se
 });
 
 test('live thread (acp): streamed text, tool diff, approval buttons, queue, interrupt and send', async () => {
-  const rec={bot:'alice',harness:'claude-code',transport:'acp',status:'active',title:'Export',run:'r-000000000002',worktree:{branch:'threads/x-export'}};
+  const rec={bot:'alice',harness:'fixture',transport:'acp',status:'active',title:'Export',run:'r-000000000002',worktree:{branch:'threads/x-export'}};
   let state='waiting_approval';
   const ev1=[{seq:1,kind:'user.message',data:{text:'Corrige export',from:'coordinator'}},{seq:2,kind:'message.delta',data:{text:'Bonjour '}},{seq:3,kind:'message.delta',data:{text:'Mathieu'}},
     {seq:4,kind:'tool',data:{id:'t1',title:'Edit a.js',kind:'edit',status:'completed',diffs:[{path:'/w/a.js',new:'x=1',added:1,removed:0}]}},
@@ -166,7 +190,7 @@ test('live thread (acp): streamed text, tool diff, approval buttons, queue, inte
     liveInterrupt:async()=>({canceled:true})};
   const v=render(React.createElement(mod.LiveThreadView,{p,k:'thread-x',onBack(){},setNotice(){}}));
   await waitFor(()=>assert.equal(v.getAllByTestId('live-text')[0].textContent,'Bonjour Mathieu'));
-  assert.match(v.getByTestId('live-meta').textContent,/Claude Code · claude-test · threads\/x-export · attend ton approbation · 1 tours/);
+  assert.match(v.getByTestId('live-meta').textContent,/fixture · claude-test · threads\/x-export · attend ton approbation · 1 tours/);
   assert.match(v.getByTestId('live-tool').textContent,/a\.js \+1 −0/);
   assert.ok(v.getByText('Toujours pour ce fil'));
   fireEvent.click(v.getByText('Autoriser une fois'));
@@ -189,4 +213,25 @@ test('liveRows: a past approval shows its outcome; gated actions offer no "alway
   assert.equal(rows[0].open,false);assert.equal(rows[0].resolved.by,'timeout');
   assert.equal(rows[1].text,'ab');
   assert.equal(mod.liveMeta([{run:{id:'r1'},events:[{kind:'usage',data:{cost:{amount:0.5,currency:'USD'}}}]}]).cost,'0.50 USD');
+});
+
+test('Claude ACP and legacy threads remain readable and refuse a follow-up without an account binding',async()=>{
+  for(const transport of ['print','acp']){
+    const rec={bot:'default',harness:'claude-code',transport,status:'idle',title:'Export',
+      harness_session:{session_id:'session-origin',account_id:'account-origin'}};
+    const f=fixture({labels:{},default_bots:['alice']},{bots:['alice'],threads:{'thread-x':rec}});
+    Object.assign(sdk.host,f.h);
+    const p=mod.createProjects(sdk.host,f.ctx);await p.load();
+    try{
+      const before=f.files['project.json'].text;
+      const view=transport==='acp'?mod.LiveThreadView:mod.ExternalThreadView;
+      const pp={record:()=>rec,state:p.state,liveEvents:async()=>({runs:[],queue:[]}),runInfo:async()=>({state:'completed',result:'OK'})};
+      const v=render(React.createElement(view,{p:pp,k:'thread-x',onBack(){},setNotice(){}}));
+      assert.match(v.container.textContent,/compte Claude Code/);
+      assert.equal(v.queryByRole('textbox'),null);
+      await assert.rejects(p.liveSend('thread-x','test',true),/compte Claude Code/);
+      await assert.rejects(p.queueExternal('thread-x','test'),/compte Claude Code/);
+      assert.equal(f.files['project.json'].text,before);
+    }finally{p.dispose();cleanup();}
+  }
 });

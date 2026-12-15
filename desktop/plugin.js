@@ -1208,6 +1208,24 @@ export const MESSAGES = {
     'pe.err.badModel': 'Model id not valid (letters, digits, . _ : / - only).',
     'pe.err.badEffort': 'Reasoning level not valid.',
     'pe.nativeModel': 'Hermes Native threads use the model of the agent’s Hermes profile, set in Hermes as usual.',
+    'cc.changeNote': 'Saving selects Claude Code for new threads. Launch is blocked. Existing threads keep their engine, session and history.',
+    'cc.cli': 'CLI detected',
+    'cc.account': 'Connected Hermes account',
+    'cc.runner': 'ACP runner ready',
+    'cc.checking': 'Checking…',
+    'cc.yes': 'Yes',
+    'cc.no': 'No',
+    'cc.unknown': 'Unknown',
+    'cc.unavailable': 'Account list unavailable for this profile',
+    'cc.unsupported': 'This Claude provider does not expose Hermes accounts',
+    'cc.empty': 'No account',
+    'cc.signedOut': 'Signed out',
+    'cc.limited': 'Usage limit reached',
+    'cc.noSelection': 'No unique active account',
+    'cc.binding': 'Hermes cannot bind this profile’s Claude Code account to the Project Threads runner. New turns and resumes are blocked. Existing sessions are preserved.',
+    'cc.coordinator': 'Do not issue a delegation or announce a thread launch. Explain the block if asked to delegate.',
+    'cc.test': 'Test connection',
+    'cc.providers': 'Settings → Providers',
     'pe.model.title': 'Model and reasoning',
     'pe.model.refresh': 'Read the list again',
     'pe.model.model': 'Model used by {engine}',
@@ -2276,6 +2294,24 @@ export const MESSAGES = {
     'pe.err.badModel': 'Identifiant de modèle invalide (lettres, chiffres, . _ : / - seulement).',
     'pe.err.badEffort': 'Niveau de raisonnement invalide.',
     'pe.nativeModel': 'Les fils Hermes Native utilisent le modèle du profil Hermes de l’agent, réglé dans Hermes comme d’habitude.',
+    'cc.changeNote': 'L’enregistrement choisit Claude Code pour les nouveaux fils. Le lancement est bloqué. Les fils existants gardent leur moteur, leur session et leur historique.',
+    'cc.cli': 'CLI détecté',
+    'cc.account': 'Compte Hermes connecté',
+    'cc.runner': 'Runner ACP prêt',
+    'cc.checking': 'Vérification…',
+    'cc.yes': 'Oui',
+    'cc.no': 'Non',
+    'cc.unknown': 'Inconnu',
+    'cc.unavailable': 'Liste des comptes indisponible pour ce profil',
+    'cc.unsupported': 'Ce fournisseur Claude ne donne pas accès aux comptes Hermes',
+    'cc.empty': 'Aucun compte',
+    'cc.signedOut': 'Déconnecté',
+    'cc.limited': 'Limite d’utilisation atteinte',
+    'cc.noSelection': 'Aucun compte actif unique',
+    'cc.binding': 'Hermes ne peut pas transmettre le compte Claude Code de ce profil au runner Project Threads. Lancement et reprise bloqués. Les sessions existantes sont conservées.',
+    'cc.coordinator': 'Ne délègue pas et n’annonce aucun lancement de fil. Explique le blocage si une délégation est demandée.',
+    'cc.test': 'Tester la connexion',
+    'cc.providers': 'Settings → Providers',
     'pe.model.title': 'Modèle et raisonnement',
     'pe.model.refresh': 'Relire la liste',
     'pe.model.model': 'Modèle utilisé par {engine}',
@@ -3052,7 +3088,9 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     let extra = '';
     if (forCoordinator) {
       const engine = projectEngine(state.project)[0];
-      if (engine !== NATIVE_HARNESS) {
+      if (engine === 'claude-code') {
+        extra = '\n\n' + t('cc.binding') + ' ' + t('cc.coordinator');
+      } else if (engine !== NATIVE_HARNESS) {
         // One external engine for the project: no agent to pick. The block carries no "bot", the agent
         // roster is not shown, and every thread runs on the engine in the coordinator's name.
         extra = '\n\n' + externalCoordinatorPrompt(engine, coordinatorBot());
@@ -3323,8 +3361,17 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     const openChantier = chantierRec && chantierRec.review !== 'resolved' && chantierRec.status !== 'resolved' ? chantierRec : null;
     const pendingChantier = !openChantier && d.chantier ? Object.entries(state.project.threads || {}).find(([, r]) => r && r.created_by === 'desktop' && r.status === 'creating'
       && !r.run && r.chantier && r.chantier === projectSlug(d.chantier) && isExternal(r)) : null;
-    const engine = route || (shown ? shown.harness : openChantier ? (isExternal(openChantier) ? openChantier.harness : NATIVE_HARNESS)
+    const intended = (shown ? shown.harness : openChantier ? (isExternal(openChantier) ? openChantier.harness : NATIVE_HARNESS)
       : pendingChantier ? pendingChantier[1].harness : projectEngine(state.project)[0]);
+    // A stale fallback route must never turn a blocked Claude request into a native session.
+    if (intended === 'claude-code' || route === 'claude-code') {
+      if (!handedOff.has(ref)) {
+        handedOff.add(ref);
+        noteDelegation({bot: coordinatorBot(), title: d.title, error: t('cc.binding')});
+      }
+      return;
+    }
+    const engine = route || intended;
     if (engine !== NATIVE_HARNESS) {
       if (!handedOff.has(ref)) {
         handedOff.add(ref);
@@ -3695,11 +3742,13 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       if (!task) return false;
       const rec0 = record(key);
       if (!rec0 || !isExternal(rec0)) throw Error(t('ext.notExternal'));
+      if (rec0.harness === 'claude-code') throw Error(t('cc.binding'));
       if (!rec0.harness_session?.session_id) throw Error(t('ext.noSessionYet'));
       const ref = 'person-' + id();
       await update(p => {
         const r = p.threads?.[key];
         if (!r) return;
+        if (r.harness === 'claude-code') throw Error(t('cc.binding'));
         const q = Array.isArray(r.pending_followups) ? r.pending_followups : [];
         r.pending_followups = [...q, {ref, task, from: 'person', at: now()}].slice(-5);
         r.auto_rounds = 0;
@@ -3710,6 +3759,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     // Live thread (transport "acp"): direct chat through the backend, which goes to the runner.
     liveEvents: async (key, since) => rest('/projects/' + projectId + '/threads/' + encodeURIComponent(key) + '/events', {method: 'POST', body: {since: since || {}}}),
     liveSend: async (key, text, interrupt) => {
+      if (record(key)?.harness === 'claude-code') throw Error(t('cc.binding'));
       const msg = String(text || '').trim().slice(0, 20000);
       if (!msg) return null;
       return rest('/projects/' + projectId + '/threads/' + encodeURIComponent(key) + '/messages', {method: 'POST', body: {text: msg, interrupt: !!interrupt, ref: 'person-' + id()}});
@@ -6115,6 +6165,66 @@ export function EngineModel({ctx, harness, value, onChange}) {
     jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.model.scope')})
   ]});
 }
+// Only the current Desktop connection and profile may answer an identity question.
+// ctx.rest can retry on the coordinator's profile, so it is deliberately not used here.
+// This is the subscription provider from hermes-official-plugins PR 845.
+// The unrelated legacy 'claude-code' card does not own these accounts.
+const CLAUDE_PROVIDER = 'claude-subscription-directsdk-experimental';
+export async function readClaudeConnection(bridge, scope) {
+  if (!scope?.profile || typeof bridge?.api !== 'function') return {state: 'unavailable', account: null};
+  const get = path => bridge.api({...scope, path, method: 'GET', priority: 'foreground'});
+  const [local, accounts] = await Promise.allSettled([
+    Promise.resolve().then(() => get('/api/plugins/hermes-projects/claude-connection')),
+    Promise.resolve().then(() => get('/api/providers/oauth/' + CLAUDE_PROVIDER + '/accounts')),
+  ]);
+  const info = local.value;
+  const rows = accounts.value?.provider === CLAUDE_PROVIDER ? accounts.value.accounts : null;
+  const active = Array.isArray(rows) ? rows.filter(r => r?.state === 'active' && typeof r.id === 'string' && r.id.trim()) : [];
+  const row = active.length === 1 ? active[0] : null;
+  // Only an explicit active row is the current account. "ready" is not a selection.
+  const unsupported = accounts.reason?.status === 400 || /has no sign-in Hermes can run/.test(accounts.reason?.message || '');
+  const state = unsupported ? 'unsupported' : !Array.isArray(rows) ? 'unavailable' : row ? 'active'
+    : !rows.length ? 'empty' : rows.every(r => r?.state === 'signed_out') ? 'signedOut'
+    : rows.every(r => r?.state === 'rate_limited') ? 'limited' : 'noSelection';
+  return {cli: info?.cli, runner: info?.runner, state,
+    account: row ? (typeof row.label === 'string' && row.label.trim() || row.id) : null};
+}
+
+export function ClaudeConnection({h = host, bridge = desktopBridge}) {
+  const [result, setResult] = useState(null);
+  const sequence = useRef(0);
+  const check = async () => {
+    const id = ++sequence.current;
+    const connectionId = h?.state?.connectionId?.get?.() || undefined;
+    const profile = h?.state?.profile?.get?.();
+    setResult(null);
+    const data = await readClaudeConnection(bridge(), {connectionId, profile});
+    if (id === sequence.current && connectionId === (h?.state?.connectionId?.get?.() || undefined) &&
+        profile === h?.state?.profile?.get?.()) setResult(data);
+  };
+  useEffect(() => {
+    const profile = h?.state?.profile?.listen?.(check);
+    const connection = h?.state?.connectionId?.listen?.(check);
+    check();
+    return () => { ++sequence.current; profile?.(); connection?.(); };
+  }, [h, bridge]);
+  const signal = v => t(!result ? 'cc.checking' : v === true ? 'cc.yes' : v === false ? 'cc.no' : 'cc.unknown');
+  return jsxs('section', {'data-testid': 'claude-connection', 'aria-label': 'Claude Code', style: {...S.col, gap: 6}, children: [
+    jsx(SectionLabel, {children: 'Claude Code'}),
+    jsxs('div', {role: 'status', style: {...S.col, gap: 3}, children: [
+      jsx('div', {children: t('cc.cli') + ' · ' + signal(result?.cli)}),
+      jsx('div', {children: t('cc.account') + ' · ' + (result?.account || t('cc.' + (result?.state || 'checking')))}),
+      jsx('div', {children: t('cc.runner') + ' · ' + signal(result?.runner)}),
+    ]}),
+    jsx(Note, {tone: 'warn', children: t('cc.binding')}),
+    jsxs('div', {style: {display: 'flex', flexWrap: 'wrap', gap: 6}, children: [
+      jsx(Button, {size: 'sm', ...ND, disabled: !result, onClick: check, children: t('cc.test')}),
+      typeof h?.navigate === 'function' ? jsx(Button, {size: 'sm', ...ND, onClick: () => h.navigate('/settings?tab=providers'), children: t('cc.providers')})
+        : jsx('span', {children: t('cc.providers')}),
+    ]}),
+  ]});
+}
+
 export function SettingsEngines({ctx, p, setNotice}) {
   const project = p.state.project || {};
   const [, repaint] = useState(0);
@@ -6165,7 +6275,8 @@ export function SettingsEngines({ctx, p, setNotice}) {
       }),
       enabled.length <= 1 ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.onlyNative')}) : null,
       changed ? jsx('p', {'data-testid': 'pe-change-note', role: 'note', style: {...S.small, margin: 0, color: 'var(--ui-text-secondary)'}, children:
-        t('pe.changeNote', {from: harnessLabel(current), to: harnessLabel(def), n: threads.length, running})}) : null]}),
+        def === 'claude-code' ? t('cc.changeNote') : t('pe.changeNote', {from: harnessLabel(current), to: harnessLabel(def), n: threads.length, running})}) : null]}),
+    def === 'claude-code' ? jsx(ClaudeConnection, {}) : null,
     def !== NATIVE_HARNESS ? jsx(EngineModel, {ctx, harness: def, value: cur, onChange: setCur}) : jsx('p', {'data-testid': 'pe-native-model', style: {...S.small, ...S.muted, margin: 0}, children: t('pe.nativeModel')}),
     // Agents exist only for Hermes Native: with an external engine every thread runs in the
     // coordinator's name, so there is nothing to choose (the list is kept for a return to Native).
@@ -6611,7 +6722,7 @@ export function ExternalThreadView({p, k, onBack, setNotice}) {
           jsx('div', {style: S.caption, children: x.from === 'person' ? t('ext.queuedYou') : t('ext.queuedCoord')}), x.task]}, x.ref || i)),
       rec?.harness_session?.session_id ? null : jsx('div', {style: S.muted, children: t('ext.followUp')})
     ]}),
-    rec?.harness_session?.session_id ? jsx(ExternalInput, {p, k, engine: engineLabel(rec?.harness), busy: rec?.status === 'active', setNotice}) : null
+    rec?.harness === 'claude-code' ? jsx(Note, {tone: 'warn', children: t('cc.binding')}) : rec?.harness_session?.session_id ? jsx(ExternalInput, {p, k, engine: engineLabel(rec?.harness), busy: rec?.status === 'active', setNotice}) : null
   ]});
 }
 // Saisie directe d'un fil externe : honnête sur le délai (la tâche de fond prend la consigne à son
@@ -6780,7 +6891,7 @@ export function LiveThreadView({p, k, onBack, setNotice}) {
         busy && state !== 'waiting_approval' ? jsx('div', {role: 'status', style: {...S.caption, ...S.muted, margin: '8px 0'}, children: t('live.working', {engine})}) : null,
         ...(data.queue || []).map((x, i) => jsxs('div', {'data-testid': 'live-queued', style: {...S.muted, whiteSpace: 'pre-wrap', borderLeft: '2px solid var(--ui-stroke-secondary)', paddingLeft: 8, margin: '6px 0'}, children: [
           jsx('div', {style: S.caption, children: x.from === 'person' ? t('ext.queuedYou') : t('ext.queuedCoord')}), x.task]}, x.ref || i))]})}),
-    jsx(LiveInput, {p, k, engine, busy, setNotice, onSent: () => setTick(x => x + 1)})]});
+    rec?.harness === 'claude-code' ? jsx(Note, {tone: 'warn', children: t('cc.binding')}) : jsx(LiveInput, {p, k, engine, busy, setNotice, onSent: () => setTick(x => x + 1)})]});
 }
 function LiveInput({p, k, engine, busy, setNotice, onSent}) {
   const [text, setText] = useState(''), [sending, setSending] = useState(false);
@@ -7642,7 +7753,7 @@ export function normalizeRegistry(raw, known = []) {
       binary: sv(e.binary), configured: sv(e.configured), reason: sv(e.reason), detectError: sv(e.detect_error),
       searched: Array.isArray(e.searched) ? e.searched.filter(x => typeof x === 'string').slice(0, 40) : [],
       install: Array.isArray(e.install) ? e.install.filter(x => typeof x === 'string').slice(0, 4) : [],
-      loginCmd: sv(e.login) || sv(auth.login)};
+      loginCmd: id === 'claude-code' ? '' : sv(e.login) || sv(auth.login)};
   });
   const errs = src.load_errors && typeof src.load_errors === 'object' ? src.load_errors : {};
   return {missing, contract: Number(src.contract) || 0, updatedAt: sv(src.updated_at),
@@ -7921,19 +8032,19 @@ function EngineCard({e, conf, st, store}) {
         : jsx('input', {type: 'checkbox', role: 'switch', 'aria-label': t('ps.h.enable', {engine: e.label}), checked: enabled, disabled: !st.meta, onChange: ev => save(d => toggleEngine(d, e.id, ev.target.checked))}))]}),
     jsxs('div', {style: {display: 'flex', flexWrap: 'wrap', gap: 14, ...S.small, color: 'var(--ui-text-secondary)'}, children: [
       jsxs('span', {'data-testid': 'ps-engine-install', style: {display: 'inline-flex', alignItems: 'center', gap: 4}, children: [jsx(Dot, {tone: e.installed ? 'good' : e.installed === false ? 'bad' : 'muted'}), installed]}),
-      e.native ? null : jsxs('span', {'data-testid': 'ps-engine-auth', style: {display: 'inline-flex', alignItems: 'center', gap: 4}, children: [jsx(Dot, {tone: AUTH_TONE[e.auth.state]}), t('ps.h.auth.' + e.auth.state) + (e.auth.method ? ' · ' + e.auth.method : '')]}),
+      e.native || e.id === 'claude-code' ? null : jsxs('span', {'data-testid': 'ps-engine-auth', style: {display: 'inline-flex', alignItems: 'center', gap: 4}, children: [jsx(Dot, {tone: AUTH_TONE[e.auth.state]}), t('ps.h.auth.' + e.auth.state) + (e.auth.method ? ' · ' + e.auth.method : '')]}),
       e.probedAt ? jsx('span', {style: S.muted, children: t('ps.h.probedAt', {ago: ago(e.probedAt)})}) : null]}),
     e.error ? jsx('p', {role: 'alert', style: {margin: 0, ...S.small, color: 'var(--ui-red)'}, children: e.error}) : null,
     !e.native && e.installed && e.binary ? jsxs('div', {'data-testid': 'ps-engine-found', 'data-selectable-text': 'true', style: {...S.small, ...S.muted, ...SELECTABLE}, children: [t('ps.h.foundAt') + ' ', jsx('code', {style: MONO, children: e.binary})]}) : null,
     !e.native && e.implemented && e.installed === false ? jsx(EngineMissing, {e}) : null,
-    !e.native && e.installed && e.auth.state !== 'ok' && (e.loginCmd || e.auth.login) ? jsxs('div', {'data-testid': 'ps-engine-login', style: {display: 'flex', flexDirection: 'column', gap: 4}, children: [
+    e.id === 'claude-code' ? jsx(ClaudeConnection, {}) : !e.native && e.installed && e.auth.state !== 'ok' && (e.loginCmd || e.auth.login) ? jsxs('div', {'data-testid': 'ps-engine-login', style: {display: 'flex', flexDirection: 'column', gap: 4}, children: [
       jsx(Note, {children: t('ps.h.loginHint')}), jsx(CopyCommand, {cmd: e.loginCmd || e.auth.login})]}) : null,
     !e.native && e.implemented ? jsx(BinaryPathRow, {e, engineConf, st, store}) : null,
     !e.native && !e.implemented ? jsx(Note, {tone: 'warn', children: t('ps.h.notImplemented')}) : null,
     e.capabilities.length ? jsx('div', {'data-testid': 'ps-engine-caps', style: {display: 'flex', flexWrap: 'wrap', gap: 4}, children: e.capabilities.map(c => jsx(Tag, {size: 'xs', children: c}, c))}) : null,
     e.unknowns.length ? jsx(Note, {children: t('ps.h.unknowns', {list: e.unknowns.join(', ')})}) : null,
     e.native ? jsx(Note, {children: t('ps.h.nativeNote')}) : enabled ? jsxs('div', {style: {display: 'flex', flexDirection: 'column', gap: 0}, children: [
-      jsx(Row, {title: t('ps.h.authMode'), description: t('ps.h.authModeHint'), action: jsx(Segmented, {label: t('ps.h.authMode'), value: engineConf.auth_mode || 'subscription', disabled: !st.meta,
+      e.id === 'claude-code' ? null : jsx(Row, {title: t('ps.h.authMode'), description: t('ps.h.authModeHint'), action: jsx(Segmented, {label: t('ps.h.authMode'), value: engineConf.auth_mode || 'subscription', disabled: !st.meta,
         onChange: v => set('auth_mode', v === 'subscription' ? undefined : v), options: [{id: 'subscription', label: t('ps.h.subscription')}, {id: 'api', label: t('ps.h.api')}]})}),
       jsx(Row, {title: t('ps.h.model'), description: t('ps.h.modelHint'), action: jsx(Field, {'aria-label': t('ps.h.model') + ' — ' + e.label, maxLength: 120, disabled: !st.meta, placeholder: t('ps.default'),
         value: model ?? (engineConf.model || ''), onChange: ev => setModel(ev.target.value), onBlur: () => { if (model !== null && model.trim() !== (engineConf.model || '')) set('model', model.trim()); setModel(null); }})}),
