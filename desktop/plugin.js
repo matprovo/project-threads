@@ -491,7 +491,8 @@ export const MESSAGES = {
     'live.byYou': 'by you', 'live.byPolicy': 'by policy', 'live.byTimeout': 'no answer in time',
     'live.waitingApproval': 'waiting for your approval', 'live.turn': '1 turn', 'live.turns': '{n} turns',
     'live.readError': 'Cannot refresh this thread. Retrying… {error}',
-    'live.forwarded': 'From project chat', 'live.forwardedMany': '{n} messages from project chat',
+    'live.forwarded': 'Forwarded from project chat', 'live.forwardedMany': '{n} messages forwarded from project chat',
+    'live.private': 'Private, only this thread sees it', 'live.privateTag': 'private', 'live.more': 'Show more', 'live.less': 'Show less', 'live.newMessages': 'New messages',
     'live.empty': 'No message yet. Write to {engine} below.', 'live.working': '{engine} is working…',
     'live.hint': 'Sent to {engine} right away, in this same session.',
     'live.hintBusy': '{engine} is working: your message waits for the end of this turn, or interrupt it.',
@@ -1598,7 +1599,8 @@ export const MESSAGES = {
     'live.byYou': 'par toi', 'live.byPolicy': 'par la règle', 'live.byTimeout': 'pas de réponse à temps',
     'live.waitingApproval': 'attend ton approbation', 'live.turn': '1 tour', 'live.turns': '{n} tours',
     'live.readError': 'Impossible d’actualiser ce fil. Nouvelle tentative en cours… {error}',
-    'live.forwarded': 'Depuis le chat du projet', 'live.forwardedMany': '{n} messages du chat du projet',
+    'live.forwarded': 'Transféré depuis le chat du projet', 'live.forwardedMany': '{n} messages transférés depuis le chat du projet',
+    'live.private': 'Privé, seul ce fil le voit', 'live.privateTag': 'privé', 'live.more': 'Voir plus', 'live.less': 'Voir moins', 'live.newMessages': 'Nouveaux messages',
     'live.empty': 'Aucun message pour l’instant. Écris à {engine} ci-dessous.', 'live.working': '{engine} travaille…',
     'live.hint': 'Envoyé tout de suite à {engine}, dans cette même session.',
     'live.hintBusy': '{engine} travaille : ton message attend la fin de ce tour, ou interromps-le.',
@@ -7175,9 +7177,12 @@ function LiveApproval({row, onDecide}) {
 // Conversation look of the native Threads panel: instructions (coordinator, person) in rounded bubbles
 // on the right, the engine's answers on the left without background, long ones folded.
 const LIVE_WRAP = {minWidth: 0, overflowWrap: 'anywhere', wordBreak: 'break-word'};
-export const LIVE_BUBBLE = {...LIVE_WRAP, boxSizing: 'border-box', maxWidth: '85%', padding: '8px 12px', borderRadius: 12,
+const ELLIPSIS = {minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'};
+export const LIVE_BUBBLE = {...LIVE_WRAP, boxSizing: 'border-box', maxWidth: '80%', padding: '8px 12px', borderRadius: 12,
   background: 'var(--ui-chat-bubble-background, var(--ui-bg-elevated))'};
-export const LIVE_LONG_TEXT = 2400;
+export const LIVE_LONG_TEXT = 2400, LIVE_LONG_LINES = 24;
+// Long technical output (logs, code, reports) folds by size OR by line count.
+export const isLongLive = text => String(text || '').length > LIVE_LONG_TEXT || String(text || '').split('\n').length > LIVE_LONG_LINES;
 // Hour only from the runner's real event time; nothing shown without it.
 export function liveTime(at) {
   const d = at ? new Date(at) : null;
@@ -7191,12 +7196,18 @@ function LiveFold({long, children}) {
   return jsxs('div', {'data-testid': 'live-fold', 'data-open': open, style: {minWidth: 0}, children: [
     jsx('div', {style: fade, children}),
     jsx(Button, {variant: 'link', size: 'xs', 'aria-expanded': open, ...ND, style: {...NO_DRAG, padding: 0, height: 'auto', marginTop: 4},
-      onClick: () => setOpen(v => !v), children: t(open ? 'tr.collapse' : 'tr.expand')})]});
+      onClick: () => setOpen(v => !v), children: t(open ? 'live.less' : 'live.more')})]});
 }
 // Keep approvals, private messages and answers in place. Only adjacent project forwards share a caption.
-function conversationRows(rows) {
+// An answer that only continues the same speaker's turn (after a tool call, reasoning or a plan)
+// does not repeat the speaker and time: `cont` marks it.
+const QUIET_ROWS = ['tool', 'thought', 'plan', 'progress', 'mode'];
+export function conversationRows(rows) {
   const groups = [];
+  let speaking = null;
   for (const row of rows) {
+    if (row.kind === 'text') { groups.push(speaking === row.run ? {...row, cont: true} : row); speaking = row.run; continue; }
+    if (!QUIET_ROWS.includes(row.kind)) speaking = null;
     if (row.kind !== 'user.message' || row.data?.from === 'person') { groups.push(row); continue; }
     const last = groups[groups.length - 1];
     if (last?.kind === 'forwarded') last.items.push(row);
@@ -7206,27 +7217,32 @@ function conversationRows(rows) {
 }
 function LiveRow({row, speaker, coordinator, streaming, onDecide}) {
   const d = row.data || {};
-  const label = (txt, at) => {
+  // Name, hour, then the discreet provenance; on the right side it wraps right-aligned.
+  const label = (txt, at, extra, right) => {
     const time = liveTime(at);
-    return jsxs('div', {style: {...S.muted, ...S.caption, marginBottom: 4, display: 'flex', gap: 6, alignItems: 'baseline'}, children: [
-      jsx('span', {children: txt}), time ? jsx('time', {dateTime: at, style: {color: 'var(--ui-text-quaternary, var(--ui-text-tertiary))'}, children: time}) : null]});
+    return jsxs('div', {style: {...S.muted, ...S.caption, marginBottom: 4, display: 'flex', gap: '2px 6px', alignItems: 'baseline', flexWrap: 'wrap', maxWidth: '100%',
+      justifyContent: right ? 'flex-end' : 'flex-start', textAlign: right ? 'right' : 'left'}, children: [
+      jsx('span', {style: {fontWeight: 500, color: 'var(--ui-text-secondary)'}, children: txt}),
+      time ? jsx('time', {dateTime: at, style: {color: 'var(--ui-text-quaternary, var(--ui-text-tertiary))'}, children: time}) : null, extra || null]});
   };
   switch (row.kind) {
     case 'forwarded':
     case 'user.message': {
       const forwarded = row.kind === 'forwarded', items = forwarded ? row.items : [row];
+      // One discreet line says who and where from; the bubbles carry only the text.
       const caption = items.length > 1 ? t('live.forwardedMany', {n: items.length}) : t('live.forwarded');
-      return jsxs('div', {style: {display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4, margin: '16px 0 4px'}, children: [
-        label(forwarded ? coordinator || t('live.coordinator') : t('live.you'), items[0].at),
-        ...items.map(item => jsx('div', {'data-testid': 'live-user', 'data-from': forwarded ? 'coordinator' : 'person', style: LIVE_BUBBLE,
-          children: jsx(LiveFold, {long: isLongPrompt(item.data.text), children: jsx('div', {style: {whiteSpace: 'pre-wrap'}, children: item.data.text})})}, item.key)),
-        forwarded ? jsx('span', {style: {...S.caption, ...S.muted}, children: caption}) : null]});
+      const extra = forwarded ? jsx('span', {'data-testid': 'live-forwarded', children: caption})
+        : jsxs('span', {'data-testid': 'live-private', title: t('live.private'), children: [jsx(Icon, {name: 'lock', size: 10, style: {marginRight: 3, verticalAlign: '-1px'}}), t('live.privateTag')]});
+      return jsxs('div', {style: {display: 'flex', flexDirection: 'column', alignItems: 'flex-end', justifyContent: 'flex-end', gap: 4, margin: '18px 0 6px'}, children: [
+        label(forwarded ? coordinator || t('live.coordinator') : t('live.you'), items[0].at, extra, true),
+        ...items.map(item => jsx('div', {'data-testid': 'live-user', 'data-from': forwarded ? 'coordinator' : 'person', 'data-private': forwarded ? undefined : 'true', style: LIVE_BUBBLE,
+          children: jsx(LiveFold, {long: isLongPrompt(item.data.text), children: jsx('div', {style: {whiteSpace: 'pre-wrap'}, children: item.data.text})})}, item.key))]});
     }
     case 'text': {
       const text = streaming ? liveText(row.text).text : stripDelegations(row.text);
-      return text ? jsxs('div', {style: {margin: '14px 0 4px', minWidth: 0}, children: [
-        label(speaker, row.at),
-        jsx(LiveFold, {long: !streaming && text.length > LIVE_LONG_TEXT, children: jsx('div', {'data-testid': 'live-text', style: LIVE_WRAP, children: jsx(Markdown, {text})})})]}) : null;
+      return text ? jsxs('div', {'data-cont': row.cont ? 'true' : undefined, style: {margin: row.cont ? '6px 0 4px' : '18px 0 4px', minWidth: 0}, children: [
+        row.cont ? null : label(speaker, row.at),
+        jsx(LiveFold, {long: !streaming && isLongLive(text), children: jsx('div', {'data-testid': 'live-text', style: LIVE_WRAP, children: jsx(Markdown, {text})})})]}) : null;
     }
     case 'thought': return jsxs('details', {style: {margin: '2px 0', ...S.caption, ...S.muted}, children: [jsx('summary', {style: {cursor: 'pointer', padding: '2px 0'}, children: t('live.thought')}),
       jsx('div', {style: {whiteSpace: 'pre-wrap', ...LIVE_WRAP, paddingLeft: 14}, children: row.text})]});
@@ -7247,52 +7263,81 @@ export function LiveThreadView({p, k, onBack, setNotice}) {
   const rec = p.record(k);
   const [data, setData] = useState({runs: [], queue: [], thread: null});
   const [readError, setReadError] = useState('');
-  const [tick, setTick] = useState(0);
   const seen = useRef({}), runsRef = useRef({}), order = useRef([]);
   const engine = engineLabel(rec?.harness);
-  useEffect(() => { setReadError(''); seen.current = {}; runsRef.current = {}; order.current = []; setData({runs: [], queue: [], thread: null}); }, [k]);
   const current = order.current.length ? runsRef.current[order.current[order.current.length - 1]]?.run : null;
   const busy = !!current && LIVE_BUSY.includes(current.state);
+  // One read at a time per thread: the next read is armed only once the previous one has finished
+  // (answer or error), so a slow runner never sees its answers thrown away by the timer. `poke`
+  // reads right away after a send, an approval or a stop (or right after the read in flight).
+  // A read that ends after the thread changed or the view closed is dropped.
+  const pRef = useRef(p); pRef.current = p;
+  const poke = useRef(() => {});
   useEffect(() => {
-    let off = false;
-    p.liveEvents(k, seen.current).then(out => {
-      if (off || !out) return;
-      setReadError('');
-      for (const r of out.runs || []) {
-        const id = r.run?.id;
-        if (!id) continue;
-        const prev = runsRef.current[id] || {run: r.run, events: []};
-        const maxSeen = seen.current[id] || 0;
-        const fresh = (r.events || []).filter(e => (e.seq || 0) > maxSeen);
-        runsRef.current[id] = {run: r.run, events: prev.events.concat(fresh).slice(-4000)};
-        if (!order.current.includes(id)) order.current.push(id);
-        seen.current[id] = Math.max(maxSeen, ...fresh.map(e => e.seq || 0));
-      }
-      setData({runs: order.current.map(id => runsRef.current[id]), queue: out.queue || [], thread: out.thread || null});
-    }).catch(e => { if (!off) setReadError(e.message || String(e)); });
-    const timer = setTimeout(() => setTick(x => x + 1), busy ? 1000 : 4000);
-    return () => { off = true; clearTimeout(timer); };
-  }, [k, tick]);
+    let alive = true, timer = null, inflight = false, again = false;
+    seen.current = {}; runsRef.current = {}; order.current = [];
+    setReadError(''); setData({runs: [], queue: [], thread: null});
+    const read = async () => {
+      if (!alive) return;
+      if (inflight) { again = true; return; }
+      inflight = true; clearTimeout(timer);
+      try {
+        const out = await pRef.current.liveEvents(k, {...seen.current});
+        if (!alive) return;
+        setReadError('');
+        for (const r of out?.runs || []) {
+          const id = r.run?.id;
+          if (!id) continue;
+          const prev = runsRef.current[id] || {run: r.run, events: []};
+          const maxSeen = seen.current[id] || 0;
+          const fresh = (r.events || []).filter(e => (e.seq || 0) > maxSeen);
+          runsRef.current[id] = {run: r.run, events: prev.events.concat(fresh).slice(-4000)};
+          if (!order.current.includes(id)) order.current.push(id);
+          seen.current[id] = Math.max(maxSeen, ...fresh.map(e => e.seq || 0));
+        }
+        if (out) setData({runs: order.current.map(id => runsRef.current[id]), queue: out.queue || [], thread: out.thread || null});
+      } catch (e) {
+        if (alive) setReadError(e.message || String(e));
+      } finally { inflight = false; }
+      if (!alive) return;
+      const last = order.current.length ? runsRef.current[order.current[order.current.length - 1]]?.run : null;
+      const wait = again ? 0 : (last && LIVE_BUSY.includes(last.state) ? 1000 : 4000);
+      again = false;
+      timer = setTimeout(read, wait);
+    };
+    poke.current = read;
+    read();
+    return () => { alive = false; clearTimeout(timer); poke.current = () => {}; };
+  }, [k]);
+  const refresh = () => poke.current();
   const rows = liveRows(data.runs), meta = liveMeta(data.runs);
-  const decide = (run, request_id, decision) => p.liveApprove(k, run, request_id, decision).then(() => setTick(x => x + 1)).catch(e => setNotice(e.message || String(e)));
+  const decide = (run, request_id, decision) => p.liveApprove(k, run, request_id, decision).then(refresh).catch(e => setNotice(e.message || String(e)));
   const state = current?.state || '';
   const branch = data.thread?.branch || rec?.worktree?.branch;
+  const metaText = [engine, current?.model, branch, state === 'waiting_approval' ? t('live.waitingApproval') : (RUN_STATES.includes(state) ? t('ext.st.' + state) : ''),
+    meta.turns === 1 ? t('live.turn') : meta.turns ? t('live.turns', {n: meta.turns}) : '', meta.cost].filter(Boolean).join(' · ');
   useEffect(() => { ensureTextSelectable(); }, []);
   // Follow new messages only while the reader is at the bottom; reading history stops the follow.
   const scroller = useRef(null), stick = useRef(true);
-  const [away, setAway] = useState(false);
-  const toBottom = () => { const el = scroller.current; if (el) el.scrollTop = el.scrollHeight; stick.current = true; setAway(false); };
+  const [away, setAway] = useState(false), [fresh, setFresh] = useState(false);
+  const shown = useRef(0);
+  const toBottom = () => { const el = scroller.current; if (el) el.scrollTop = el.scrollHeight; stick.current = true; setAway(false); setFresh(false); };
   const onScroll = e => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48; setAway(!stick.current); };
-  useEffect(() => { stick.current = true; setAway(false); }, [k]);
-  useEffect(() => { if (stick.current) toBottom(); }, [data]);
+  useEffect(() => { stick.current = true; setAway(false); setFresh(false); shown.current = 0; }, [k]);
+  // While the reader is up in the history, new rows never move the view: the button says they exist.
+  const rowCount = rows.length + (data.queue || []).length;
+  useEffect(() => {
+    if (stick.current) toBottom();
+    else if (rowCount > shown.current) setFresh(true);
+    shown.current = rowCount;
+  }, [data]);
   return jsxs('div', {'data-testid': 'live-thread', style: {...S.col, flex: 1, minHeight: 0}, children: [
     jsxs('div', {style: {...S.bar, padding: '6px 8px'}, children: [
       jsx(Ghost, {icon: 'arrow-left', label: t('thread.back'), onClick: onBack}),
-      jsxs('div', {style: {...S.col, flex: 1}, children: [
-        jsx('strong', {style: {fontSize: 13, fontWeight: 600}, children: rec?.title || t('row.thread')}),
-        jsx('span', {'data-testid': 'live-meta', style: {...S.small, ...S.muted, overflowWrap: 'anywhere'}, children: [engine, current?.model, branch, state === 'waiting_approval' ? t('live.waitingApproval') : (RUN_STATES.includes(state) ? t('ext.st.' + state) : ''),
-          meta.turns === 1 ? t('live.turn') : meta.turns ? t('live.turns', {n: meta.turns}) : '', meta.cost].filter(Boolean).join(' · ')})]}),
-      busy ? jsx(Ghost, {icon: 'debug-stop', onClick: () => p.liveInterrupt(k).then(() => setTick(x => x + 1)).catch(e => setNotice(e.message)), children: t('thread.stop')}) : null]}),
+      jsxs('div', {style: {...S.col, flex: 1, minWidth: 0}, children: [
+        jsx('strong', {title: rec?.title || '', style: {fontSize: 13, fontWeight: 600, ...ELLIPSIS}, children: rec?.title || t('row.thread')}),
+        jsx('span', {'data-testid': 'live-meta', title: metaText, style: {...S.small, ...S.muted, ...ELLIPSIS}, children: metaText})]}),
+      busy ? jsx(Ghost, {icon: 'debug-stop', onClick: () => p.liveInterrupt(k).then(refresh).catch(e => setNotice(e.message)), children: t('thread.stop')}) : null]}),
     jsxs('div', {style: {position: 'relative', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column'}, children: [
     jsx('div', {ref: scroller, onScroll, 'data-testid': 'live-scroll', 'data-selectable-text': 'true', [TEXT_SCOPE]: '', style: {flex: 1, overflowY: 'auto', overflowX: 'hidden', minHeight: 0, ...SELECTABLE, ...CONVERSATION_SCOPE}, children:
       jsxs('div', {style: {...S.column, boxSizing: 'border-box', padding: '8px 20px 24px', fontSize: 'var(--conversation-text-font-size, 0.8125rem)', lineHeight: 'var(--conversation-line-height, 1.125rem)'}, children: [
@@ -7305,9 +7350,12 @@ export function LiveThreadView({p, k, onBack, setNotice}) {
         ...(data.queue || []).map((x, i) => jsxs('div', {'data-testid': 'live-queued', style: {display: 'flex', flexDirection: 'column', alignItems: 'flex-end', margin: '12px 0 4px', opacity: .7}, children: [
           jsx('div', {style: {...S.caption, ...S.muted, marginBottom: 4}, children: x.from === 'person' ? t('ext.queuedYou') : t('ext.queuedCoord')}),
           jsx('div', {style: {...LIVE_BUBBLE, whiteSpace: 'pre-wrap', background: 'transparent', border: '1px dashed var(--ui-stroke-secondary)'}, children: x.task})]}, x.ref || i))]})}),
-    away ? jsx(Ghost, {icon: 'arrow-down', label: t('live.toBottom'), 'data-testid': 'live-to-bottom', onClick: toBottom,
-      style: {position: 'absolute', right: 16, bottom: 12, width: 32, height: 32, borderRadius: 999, background: 'var(--ui-bg-elevated)', border: '1px solid var(--ui-stroke-secondary)', boxShadow: 'var(--portal-shadow-popover, none)'}}) : null]}),
-    rec?.harness === 'claude-code' && !rec.claude_binding ? jsx(Note, {tone: 'warn', children: t('cc.binding')}) : jsx(LiveInput, {p, k, engine, busy, setNotice, onSent: () => { stick.current = true; setTick(x => x + 1); }})]});
+    away ? jsxs(Button, {variant: 'ghost', size: 'xs', 'data-testid': 'live-to-bottom', 'data-fresh': fresh ? 'true' : undefined, 'aria-label': t('live.toBottom'), title: t('live.toBottom'), onClick: toBottom, ...ND,
+      style: {...NO_DRAG, position: 'absolute', left: '50%', transform: 'translateX(-50%)', bottom: 10, height: 28, minWidth: 28, padding: fresh ? '0 12px' : 0, gap: 6, borderRadius: 999,
+        display: 'inline-flex', alignItems: 'center', justifyContent: 'center', whiteSpace: 'nowrap', ...S.caption,
+        background: 'var(--ui-bg-elevated)', color: 'var(--ui-text-primary)', border: '1px solid var(--ui-stroke-secondary)', boxShadow: 'var(--portal-shadow-popover, none)'},
+      children: [jsx(Icon, {name: 'arrow-down', size: 12}), fresh ? t('live.newMessages') : null]}) : null]}),
+    rec?.harness === 'claude-code' && !rec.claude_binding ? jsx(Note, {tone: 'warn', children: t('cc.binding')}) : jsx(LiveInput, {p, k, engine, busy, setNotice, onSent: () => { stick.current = true; refresh(); }})]});
 }
 function LiveInput({p, k, engine, busy, setNotice, onSent}) {
   const [text, setText] = useState(''), [sending, setSending] = useState(false);

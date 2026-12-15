@@ -384,9 +384,9 @@ test('ACP conversation distinguishes sender, time, folded messages, tools and sc
     assert.equal(v.container.querySelector('time').dateTime,events[0].at);
     assert.equal(v.getByTestId('live-tool').open,false);
     assert.equal(v.getByTestId('live-fold').dataset.open,'false');
-    fireEvent.click(v.getByText('Tout afficher'));
+    fireEvent.click(v.getByText('Voir plus'));
     assert.equal(v.getByTestId('live-fold').dataset.open,'true');
-    fireEvent.click(v.getByText('Réduire'));
+    fireEvent.click(v.getByText('Voir moins'));
     const scroll=v.getByTestId('live-scroll');
     Object.defineProperties(scroll,{scrollHeight:{value:1400},clientHeight:{value:300}});
     scroll.scrollTop=50;fireEvent.scroll(scroll);
@@ -411,11 +411,110 @@ test('group adjacent forwards only and keep internal blocks hidden across usage 
     liveEvents:async()=>({runs:[{run:{id:'r1',state:'completed'},events}]})};
   const v=render(React.createElement(mod.LiveThreadView,{p,k:'thread-x',onBack(){},setNotice(){}}));
   try {
-    await v.findByText('2 messages du chat du projet');
+    await v.findByText('2 messages transférés depuis le chat du projet');
+    assert.equal(v.getByText('Transféré depuis le chat du projet').closest('div').textContent,'JarvisTransféré depuis le chat du projet');
     assert.equal(v.getAllByText('Jarvis').length,2);
+    assert.equal(v.getAllByTestId('live-private').length,1);
+    assert.equal(v.getAllByTestId('live-user').filter(e=>e.dataset.private==='true').map(e=>e.textContent).join(),'C');
     assert.ok(v.getByText('Toi'));
     assert.ok(v.getByText('Gems'));
     assert.equal(v.getByTestId('live-text').textContent,'210');
     assert.deepEqual(v.getAllByTestId('live-user').map(e=>e.textContent),['A','B','C','D']);
+  } finally {cleanup();}
+});
+
+test('Desktop Threads look: one label per turn, 80 % bubbles, long logs folded by lines, new-message button keeps the reading place',async()=>{
+  const log='```\n'+Array.from({length:40},(_,i)=>'ligne '+i).join('\n')+'\n```';
+  let events=[
+    {seq:1,kind:'user.message',at:'2026-12-15T17:27:46Z',data:{text:'Fais le test',from:'coordinator'}},
+    {seq:2,kind:'message.delta',at:'2026-12-15T17:28:00Z',data:{text:'Je lis le fichier.'}},
+    {seq:3,kind:'tool',data:{id:'t1',status:'completed',title:'Read a.js'}},
+    {seq:4,kind:'message.delta',at:'2026-12-15T17:28:10Z',data:{text:log}},
+    {seq:5,kind:'user.message',data:{from:'person',text:'Merci'}},
+    {seq:6,kind:'message.delta',at:'2026-12-15T17:29:00Z',data:{text:'De rien.'}},
+  ];
+  const p={record:()=>({harness:'claude-code',transport:'acp',title:'Un titre très long qui ne doit pas casser la ligne du retour',claude_binding:true}),coordinatorLabel:'Jarvis',
+    liveEvents:async()=>({runs:[{run:{id:'r1',state:'completed'},events}]})};
+  const v=render(React.createElement(mod.LiveThreadView,{p,k:'thread-x',onBack(){},setNotice(){}}));
+  try {
+    await waitFor(()=>assert.equal(v.getAllByTestId('live-text').length,3));
+    // "Claude" is said once for the turn that a tool call interrupts, again after the person's message.
+    assert.equal(v.getAllByText('Claude').length,2);
+    assert.equal(v.container.querySelectorAll('[data-cont="true"]').length,1);
+    assert.equal(v.getAllByTestId('live-user')[0].style.maxWidth,'80%');
+    assert.equal(v.getAllByTestId('live-fold').length,1);
+    assert.match(v.getByTestId('live-fold').textContent,/ligne 39/);
+    assert.equal(v.getByTestId('live-meta').style.whiteSpace,'nowrap');
+    assert.equal(v.getByText(/Un titre très long/).style.textOverflow,'ellipsis');
+    assert.ok(!v.container.textContent.includes('{"'));
+    const scroll=v.getByTestId('live-scroll');
+    Object.defineProperties(scroll,{scrollHeight:{value:1400,configurable:true},clientHeight:{value:300}});
+    scroll.scrollTop=40;fireEvent.scroll(scroll);
+    assert.equal(v.getByTestId('live-to-bottom').dataset.fresh,undefined);
+    events=events.concat([{seq:7,kind:'message.delta',data:{text:'Suite'}},{seq:8,kind:'tool',data:{id:'t2',status:'completed',title:'Run'}}]);
+    await waitFor(()=>assert.equal(v.getByTestId('live-to-bottom').dataset.fresh,'true'),{timeout:8000});
+    assert.equal(scroll.scrollTop,40);
+    assert.match(v.getByTestId('live-to-bottom').textContent,/Nouveaux messages/);
+    fireEvent.click(v.getByTestId('live-to-bottom'));
+    assert.ok(scroll.scrollTop>=1100);
+    assert.equal(v.queryByTestId('live-to-bottom'),null);
+  } finally {cleanup();}
+});
+
+test('slow runner: one read at a time, every answer kept, next read armed after errors, stops on unmount, no cross-thread leak', async () => {
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  let calls=0, inflight=0, maxInflight=0;
+  const reads=[];
+  const p={record:k=>({harness:'codex',transport:'acp',title:'Fil '+k}),coordinatorLabel:'Jarvis',
+    liveEvents:async(k,cursor)=>{
+      calls++; inflight++; maxInflight=Math.max(maxInflight,inflight); reads.push(k);
+      try {
+        if (k==='thread-b') return {runs:[{run:{id:'rb',state:'completed'},events:[{seq:1,kind:'message.delta',data:{text:'réponse B'}}]}]};
+        if (calls===1) return {runs:[{run:{id:'r1',state:'running'},events:[{seq:1,kind:'user.message',data:{text:'Calcule',from:'person'}}]}]};
+        await sleep(1450);
+        if (calls===2) throw Error('timeout réseau');
+        return {runs:[{run:{id:'r1',state:'completed'},events:[{seq:1,kind:'user.message',data:{text:'Calcule',from:'person'}},{seq:2,kind:'message.delta',data:{text:'4055'}}].filter(e=>e.seq>(cursor.r1||0))}]};
+      } finally { inflight--; }
+    }};
+  const v=render(React.createElement(mod.LiveThreadView,{p,k:'thread-a',onBack(){},setNotice(){}}));
+  try {
+    await v.findByTestId('live-user');
+    // Call 2 fails after 1.45 s, call 3 answers after 1.45 s more: the answer must land, never be dropped.
+    await waitFor(()=>assert.equal(v.getByTestId('live-text').textContent,'4055'),{timeout:9000});
+    assert.equal(maxInflight,1,'never two reads in flight');
+    assert.match(v.getByTestId('live-meta').textContent,/terminé/);
+    assert.equal(v.getAllByTestId('live-user').length,1,'cursor keeps events unique');
+    // Switch thread while a read of A is in flight: A's late answer must not show in B.
+    const before=calls;
+    v.rerender(React.createElement(mod.LiveThreadView,{p,k:'thread-b',onBack(){},setNotice(){}}));
+    await waitFor(()=>assert.equal(v.getByTestId('live-text').textContent,'réponse B'));
+    await sleep(1600);
+    assert.equal(v.getAllByTestId('live-text').length,1);
+    assert.equal(v.getByTestId('live-text').textContent,'réponse B');
+    assert.ok(calls>before);
+    v.unmount();
+    const atUnmount=calls;
+    await sleep(4500);
+    assert.equal(calls,atUnmount,'no read after unmount');
+  } finally {cleanup();}
+});
+
+test('send and approval read right away, even with a read in flight', async () => {
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  let calls=0, inflight=0, maxInflight=0, sent=false;
+  const p={record:()=>({harness:'codex',transport:'acp',title:'Fil'}),coordinatorLabel:'Jarvis',
+    liveSend:async()=>{sent=true;},
+    liveEvents:async()=>{calls++;inflight++;maxInflight=Math.max(maxInflight,inflight);
+      try { await sleep(300); return {runs:[{run:{id:'r1',state:'completed'},events:sent?[{seq:1,kind:'message.delta',data:{text:'avant'}},{seq:2,kind:'user.message',data:{text:'Encore',from:'person'}},{seq:3,kind:'message.delta',data:{text:'après envoi'}}]:[{seq:1,kind:'message.delta',data:{text:'avant'}}]}]}; }
+      finally {inflight--;}}};
+  const v=render(React.createElement(mod.LiveThreadView,{p,k:'thread-x',onBack(){},setNotice(){}}));
+  try {
+    await waitFor(()=>assert.equal(v.getByTestId('live-text').textContent,'avant'));
+    const input=v.getByRole('textbox');
+    fireEvent.change(input,{target:{value:'Encore'}});
+    fireEvent.keyDown(input,{key:'Enter'});
+    // Idle polling is every 4 s: the send must trigger a read well before.
+    await waitFor(()=>assert.ok(v.getAllByTestId('live-text').some(e=>e.textContent==='après envoi')),{timeout:2500});
+    assert.equal(maxInflight,1);
   } finally {cleanup();}
 });
