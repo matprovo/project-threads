@@ -122,6 +122,16 @@ with sqlite3.connect(%r) as db:
         self.assertEqual(self.sent(), [])
 
 
+    def test_same_answer_to_two_different_turns_is_delivered_twice_not_three_times(self):
+        self.env['FAKE_REPLY'] = 'Couleur — BLEU'
+        for turn in ('11111111', '22222222', '22222222'):
+            self.project({'thread-aaaa1111': {'session_id': 'th-1', 'bot': 'alice', 'status': 'active',
+                                              'report_pending': True, 'report_turn': turn}})
+            self.turn(self.alice, 'th-1', text='BLEU')
+            self.assertEqual(self.run_script(), 0)
+        self.assertEqual(len(self.sent()), 2)
+        self.assertNotEqual(self.sent()[0]['text'], self.sent()[1]['text'])
+
     def test_finished_thread_is_reported_once_through_the_gateway_cli(self):
         self.turn(self.alice, 'th-1', text='Les deux correctifs sont faits.')
         self.assertEqual(self.run_script(), 0)

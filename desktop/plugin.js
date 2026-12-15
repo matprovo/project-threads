@@ -2576,7 +2576,9 @@ export function threadsOverview(threads, exceptKey, nowMs = Date.now()) {
   if (!rows.length) return t('report.overviewNone');
   return t('report.overview') + '\n' + rows.map(([, r]) => '- ' + String(r.title || '').replace(/[\r\n]/g, ' ').slice(0, 80) + ' (' + botLabel(r.bot) + ') · ' + t('report.state.' + threadBucket(r, nowMs))).join('\n');
 }
-export function wrapThreadReport({key, bot, title, status, text, overview}) {
+// A retry of one turn is a duplicate. A new turn with the same answer is not.
+const reportIdentity = (text, turn) => reportRef(typeof turn === 'string' && turn ? 'turn:' + turn : text);
+export function wrapThreadReport({key, bot, title, status, text, overview, turn}) {
   let st = REPORT_STATUS.includes(status) ? status : 'done';
   const declared = st === 'done' ? parseThreadStatus(text) : null;
   if (declared && declared.state !== 'done') st = declared.state;
@@ -2588,7 +2590,7 @@ export function wrapThreadReport({key, bot, title, status, text, overview}) {
   const view = overview ? '\n\n' + defangEnvelopes(overview) + '\n' + t('report.wrapUp') : '';
   const body = t('report.prompt', {title: name, bot: botLabel(b), status: t('report.status.' + st)}) + next + view
     + '\n\n' + t('report.answer') + '\n' + (answer ? (answer.length > REPORT_MAX ? answer.slice(0, REPORT_MAX) + '…' : answer) : t('report.empty'));
-  return '[THREAD REPORT thread=' + k + ' bot=' + b + ' status=' + st + ' ref=' + reportRef(text) + ' title=' + name + ']\n' + body + '\n[/THREAD REPORT]' + (st === 'done' ? '\n\n' + t('report.replyHere') : '');
+  return '[THREAD REPORT thread=' + k + ' bot=' + b + ' status=' + st + ' ref=' + reportIdentity(text, turn) + ' title=' + name + ']\n' + body + '\n[/THREAD REPORT]' + (st === 'done' ? '\n\n' + t('report.replyHere') : '');
 }
 const REPORT_MAX = 4000;
 const CONTEXT_EVERY = 12;   // coordinator turns between two re-sends of the project context + rules
@@ -3178,7 +3180,12 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     if (v.running || h.state.busyBySession.get()[v.runtime]) throw Error(t('err.turnRunning'));
     // Persist the origin only once we know this session is idle. A personal turn
     // on an existing chantier must stay private even if Desktop closes mid-turn.
-    if (key !== 'main' && !opts?.auto) await update(p => { const r = p.threads[key]; if (r) r.report_pending = !!opts?.fromCoordinator; });
+    if (key !== 'main' && !opts?.auto) await update(p => {
+      const r = p.threads[key]; if (!r) return;
+      r.report_pending = !!opts?.fromCoordinator;
+      if (opts?.turn) r.report_turn = opts.turn;
+      else delete r.report_turn;
+    });
     const route = await routeFor(botOf(key), rec.route);
     const {refs, images: imageAttachments, undo} = uploads.length ? await stageUploads(route, v, uploads) : {refs: [], images: [], undo: async () => {}};
     // Même règle que le composer natif : références de fichiers d'abord, puis le texte ; une image seule
@@ -3235,7 +3242,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   };
   const saveReports = list => { reportsMem = list.slice(-10); ctx.storage?.set?.(reportsKey(), reportsMem); };
   function queueReport(entry) {
-    saveReports([...loadReports().filter(r => !(r.key === entry.key && r.text === entry.text)), {...entry, text: String(entry.text || '').slice(0, REPORT_MAX + 200), at: now()}]);
+    saveReports([...loadReports().filter(r => !(r.key === entry.key && (entry.turn ? r.turn === entry.turn : !r.turn && r.text === entry.text))), {...entry, text: String(entry.text || '').slice(0, REPORT_MAX + 200), at: now()}]);
     state.reportsPending = loadReports().length;
   }
   // Catch-up on open: a thread still marked running (or awaiting a report) whose session has ended
@@ -3254,7 +3261,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       await update(p => { const r = p.threads[key]; if (!r) return; if (['creating', 'active'].includes(r.status)) r.status = 'idle'; if (finalText) { r.summary = summarize(finalText); r.deliverables = extractDeliverables(finalText); const rv = reviewAfterTurn(r.review, finalText); if (rv) r.review = rv; else delete r.review; } r.updated_at = now(); r.unread = !v.focused; delete r.report_pending; delete r.relaunched_at; delete r.relaunch_seq; }).catch(() => {});
       if (finalText) { const ops = parseMemoryOps(finalText); if (ops.length) await applyMemory(ops).catch(() => {}); }
       const delegated = rec?.report_pending ?? Object.values(state.project?.chantiers || {}).includes(key);
-      if (delegated && (rec?.report_pending || ['creating', 'active'].includes(rec?.status)) && finalText) queueReport({key, bot: rec.bot || '', title: rec.title || '', status: 'done', text: finalText});
+      if (delegated && (rec?.report_pending || ['creating', 'active'].includes(rec?.status)) && finalText) queueReport({key, turn: rec.report_turn, bot: rec.bot || '', title: rec.title || '', status: 'done', text: finalText});
     }
     emit();
   }
@@ -3407,7 +3414,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         return;
       }
       try {
-        await api.send(existingKey, d.task, [], [], {fromCoordinator: true}); // follow-up to the thread already on this chantier
+        await api.send(existingKey, d.task, [], [], {fromCoordinator: true, turn: ref}); // follow-up to the thread already on this chantier
       } catch (e) {
         if (String(e?.message || e) !== t('err.turnRunning')) throw e;
         await update(p => { const r = p.threads[existingKey]; if (r) r.pending_followups = [...(Array.isArray(r.pending_followups) ? r.pending_followups : []), {ref, task: d.task}].slice(-5); });
@@ -3445,7 +3452,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     const [next] = q;
     await update(p => { const r = p.threads[key]; if (r) r.pending_followups = (r.pending_followups || []).slice(1); if (r && !r.pending_followups.length) delete r.pending_followups; });
     try {
-      await api.send(key, next.task, [], [], {fromCoordinator: true});
+      await api.send(key, next.task, [], [], {fromCoordinator: true, turn: next.ref || reportRef(next.task)});
       await update(p => { const r = p.threads[key]; if (r) r.auto_rounds = (Number(r.auto_rounds) || 0) + 1; });
       noteDelegation({key, bot: rec.bot, title: rec.title, reused: true});
       return true;
@@ -3568,7 +3575,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       // A delegated turn that ended (or failed) goes back to the coordinator, which summarizes it in
       // the main chat. A turn the person stopped is not reported.
       if (key !== 'main' && rec?.report_pending && !interrupted && !(limited && (rec.limit?.tries || 0) < LIMIT_TRIES))
-        queueReport({key, bot: rec.bot || '', title: rec.title || '', status: failed ? 'error' : 'done', text: failed ? (v.error || finalText) : finalText});
+        queueReport({key, turn: rec.report_turn, bot: rec.bot || '', title: rec.title || '', status: failed ? 'error' : 'done', text: failed ? (v.error || finalText) : finalText});
       const owned = key === 'main' && !failed && !interrupted && sentReport;
       if (key === 'main') sentReport = null;
       refresh(key).then(async view => {
@@ -4079,9 +4086,9 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const item = list[0];
       if (!item) return 0;
       // Already posted (by the Desktop-closed job, or before a reload)? Same thread + same ref → drop it.
-      const marker = '[THREAD REPORT thread=' + item.key + ' ', ref = ' ref=' + reportRef(item.text) + ' ';
+      const marker = '[THREAD REPORT thread=' + item.key + ' ', ref = ' ref=' + reportIdentity(item.text, item.turn) + ' ';
       if ((main.messages || []).some(m => m.role === 'user' && textOf(m).includes(marker) && textOf(m).includes(ref))) {
-        saveReports(loadReports().filter(r => !(r.key === item.key && r.at === item.at)));
+        saveReports(loadReports().filter(r => !(r.key === item.key && r.at === item.at && r.turn === item.turn)));
         state.reportsPending = loadReports().length; emit();
         return 0;
       }
@@ -4089,7 +4096,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       sentReport = {session: main.stored, envelope};
       try { await api.send('main', envelope, [], [], {auto: true}); }
       catch (e) { sentReport = null; state.error = t('err.reportSend', {reason: e.message || e}); emit(); return 0; }
-      saveReports(loadReports().filter(r => !(r.key === item.key && r.at === item.at)));
+      saveReports(loadReports().filter(r => !(r.key === item.key && r.at === item.at && r.turn === item.turn)));
       state.reportsPending = loadReports().length;
       emit();
       return 1;

@@ -36,6 +36,14 @@ test('overview: other open threads and where they stand (shared case)',()=>{
   assert.equal(mod.threadsOverview({},'x'),'Aucun autre fil ouvert dans ce projet.');
 });
 
+test('same text on separate delegations has different return identities',()=>{
+  const entry={key:'thread-aaaa1111',bot:'alice',title:'Couleur',status:'done',text:'BLEU'};
+  const first=mod.wrapThreadReport({...entry,turn:'11111111'});
+  assert.equal(first,mod.wrapThreadReport({...entry,turn:'11111111'}));
+  assert.notEqual(first,mod.wrapThreadReport({...entry,turn:'22222222'}));
+  assert.equal(mod.unwrapThreadReport(first).answer,'BLEU');
+});
+
 test('done report asks for a concrete reply in main, separate from the exact answer',()=>{
   const entry={key:'thread-aaaa1111',bot:'alice',title:'Calcul',status:'done',text:'42'};
   const report=mod.wrapThreadReport(entry);

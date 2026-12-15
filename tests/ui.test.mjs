@@ -2122,12 +2122,15 @@ test('back-and-forth: coordinator relaunches the same thread automatically, at m
   await until(()=>!p.state.busy[key]&&!p.state.busy.new);
   // the thread ends → report → the coordinator relaunches the same thread, again and again
   for(let i=1;i<=mod.MAX_AUTO_ROUNDS;i++){
-    f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:++tseq,payload:{text:'Étape '+i+' faite.'}});
+    f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:++tseq,payload:{text:'Même réponse.'}});
     await until(()=>p.state.views.main.running===true);
     await coord('Suite.\n```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Étape '+(i+1)+'."}\n```');
     await until(()=>th.messages.some(m=>m.content.includes('Étape '+(i+1)+'.')));
     await until(()=>p.record(key).auto_rounds===i&&!p.state.busy[key]);
   }
+  const reports=f.sessions[p.record('main').session_id].messages.filter(m=>m.content.includes('[THREAD REPORT '));
+  assert.equal(reports.length,mod.MAX_AUTO_ROUNDS,'one delivery per turn even with identical text');
+  assert.equal(new Set(reports.map(m=>m.content.match(/ ref=([0-9a-f]{8}) /)[1])).size,reports.length);
   // limit reached: the next relaunch is not sent, a notice says why
   f.emit({type:'message.complete',session_id:thRt,profile:'alice',seq:++tseq,payload:{text:'Encore.'}});
   await until(()=>p.state.views.main.running===true);

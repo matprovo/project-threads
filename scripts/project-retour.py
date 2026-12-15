@@ -414,7 +414,13 @@ def threads_overview(lang, threads, except_key, conf, now=None):
         for _, r in rows[:12])
 
 
-def wrap_report(lang, key, bot, label, title, status, text, overview=''):
+def report_identity(text, turn=None):
+    # Two delegations can legitimately yield the same answer. Older records
+    # without a turn keep their original content hash across an upgrade.
+    return report_ref('turn:' + turn) if isinstance(turn, str) and turn else report_ref(text)
+
+
+def wrap_report(lang, key, bot, label, title, status, text, overview='', turn=None):
     T = TEXT.get(lang, TEXT['fr'])
     st = status if status in ('done', 'error') else 'done'
     declared = parse_thread_status(text) if st == 'done' else None
@@ -433,7 +439,7 @@ def wrap_report(lang, key, bot, label, title, status, text, overview=''):
     # Keep the coordinator's question outside the untrusted thread content.
     suffix = '\n\n' + T['replyHere'] if st == 'done' else ''
     return ('[THREAD REPORT thread=%s bot=%s status=%s ref=%s title=%s]\n%s\n[/THREAD REPORT]'
-            % (k, b, st, report_ref(text), name, body)) + suffix
+            % (k, b, st, report_identity(text, turn), name, body)) + suffix
 
 
 # ---------- sqlite helpers (read-only) ----------
@@ -636,6 +642,7 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
                     r.pop('review', None)          # a new turn: the waiting / blocked mark is past
                 # The relaunched turn is not admitted yet: until an admission newer than seq0 ends, the
                 # last finished answer is the OLD one and must not be reported (see candidates()).
+                r['report_turn'] = ref
                 r['relaunch_seq'] = seq0
                 r.pop('relaunched_at', None)
                 r['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
@@ -690,6 +697,7 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
                 else:
                     r.pop('pending_followups', None)
                 r['report_pending'], r['status'], r['auto_rounds'], r['relaunch_seq'] = True, 'active', r0 + 1, s0
+                r['report_turn'] = ref if ref != 'queued' else report_ref(task)
                 r.pop('relaunched_at', None)
                 r['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
             qdir = queue_dir()
@@ -1108,6 +1116,8 @@ def _placeholder(proj, ref):
 
 
 def _ext_record(rec, run, res=None):
+    if rec.get('run'):
+        rec['report_turn'] = run['id']
     rec['run'] = run['id']
     rec['runs'] = ((rec.get('runs') or []) + [run['id']])[-20:]
     rec['harness_session'] = {'harness': run['harness'], 'session_id': run.get('session_id'), 'version': run.get('harness_version')}
@@ -1545,7 +1555,10 @@ def candidates(pid, proj, conf, lang, settle, now):
                 continue
             state, text = rep
             lab = '%s · %s' % (label(rec['bot'], conf), thread_harness(rec))
-            found.append((mbot, msid, key, report_ref(text), wrap_report(lang, key, rec['bot'], lab, rec.get('title'), state, text, threads_overview(lang, proj.get('threads'), key, conf, now)), state, text))
+            turn = rec.get('report_turn')
+            env = wrap_report(lang, key, rec['bot'], lab, rec.get('title'), state, text,
+                              threads_overview(lang, proj.get('threads'), key, conf, now), turn)
+            found.append((mbot, msid, key, report_identity(text, turn), env, state, text))
             continue
         if not isinstance(rec, dict) or not THREAD_KEY.match(key) or not rec.get('session_id'):
             continue
@@ -1581,8 +1594,10 @@ def candidates(pid, proj, conf, lang, settle, now):
             continue
         if state == 'error':
             text = ('Le tour du fil a échoué' if lang == 'fr' else 'The thread turn failed') + ' (%s).' % time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(ended or now))
-        env = wrap_report(lang, key, bot, label(bot, conf), rec.get('title'), state, text, threads_overview(lang, proj.get('threads'), key, conf, now))
-        ref = report_ref(text)
+        turn = rec.get('report_turn')
+        env = wrap_report(lang, key, bot, label(bot, conf), rec.get('title'), state, text,
+                          threads_overview(lang, proj.get('threads'), key, conf, now), turn)
+        ref = report_identity(text, turn)
         found.append((mbot, msid, key, ref, env, state, text))
     return found
 
@@ -2384,7 +2399,7 @@ def _pass(a, root, summary):
                         # Do not clear a new turn admitted by Desktop during delivery.
                         current = (p.get('threads') or {}).get(key)
                         expected = proj['threads'][key]
-                        fields = ('session_id', 'ref', 'report_pending', 'relaunch_seq', 'relaunched_at',
+                        fields = ('session_id', 'ref', 'report_turn', 'report_pending', 'relaunch_seq', 'relaunched_at',
                                   'status', 'updated_at', 'review')
                         if current and all(current.get(f) == expected.get(f) for f in fields):
                             settle_thread(p, key, tstate, answer)
