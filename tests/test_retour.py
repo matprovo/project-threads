@@ -90,6 +90,16 @@ class Retour(Base):
         self.assertEqual(clarify['argv'][1:3], ['--resume', 'main-1'])
         self.assertNotIn('481', clarify['text'])
 
+    def test_plural_receipt_asks_once_for_the_result(self):
+        self.turn(self.alice, 'th-1', text='La couleur est le vert.')
+        self.turn(self.coord, 'main-1', text='Je délègue.')
+        self.env['FAKE_REPLY'] = 'Les deux retours sont vérifiés et consignés.'
+        self.assertEqual(self.run_script(), 0)
+        self.assertEqual(self.run_script(), 0)
+        self.assertEqual(len(self.sent()), 2)
+        self.assertTrue(self.sent()[1]['text'].startswith('Suivi automatique du projet'))
+        self.assertEqual(self.sent()[1]['argv'][1:3], ['--resume', 'main-1'])
+
     def test_no_clarification_for_result_answer_or_approval(self):
         self.turn(self.alice, 'th-1', text='37 × 13 = 481.')
         self.turn(self.coord, 'main-1', text='Je délègue.')

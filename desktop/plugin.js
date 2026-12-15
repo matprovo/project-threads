@@ -2610,7 +2610,7 @@ export function unwrapThreadReport(text) {
 export function receiptOnly(reply, answer) {
   const text = reply.trim();
   if (!answer.trim() || text.length > 260 || /[0-9/?=]|\x60\x60\x60/.test(text)) return false;
-  if (!/(?:^|[^\p{L}])(?:reçu|consigné|noté|enregistré|vérifié|aucune relance|accusé de réception|received|acknowledged|recorded|noted|logged|verified)(?!\p{L})/iu.test(text)) return false;
+  if (!/(?:^|[^\p{L}])(?:(?:reçu|consigné|noté|enregistré|vérifié)e?s?|aucune relance|accusé de réception|received|acknowledged|recorded|noted|logged|verified)(?!\p{L})/iu.test(text)) return false;
   const words = s => s.toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
   const source = words(answer), said = new Set(words(text));
   return source.length > 0 && !source.some(w => (w.length >= 4 || source.length === 1) && said.has(w));
@@ -3241,15 +3241,35 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   // Pending thread reports, kept in the plugin's storage per project so a reload does not lose them.
   const reportsKey = () => 'reports:' + projectId;
   let reportsMem = null;
-  let sentReport = null;
-  async function clarifyReceipt(owned, view) {
-    if (!owned || disposed || state.project?.paused || state.busy.main || view.running || view.stored !== owned.session) return false;
-    const [request, reply] = (view.messages || []).slice(-2);
-    if (request?.role !== 'user' || reply?.role !== 'assistant' || !textOf(request).trim().endsWith(owned.envelope)) return false;
-    const report = unwrapThreadReport(owned.envelope);
-    if (report?.status !== 'done' || !receiptOnly(textOf(reply), report.answer)) return false;
-    await api.send('main', t('report.clarify'), [], [], {auto: true});
+  // The coordinator may reply while this page is closed. Keep only a receipt
+  // fingerprint, never another copy of the answer. Match it against the latest
+  // durable exchange before submitting at most one clarification.
+  const receiptKey = 'reportReceipt:' + projectId;
+  let sentReport = ctx.storage?.get?.(receiptKey, null);
+  function trackReceipt(value) {
+    sentReport = value;
+    ctx.storage?.set?.(receiptKey, value);
+  }
+  function consumeReceipt() {
+    const owned = sentReport;
+    sentReport = null;
+    // A second view may have consumed this reply or sent a newer report.
+    const current = ctx.storage?.get?.(receiptKey, owned);
+    if (ctx.storage?.get && (current?.session !== owned.session || current?.digest !== owned.digest)) return false;
+    trackReceipt(null);
     return true;
+  }
+  function takeReceipt(view) {
+    const owned = sentReport;
+    if (!owned || !view.loaded || view.uncertain) return false;
+    const [request, reply] = (view.messages || []).slice(-2);
+    if (view.stored === owned.session && reply?.role === 'user') return false;
+    if (!consumeReceipt()) return false;
+    if (view.stored !== owned.session || request?.role !== 'user' || reply?.role !== 'assistant') return false;
+    const envelope = textOf(request).trim().slice(-owned.size);
+    if (reportRef(envelope) !== owned.digest) return false;
+    const report = unwrapThreadReport(envelope);
+    return report?.status === 'done' && receiptOnly(textOf(reply), report.answer);
   }
   const loadReports = () => {
     if (!reportsMem) { const r = ctx.storage?.get?.(reportsKey(), []); reportsMem = Array.isArray(r) ? r : []; }
@@ -3622,12 +3642,10 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       // the main chat. A turn the person stopped is not reported.
       if (key !== 'main' && rec?.report_pending && !interrupted && !(limited && (rec.limit?.tries || 0) < LIMIT_TRIES))
         queueReport({key, turn: rec.report_turn, bot: rec.bot || '', title: rec.title || '', status: failed ? 'error' : 'done', text: failed ? (v.error || finalText) : finalText});
-      const owned = key === 'main' && !failed && !interrupted && sentReport;
-      if (key === 'main') sentReport = null;
-      refresh(key).then(async view => {
+      if (key === 'main' && (failed || interrupted) && sentReport) consumeReceipt();
+      refresh(key).then(async () => {
         v.live = ''; emit();
         if (key === 'main') {
-          if (await clarifyReceipt(owned, view)) return;
           if (!await api.drainReports()) await api.drainInbox();
         } else {
           await api.drainReports();
@@ -4141,6 +4159,10 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         catch { return 0; }
         if (disposed || state.project?.paused || main.running || state.busy.main) return 0;
       }
+      if (takeReceipt(main)) {
+        await api.send('main', t('report.clarify'), [], [], {auto: true});
+        return 1;
+      }
       const list = loadReports();
       state.reportsPending = list.length;
       const item = list[0];
@@ -4153,9 +4175,9 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         return 0;
       }
       const envelope = wrapThreadReport({...item, overview: threadsOverview(state.project?.threads, item.key)});
-      sentReport = {session: main.stored, envelope};
+      trackReceipt({session: main.stored, size: envelope.length, digest: reportRef(envelope)});
       try { await api.send('main', envelope, [], [], {auto: true}); }
-      catch (e) { sentReport = null; state.error = t('err.reportSend', {reason: e.message || e}); emit(); return 0; }
+      catch (e) { state.error = t('err.reportSend', {reason: e.message || e}); emit(); return 0; }
       saveReports(loadReports().filter(r => !(r.key === item.key && r.at === item.at && r.turn === item.turn)));
       state.reportsPending = loadReports().length;
       emit();

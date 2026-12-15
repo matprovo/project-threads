@@ -1917,10 +1917,12 @@ test('thread report: a delegated thread that ends reports back to the coordinato
 
 test('thread report: request the missing result once on receipt, without re-running the thread',async()=>{
   const f=fixture();Object.assign(sdk.host,f.h);
+  const notifications=[];
+  f.ctx.os={notify:notice=>notifications.push(notice)};
   const entry={key:'thread-aaaa1111',bot:'alice',title:'Calcul',status:'done',text:'37 × 13 = 481.',at:'t'};
   f.ctx.storage.get=(k,d)=>k.startsWith('reports:')?[entry]:d;
   const p=mod.createProjects(sdk.host,f.ctx,()=>'receipt1234');
-  await p.load();await p.openMain();await p.drainReports();
+  await p.load();await p.setNotify('off');await p.openMain();await p.drainReports();
   const main=f.sessions[p.record('main').session_id];
   const ack=seq=>{
     const text='Calcul — résultat vérifié et consigné.';
@@ -1936,7 +1938,59 @@ test('thread report: request the missing result once on receipt, without re-runn
   ack(2);
   await new Promise(resolve=>setTimeout(resolve,30));
   assert.equal(main.messages.length,4);
+  assert.deepEqual(notifications,[],'the reply stays in chat when OS notifications are off');
   p.dispose();
+});
+
+test('project receipt recognizes inflections without asking twice for a visible result',()=>{
+  for(const reply of ['Les deux retours sont vérifiés et consignés.', 'Réponses reçues.', 'Vérifiée et notée.'])
+    assert.equal(mod.receiptOnly(reply,'La couleur est le vert.'),true,reply);
+  assert.equal(mod.receiptOnly('Vérifiés, les deux sont verts.', 'Les feux sont verts.'),false);
+  assert.equal(mod.receiptOnly('Reçus, total 42.', '42'),false);
+  assert.equal(mod.receiptOnly('Réponses consignées. Relancer ?', 'Vert'),false);
+});
+
+for(const outcome of ['receipt','answer','newer','other-session','other-report']) test('project receipt survives a reopen only for the last matching report: '+outcome,async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const entry={key:'thread-aaaa1111',bot:'alice',title:'Calcul',status:'done',text:'37 × 13 = 481.',at:'t'};
+  const data=new Map([['reports:test',[entry]]]);
+  f.ctx.storage={get:(k,d)=>data.has(k)?structuredClone(data.get(k)):d,set:(k,v)=>data.set(k,structuredClone(v))};
+  let n=0;
+  const make=()=>mod.createProjects(sdk.host,f.ctx,()=>'reopen-'+(++n));
+  const p=make();
+  await p.load();await p.openMain();await p.drainReports();
+  const main=f.sessions[p.record('main').session_id];
+  assert.equal(main.messages.length,1);
+  const envelope=main.messages[0].content;
+  assert.match(envelope,/THREAD REPORT/);
+  p.dispose();
+  main.messages.push({role:'assistant',content:outcome==='answer'?'Vérifié, 481.':'Retour vérifié et consigné.'});
+  if(outcome==='newer')main.messages.push({role:'user',content:'Autre question'},{role:'assistant',content:'Reçu.'});
+  if(outcome==='other-session'){
+    const file=f.files['project.json'],doc=JSON.parse(file.text);
+    doc.main.session_id='different';
+    f.sessions.different={...main,rt:'rt-different'};
+    file.text=JSON.stringify(doc);
+  }
+  if(outcome==='other-report')main.messages[0].content=envelope.replace('481','482');
+  const count=main.messages.length;
+  const stale=make();
+  await stale.load();await stale.openMain();
+  for(let i=0;i<2;i++){
+    const next=make();
+    await next.load();await next.openMain();await next.drainReports();
+    if(i===0&&outcome==='receipt'){
+      assert.equal(main.messages.length,count+1);
+      assert.match(main.messages.at(-1).content,/Suivi automatique du projet/);
+      assert.ok(!main.messages.at(-1).content.includes('481'));
+      main.messages.push({role:'assistant',content:'Retour vérifié.'});
+    }
+    next.dispose();
+  }
+  await stale.drainReports();
+  stale.dispose();
+  assert.equal(main.messages.length,count+(outcome==='receipt'?2:0));
+  assert.equal(main.messages.filter(m=>m.content.includes('[THREAD REPORT thread=')).length,1);
 });
 
 for (const delivered of [false,true]) test('thread report retry checks durable history after lost acknowledgement, delivered='+delivered,async()=>{
