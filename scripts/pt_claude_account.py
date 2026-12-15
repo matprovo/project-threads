@@ -3,13 +3,12 @@
 
 Rule (2026-12-15): a Claude Code thread runs ONLY on the account chosen in Hermes, Settings -> Providers,
 provider ``claude-subscription-directsdk-experimental`` ("Claude Code (subscription)"), and keeps it for
-life (same account, same ACP session id, same history). No API key, no second sign-in, no login that the
-terminal's Claude Code would use by default, no token read or passed by the plugin, no folder handed in
-by hand. Anything else is an explicit refusal: no other account, no other transport, no new session.
+life (same account, same ACP session id, same history). No API key, second sign-in or automatic
+fallback to a terminal login. The optional single-login mode uses the default profile's own native
+subscription only when explicitly configured. The runner checks ACP identity before prompting.
 
-The optional provider capability is proposed in integrations/. The runner owns
-the provider lookup and launches with a clean environment. Project Threads only
-stores an opaque fingerprint. Stock Hermes refuses without the capability.
+The managed-account capability is proposed in integrations/. The runner owns provider lookup
+and launches with a clean environment. Project Threads stores only an opaque fingerprint.
 """
 from __future__ import annotations
 

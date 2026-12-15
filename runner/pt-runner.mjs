@@ -15,7 +15,7 @@
 // PT_MAX_PER_ENGINE (default 2), PT_IDLE_CLOSE_S (default 1200), PT_WATCHDOG_S (default 1200),
 // PT_APPROVAL_TIMEOUT_S (default 900), PT_PYTHON (default python3), PT_RUNNER_ADAPTERS (JSON, tests).
 import crypto from 'node:crypto';
-import {resolveClaude, publicIdentity, adapterEnvironment} from './lib/claude-identity.mjs';
+import {resolveClaude, publicIdentity, adapterEnvironment, samePrimary} from './lib/claude-identity.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -216,6 +216,8 @@ export class Runner {
       }});
     entry.acp = acp;  // _turn must close it even if opening the requested session fails.
     const init = await acp.start();
+    const identity = identityFor.get(b);
+    if (identity?.primary && !await samePrimary(acp, identity)) throw new AcpError('auth', 'claude_account.mismatch');
     const saved = this.store.session(key);
     const sessionId = b.session_id || saved?.session_id || null;
     const mcpServers = [{name: 'project-threads', command: process.execPath, args: [path.join(HERE, 'mcp-project-threads.mjs')],
@@ -247,6 +249,8 @@ export class Runner {
         identityFor.set(b, fresh);
       }
       const acp = await this._ensureSession(key, entry, b, writer);
+      const identity = identityFor.get(b);
+      if (identity?.primary && !await samePrimary(acp, identity)) throw new AcpError('auth', 'claude_account.mismatch');
       // Session id saved from the first event on (never --continue / --last).
       writer.save({state: 'running', session_id: acp.sessionId, harness_version: acp.agentInfo?.version || writer.run.harness_version,
         mode: acp.mode});

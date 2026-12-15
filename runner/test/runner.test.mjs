@@ -244,3 +244,27 @@ test('claude-code: refused at the socket before anything, whatever the request c
     assert.equal(r0.threads.size, 0, 'no engine started');
   } finally { await r0.close(); }
 });
+
+test('primary Claude account is verified against the adapter, without passing host authentication', async () => {
+  const {samePrimary, publicIdentity, adapterEnvironment} = await import('../lib/claude-identity.mjs');
+  const email = 'primary@example.invalid';
+  const row = {primary: true, id: 'primary', profile: 'default', binding: 'b'.repeat(64), binary: '/bin/claude',
+    subject: crypto.createHash('sha256').update(email).digest('hex')};
+  const account = {active: true, email, _meta: {claudeCode: {kind: 'account', plan: 'max'}}};
+  let status = {state: 'authenticated', accounts: [account]};
+  const acp = {conn: {agent: {request: async (name) => { assert.equal(name, 'auth/status'); return status; }}}};
+  assert.equal(await samePrimary(acp, row), true);
+  for (const override of [{email: 'other@example.invalid'}, {email: ''}, {active: false},
+                          {_meta: {claudeCode: {kind: 'api_key', plan: 'max'}}}]) {
+    status.accounts = [{...account, ...override}];
+    assert.equal(await samePrimary(acp, row), false);
+  }
+  status.accounts = [account, account];
+  assert.equal(await samePrimary(acp, row), false);
+  status = {state: 'unknown'};
+  assert.equal(await samePrimary(acp, row), false);
+  assert.deepEqual(publicIdentity(row), {primary: true, id: 'primary', profile: 'default', binding: row.binding});
+  const env = adapterEnvironment({HOME: '/home/test', CLAUDE_CONFIG_DIR: '/other', ANTHROPIC_API_KEY: 'invalid',
+    CLAUDE_CODE_OAUTH_TOKEN: 'invalid'}, row);
+  assert.deepEqual(env, {HOME: '/home/test', CLAUDE_CODE_EXECUTABLE: '/bin/claude', CLAUDE_AGENT_ACP_PROTOCOL: 'v1'});
+});

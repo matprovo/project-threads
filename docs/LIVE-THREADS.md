@@ -2,20 +2,36 @@
 
 ## Claude Code on Hermes stable 1.0.4
 
-**Stock stable still refuses Claude Code launches and resumes.** The optional bridge below is
-a Project Threads proposal. It is not a released Hermes API. Installing Project Threads does
-not patch the provider or sign anyone in. Jarvis stays on its Hermes model.
+**Claude Code is blocked by default.** A host can explicitly opt into the primary
+subscription bridge below. Installing Project Threads leaves the provider, sign-in and
+Jarvis's Hermes model unchanged.
 
 Project settings → Claude Code → **Test connection** reads three independent signals. It never
 selects an account, updates the project, starts an ACP session or sends a prompt.
 
 - CLI detected means the executable exists on the host.
-- Connected account comes from the [Hermes CLI login API](https://github.com/NousResearch/hermes-agent/pull/169055/files)
+- For managed accounts, the account comes from the [Hermes CLI login API](https://github.com/NousResearch/hermes-agent/pull/169055/files)
   for the focused Desktop connection and profile. Only one active row is acceptable.
   To reconnect, use Settings → Providers → Claude Code (subscription).
 - Runner ready means the service answered and its adapter is installed. This alone does not
   establish an identity. A missing or ambiguous profile, missing bridge or mismatched account
   prevents linking.
+
+### Explicit primary subscription on stable Hermes
+
+On stable 1.0.4 with the single-login DirectSDK provider 0.5.3, a host operator can start
+the runner with `PT_CLAUDE_PRIMARY_PROFILE=default` to select the default profile's existing
+**Claude Code (subscription)** login. This opt-in uses the same local Claude Code login as
+the CLI when Hermes uses its default directory. It does not transfer the separate **Anthropic
+Account** OAuth grant. Without this opt-in a missing account list still blocks linking.
+
+This compatibility bridge depends on the installed provider's setup helpers, outside the
+Desktop SDK. It refuses other profiles, pooled logins and environment overrides. Desktop
+offers a fingerprint only for the selected profile with the legacy accounts route. Linking
+remains explicit. The runner compares the subscription identity to ACP `auth/status` before
+session creation or resume and before each prompt. A missing identity, API billing or an
+account change blocks the turn. No email is sent to Desktop. To stop using this mode,
+omit the flag on the next runner start. Existing threads retain their original binding.
 
 ### Proposed provider extension for isolated tests
 

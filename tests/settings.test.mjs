@@ -161,6 +161,28 @@ test('Claude diagnostics use only the current profile, never select a standby ro
   for(const c of calls)assert.deepEqual([c.connectionId,c.profile,c.method,c.body],['conn-A','review','GET',undefined]);
 });
 
+test('a primary subscription requires explicit selection, the legacy provider and the same default profile',async()=>{
+  const scope={profile:'default',connectionId:'local'};
+  const identity={profile:'default',id:'primary',binding:'b'.repeat(64),primary:true};
+  let status=400;
+  const bridge={api:async ({path,method})=>{
+    assert.equal(method,'GET');
+    if(path.endsWith('/accounts'))throw Object.assign(new Error('accounts'),{status});
+    return {cli:true,runner:true,identity};
+  }};
+  const check=()=>mod.readClaudeConnection(bridge,scope);
+  assert.equal((await check()).binding,identity.binding);
+  assert.match((await check()).account,/Claude Code .*default/);
+  status=503;
+  assert.equal((await check()).binding,undefined);
+  status=400;
+  scope.profile='another';
+  assert.equal((await check()).binding,undefined);
+  scope.profile='default';
+  identity.primary=false;
+  assert.equal((await check()).binding,undefined);
+});
+
 test('an empty Hermes profile has no original Claude account to compare',async()=>{
   const h={state:{profile:{get:()=> 'default'},connectionId:{get:()=> 'local'}}};
   const bridge=()=>({api:async ({path,method})=>{

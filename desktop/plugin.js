@@ -6448,6 +6448,16 @@ export async function readClaudeConnection(bridge, scope) {
     : !rows.length ? 'empty' : rows.every(r => r?.state === 'signed_out') ? 'signedOut'
     : rows.every(r => r?.state === 'rate_limited') ? 'limited' : 'noSelection';
   const identity = info?.identity;
+  // The legacy single-login provider cannot list rows. Require an explicit runner
+  // selection for this profile. A failed catalog request alone never enables it.
+  if (identity?.primary === true) {
+    const selected = unsupported && scope.connectionId && scope.profile === 'default' && identity.profile === scope.profile &&
+      identity.id === 'primary' && info.cli === true && info.runner === true &&
+      typeof identity.binding === 'string' && /^[a-f0-9]{64}$/.test(identity.binding);
+    return {cli: info.cli, runner: info.runner, state: selected ? 'active' : state,
+      ...(selected ? {binding: identity.binding} : {mismatch: true}),
+      account: selected ? 'Claude Code (subscription) · default · ' + identity.binding.slice(0, 8) : null};
+  }
   const matches = scope.connectionId && info?.cli === true && info.runner === true && row && identity?.id === row.id &&
     identity.profile === scope.profile && typeof identity.binding === 'string' && /^[a-f0-9]{64}$/.test(identity.binding);
   return {cli: info?.cli, runner: info?.runner, state,

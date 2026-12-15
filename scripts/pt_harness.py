@@ -825,7 +825,10 @@ def runner_identity(root):
                     return {'error': row['error']}
                 if (all(isinstance(row.get(k), str) and 0 < len(row[k]) <= 128 for k in ('profile', 'id'))
                         and re.fullmatch('[0-9a-f]{64}', str(row.get('binding') or ''))):
-                    return {k: row[k] for k in ('profile', 'id', 'binding')}
+                    identity = {k: row[k] for k in ('profile', 'id', 'binding')}
+                    if row.get('primary') is True and row['profile'] == 'default' and row['id'] == 'primary':
+                        identity['primary'] = True
+                    return identity
     except rc.RunnerError:
         pass
     return None
