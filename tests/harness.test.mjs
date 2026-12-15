@@ -96,7 +96,44 @@ test('external engine: the Desktop hands the directive to the supervisor, create
   f.emit({type:'message.complete',session_id:p.state.views.main.runtime,profile:'default',seq:6,payload:{text:'```hermes-delegate\n{"bot":"alice","chantier":"export","title":"Export","task":"Corrige."}\n```'}});
   await new Promise(z=>setTimeout(z,50));
   assert.equal(Object.keys(p.state.project.threads||{}).length,1);
+  // Started NOW, not at the next cron pass: one request for a one-shot supervisor pass.
+  const kicks=()=>f.calls.filter(c=>c[0]==='rest'&&c[1]==='POST'&&c[2]==='/projects/test/supervisor/kick').length;
+  await until(()=>kicks()===1,4000);
+  // The supervisor adopts the placeholder (run started) and later settles it: the Desktop rereads
+  // project.json on its own while the thread starts or runs, instead of showing « démarrage » until its
+  // next write.
+  const key=keys[0];
+  const adopt=status=>{const pj=JSON.parse(f.files['project.json'].text);Object.assign(pj.threads[key],{status,run:'r-0123456789ab'});f.files['project.json']={name:'project.json',text:JSON.stringify(pj),sha256:'sup-'+status};};
+  adopt('active');
+  assert.equal(await p.pollExternal(),true);
+  assert.equal(p.record(key).status,'active');assert.equal(p.record(key).run,'r-0123456789ab');
+  assert.equal(await p.pollExternal(),false,'unchanged file: nothing to do');
+  adopt('idle');
+  assert.equal(await p.pollExternal(),true);
+  assert.equal(p.record(key).status,'idle');
+  assert.equal(await p.pollExternal(),false,'nothing starts or runs any more: no reread');
+  assert.equal(f.calls.filter(c=>c[0]==='rest'&&c[2]==='/projects/test/files/project.json'&&c[1]==='GET').length,3,'project.json only, never every file');
   p.dispose();
+});
+
+test('external thread view: elapsed time while starting, honest note when the backend cannot start it now', async () => {
+  const created=new Date(Date.now()-42000).toISOString();
+  const rec={bot:'alice',harness:'claude-code',status:'creating',title:'Export',created_at:created};
+  const p={record:()=>rec,state:{project:{threads:{}}},runInfo:async()=>null,kickState:()=>({ok:false,reason:'no-route'})};
+  const v=render(React.createElement(mod.ExternalThreadView,{p,k:'thread-x',onBack(){},setNotice(){}}));
+  await waitFor(()=>assert.match(v.getByTestId('run-state').textContent,/Claude Code : démarrage · 4[2-4] s/));
+  assert.match(v.getByTestId('run-cron-only').textContent,/prochain passage/);
+  cleanup();
+  const p2={...p,kickState:()=>({ok:true})};
+  const v2=render(React.createElement(mod.ExternalThreadView,{p:p2,k:'thread-x',onBack(){},setNotice(){}}));
+  await waitFor(()=>assert.match(v2.getByTestId('run-state').textContent,/démarrage/));
+  assert.equal(v2.queryByTestId('run-cron-only'),null,'started by the kick: no cron note');
+  cleanup();
+  const rec3={...rec,status:'active',run:'r-0123456789ab'};
+  const p3={...p,record:()=>rec3,runInfo:async()=>({state:'finishing',started_at:created,cancelable:false})};
+  const v3=render(React.createElement(mod.ExternalThreadView,{p:p3,k:'thread-x',onBack(){},setNotice(){}}));
+  await waitFor(()=>assert.match(v3.getByTestId('run-state').textContent,/terminé, envoi du résultat · \d+ s/));
+  cleanup();
 });
 
 test('Hermes Native stays the default: same directive creates a real Hermes thread', async () => {
@@ -128,6 +165,12 @@ test('external thread view: engine, state, provider session, result, stop reques
   const v2=render(React.createElement(mod.ExternalThreadView,{p:p2,k:'thread-x',onBack(){},setNotice(){}}));
   await waitFor(()=>assert.equal(v2.getByTestId('run-result').textContent,'Export corrigé.'));
   assert.equal(v2.queryByText('Arrêter ce fil'),null);
+  cleanup();
+  const p3={...p,record:()=>done,runInfo:async()=>({state:'completed',result:'OK – retour reçu\n\n```hermes-status\n{"state":"done","note":"Dossier listé en lecture seule."}\n```',cancelable:false})};
+  const v3=render(React.createElement(mod.ExternalThreadView,{p:p3,k:'thread-x',onBack(){},setNotice(){}}));
+  await waitFor(()=>assert.match(v3.getByTestId('run-result').textContent,/OK – retour reçu/));
+  assert.ok(!/hermes-status|"state"/.test(v3.getByTestId('external-thread').textContent),'the status block is never shown raw');
+  assert.equal(v3.getByTestId('run-declared').textContent,'Terminé — Dossier listé en lecture seule.');
   cleanup();
 });
 

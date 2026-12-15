@@ -220,6 +220,10 @@ class Codex(H.Adapter):
         if done and not done.get('is_error') and code in (0, None):
             return 'completed', None
         text = ' '.join(filter(None, [(done or {}).get('result'), run.get('last_error'), run.get('stderr_tail')]))
+        # Codex can authenticate successfully and still reject a configured
+        # model. Keep that distinct from an expired login or a CLI crash.
+        if re.search(r'"(?:code|subreason)"\s*:\s*"(?:model_not_found|model_not_in_accessible_catalog)"', text):
+            return 'failed', 'model_not_found'
         if self.AUTH_TEXT.search(text):
             return 'blocked_auth', 'auth'
         if H.LIMIT_TEXT.search(text):

@@ -78,6 +78,80 @@ class Base(unittest.TestCase):
 
 
 class Retour(Base):
+    def test_acknowledgement_prompts_one_clarification_and_never_restarts_thread(self):
+        self.turn(self.alice, 'th-1', text='37 × 13 = 481.')
+        self.turn(self.coord, 'main-1', text='Je délègue.')
+        self.env['FAKE_REPLY'] = 'Calcul — résultat vérifié et consigné.'
+        self.assertEqual(self.run_script(), 0)
+        self.assertEqual(self.run_script(), 0)
+        report, clarify = self.sent()
+        self.assertTrue(report['text'].startswith('[THREAD REPORT '))
+        self.assertTrue(clarify['text'].startswith('Suivi automatique du projet'))
+        self.assertEqual(clarify['argv'][1:3], ['--resume', 'main-1'])
+        self.assertNotIn('481', clarify['text'])
+
+    def test_plural_receipt_asks_once_for_the_result(self):
+        self.turn(self.alice, 'th-1', text='La couleur est le vert.')
+        self.turn(self.coord, 'main-1', text='Je délègue.')
+        self.env['FAKE_REPLY'] = 'Les deux retours sont vérifiés et consignés.'
+        self.assertEqual(self.run_script(), 0)
+        self.assertEqual(self.run_script(), 0)
+        self.assertEqual(len(self.sent()), 2)
+        self.assertTrue(self.sent()[1]['text'].startswith('Suivi automatique du projet'))
+        self.assertEqual(self.sent()[1]['argv'][1:3], ['--resume', 'main-1'])
+
+    def test_no_clarification_for_result_answer_or_approval(self):
+        self.turn(self.alice, 'th-1', text='37 × 13 = 481.')
+        self.turn(self.coord, 'main-1', text='Je délègue.')
+        self.env['FAKE_REPLY'] = 'Résultat vérifié, 481.'
+        self.assertEqual(self.run_script(), 0)
+        self.assertEqual(len(self.sent()), 1)
+        self.turn(self.alice, 'th-2', text='Autre valeur.')
+        self.project({'thread-bbbb2222': {'session_id': 'th-2', 'bot': 'alice', 'report_pending': True}})
+        self.env['FAKE_REPLY'] = 'Reçu.'
+        self.assertEqual(self.run_script(code=3), 0)
+        self.assertEqual(len(self.sent()), 2)
+
+    def test_private_reply_during_coordinator_turn_does_not_replace_report(self):
+        self.turn(self.alice, 'th-1', text='Le résultat est 42.')
+        fake = self.tmp / 'fake_hermes.py'
+        fake.write_text("""import sqlite3
+with sqlite3.connect(%r) as db:
+    db.execute("INSERT INTO messages (session_id, role, content) VALUES ('th-1', 'assistant', 'Privé')")
+""" % str(self.home / 'profiles' / 'alice' / 'state.db') + FAKE)
+        self.assertEqual(self.run_script(), 0)
+        self.assertIn('Le résultat est 42.', self.sent()[0]['text'])
+        project = json.loads((self.root / 'projects/demo/project.json').read_text())
+        self.assertEqual(project['threads']['thread-aaaa1111']['summary'], 'Le résultat est 42.')
+
+    def test_private_turn_on_existing_chantier_is_not_a_delegation(self):
+        self.project({'thread-aaaa1111': {'session_id': 'th-1', 'bot': 'alice', 'status': 'active',
+                                         'report_pending': False}}, {'calcul': 'thread-aaaa1111'})
+        self.turn(self.alice, 'th-1', text='Réponse privée.')
+        self.assertEqual(self.run_script(), 0)
+        self.assertEqual(self.sent(), [])
+
+
+    def test_same_answer_to_two_different_turns_is_delivered_twice_not_three_times(self):
+        self.env['FAKE_REPLY'] = 'Couleur — BLEU'
+        for turn in ('11111111', '22222222', '22222222'):
+            self.project({'thread-aaaa1111': {'session_id': 'th-1', 'bot': 'alice', 'status': 'active',
+                                              'report_pending': True, 'report_turn': turn}})
+            self.turn(self.alice, 'th-1', text='BLEU')
+            self.assertEqual(self.run_script(), 0)
+        self.assertEqual(len(self.sent()), 2)
+        self.assertNotEqual(self.sent()[0]['text'], self.sent()[1]['text'])
+        rec = json.loads((self.root / 'projects/demo/project.json').read_text())['threads']['thread-aaaa1111']
+        self.assertEqual(rec['status'], 'idle', 'delivery survived even when the final project write was lost')
+        self.assertFalse(rec.get('report_pending'))
+
+    def test_relaunch_with_no_final_answer_never_reuses_an_old_answer(self):
+        self.turn(self.alice, 'th-1', text='Ancien résultat privé')
+        self.alice.execute("INSERT INTO messages (session_id, role, content) VALUES ('th-1','user','Relance')")
+        self.turn(self.alice, 'th-1')
+        self.assertEqual(self.run_script(), 0)
+        self.assertFalse(any('Ancien résultat privé' in s['text'] for s in self.sent()))
+
     def test_finished_thread_is_reported_once_through_the_gateway_cli(self):
         self.turn(self.alice, 'th-1', text='Les deux correctifs sont faits.')
         self.assertEqual(self.run_script(), 0)

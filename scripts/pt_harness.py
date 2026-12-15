@@ -930,7 +930,7 @@ def _start_acp(pdir: Path, ad: Adapter, manifest: dict, run: dict, prompt: str, 
 def start(pdir: Path, ad: Adapter, manifest: dict, *, thread: str, bot: str, prompt: str, cwd: str, permission: str,
           session_id: str | None = None, model: str | None = None, mandate: str | None = None, wrapper=None,
           effort: str | None = None, git: str = 'none', transport: str = 'print', user_text: str | None = None,
-          sender: str | None = None, ref: str | None = None) -> dict:
+          sender: str | None = None, ref: str | None = None, on_exit=None) -> dict:
     """Start one turn, detached. The run record (state 'starting', session id when the tool lets us
     choose it) is written BEFORE the process exists: a crash between the two is reconciled as
     'unknown' by poll() and never relaunched. Returns the run record.
@@ -973,6 +973,8 @@ def start(pdir: Path, ad: Adapter, manifest: dict, *, thread: str, bot: str, pro
            'model': model if model and MODEL_RE.match(model) else None, 'effort': kw.get('effort'),
            'state': 'starting', 'started_at': now_iso(), 'pid': None, 'last_event_seq': 0, 'out_offset': 0,
            'result': None, 'error': None, 'argv': argv}
+    if isinstance(on_exit, list) and on_exit and all(isinstance(x, str) for x in on_exit):
+        run['on_exit'] = on_exit                         # the supervisor's own pass for this project (never shown)
     save_run(pdir, run)
     pfile = d / ('%s.prompt' % rid)
     fd = os.open(str(pfile), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -1018,7 +1020,36 @@ def exec_run(path: str) -> int:
         os.unlink(d / ('%s.prompt' % rid))
     except OSError:
         pass
+    _fire_on_exit(run)
     return code
+
+
+def _fire_on_exit(run: dict) -> None:
+    """The turn is over: start the supervisor's pass for this project NOW (settle the run, report to the
+    coordinator) instead of leaving it to the next cron pass, minutes later. Detached and best effort:
+    the cron pass stays the safety net, and the pass's lease keeps two passes from overlapping."""
+    cmd = run.get('on_exit')
+    if not (isinstance(cmd, list) and cmd and all(isinstance(x, str) for x in cmd)):
+        return
+    try:
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError:
+        pass
+
+
+def live_state(run: dict, has_pid: bool, has_exit: bool) -> str | None:
+    """What a reader may show between two supervisor passes, from the wrapper's own files: the record
+    says 'starting' until a pass reads the pid, and an ended process is only settled by the next pass.
+    Never written back (the supervisor stays the only writer of the record)."""
+    st = run.get('state')
+    if st in TERMINAL:
+        return st
+    if has_exit:
+        return 'finishing'
+    if st == 'starting' and has_pid:
+        return 'running'
+    return st
 
 
 def _alive(pid) -> bool:
@@ -1079,7 +1110,8 @@ def poll(pdir: Path, rid: str, ad: Adapter) -> dict | None:
         elif kind == 'session.started' and data.get('session_id') and data['session_id'] != run.get('session_id'):
             run['session_note'] = 'tool reported another session id'
         if kind == 'session.started':
-            run['model'] = data.get('model')
+            # Codex thread.started supplies an id but no model. Retain the explicit CLI selection.
+            run['model'] = data.get('model') or run.get('model')
             if run.get('state') == 'starting':
                 run['state'] = 'running'
         elif kind == 'retry':

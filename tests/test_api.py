@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -718,3 +719,58 @@ class HarnessDiagnostics(unittest.TestCase):
             self.assertEqual(r.json(), {'ok': False, 'reason': 'not_absolute'})
             self.assertEqual(c.post('/harnesses/check-binary', json={'harness': 'hermes-native', 'path': '/bin/sh'}).status_code, 422)
             self.assertNotIn('binary', json.loads((home / 'hermes-projects' / 'settings.json').read_text())['harnesses']['engines'].get('codex', {}))
+
+
+class SupervisorKick(unittest.TestCase):
+    def test_run_state_shows_what_the_wrapper_already_knows(self):
+        # The record says 'starting' until a supervisor pass reads the pid; the engine already runs (or
+        # already ended): the run route reads the wrapper's own files, without writing the record.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            app = FastAPI()
+            app.include_router(make_router(home / 'hermes-projects' / 'projects', bootstrap_from=home))
+            c = TestClient(app)
+            self.assertEqual(c.post('/projects', json={'id': 'a', 'name': 'A'}).status_code, 200)
+            runs = home / 'hermes-projects' / 'projects' / 'a' / 'runs'
+            runs.mkdir(mode=0o700)
+            rid = 'r-0123456789ab'
+            rec = {'id': rid, 'state': 'starting', 'harness': 'claude-code', 'argv': ['claude'], 'on_exit': ['x']}
+            (runs / (rid + '.json')).write_text(json.dumps(rec))
+            self.assertEqual(c.get('/projects/a/runs/' + rid).json()['state'], 'starting')
+            (runs / (rid + '.pid')).write_text('4242')
+            out = c.get('/projects/a/runs/' + rid).json()
+            self.assertEqual((out['state'], out['cancelable']), ('running', True))
+            self.assertNotIn('on_exit', out)
+            self.assertNotIn('argv', out)
+            (runs / (rid + '.exit')).write_text('{"code": 0}')
+            out = c.get('/projects/a/runs/' + rid).json()
+            self.assertEqual((out['state'], out['cancelable']), ('finishing', False))
+            self.assertEqual(json.loads((runs / (rid + '.json')).read_text())['state'], 'starting', 'never written back')
+
+    def test_kick_starts_one_detached_pass_for_this_project_only(self):
+        import dashboard.plugin_api as api
+        calls = []
+
+        class P:
+            def wait(self):
+                return 0
+        orig = api._spawn
+        api._spawn = lambda argv, env: (calls.append((argv, env)), P())[1]
+        api._KICKS.clear()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp)
+                app = FastAPI()
+                app.include_router(make_router(home / 'hermes-projects' / 'projects', bootstrap_from=home))
+                c = TestClient(app)
+                self.assertEqual(c.post('/projects', json={'id': 'a', 'name': 'A'}).status_code, 200)
+                self.assertEqual(c.post('/projects/nope/supervisor/kick').status_code, 404)
+                self.assertEqual(c.post('/projects/a/supervisor/kick').json(), {'started': True})
+                self.assertEqual(c.post('/projects/a/supervisor/kick').json(), {'started': False, 'reason': 'recent'}, 'one pass at a time')
+                (argv, env), = calls
+                self.assertTrue(argv[1].endswith('project-retour.py'))
+                self.assertEqual(argv[2:], ['--once-project', 'a', '--wait-lease', str(api.KICK_WAIT_LEASE)], 'a kick waits for a running pass instead of being dropped')
+                self.assertEqual(env['HERMES_PROJECTS_HOME'], str(home / 'hermes-projects'))
+        finally:
+            api._spawn = orig
+            api._KICKS.clear()

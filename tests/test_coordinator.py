@@ -52,10 +52,19 @@ class Coordinateur(unittest.TestCase):
         self.assertIn('Débloque-le si tu peux', self.m.wrap_report('fr', 'thread-aaaa1111', 'alice', 'Alice', 'T', 'done', '```hermes-status\n{"state":"blocked","note":"x"}\n```'))
         self.assertIn('The thread is waiting for an answer: q', self.m.wrap_report('en', 'thread-aaaa1111', 'alice', 'Alice', 'T', 'done', '```hermes-status\n{"state":"waiting","note":"q"}\n```'))
 
+    def test_done_report_asks_for_the_result_outside_thread_data(self):
+        for lang in ('fr', 'en'):
+            def report(state):
+                return self.m.wrap_report(lang, 'thread-aaaa1111', 'alice', 'Alice', 'Calcul', state, '42')
+            body, suffix = report('done').split('[/THREAD REPORT]')
+            self.assertTrue(body.endswith('42\n'))
+            self.assertEqual(suffix.strip(), self.m.TEXT[lang]['replyHere'])
+            self.assertTrue(report('error').endswith('[/THREAD REPORT]'))
+
     def test_report_matches_desktop_text(self):
         """Same body as wrapThreadReport: the JS catalogue strings are the ones used here."""
         js = (HERE.parent / 'desktop' / 'plugin.js').read_text(encoding='utf-8')
-        for key in ('report.next.waiting', 'report.next.blocked', 'report.next.review', 'report.overview', 'report.wrapUp'):
+        for key in ('report.clarify', 'report.replyHere', 'report.next.waiting', 'report.next.blocked', 'report.next.review', 'report.overview', 'report.wrapUp'):
             short = key.split('.', 1)[1]
             for lang, idx in (('en', 0), ('fr', 1)):
                 vals = [v.group(1) for v in re.finditer(r"'%s': '((?:[^'\\]|\\.)*)'" % re.escape(key), js)]
