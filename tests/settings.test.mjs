@@ -302,36 +302,85 @@ test('Claude uses the focused session owner and never falls through to the windo
   assert.deepEqual(calls.map(c=>c.connectionId),['remote-A','remote-A','remote-B','remote-B']);
 });
 
-test('another agent active: a "Plugin not found" 404 is retried on Hermes root profile through the native bridge',async()=>{
-  const calls=[];
-  const ctx={rest:async(path)=>{if(path==='/boom')throw Error('500: kaput');throw Error('Error invoking remote method \'hermes:api\': Error: 404: {"detail":"Plugin not found"}');}};
-  const h={state:{connectionId:{get:()=>'local'}}};
-  const bridge=()=>({api:async req=>{calls.push(req);return {plugin:'hermes-projects',version:'9.9.9'};}});
-  mod.withRootProfileFallback(ctx,h,bridge);
-  const out=await ctx.rest('/settings',{method:'PUT',body:{x:1}});
-  assert.equal(out.version,'9.9.9');
-  assert.deepEqual(calls[0],{connectionId:'local',profile:'default',priority:'foreground',path:'/api/plugins/hermes-projects/settings',method:'PUT',body:{x:1}});
-  await assert.rejects(()=>ctx.rest('/boom'),/500/,'other errors are not retried');
-  assert.equal(calls.length,1);
-  assert.equal(mod.withRootProfileFallback(ctx,h,bridge),ctx,'wrapped once');
+function galleryHost() {
+  const owner={connectionId:'local',profile:'ops'};
+  const root={connectionId:'local',profile:'default',targetProfile:'default'};
+  const h={state:{connectionId:{get:()=>owner.connectionId},profile:{get:()=>owner.profile},
+    focusedSessionOwner:{get:()=>owner}},profileRoutes:async()=>[root,{...root,connectionId:'elsewhere'}]};
+  const ctx={rest:async()=>({plugin:'hermes-projects',multiproject:false}),storage:{get:(k,d)=>d,set(){}}};
+  return {owner,root,h,ctx};
+}
+
+test('the registered Projects page always shows the root catalogue and creation, even over a successful legacy profile',async()=>{
+  const {ctx,h,owner}=galleryHost();
+  const old={state:sdk.host.state,profileRoutes:sdk.host.profileRoutes}, prev=window.hermesDesktop;
+  const calls=[], registrations=[];
+  let changed;
+  h.state.connectionId.listen=fn=>{changed=fn;return ()=>{};};
+  h.profileRoutes=async connectionId=>[{connectionId,profile:'default',targetProfile:'default'}];
+  window.hermesDesktop={api:async req=>{
+    calls.push(req);
+    if(req.path.endsWith('/status'))return {plugin:'hermes-projects',multiproject:true};
+    return {projects:[{id:'root-one',name:'Project on '+req.connectionId,coordinator:'ops'},{id:'root-two',name:'Second project',coordinator:'default'}]};
+  }};
+  try {
+    Object.assign(sdk.host,h);
+    mod.default.register({...ctx,register:r=>registrations.push(r)});
+    const page=registrations.find(r=>r.id==='projects-page');
+    const v=render(page.render());
+    await waitFor(()=>v.getByText('Project on local'));
+    assert.equal(v.getAllByTestId('project-card').length,2);
+    assert.ok(v.getByText('New project'));
+    assert.equal(v.queryByText('Original project'),null);
+    owner.profile='default';
+    owner.connectionId='remote';
+    await React.act(async()=>changed());
+    await waitFor(()=>v.getByText('Project on remote'));
+    assert.equal(v.queryByText('Project on local'),null);
+    assert.deepEqual(calls.map(r=>r.connectionId),['local','local','remote','remote']);
+    assert.ok(calls.every(r=>r.profile==='default'&&r.method==='GET'));
+  } finally {cleanup();Object.assign(sdk.host,old);window.hermesDesktop=prev;}
 });
 
-test('Plugin not found: the configured coordinator profile is tried before the root profile, nothing hard-coded',async()=>{
-  const nf=()=>Error('404: {"detail":"Plugin not found"}');
+test('project data, settings and creation use one explicit route, independently of chat and coordinator',async()=>{
+  const {ctx,h,owner,root}=galleryHost();
+  root.profile='desktop-alias';
   const calls=[];
-  const ctx={rest:async()=>{throw nf();}};
-  const h={state:{connectionId:{get:()=>'c1'}}};
+  const scoped=mod.projectContext(ctx,h,()=>({api:async req=>{calls.push(req);return {project:req.body?.id};}}));
   mod.applySettings({default_coordinator_bot:'coord-x'});
-  try {
-    mod.withRootProfileFallback(ctx,h,()=>({api:async req=>{calls.push(req.profile);if(req.profile==='coord-x')throw nf();return {ok:req.profile};}}));
-    assert.deepEqual(await ctx.rest('/status'),{ok:'default'});
-    assert.deepEqual(calls,['coord-x','default']);
-    calls.length=0;
-    const ctx2={rest:async()=>{throw nf();}};
-    mod.withRootProfileFallback(ctx2,h,()=>({api:async req=>{calls.push(req.profile);return {ok:req.profile};}}));
-    assert.deepEqual(await ctx2.rest('/status'),{ok:'coord-x'});
-    assert.deepEqual(calls,['coord-x']);
-  } finally { mod.applySettings({}); }
+  try{
+    await mod.createProject(scoped,'Example');
+    owner.profile='scout';
+    await scoped.rest('/projects/example/files/project.json');
+    await scoped.rest('/settings',{method:'PUT',body:{x:1}});
+    assert.deepEqual(calls.map(r=>[r.profile,r.connectionId,r.method]),[
+      ['desktop-alias','local','POST'],['desktop-alias','local','GET'],['desktop-alias','local','PUT']]);
+    assert.deepEqual(calls[0].body,{id:'example',name:'Example'});
+    assert.equal(calls[1].path,'/api/plugins/hermes-projects/projects/example/files/project.json');
+    assert.deepEqual(calls[2].body,{x:1});
+    assert.equal(owner.profile,'scout');
+    await assert.rejects(scoped.rest('/projects/example/files/project.json',{method:'PUT',owner}));
+    await assert.rejects(scoped.rest('/%2e%2e/other'));
+    assert.equal(calls.length,3);
+  }finally{mod.applySettings({});}
+});
+
+test('no replay on an inaccessible root, ambiguous route, missing bridge or changed connection',async()=>{
+  const {ctx,h,owner,root}=galleryHost();
+  let attempts=0;
+  ctx.rest=async()=>assert.fail('ambient profile must never receive project requests');
+  const scoped=mod.projectContext(ctx,h,()=>({api:async()=>{attempts++;throw Error('403 denied');}}));
+  const write=()=>scoped.rest('/projects',{method:'POST',body:{id:'one'}});
+  await assert.rejects(write(),/403/);
+  await assert.rejects(mod.projectContext(ctx,h,()=>null).rest('/status'));
+  h.profileRoutes=async()=>[];
+  await assert.rejects(write());
+  h.profileRoutes=async()=>[root,root];
+  await assert.rejects(write());
+  h.profileRoutes=async()=>{owner.connectionId='other';return [root];};
+  await assert.rejects(write());
+  await assert.rejects(write());
+  assert.equal(attempts,1);
 });
 
 test('Harnesses: a backend without the contract shows only Hermes Native, with the reason, never invented states',async()=>{

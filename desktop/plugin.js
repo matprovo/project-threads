@@ -2941,10 +2941,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   const coordinatorBot = () => isPilot ? COORDINATOR : (state.project?.coordinator_bot || fallbackCoordinator());
   const coordinatorLabel = () => isPilot ? botLabel(COORDINATOR)
     : SETTINGS.coordinator_label || SETTINGS.labels[coordinatorBot()] || t('coordinator');
-  // Profil Hermes actif au moment d'ouvrir le projet. Il ne choisit RIEN côté sessions : le
-  // coordinateur et les fils passent par des routes explicites (host.requestProfile vers
-  // coordinator_bot / le bot du fil). Il ne sert qu'à ctx.rest, qui suit le profil actif : on fige
-  // ce profil pour que project.json ne soit jamais lu sur un backend et écrit sur un autre.
+  // Sessions use explicit bot routes. Refresh profile-bound controls on a chat profile change.
   const activeProfile = h.state.profile.get() ?? null;
   let disposed = false, connection = '', qualified = false, queue = Promise.resolve(), delegating = Promise.resolve();
   // Holder of inbox claims for this Desktop instance (lease owner in scripts/pt_mandates.py).
@@ -3036,8 +3033,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     const path = '/projects/' + projectId + '/files/' + name;
     const opts = {method: 'PUT', body: {text, expected_sha256: previous?.sha256 ?? null}};
     scope();
-    const out = owner ? await desktopBridge().api({...owner, ...opts, priority: 'foreground',
-      path: '/api/plugins/hermes-projects' + path}) : await rest(path, opts);
+    const out = owner && !ctx.projectConnection ? await desktopBridge().api({...owner, ...opts, priority: 'foreground',
+      path: '/api/plugins/hermes-projects' + path}) : await rest(path, owner ? {...opts, owner} : opts);
     scope();
     state.files[name] = out;
     return out;
@@ -4065,6 +4062,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         const data = await verifiedClaudeConnection(h, desktopBridge);
         if (rec.claude_binding !== data.binding) throw Error(t('cc.mismatch'));
         scope();
+        if (ctx.projectConnection) return rest(path, {method: 'POST', body, owner: data.scope});
         return desktopBridge().api({...data.scope, path: '/api/plugins/hermes-projects' + path,
           priority: 'foreground', method: 'POST', body});
       }
@@ -6570,7 +6568,7 @@ export function EngineModel({ctx, harness, value, onChange}) {
   ]});
 }
 // Only the current Desktop connection and profile may answer an identity question.
-// ctx.rest can retry on the coordinator's profile, so it is deliberately not used here.
+// Provider diagnostics follow the selected account, independently of the project catalogue.
 // This is the subscription provider from hermes-official-plugins PR 845.
 // The unrelated legacy 'claude-code' card does not own these accounts.
 const CLAUDE_PROVIDER = 'claude-subscription-directsdk-experimental';
@@ -8157,13 +8155,11 @@ export function projectSlug(name) {
     .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 63).replace(/-$/, '');
 }
 
-// /status est le premier appel ctx.rest d'une vue. ctx.rest joint le backend du plugin du profil
-// ACTIF : sur un profil où le plugin n'est pas chargé, on le dit (profil nommé + voie de sortie)
-// au lieu d'un « 404 » ou d'un chargement sans fin.
+// Only legacy, unscoped contexts can report an error against the active chat profile.
 export async function statusFor(ctx, call = () => ctx.rest('/status'), profile = host.state?.profile?.get?.() ?? null) {
   try { return await call(); }
   catch (e) {
-    if (!profile || profile === COORDINATOR) throw e;
+    if (ctx.projectConnection || !profile || profile === COORDINATOR) throw e;
     throw Error(t('err.backendForProfile', {app: DISPLAY_NAME, profile: botLabel(profile), error: e?.message || String(e)}));
   }
 }
@@ -8207,7 +8203,7 @@ function OpenProject({ctx, entry, controller, onBack}) {
   const [p, setP] = useState(() => controller || createProjects(host, ctx, undefined, entry));
   const [, paint] = useState(0);
   // Changer de profil Hermes pendant qu'un projet est ouvert : on rouvre le MÊME projet sur le
-  // nouveau profil (ctx.rest suit le profil actif) au lieu de figer la vue sur une erreur.
+  // nouveau profil (même catalogue, état du compte actualisé) au lieu de figer la vue sur une erreur.
   useEffect(() => {
     if (controller || typeof host.state?.profile?.listen !== 'function') return undefined;
     let last = host.state.profile.get() ?? null;
@@ -8551,7 +8547,7 @@ export function settingsStore(ctx, h = host) {
   let state = {loading: true, error: '', saved: '', doc: {}, meta: null, status: null, registry: normalizeRegistry(null), roster: [], exported: null};
   const emit = patch => { state = {...state, ...patch}; for (const f of subs) f(); };
   const errText = e => String(e?.message || e || '');
-  // ctx.rest suit le profil et la connexion actifs : le document affiché n'est valable que pour le
+  // Le document affiché n'est valable que pour le
   // backend qui l'a servi. Changement de profil/connexion → rechargement, et aucune écriture avant.
   const backendKey = () => String(h?.state?.connectionId?.get?.() ?? '') + '|' + String(h?.state?.profile?.get?.() ?? '');
   async function loadRoster() {
@@ -9060,7 +9056,7 @@ export function PluginSettingsDialog({ctx, onClose}) {
 // Renvoie le mode retenu ('page' | 'area' | 'none') pour que la galerie propose le repli au besoin.
 export function registerPluginSettings(ctx, mod = sdk) {
   applyLocalePref(ctx);
-  const render = page => () => jsx(RenderGuard, {children: jsx(SettingsPage, {ctx, page})});
+  const render = page => () => jsx(RenderGuard, {children: jsx(ConnectionPage, {ctx, component: SettingsPage, page})});
   const children = SETTINGS_PAGES.filter(p => p !== 'general').map(id => ({id, title: t('ps.page.' + id), render: render(id)}));
   const page = {id: 'settings', title: DISPLAY_NAME, icon: 'folder-library', order: 50, render: render('general'), children};
   if (typeof ctx.registerSettingsPage === 'function') { ctx.registerSettingsPage(page); return 'page'; }
@@ -9087,34 +9083,56 @@ export function ProjectRowBadge({ctx, sessionId}) {
   return jsx(Ghost, {icon: 'folder-library', label: t('pin.openProject', {name: hit.name}), onClick: go, onMouseDown: e => e.stopPropagation(), style: {width: 16, height: 16, color: 'var(--ui-text-tertiary)'}});
 }
 
-// ctx.rest follows the ACTIVE agent's profile. Hermes serves this plugin's routes only in the profiles
-// where it is enabled: with another agent active (seen on the GX10), every call answered
-// 404 {"detail":"Plugin not found"} and the settings page and the projects showed nothing. Then the
-// same request goes, through the native bridge, to the configured coordinator profile, then Hermes'
-// root profile, on the same connection.
-export const PLUGIN_NOT_FOUND = /\b404\b[^]*Plugin not found|Plugin not found[^]*\b404\b/i;
-export function withRootProfileFallback(ctx, h = host, bridge = desktopBridge) {
-  if (!ctx || typeof ctx.rest !== 'function' || ctx.__ptRootFallback) return ctx;
-  const own = ctx.rest.bind(ctx);
-  ctx.rest = async (path, opts = {}) => {
-    try { return await own(path, opts); }
-    catch (e) {
-      const b = bridge();
-      if (!PLUGIN_NOT_FOUND.test(String(e?.message || e || '')) || !b || typeof b.api !== 'function') throw e;
-      const connectionId = h?.state?.connectionId?.get?.() ?? undefined;
-      // The coordinator this install chose (settings.json default_coordinator_bot) first, then the root profile.
-      let last = e;
-      for (const profile of [...new Set([fallbackCoordinator(), COORDINATOR].filter(Boolean))]) {
-        try {
-          return await b.api({connectionId, profile, priority: 'foreground', path: '/api/plugins/hermes-projects' + path,
-            method: opts.method || 'GET', ...(opts.body !== undefined ? {body: opts.body} : {})});
-        } catch (err) { last = err; if (!PLUGIN_NOT_FOUND.test(String(err?.message || err || ''))) throw err; }
-      }
-      throw last;
-    }
-  };
-  ctx.__ptRootFallback = true;
-  return ctx;
+// One catalogue per Desktop connection. The ambient ctx.rest can return a *successful*
+// legacy /status from another chat profile. Never probe it or replay a write there.
+// Sessions still use requestProfile; provider diagnostics keep their own account scope.
+export function projectContext(ctx, h = host, bridge = desktopBridge) {
+  const state = h?.state;
+  const connectionId = state?.connectionId?.get?.();
+  function check() {
+    const owner = state?.focusedSessionOwner?.get?.();
+    if (!connectionId || state.connectionId.get() !== connectionId ||
+        (owner?.connectionId && owner.connectionId !== connectionId))
+      throw Error(t('err.connectionChanged', {app: DISPLAY_NAME}));
+  }
+  async function rest(path, opts = {}) {
+    check();
+    const suffix = path.startsWith('/') ? path : '/' + path;
+    const parts = decodeURIComponent(suffix.split(/[?#]/, 1)[0]).split('/');
+    if (parts.some(part => part === '..' || part.includes('\\') || part.includes('%')))
+      throw Error('Invalid Project Threads path');
+    const b = bridge();
+    if (typeof b?.api !== 'function' || typeof h.profileRoutes !== 'function') throw Error(t('err.noRoutes'));
+    const routes = (await h.profileRoutes(connectionId)).filter(r =>
+      r.connectionId === connectionId && r.targetProfile === COORDINATOR);
+    check();
+    if (routes.length !== 1 || !routes[0].profile) throw Error(t('err.routeMissing'));
+    const profile = routes[0].profile;
+    // An account-bound operation must never move to a different backend.
+    if (opts.owner && (opts.owner.connectionId !== connectionId || opts.owner.profile !== profile))
+      throw Error(t('cc.mismatch'));
+    const result = await b.api({connectionId, profile, priority: 'foreground',
+      path: '/api/plugins/hermes-projects' + suffix, method: opts.method || 'GET',
+      ...(opts.body !== undefined ? {body: opts.body} : {}),
+      ...(opts.upload !== undefined ? {upload: opts.upload} : {}),
+      ...(opts.timeoutMs !== undefined ? {timeoutMs: opts.timeoutMs} : {})});
+    check();
+    return result;
+  }
+  return Object.create(ctx, {rest: {value: rest}, projectConnection: {value: connectionId}});
+}
+
+// Capture the connection for the lifetime of a view, never for the lifetime of the plugin.
+function ConnectionPage({ctx, component, page}) {
+  const atom = host.state?.connectionId;
+  const [connection, setConnection] = useState(() => atom?.get?.());
+  useEffect(() => {
+    const stop = atom?.listen?.(() => setConnection(atom.get()));
+    setConnection(atom?.get?.());
+    return stop;
+  }, [atom]);
+  const scoped = useMemo(() => projectContext(ctx), [ctx, connection]);
+  return jsx(component, {ctx: scoped, page}, connection);
 }
 
 export default {
@@ -9122,8 +9140,7 @@ export default {
   name: DISPLAY_NAME,
   defaultEnabled: false,
   register(ctx) {
-    withRootProfileFallback(ctx);
-    ctx.register({id: 'projects-page', area: ROUTES_AREA, data: {path: PATH}, render: () => jsx(ProjectsPage, {ctx})});
+    ctx.register({id: 'projects-page', area: ROUTES_AREA, data: {path: PATH}, render: () => jsx(ConnectionPage, {ctx, component: ProjectsPage})});
     ctx.register({id: 'projects-nav', area: SIDEBAR_NAV_AREA, data: {path: PATH, label: DISPLAY_NAME, codicon: 'folder-library'}});
     // Badge on a project's coordinator row in Chats (Pinned and Recents): one click opens the project.
     // Settings ▸ Plugins ▸ Project Threads (native page); older builds: a dialog opened from the gallery.
