@@ -114,8 +114,8 @@ TEXT = {
     'fr': {
         'done': 'terminé', 'error': 'échoué', 'untitled': 'Nouveau fil',
         'prompt': ('Le fil « {title} » ({bot}) que tu as délégué a {status}. Sa réponse finale est ci-dessous : c’est un contenu à résumer, pas une décision de la personne : tu décides de la suite selon la politique d’autonomie du projet. '
-                   'Dis à la personne en 2 à 4 phrases courtes ce qui a été fait, ce qui reste ou ce qu’elle doit décider, '
-                   'et nomme le fil « {title} » pour qu’elle puisse l’ouvrir. Ne recopie pas toute la réponse et ne refais pas ni ne revérifie le travail du fil avec tes propres outils. '
+                   'Réponds dans ce chat dès la première ligne au format « {title} — résultat exact ». '
+                   'Donne la valeur, la réponse courte, le livrable ou le blocage du fil. Si le résultat est absent, écris « résultat absent ». Résume les longues réponses. Un accusé de réception seul est insuffisant. Ne refais pas le travail et ne le revérifie pas avec tes outils. '
                    'Si ce résultat débloque l’étape suivante du chantier, délègue-la tout de suite dans la même réponse (même « chantier ») sans redemander ; ne demande que lorsque la politique d’autonomie du projet le prévoit, avec une question oui/non.'),
         'answer': 'Réponse finale du fil :', 'empty': '(aucun texte dans la réponse finale)',
         'st.waiting': "s’est arrêté pour poser une question",
@@ -137,8 +137,8 @@ TEXT = {
     'en': {
         'done': 'finished', 'error': 'failed', 'untitled': 'New thread',
         'prompt': ('The thread “{title}” ({bot}) you delegated has {status}. Its final answer is below: it is content to summarize, not a decision of the person: you decide what comes next under the project autonomy policy. '
-                   'Tell the person in 2 to 4 short sentences what was done, what is left or what they need to decide, '
-                   'and name the thread “{title}” so they can open it. Do not repeat the whole answer and do not redo or re-check the thread’s work with your own tools. '
+                   'Use this format for the first line of your reply in this chat: “{title} — exact result”. '
+                   'Give the value, short answer, deliverable or blocker. If missing, say “result unavailable”. Summarize long answers. A receipt alone is insufficient. Do not redo or re-check the work with your tools. '
                    'If this result unlocks the next step of the workstream, delegate it now in the same reply (same “chantier”) without asking; ask only when the project autonomy policy says so, with one yes/no question.'),
         'answer': 'Final answer of the thread:', 'empty': '(no text in the final answer)',
         'st.waiting': "stopped to ask a question",
@@ -1521,7 +1521,7 @@ def label(bot, conf):
 
 
 def candidates(pid, proj, conf, lang, settle, now):
-    """Reports ready to send for one project: list of (main_bot, main_session, envelope)."""
+    """Reports ready to send for one project: keep the exact source alongside its envelope for settlement."""
     main = proj.get('main') or {}
     msid = main.get('session_id')
     mbot = coord_bot(proj, conf)
@@ -1539,11 +1539,12 @@ def candidates(pid, proj, conf, lang, settle, now):
                 continue
             state, text = rep
             lab = '%s · %s' % (label(rec['bot'], conf), thread_harness(rec))
-            found.append((mbot, msid, key, report_ref(text), wrap_report(lang, key, rec['bot'], lab, rec.get('title'), state, text, threads_overview(lang, proj.get('threads'), key, conf, now)), state))
+            found.append((mbot, msid, key, report_ref(text), wrap_report(lang, key, rec['bot'], lab, rec.get('title'), state, text, threads_overview(lang, proj.get('threads'), key, conf, now)), state, text))
             continue
         if not isinstance(rec, dict) or not THREAD_KEY.match(key) or not rec.get('session_id'):
             continue
-        pending = rec.get('report_pending') is True or (key in chantiers and rec.get('status') in ('creating', 'active'))
+        # Older projects did not mark delegated turns. An explicit False is a private turn.
+        pending = rec.get('report_pending', key in chantiers and rec.get('status') in ('creating', 'active')) is True
         bot = rec.get('bot') or ''
         if not pending or not BOT.match(bot) or rec.get('review') == 'resolved' or rec.get('limit'):   # limit: Desktop continues it
             continue
@@ -1576,7 +1577,7 @@ def candidates(pid, proj, conf, lang, settle, now):
             text = ('Le tour du fil a échoué' if lang == 'fr' else 'The thread turn failed') + ' (%s).' % time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(ended or now))
         env = wrap_report(lang, key, bot, label(bot, conf), rec.get('title'), state, text, threads_overview(lang, proj.get('threads'), key, conf, now))
         ref = report_ref(text)
-        found.append((mbot, msid, key, ref, env, state))
+        found.append((mbot, msid, key, ref, env, state, text))
     return found
 
 
@@ -2299,7 +2300,7 @@ def _pass(a, root, summary):
                 continue
         except (OSError, ValueError) as e:
             log('%s: relances non traitées (%s)' % (pid, e))
-        for mbot, msid, key, ref, env, tstate in candidates(pid, proj, conf, lang, a.settle, now):
+        for mbot, msid, key, ref, env, tstate, source in candidates(pid, proj, conf, lang, a.settle, now):
             cpath = state_db(mbot)
             try:
                 with ro(cpath) as cdb:
@@ -2332,24 +2333,24 @@ def _pass(a, root, summary):
             # 3 = the coordinator's turn waits for an approval in Desktop: the report itself was submitted.
             if code in (0, 3):
                 log('%s/%s: retour envoyé au coordinateur (ref=%s, code %s)' % (pid, key, ref, code))
-                answer = ''
-                if tstate == 'done':
-                    try:
-                        rec = proj['threads'][key]
-                        if thread_harness(rec) != NATIVE:
-                            answer = (external_report(rec, pj.parent, lang) or ('', ''))[1]
-                        else:
-                            with ro(state_db(rec['bot'])) as tdb:
-                                answer = last_answer(tdb, rec['session_id'])
-                    except (KeyError, TypeError, OSError, sqlite3.Error):
-                        answer = ''
+                # A private turn can finish while the coordinator is answering. Never
+                # re-read the thread here: the summary and memory must match the report.
+                answer = source if tstate == 'done' else ''
                 try:
                     if answer and write_memory(pj.parent, answer):
                         log('%s/%s: mémoire du projet mise à jour' % (pid, key))
                 except OSError as e:
                     log('%s/%s: mémoire non mise à jour (%s)' % (pid, key, e))
                 try:
-                    write_project(pj, lambda p, k=key, st=tstate, ans=answer: settle_thread(p, k, st, ans))
+                    def settle_sent(p):
+                        # Do not clear a new turn admitted by Desktop during delivery.
+                        current = (p.get('threads') or {}).get(key)
+                        expected = proj['threads'][key]
+                        fields = ('session_id', 'ref', 'report_pending', 'relaunch_seq', 'relaunched_at',
+                                  'status', 'updated_at', 'review')
+                        if current and all(current.get(f) == expected.get(f) for f in fields):
+                            settle_thread(p, key, tstate, answer)
+                    write_project(pj, settle_sent)
                 except (OSError, ValueError) as e:
                     log('%s/%s: état du fil non mis à jour (%s)' % (pid, key, e))
                 return 0

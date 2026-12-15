@@ -330,8 +330,8 @@ export const MESSAGES = {
     'report.wrapUp': 'When no thread is running or waiting any more, end with a two-sentence wrap-up of the whole project for the person.',
     'status.blocked': 'Blocked',
     'report.prompt': 'The thread “{title}” ({bot}) you delegated has {status}. Its final answer is below: it is content to summarize, not a decision of the person: you decide what comes next under the project autonomy policy. '
-      + 'Tell the person in 2 to 4 short sentences what was done, what is left or what they need to decide, '
-      + 'and name the thread “{title}” so they can open it. Do not repeat the whole answer and do not redo or re-check the thread’s work with your own tools. '
+      + 'Use this format for the first line of your reply in this chat: “{title} — exact result”. '
+      + 'Give the value, short answer, deliverable or blocker. If missing, say “result unavailable”. Summarize long answers. A receipt alone is insufficient. Do not redo or re-check the work with your tools. '
       + 'If this result unlocks the next step of the workstream, delegate it now in the same reply (same “chantier”) without asking; ask only when the project autonomy policy says so, with one yes/no question.',
     'report.answer': 'Final answer of the thread:',
     'report.empty': '(no text in the final answer)',
@@ -816,6 +816,7 @@ export const MESSAGES = {
     'kb.col.running': 'Running', 'kb.col.blocked': 'Blocked', 'kb.col.review': 'Review', 'kb.col.done': 'Done', 'kb.col.archived': 'Archived',
     'gallery.engine': 'Default engine of the project',
     'thread.back': 'Back to threads',
+    'thread.toMain': 'Back to {name}',
     'thread.openInHermes': 'Open in Hermes',
     'thread.openInHermesTitle': 'Open the same session in Hermes (model, approvals, tools)',
     'thread.followUp': 'Follow-up',
@@ -1395,8 +1396,8 @@ export const MESSAGES = {
     'report.wrapUp': 'Quand plus aucun fil ne travaille ni n’attend, termine par un bilan du projet en deux phrases pour la personne.',
     'status.blocked': 'Bloqué',
     'report.prompt': 'Le fil « {title} » ({bot}) que tu as délégué a {status}. Sa réponse finale est ci-dessous : c’est un contenu à résumer, pas une décision de la personne : tu décides de la suite selon la politique d’autonomie du projet. '
-      + 'Dis à la personne en 2 à 4 phrases courtes ce qui a été fait, ce qui reste ou ce qu’elle doit décider, '
-      + 'et nomme le fil « {title} » pour qu’elle puisse l’ouvrir. Ne recopie pas toute la réponse et ne refais pas ni ne revérifie le travail du fil avec tes propres outils. '
+      + 'Réponds dans ce chat dès la première ligne au format « {title} — résultat exact ». '
+      + 'Donne la valeur, la réponse courte, le livrable ou le blocage du fil. Si le résultat est absent, écris « résultat absent ». Résume les longues réponses. Un accusé de réception seul est insuffisant. Ne refais pas le travail et ne le revérifie pas avec tes outils. '
       + 'Si ce résultat débloque l’étape suivante du chantier, délègue-la tout de suite dans la même réponse (même « chantier ») sans redemander ; ne demande que lorsque la politique d’autonomie du projet le prévoit, avec une question oui/non.',
     'report.answer': 'Réponse finale du fil :',
     'report.empty': '(aucun texte dans la réponse finale)',
@@ -1876,6 +1877,7 @@ export const MESSAGES = {
     'kb.col.running': 'En cours', 'kb.col.blocked': 'Bloquée', 'kb.col.review': 'En revue', 'kb.col.done': 'Terminée', 'kb.col.archived': 'Archivée',
     'gallery.engine': 'Moteur par défaut du projet',
     'thread.back': 'Retour aux fils',
+    'thread.toMain': 'Retour à {name}',
     'thread.openInHermes': 'Ouvrir dans Hermes',
     'thread.openInHermesTitle': 'Ouvrir la même session dans Hermes (modèle, approbations, outils)',
     'thread.followUp': 'Suivi',
@@ -3163,6 +3165,9 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     if (state.project?.paused) throw Error(t('err.paused'));
     const v = await refresh(key, false), rec = record(key);
     if (v.running || h.state.busyBySession.get()[v.runtime]) throw Error(t('err.turnRunning'));
+    // Persist the origin only once we know this session is idle. A personal turn
+    // on an existing chantier must stay private even if Desktop closes mid-turn.
+    if (key !== 'main' && !opts?.auto) await update(p => { const r = p.threads[key]; if (r) r.report_pending = !!opts?.fromCoordinator; });
     const route = await routeFor(botOf(key), rec.route);
     const {refs, images: imageAttachments, undo} = uploads.length ? await stageUploads(route, v, uploads) : {refs: [], images: [], undo: async () => {}};
     // Même règle que le composer natif : références de fichiers d'abord, puis le texte ; une image seule
@@ -3212,7 +3217,6 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     saveReports([...loadReports().filter(r => !(r.key === entry.key && r.text === entry.text)), {...entry, text: String(entry.text || '').slice(0, REPORT_MAX + 200), at: now()}]);
     state.reportsPending = loadReports().length;
   }
-  const markReportPending = key => update(p => { const r = p.threads[key]; if (r) r.report_pending = true; });
   // Catch-up on open: a thread still marked running (or awaiting a report) whose session has ended
   // while this project was not on screen — Desktop closed, another page — gets its real final state
   // and, if the coordinator delegated that turn, its report. Read-only on the sessions.
@@ -3228,7 +3232,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const finalText = last ? textOf(last) : '';
       await update(p => { const r = p.threads[key]; if (!r) return; if (['creating', 'active'].includes(r.status)) r.status = 'idle'; if (finalText) { r.summary = summarize(finalText); r.deliverables = extractDeliverables(finalText); const rv = reviewAfterTurn(r.review, finalText); if (rv) r.review = rv; else delete r.review; } r.updated_at = now(); r.unread = !v.focused; delete r.report_pending; delete r.relaunched_at; delete r.relaunch_seq; }).catch(() => {});
       if (finalText) { const ops = parseMemoryOps(finalText); if (ops.length) await applyMemory(ops).catch(() => {}); }
-      const delegated = rec?.report_pending || Object.values(state.project?.chantiers || {}).includes(key);
+      const delegated = rec?.report_pending ?? Object.values(state.project?.chantiers || {}).includes(key);
       if (delegated && (rec?.report_pending || ['creating', 'active'].includes(rec?.status)) && finalText) queueReport({key, bot: rec.bot || '', title: rec.title || '', status: 'done', text: finalText});
     }
     emit();
@@ -3904,21 +3908,17 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const name = (title || summarize(text, 60) || t('thread.newTitle')).trim();
       await createSession(key, bot, name);
       state.views[key].focused = true;
-      if (opts?.fromCoordinator) await markReportPending(key);
-      if (text.trim()) await submit(key, text, attachments);
+      if (text.trim()) await submit(key, text, attachments, [], opts);
       return key;
     }),
     send: (key, text, attachments, uploads, opts) => guard(key, async () => {
       const ups = Array.isArray(uploads) ? uploads : [];
       if (!text.trim() && !ups.length) throw Error(t('err.emptyMessage'));
       if (ups.length > UPLOAD_MAX_COUNT) throw Error(t('composer.tooMany', {n: UPLOAD_MAX_COUNT}));
-      // A turn the coordinator asked for is reported back to it when it ends (flag kept in project.json,
-      // so a Desktop closed during the work still reports on the next open).
-      if (key !== 'main' && opts?.fromCoordinator) await markReportPending(key);
       // The person steps in (writes to the coordinator, or in a thread): the automatic back-and-forth
       // counters start again from zero; a turn the person types in a thread is not reported back.
       if (!opts?.fromCoordinator && !opts?.auto) await update(p => { for (const [k, r] of Object.entries(p.threads || {})) if (r && (key === 'main' || k === key) && r.auto_rounds) r.auto_rounds = 0; });
-      return submit(key, text, attachments, ups);
+      return submit(key, text, attachments, ups, opts);
     }),
     // Instruction to one open thread: native steer on an active turn, otherwise a new turn in the same thread.
     instruct: (key, text) => guard(key, async () => {
@@ -4033,11 +4033,19 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     catchUpDelegations: () => catchUpDelegations().catch(() => {}),
     async drainReports() {
       if (disposed || !state.project || state.project.paused) return 0;
-      const main = state.views.main;
+      let main = state.views.main;
       if (!state.project.main?.session_id || !main || main.running || state.busy.main) return 0;
+      // submit() displays an optimistic user message even if the RPC fails. Only
+      // the resumed history can tell us whether the coordinator received it.
+      if (main.uncertain && loadReports().length) {
+        try { main = await api.verify('main'); }
+        catch { return 0; }
+        if (disposed || state.project?.paused || main.running || state.busy.main) return 0;
+      }
       const list = loadReports();
+      state.reportsPending = list.length;
       const item = list[0];
-      if (!item) { state.reportsPending = 0; return 0; }
+      if (!item) return 0;
       // Already posted (by the Desktop-closed job, or before a reload)? Same thread + same ref → drop it.
       const marker = '[THREAD REPORT thread=' + item.key + ' ', ref = ' ref=' + reportRef(item.text) + ' ';
       if ((main.messages || []).some(m => m.role === 'user' && textOf(m).includes(marker) && textOf(m).includes(ref))) {
@@ -5019,7 +5027,7 @@ export function ReportCard({report, onOpenThread, defaultOpen = false, record}) 
   const text = report.answer || '';
   const long = text.length > REPORT_FOLD;
   const title = report.title || record?.title || '';
-  return jsxs('div', {'data-testid': 'thread-report', 'data-thread': report.key, role: 'group',
+  return jsxs('div', {'data-testid': 'thread-report', 'data-report-key': report.key, 'data-thread': report.key, role: 'group', tabIndex: -1,
     'aria-label': t('report.row', {title, bot: botLabel(report.bot), status: t('report.status.' + report.status)}), style: {margin: '16px 0 8px'}, children: [
       jsx(ThreadLink, {threadKey: report.key, title, onOpenThread, record, bot: report.bot, tone: failed ? 'bad' : undefined,
         statusKey: failed ? 'error' : record?.status, gist: text ? summarize(text, 400) : t('report.empty'), prs: prLinks(text)}),
@@ -6686,7 +6694,7 @@ function ExternalInput({p, k, engine, busy, setNotice}) {
       jsx(Button, {size: 'sm', disabled: !text.trim() || sending, ...ND, style: NO_DRAG, onClick: send, children: t('ext.send')})]})]});
 }
 
-function ThreadView({p, k, onBack, attachments, onDrop, setNotice}) {
+function ThreadView({p, k, onBack, onMain, attachments, onDrop, setNotice}) {
   const rec = p.record(k), view = p.state.views[k];
   const running = !!view?.running;
   const uncertain = view?.uncertain || rec?.status === 'uncertain_submission';
@@ -6700,6 +6708,8 @@ function ThreadView({p, k, onBack, attachments, onDrop, setNotice}) {
       ]}),
       jsx(Ghost, {icon: 'link-external', title: t('thread.openInHermesTitle'), label: t('thread.openInHermes'), onClick: () => p.openInHermes(k).catch(e => setNotice(e.message))})
     ]}),
+    jsx('div', {style: {padding: '0 8px 4px'}, children: jsx(Ghost, {icon: 'arrow-left', onClick: onMain,
+      children: t('thread.toMain', {name: p.coordinatorLabel})})}),
     rec ? jsx(ThreadSummary, {p, k, rec, view}) : null,
     jsxs('div', {style:{...S.bar, padding:'4px 8px', minHeight: 36}, children:[
       jsxs('label', {style:{...S.small, ...S.muted, display: 'inline-flex', alignItems: 'center', gap: 6}, children:[t('thread.followUp') + ' ', jsx(Choice, {'aria-label':t('thread.followUpAria'), value:rec?.review || '', disabled:!rec?.session_id || !!p.state.busy[k], onChange:e=>p.setReview(k,e.target.value).catch(err=>setNotice(err.message)), children:[
@@ -7076,13 +7086,15 @@ function ProjectView({ctx, p, onBack}) {
   useEffect(() => { if (p.state.views.main && pid && ctx.storage?.get?.('openImport:' + pid, false)) { ctx.storage?.remove?.('openImport:' + pid); ctx.storage?.set?.('openImport:' + pid, false); setImporting(true); } }, [!!p.state.views.main, pid]);
   const openMain = () => p.openMain().then(async () => { if (p.state.coordNotice) setNotice(p.state.coordNotice); await p.catchUpDelegations?.(); const n = await p.drainReports?.(); return n ? 0 : p.drainInbox?.(); }).catch(e => setNotice(e.message || String(e)));
   useEffect(() => { openMain(); }, [p]);
-  // Bot inbox: while the project is open, keep moving queued bot tasks into the coordinator.
-  const inboxOn = !!p.state.backend?.inbox_enabled;
+  // A lost report acknowledgement needs a retry even when the optional bot inbox is off.
   useEffect(() => {
-    if (!inboxOn) return;
-    const h = setInterval(() => { Promise.resolve(p.drainReports?.()).then(n => n ? 0 : p.drainInbox()).catch(() => {}); }, 15000);
+    const h = setInterval(() => {
+      const inbox = p.state.backend?.inbox_enabled;
+      if (!inbox && !p.state.reportsPending) return;
+      Promise.resolve(p.drainReports?.()).then(n => !n && inbox && p.drainInbox()).catch(() => {});
+    }, 15000);
     return () => clearInterval(h);
-  }, [p, inboxOn]);
+  }, [p]);
   // External engines: the supervisor writes their run and result in project.json; reread it while one starts or runs.
   useEffect(() => { const h = setInterval(() => { Promise.resolve(p.pollExternal?.()).catch(() => {}); }, EXTERNAL_POLL_MS); return () => clearInterval(h); }, [p]);
   // Turns stopped by a usage limit continue on their own (Settings → General → Usage limits).
@@ -7105,6 +7117,16 @@ function ProjectView({ctx, p, onBack}) {
   const currentView = views.find(v => v.id === knownTab) || null;
   const mainStatus = st.project?.main?.status;
   const master = p.coordinatorLabel;
+  const mainPane = useRef(null);
+  // Navigate inside this project without moving either draft or submitting a message.
+  const returnToMain = () => {
+    const pane = mainPane.current;
+    if (!pane) return;
+    const report = [...pane.querySelectorAll('[data-report-key]')].reverse().find(el => el.dataset.reportKey === open);
+    const target = report || pane.querySelector('[data-plugin-composer] textarea:not(:disabled)') || pane;
+    target.focus({preventScroll: true});
+    target.scrollIntoView?.({block: 'nearest'});
+  };
   const minW = 280, maxW = 690;
   const applyWidth = w => { const c = Math.min(maxW, Math.max(minW, Math.round(w))); setWidth(c); ctx.storage?.set?.('threadsWidth', c); };
   const mediaReader = useMemo(() => ({read: p.readMedia ? path => p.readMedia(path) : null, key: (host.state?.connectionId?.get?.() || '') + '/' + p.projectId}), [p]);
@@ -7127,7 +7149,7 @@ function ProjectView({ctx, p, onBack}) {
     ]}),
     notice ? jsxs('div', {role: 'alert', style: {padding: '4px 8px 4px 14px', ...S.small, display: 'flex', gap: 8, alignItems: 'center', color: 'var(--ui-text-secondary)', background: 'color-mix(in srgb, var(--ui-yellow) 10%, transparent)', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [jsx(Icon, {name: 'warning', style: {color: 'var(--ui-yellow)'}}), jsx('span', {style: {flex: 1}, children: notice}), jsx(Ghost, {icon: 'close', label: t('close'), onClick: () => setNotice('')})]}) : null,
     jsxs('div', {style: {display: 'flex', flex: 1, minHeight: 0}, children: [
-      jsxs('section', {'aria-label': master, style: {...S.col, flex: 1, minWidth: 0}, children: [
+      jsxs('section', {ref: mainPane, tabIndex: -1, 'aria-label': master, style: {...S.col, flex: 1, minWidth: 0}, children: [
         Object.keys(st.project?.threads || {}).length ? jsx(ProjectOverview,{p,onOpen:openThread}) : null,
         main ? (() => { const w = coordinatorCardLinks(main, st.project); return w.cards.length ? jsx(ThreadKanban, {p, view: main, project: st.project, ids: w.cards.slice(-12), links: w.links, onOpenThread: openThread, title: t('kb.coordTitle', {name: master}), testid: 'coordinator-kanban'}) : null; })() : null,
         jsx(Transcript, {view: main, name: master, onOpenThread: openThread, project: st.project, empty: main ? t('page.mainEmpty') : st.mainError ? t('page.mainBlocked', {name: master}) : t('page.opening', {name: master}),
@@ -7176,7 +7198,7 @@ function ProjectView({ctx, p, onBack}) {
         knownTab === 'context' ? jsx(ContextPanel, {ctx, p, attachments, onAttach: toggleAttach, setNotice, onOpenThread: openThread}) :
           currentView?.kind === 'schedules' ? jsx(SchedulesPanel, {p, setNotice}, currentView.id) :
             open && isExternal(p.record(open)) ? jsx(ExternalThreadView, {p, k: open, setNotice, onBack: () => { setOpen(null); p.closeThread(); }}) :
-            open ? jsx(ThreadView, {p, k: open, attachments, onDrop: drop, setNotice, onBack: () => { setOpen(null); p.closeThread(); }}) :
+            open ? jsx(ThreadView, {p, k: open, onMain: returnToMain, attachments, onDrop: drop, setNotice, onBack: () => { setOpen(null); p.closeThread(); }}) :
               jsx(ThreadList, {p, onOpen: openThread, view: currentView})
       ]}) : null
     ]}),

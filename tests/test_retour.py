@@ -78,6 +78,26 @@ class Base(unittest.TestCase):
 
 
 class Retour(Base):
+    def test_private_reply_during_coordinator_turn_does_not_replace_report(self):
+        self.turn(self.alice, 'th-1', text='Le résultat est 42.')
+        fake = self.tmp / 'fake_hermes.py'
+        fake.write_text("""import sqlite3
+with sqlite3.connect(%r) as db:
+    db.execute("INSERT INTO messages (session_id, role, content) VALUES ('th-1', 'assistant', 'Privé')")
+""" % str(self.home / 'profiles' / 'alice' / 'state.db') + FAKE)
+        self.assertEqual(self.run_script(), 0)
+        self.assertIn('Le résultat est 42.', self.sent()[0]['text'])
+        project = json.loads((self.root / 'projects/demo/project.json').read_text())
+        self.assertEqual(project['threads']['thread-aaaa1111']['summary'], 'Le résultat est 42.')
+
+    def test_private_turn_on_existing_chantier_is_not_a_delegation(self):
+        self.project({'thread-aaaa1111': {'session_id': 'th-1', 'bot': 'alice', 'status': 'active',
+                                         'report_pending': False}}, {'calcul': 'thread-aaaa1111'})
+        self.turn(self.alice, 'th-1', text='Réponse privée.')
+        self.assertEqual(self.run_script(), 0)
+        self.assertEqual(self.sent(), [])
+
+
     def test_finished_thread_is_reported_once_through_the_gateway_cli(self):
         self.turn(self.alice, 'th-1', text='Les deux correctifs sont faits.')
         self.assertEqual(self.run_script(), 0)
