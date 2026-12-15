@@ -2927,7 +2927,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   const inboxHolder = 'desktop:' + Math.random().toString(16).slice(2, 10);
   const subscribers = new Set(), leases = new Map(), seen = new Map();
   const state = {phase: 'idle', error: '', project: null, files: {}, views: {}, busy: {}, backend: null, kanban: {}};
-  const emit = () => { if (!disposed) for (const fn of subscribers) fn(); };
+  const emit = () => { if (!disposed && !closing) for (const fn of subscribers) fn(); };
   const live = () => { if (disposed) throw Error(t('err.viewClosed')); };
 
   function scope() {
@@ -2945,39 +2945,46 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   // supervisor records it, including when the complete turn falls between two polls.
   const pendingClaude = new Set();
   const waitingExternal = () => pendingClaude.size > 0 || Object.values(state.project?.threads || {}).some(r => r && isExternal(r) && ((r.status === 'creating' && !r.run) || (r.pending_followups || []).length));
-  // Leaving the project view (gallery, another page, another project) disposes this controller, but a
-  // wake-up it owes still goes out: otherwise the directive waits for the cron pass. Same connection
-  // and profile only (a profile change opens a new controller that catches up on its own); bounded by
-  // KICK_RETRY_MS, never a loop.
-  function kickRest() {
-    if (!disposed) return rest('/projects/' + projectId + '/supervisor/kick', {method: 'POST', body: {}});
-    if (!connection || h.state.connectionId.get() !== connection || (h.state.profile.get() ?? null) !== activeProfile) return Promise.resolve(null);
-    return ctx.rest('/projects/' + projectId + '/supervisor/kick', {method: 'POST', body: {}});
+  const sameScope = () => connection && h.state.connectionId.get() === connection && (h.state.profile.get() ?? null) === activeProfile;
+  let closing = false, closeTimer, offProfile, offConnection, finishingMain, kickStarted = false;
+  const boundMain = () => !state.project?.paused && projectEngine(state.project)[0] === 'claude-code' && state.project.defaults?.claude_binding;
+  function stopRetries() {
+    kickRetries.forEach(clearTimeout);
+    kickRetries = [];
   }
-  function kickOnce() {
-    return kickRest()
-      .then(r => { if (r?.started || r?.reason === 'recent') state.kick = {ok: true, at: Date.now()}; else if (r?.reason) state.kick = {ok: false, reason: r.reason, at: Date.now()}; emit(); })
-      .catch(e => { state.kick = {ok: false, reason: /404|not found/i.test(String(e?.status || e?.message || e)) ? 'no-route' : 'error', at: Date.now()}; emit(); });
+  async function kickOnce(batch) {
+    if (!sameScope()) { stopRetries(); return; }
+    try {
+      const r = await ctx.rest('/projects/' + projectId + '/supervisor/kick', {method: 'POST', body: {}});
+      if (batch !== kickRetries || !sameScope()) return;
+      if (r?.started || r?.reason === 'recent') state.kick = {ok: true, at: Date.now()};
+      else if (r?.reason) state.kick = {ok: false, reason: r.reason, at: Date.now()};
+      // A closed view no longer polls. Never retry from its stale snapshot after a confirmed start.
+      if (r?.started) kickStarted = true;
+      if (kickStarted && disposed) stopRetries();
+    } catch (e) {
+      if (batch !== kickRetries || !sameScope()) return;
+      state.kick = {ok: false, reason: /404|not found/i.test(String(e?.status || e?.message || e)) ? 'no-route' : 'error', at: Date.now()};
+    }
+    emit();
+  }
+  function flushKick() {
+    if (kickTimer === null) return;
+    clearTimeout(kickTimer);
+    kickTimer = null;
+    stopRetries();
+    if (!sameScope()) return;
+    kickStarted = false;
+    kickRetries = KICK_RETRY_MS.map(ms => {
+      const timer = setTimeout(() => { if (waitingExternal() || disposed) kickOnce(kickRetries); }, ms);
+      timer.unref?.();
+      return timer;
+    });
+    kickOnce(kickRetries);
   }
   function kickSupervisor() {
     clearTimeout(kickTimer);
-    kickTimer = setTimeout(() => {
-      kickTimer = null;
-      kickOnce();
-      kickRetries.forEach(clearTimeout);
-      // Again while a thread still waits (the coordinator's answer may not be stored yet at the first one).
-      // After the view closed, the last known state decides (nothing rereads project.json any more).
-      kickRetries = KICK_RETRY_MS.map(ms => setTimeout(() => { if (waitingExternal()) kickOnce(); }, ms));
-    }, KICK_DEBOUNCE_MS);
-  }
-  // drop=true: forget the owed wake-ups (tests). Otherwise the pending debounced one goes out now.
-  function flushKicks(drop) {
-    if (drop) { clearTimeout(kickTimer); kickTimer = null; kickRetries.forEach(clearTimeout); kickRetries = []; return; }
-    if (kickTimer === null) return;
-    clearTimeout(kickTimer); kickTimer = null;
-    kickOnce();
-    kickRetries.forEach(clearTimeout);
-    kickRetries = KICK_RETRY_MS.map(ms => setTimeout(() => { if (waitingExternal()) kickOnce(); }, ms));
+    kickTimer = setTimeout(flushKick, KICK_DEBOUNCE_MS);
   }
   async function rest(path, opts) {
     scope();
@@ -3516,7 +3523,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     });
   }
   async function delegateOne(d) {
-    if (disposed || !state.project) return;
+    if (disposed || closing || !state.project) return;
     if (state.project.paused) throw Error(t('err.paused'));     // directive not marked done: it can run after resume
     const ref = delegationRef(d);
     if (doneRefs().includes(ref)) return;                     // already run (here, before a reload, or by the Desktop-closed job)
@@ -3702,6 +3709,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     if (disposed || ev?.replayed || !state.project) return;
     const key = Object.keys(state.views).find(k => state.views[k].runtime && state.views[k].runtime === ev.session_id);
     if (!key) return;
+    if (closing && !sameScope()) return finishDispose();
+    if (closing && (!state.views.main?.running || key !== 'main' || !['message.delta', 'message.complete'].includes(ev.type))) return;
     const rec = record(key);
     const evRoute = liveRoute(rec?.route);
     if (evRoute && ev.profile && ![evRoute.profile, evRoute.targetProfile, rec.route.profile, rec.route.targetProfile].includes(ev.profile)) return;
@@ -3742,6 +3751,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       update(r => {
         const t = key === 'main' ? r.main : r.threads[key];
         if (!t || supervisorTurn(t)) return;
+        if (closing && (t.session_id !== rec.session_id || t.updated_at !== rec.updated_at)) throw Error('Turn changed');
         t.status = status;
         t.updated_at = now();
         if (key !== 'main') t.unread = !v.focused;
@@ -3756,6 +3766,18 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         else if (!failed && !interrupted) delete t.limit;
         if (!interrupted && !(limited && t.limit)) delete t.report_pending; })
         .catch(e => { state.error = t('err.statusNotSaved', {reason: e.message || e}); emit(); });
+      if (key === 'main' && boundMain()) {
+        // Cover a synchronous unmount before the queued delegateOne() has run.
+        const turn = {wake: !failed && !interrupted && parseDelegations(finalText || '').length > 0};
+        finishingMain = turn;
+        queue.then(() => { if (finishingMain === turn) finishingMain = null; });
+      }
+      if (closing) {
+        // Only finish this turn. No new sessions, follow-ups, memory writes or notifications.
+        if (finishingMain?.wake) kickSupervisor();
+        queue.then(finishDispose);
+        return;
+      }
       if (!interrupted && !limited) {
         const visible = splitPrompt(finalText || '').body;
         if (failed) notifyPerson('failed', key, v.error);
@@ -4662,14 +4684,36 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       if (entry) return entry({storedSessionId: rec.session_id, sessionId: state.views[key]?.runtime || null, route});
       return h.openSession(rec.session_id, {route, awaitHydration: true});
     },
-    flushKicks: drop => flushKicks(drop),
     dispose() {
-      if (disposed) return;
-      disposed = true;
-      flushKicks(false);                                    // an owed wake-up of the supervisor is not cancelled onEvent(); leases.forEach(f => f()); leases.clear(); subscribers.clear();
-      // Never interrupts, deletes, archives, or changes a model on teardown.
+      if (disposed || closing) return;
+      subscribers.clear();
+      if (!sameScope() || !boundMain()) return finishDispose();
+      if (!state.views.main?.running && !finishingMain) return finishDispose();
+      // Keep just enough of the live subscription to hear the coordinator finish the current turn.
+      closing = true;
+      closeTimer = setTimeout(finishDispose, 60000);
+      closeTimer.unref?.();
+      if (finishingMain && !state.views.main?.running) {
+        if (finishingMain.wake && kickTimer === null) kickSupervisor();
+        queue.then(finishDispose);
+      }
+      const changed = () => { if (!sameScope()) finishDispose(); };
+      offProfile = h.state.profile.listen?.(changed);
+      offConnection = h.state.connectionId.listen?.(changed);
     }
   };
+  function finishDispose() {
+    if (disposed) return;
+    disposed = true;
+    clearTimeout(closeTimer);
+    offProfile?.();
+    offConnection?.();
+    onEvent();
+    leases.forEach(f => f());
+    leases.clear();
+    if (kickTimer !== null) flushKick();
+    else if (kickStarted || !sameScope() || !waitingExternal()) stopRetries();
+  }
   return api;
 }
 

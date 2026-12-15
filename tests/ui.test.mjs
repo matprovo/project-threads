@@ -3179,7 +3179,6 @@ test('quitter la vue juste après une consigne Claude : le réveil du superviseu
   await new Promise(z=>setTimeout(z,300));
   assert.equal(kicks.length,1,'one wake-up, not a loop');
   assert.equal(f.calls.filter(c=>c[1]==='prompt.submit'||c[1]==='session.create').length,2,'nothing sent to a session after leaving');
-  p.flushKicks?.(true);                          // test hook: drop the bounded retries so the suite ends now
 });
 
 test('quitter la vue après un changement de profil : aucun réveil envoyé avec le mauvais profil', async () => {
@@ -3201,5 +3200,40 @@ test('quitter la vue après un changement de profil : aucun réveil envoyé avec
     p.dispose();
     await new Promise(z=>setTimeout(z,1400));
     assert.equal(kicks.length,0);
-  }finally{sdk.host.state.profile.set('default');p.flushKicks?.(true);}
+  }finally{sdk.host.state.profile.set('default');}
+});
+
+test('le départ avant la réponse du coordinateur garde seulement le tour lié, puis libère ses ressources', async () => {
+  for (const outcome of ['success','synchronous','failed','cancelled','no-directive','connection']) {
+    const f=fixture({labels:{},default_bots:['alice'],harnesses:{enabled:['hermes-native','claude-code'],default:'claude-code',agents:{}}});
+    let releases=0, unsubscribed=0, kicks=0;
+    Object.assign(sdk.host,f.h,{retainProfile:async()=>()=>{releases++;}});
+    const pj=JSON.parse(f.files['project.json'].text);
+    Object.assign(pj,{bots:['alice'],defaults:{harness:'claude-code',claude_binding:'b'.repeat(64)}});
+    f.files['project.json']={name:'project.json',text:JSON.stringify(pj),sha256:'cc'};
+    const {rest,onEvent}=f.ctx;
+    f.ctx.onEvent=(t,fn)=>{const off=onEvent(t,fn);return()=>{unsubscribed++;off();};};
+    f.ctx.rest=(path,o)=>{if(path.endsWith('/supervisor/kick')){kicks++;return Promise.resolve({started:true});}return rest(path,o);};
+    const p=mod.createProjects(sdk.host,f.ctx);
+    await p.load();await p.openMain();await p.send('main','Lance le fil');
+    const runtime=p.state.views.main.runtime;
+    const text=outcome==='no-directive'?'Merci.':'```hermes-delegate\n{"chantier":"export","title":"Export","task":"Corrige."}\n```';
+    const event={type:'message.complete',session_id:runtime,profile:'default',payload:{text,outcome}};
+    const connection=sdk.host.state.connectionId;
+    const old=connection.get();
+    try {
+      if(outcome==='synchronous')f.emit(event);
+      p.dispose();p.dispose();
+      f.emit({...event,replayed:true});f.emit({...event,session_id:'different'});f.emit({...event,profile:'bob'});
+      assert.equal(kicks,0);assert.equal(unsubscribed,0);
+      if(outcome==='connection')connection.set('other');
+      f.emit(event);f.emit(event);
+      await until(()=>unsubscribed===1);
+      const delegated=['success','synchronous'].includes(outcome);
+      assert.equal(kicks,delegated?1:0,outcome);
+      assert.equal(releases,1);
+      assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,1);
+      if(delegated)assert.equal(JSON.parse(f.files['project.json'].text).main.status,'idle');
+    } finally {if(connection.get()!==old)connection.set(old);}
+  }
 });
