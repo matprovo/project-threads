@@ -2439,7 +2439,7 @@ def send_to_coordinator(mbot, msid, env):
 
 # A receipt is not the result. Ask once in the same chat, never re-run the
 # delegation or forward private thread history. Only the sender owns this retry.
-RECEIPT = re.compile(r'\b(?:reçu|consigné|noté|enregistré|vérifié|aucune relance|accusé de réception|received|acknowledged|recorded|noted|logged|verified)\b', re.I)
+RECEIPT = re.compile(r'\b(?:(?:reçu|consigné|noté|enregistré|vérifié)e?s?|aucune relance|accusé de réception|received|acknowledged|recorded|noted|logged|verified)\b', re.I)
 
 
 def receipt_only(reply, answer):
