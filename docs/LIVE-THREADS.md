@@ -85,3 +85,15 @@ mode, an answer with your existing sign-in, an approval request for a command, p
 - A new thread starts at the supervisor's next pass (up to 2 minutes); after that, messages are immediate.
 - The coordinator is not notified while a thread waits for an approval; the thread shows it.
 - Several queued messages sent during one turn are reported to the coordinator together at the end.
+
+## Claude account (Hermes 1.0.4): Claude Code threads are refused
+
+A Claude Code thread may run only on the account chosen in Hermes, Settings → Providers → **Claude Code
+(subscription)** (`claude-subscription-directsdk-experimental`), and keeps it for life. Hermes stable 1.0.4
+(even with the provider plugin 0.5.5) has no public interface that runs another program on a chosen account
+id, so `scripts/pt_claude_account.py` refuses every Claude Code turn with `claude_account.unsupported`,
+before anything is written: supervisor (new thread → `harness_block.state = blocked_auth`, follow-up), thread
+chat (`POST …/threads/{k}/messages` → 409, queue, session and runs unchanged, no interrupt), drain, harness
+start (print or acp, new or resumed) and the runner socket. No API key, no other login, no folder passed by
+hand, no fallback to the print transport. `GET /claude-connection` returns only `{cli, runner}` (Claude
+executable present, runner up with its adapter): no identity, no secret, nothing started.

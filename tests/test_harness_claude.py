@@ -87,7 +87,9 @@ class Detection(ClaudeBase):
 
     def test_missing_binary(self):
         conf = {'harnesses': {'engines': {'claude-code': {}}}}
-        st = H.adapter('claude-code', conf, {'PATH': str(self.home)}).status()
+        # HOME isolated too: on a machine where Claude Code is really installed (~/.local/bin, npm, nvm),
+        # the usual install locations under the real HOME would find it.
+        st = H.adapter('claude-code', conf, {'PATH': str(self.home), 'HOME': str(self.home)}).status()
         self.assertFalse(st['detect']['installed'])
         self.assertEqual(st['auth']['state'], 'unknown')
 
@@ -167,6 +169,18 @@ class Command(ClaudeBase):
 
 
 class Runs(ClaudeBase):
+    # The Claude Code adapter's own run mechanics (argv, stream parsing, quota, cancel). Starting a REAL Claude
+    # Code turn is refused until Hermes can hand over the chosen account (tests/test_claude_account.py): only
+    # here, the account rule is lifted for the adapter under test.
+    def setUp(self):
+        super().setUp()
+        CA = H.account_module()
+        self._engines, CA.ENGINES = CA.ENGINES, ()
+
+    def tearDown(self):
+        H.account_module().ENGINES = self._engines
+        super().tearDown()
+
     def run_once(self, scenario, **kw):
         self.cfg({'scenario': scenario})
         ad = self.ad()

@@ -3,6 +3,9 @@ the service side, the thread keeps its provider session for follow-ups, the resu
 coordinator once, and an unavailable engine is stated, never replaced in silence. Synthetic data only."""
 import json
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 import time
 import unittest
 
@@ -15,16 +18,43 @@ DIRECTIVE = 'Je confie ça.\n```hermes-delegate\n{"bot":"alice","chantier":"Expo
 FOLLOW = 'Suite.\n```hermes-delegate\n{"bot":"alice","chantier":"Export CSV","title":"Export","task":"Ajoute un test."}\n```'
 
 
+def plugin_copy_without_account_rule(dest: Path) -> Path:
+    """A copy of the plugin's scripts whose account rule (scripts/pt_claude_account.py) lets Claude Code run.
+    The supervisor's own behaviour with an external engine is tested on it; the rule itself (every Claude Code
+    turn refused while Hermes cannot hand over the chosen account) is tested on the real scripts in
+    tests/test_claude_account.py."""
+    root = Path(__file__).resolve().parent.parent
+    shutil.copytree(root / 'scripts', dest / 'scripts', ignore=shutil.ignore_patterns('__pycache__'))
+    shutil.copy(root / 'plugin.yaml', dest / 'plugin.yaml')
+    ca = dest / 'scripts' / 'pt_claude_account.py'
+    text = ca.read_text(encoding='utf-8')
+    assert "ENGINES = ('claude-code',)" in text
+    ca.write_text(text.replace("ENGINES = ('claude-code',)", "ENGINES = ()"), encoding='utf-8')
+    return dest / 'scripts' / 'project-retour.py'
+
+
 class External(TS.Supervisor):
     locals().update({n: None for n in dir(TS.Supervisor) if n.startswith('test')})   # only this file's tests run here
     def setUp(self):
         super().setUp()
+        self.script = plugin_copy_without_account_rule(self.tmp / 'plugin')
         self.env['HOME'] = str(self.tmp)
         self.settings({'harnesses': {'enabled': ['claude-code'], 'default': 'claude-code',
                                      'engines': {'claude-code': {'binary': FAKE_CLAUDE}}}})
         self.fake({})
 
+    def run_script(self, *args, code=0):
+        r = subprocess.run([sys.executable, '-I', str(self.script), *args], env={**self.env, 'FAKE_CODE': str(code)},
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.stdout, '', 'a no-agent cron job delivers stdout: it must stay empty')
+        return r.returncode
+
     def settings(self, extra):
+        # These tests drive the one-process-per-turn path, chosen explicitly: with no explicit choice a Claude
+        # Code thread is live (runner) and never falls back to this path when the runner is absent.
+        eng = ((extra.get('harnesses') or {}).get('engines') or {}).get('claude-code')
+        if isinstance(eng, dict):
+            eng.setdefault('transport', 'print')
         (self.root / 'settings.json').write_text(json.dumps({'labels': {'alice': 'Alice', 'default': 'Coordo'}, 'language': 'fr', **extra}))
         # One engine per project: these tests choose it in the project's settings (the install default
         # only seeds new projects). Changing it here = the person changing the project's engine.

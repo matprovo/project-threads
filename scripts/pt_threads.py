@@ -92,6 +92,26 @@ def _thread(proj: dict, key: str) -> dict:
     return rec
 
 
+def _account(pdir: Path, key: str, rec: dict) -> None:
+    # Checked before ANY write (queue, interrupt, run): a thread whose engine may run only on a Hermes-chosen
+    # account it cannot get is refused as it stands, its queue and session unchanged.
+    try:
+        HX.check_account(rec.get('harness'), pdir, key)
+    except HX.AccountRefused as e:
+        raise ThreadError(409, e.code) from None
+
+
+def _account_first(pdir: Path, key: str) -> None:
+    # Same rule, read without the lock: a refused thread does not even create the lock file. The check is
+    # made again under the lock (the thread record may change in between).
+    try:
+        rec = (json.loads((pdir / 'project.json').read_text(encoding='utf-8')).get('threads') or {}).get(key)
+    except (OSError, ValueError, AttributeError):
+        return
+    if isinstance(rec, dict):
+        _account(pdir, key, rec)
+
+
 def _busy(pdir: Path, rec: dict) -> dict | None:
     run = HX.load_run(pdir, rec['run']) if rec.get('run') else None
     return run if run and run.get('state') not in HX.TERMINAL else None
@@ -144,8 +164,10 @@ def send(pdir: Path, key: str, text: str, sender: str = 'person', interrupt: boo
     conf = conf if conf is not None else _settings(pdir.resolve().parent.parent)
     ref = ref or 'm-' + uuid.uuid4().hex[:12]
     cancel_run, idle_queue = None, False
+    _account_first(pdir, key)
     with _Locked(pdir) as lk:
         rec = _thread(lk.proj, key)
+        _account(pdir, key, rec)
         busy = _busy(pdir, rec)
         q = rec.get('pending_followups') if isinstance(rec.get('pending_followups'), list) else []
         if busy or q:
@@ -176,9 +198,14 @@ def drain(pdir: Path, key: str, conf: dict | None = None) -> dict:
     """The next queued message of this thread, when no turn is running. Safe to call any time."""
     pdir = Path(pdir)
     conf = conf if conf is not None else _settings(pdir.resolve().parent.parent)
+    try:
+        _account_first(pdir, key)
+    except ThreadError as e:
+        return {'sent': False, 'why': e.code}
     with _Locked(pdir) as lk:
         try:
             rec = _thread(lk.proj, key)
+            _account(pdir, key, rec)
         except ThreadError as e:
             return {'sent': False, 'why': e.code}
         if _busy(pdir, rec):

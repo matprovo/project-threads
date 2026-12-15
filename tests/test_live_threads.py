@@ -28,6 +28,21 @@ if 'pt_harness' not in sys.modules:
     spec.loader.exec_module(mod)
 H = sys.modules['pt_harness']
 H._load_engines()
+# The runner and the thread chat are engine-agnostic. Claude Code itself is refused everywhere until Hermes
+# offers a public way to hand it the chosen account (tests/test_claude_account.py): these tests drive the
+# same machinery with a test-only engine (the Claude Code adapter under another id, fake CLI, fake ACP agent).
+ENGINE = 'acp-test'
+
+
+class _AcpTest(sys.modules['pt_harness_claude'].ClaudeCode):
+    id, label = ENGINE, 'ACP test engine'
+
+
+H.register(_AcpTest)
+if ENGINE not in H.ACP_ENGINES:
+    H.ACP_ENGINES = H.ACP_ENGINES + (ENGINE,)
+# The backend re-imports pt_harness unless it is this install's unchanged file: mark it so (same signature).
+H._PT_SIG = tuple((str(f), f.stat().st_size, f.stat().st_mtime_ns) for f in sorted((ROOT / 'scripts').glob('pt_harness*.py')))
 import pt_threads as PT  # noqa: E402
 import pt_worktree as WT  # noqa: E402
 
@@ -51,12 +66,16 @@ class LiveThreads(unittest.TestCase):
         cls.old_env = dict(os.environ)
         os.environ['HERMES_PROJECTS_HOME'] = str(cls.root)
         os.environ.pop('PT_RUNNER_SOCK', None)
-        env = dict(os.environ, PT_PYTHON=sys.executable, PT_APPROVAL_TIMEOUT_S='5',
-                   PT_RUNNER_ADAPTERS=json.dumps({'claude-code': {'command': NODE, 'args': [str(FAKE_AGENT)],
+        # The runner's drain hook runs pt_threads.py with PT_PYTHON: a wrapper that also registers the test engine.
+        py = cls.root / 'python-acp-test'
+        py.write_text('#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, Path(__file__).with_name('acp_test_python.py')))
+        py.chmod(0o755)
+        env = dict(os.environ, PT_PYTHON=str(py), PT_APPROVAL_TIMEOUT_S='5',
+                   PT_RUNNER_ADAPTERS=json.dumps({ENGINE: {'command': NODE, 'args': [str(FAKE_AGENT)],
                                                                   'env': {'FAKE_ACP_STATE': str(cls.root / 'fake.json')}}}))
         cls.proc = subprocess.Popen([NODE, str(RUNNER)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         wait(lambda: (cls.root / 'runner.sock').exists())
-        cls.conf = {'harnesses': {'enabled': ['hermes-native', 'claude-code'], 'engines': {'claude-code': {'binary': FAKE_CLAUDE}}}}
+        cls.conf = {'harnesses': {'enabled': ['hermes-native', ENGINE], 'engines': {ENGINE: {'binary': FAKE_CLAUDE}}}}
         (cls.root / 'settings.json').write_text(json.dumps(cls.conf))
 
     @classmethod
@@ -75,7 +94,7 @@ class LiveThreads(unittest.TestCase):
         self.pdir.mkdir(parents=True)
         self.work = Path(tempfile.mkdtemp())
         self.key = 'thread-' + os.urandom(6).hex()
-        proj = {'id': self.pid, 'threads': {self.key: {'harness': 'claude-code', 'transport': 'acp', 'bot': 'coord', 'cwd': str(self.work),
+        proj = {'id': self.pid, 'threads': {self.key: {'harness': ENGINE, 'transport': 'acp', 'bot': 'coord', 'cwd': str(self.work),
                                                       'status': 'creating', 'title': 'T', 'permission': 'workspace-write'}}}
         (self.pdir / 'project.json').write_text(json.dumps(proj))
 
@@ -92,7 +111,7 @@ class LiveThreads(unittest.TestCase):
         return wait(lambda: (lambda r: r if r and r.get('state') in H.TERMINAL else None)(self.run_of(rid)), timeout)
 
     def first_turn(self, text='hello'):
-        ad = H.adapter('claude-code', self.conf)
+        ad = H.adapter(ENGINE, self.conf)
         run = H.start(self.pdir, ad, {}, thread=self.key, bot='coord', prompt='[context]\n' + text, cwd=str(self.work),
                       permission='workspace-write', transport='acp', user_text=text, ref='ref-first')
         p = self.proj()
@@ -226,11 +245,13 @@ class LiveThreads(unittest.TestCase):
         self.assertEqual(c.post('/projects/%s/threads/nope/messages' % self.pid, json={'text': 'x'}).status_code, 404)
 
     def test_transport_choice(self):
-        self.assertEqual(H.transport_for('claude-code', self.conf, self.root), 'acp')
-        pinned = {'harnesses': {'engines': {'claude-code': {'transport': 'print'}}}}
-        self.assertEqual(H.transport_for('claude-code', pinned, self.root), 'print')
+        self.assertEqual(H.transport_for(ENGINE, self.conf, self.root), 'acp')
+        pinned = {'harnesses': {'engines': {ENGINE: {'transport': 'print'}}}}
+        self.assertEqual(H.transport_for(ENGINE, pinned, self.root), 'print')
         self.assertEqual(H.transport_for('codex', self.conf, self.root), 'print')
-        self.assertEqual(H.transport_for('claude-code', self.conf, Path(tempfile.mkdtemp())), 'print')   # no runner there
+        # No runner there: still 'acp' (the turn then fails explicitly), never a silent switch to 'print'.
+        self.assertEqual(H.transport_for(ENGINE, self.conf, Path(tempfile.mkdtemp())), 'acp')
+        self.assertEqual(H.transport_for('claude-code', self.conf, Path(tempfile.mkdtemp())), 'acp')
 
 
 class RunnerDown(unittest.TestCase):
@@ -241,7 +262,7 @@ class RunnerDown(unittest.TestCase):
         old = os.environ.get('HERMES_PROJECTS_HOME')
         os.environ['HERMES_PROJECTS_HOME'] = str(root)
         try:
-            ad = H.adapter('claude-code', {'harnesses': {'engines': {'claude-code': {'binary': FAKE_CLAUDE}}}})
+            ad = H.adapter(ENGINE, {'harnesses': {'engines': {ENGINE: {'binary': FAKE_CLAUDE}}}})
             run = H.start(pdir, ad, {}, thread='thread-abcdefgh', bot='b', prompt='x', cwd=str(pdir), permission='read-only', transport='acp')
         finally:
             if old is None:

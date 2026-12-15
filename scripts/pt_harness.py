@@ -768,18 +768,46 @@ def runner_client():
     return mod
 
 
+def account_module():
+    """scripts/pt_claude_account.py, loaded once (which Claude account a thread may run on)."""
+    mod = sys.modules.get('pt_claude_account')
+    if mod is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('pt_claude_account', Path(__file__).with_name('pt_claude_account.py'))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sys.modules['pt_claude_account'] = mod
+    return mod
+
+
+class AccountRefused(HarnessError):
+    """A turn refused before anything is written: no Hermes-chosen account can be given to the engine."""
+
+    def __init__(self, err):
+        super().__init__('auth', err.message)
+        self.code = err.code
+
+
+def check_account(harness: str, pdir=None, thread=None) -> None:
+    """Raises AccountRefused for an engine that may run only on a Hermes-chosen account it cannot get."""
+    CA = account_module()
+    try:
+        CA.check(harness, pdir, thread)
+    except CA.AccountError as e:
+        raise AccountRefused(e) from None
+
+
 def transport_for(harness: str, conf=None, root: Path | None = None) -> str:
-    """Transport of a NEW thread on this engine: 'acp' when the runner is up and serves it, unless the
-    settings pin `harnesses.engines.<id>.transport: print`. Fixed for the thread's whole life."""
+    """Transport of a NEW thread on this engine: 'acp' for the engines the runner serves, unless the
+    settings pin `harnesses.engines.<id>.transport: print` (an explicit choice). Fixed for the thread's
+    whole life. Whether the runner is up never changes it: a down runner is an explicit failure of the
+    turn, never a silent switch to the one-process-per-turn path."""
     if harness not in ACP_ENGINES:
         return 'print'
     eng = ((harness_settings(conf).get('engines') or {}).get(harness) or {}) if conf is not None else {}
     if eng.get('transport') == 'print':
         return 'print'
-    try:
-        return 'acp' if runner_client().serves(harness, root) else 'print'
-    except Exception:
-        return 'print'
+    return 'acp'
 
 
 def _start_acp(pdir: Path, ad: Adapter, manifest: dict, run: dict, prompt: str, *, user_text=None, sender=None, ref=None) -> dict:
@@ -801,6 +829,11 @@ def _start_acp(pdir: Path, ad: Adapter, manifest: dict, run: dict, prompt: str, 
             run.update(state='canceled', ended_at=now_iso(), error={'category': 'invalid_request', 'message': 'thread busy'})
             save_run(pdir, run)
             raise HarnessError('busy', 'this thread already has a turn in progress') from None
+        if str(e.error).startswith('claude_account.'):
+            CA = account_module()
+            run.update(state='blocked_auth', ended_at=now_iso(), error=CA.blocked_error(CA.AccountError(e.error)))
+            save_run(pdir, run)
+            return run
         run.update(state='harness_unavailable', ended_at=now_iso(),
                    error={'category': 'harness_unavailable', 'message': 'runner: %s' % e.error})
         save_run(pdir, run)
@@ -826,6 +859,10 @@ def start(pdir: Path, ad: Adapter, manifest: dict, *, thread: str, bot: str, pro
         raise HarnessError('invalid_request', 'invalid permission level')
     if not cwd or not Path(cwd).is_dir():
         raise HarnessError('invalid_request', 'working folder missing')
+    # Before anything is written (no run record, no process, no session): an engine that may run only on
+    # the account chosen in Hermes is refused when that account cannot be given to it. Print or acp, new or
+    # resumed: the same rule.
+    check_account(ad.id, pdir, thread)
     resume = bool(session_id)
     if transport == 'acp':
         rid = 'r-' + uuid.uuid4().hex[:12]

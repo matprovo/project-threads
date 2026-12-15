@@ -27,7 +27,7 @@ function call(sock, method, p, body) {
 function newRun(thread) {
   const id = 'r-' + crypto.randomBytes(6).toString('hex');
   const runPath = path.join(pdir, 'runs', id + '.json');
-  fs.writeFileSync(runPath, JSON.stringify({id, contract: 1, thread, harness: 'claude-code', state: 'starting', transport: 'acp', last_event_seq: 0}));
+  fs.writeFileSync(runPath, JSON.stringify({id, contract: 1, thread, harness: 'acp-test', state: 'starting', transport: 'acp', last_event_seq: 0}));
   return {id, runPath};
 }
 
@@ -41,13 +41,13 @@ async function until(fn, ms = 8000) {
 
 function makeRunner() {
   return new Runner({root, drainCmd: null, env: {
-    PT_RUNNER_ADAPTERS: JSON.stringify({'claude-code': {command: process.execPath, args: [FAKE], env: {FAKE_ACP_STATE: state}}}),
+    PT_RUNNER_ADAPTERS: JSON.stringify({'acp-test': {command: process.execPath, args: [FAKE], env: {FAKE_ACP_STATE: state}}}),
     PT_APPROVAL_TIMEOUT_S: '3', PT_MAX_PER_ENGINE: '2'}});
 }
 
 async function turn(thread, prompt, extra = {}) {
   const {id, runPath} = newRun(thread);
-  const r = await call(runner.sock, 'POST', '/turns', {run_path: runPath, project_dir: pdir, thread, harness: 'claude-code', cwd, prompt,
+  const r = await call(runner.sock, 'POST', '/turns', {run_path: runPath, project_dir: pdir, thread, harness: 'acp-test', cwd, prompt,
     permission: 'workspace-write', env: {HOME: os.homedir()}, ...extra});
   return {id, runPath, r};
 }
@@ -180,14 +180,14 @@ test('runner killed mid-turn: the turn is interrupted (not relaunched), the next
   const p2 = path.join(root2, 'projects', 'demo'); fs.mkdirSync(path.join(p2, 'runs'), {recursive: true});
   const state2 = path.join(root2, 'fake-state.json');
   const env = {...process.env, HERMES_PROJECTS_HOME: root2, PT_PYTHON: 'true',
-    PT_RUNNER_ADAPTERS: JSON.stringify({'claude-code': {command: process.execPath, args: [FAKE], env: {FAKE_ACP_STATE: state2}}})};
+    PT_RUNNER_ADAPTERS: JSON.stringify({'acp-test': {command: process.execPath, args: [FAKE], env: {FAKE_ACP_STATE: state2}}})};
   const {spawn} = await import('node:child_process');
   const child = spawn(process.execPath, [path.join(HERE, '..', 'pt-runner.mjs')], {env, stdio: 'ignore'});
   const sock2 = path.join(root2, 'runner.sock');
   await until(() => fs.existsSync(sock2));
   const mk = () => { const id = 'r-' + crypto.randomBytes(6).toString('hex'); const rp = path.join(p2, 'runs', id + '.json');
-    fs.writeFileSync(rp, JSON.stringify({id, thread: 't-resume', harness: 'claude-code', state: 'starting', last_event_seq: 0})); return {id, rp}; };
-  const body = (rp, prompt, extra = {}) => ({run_path: rp, project_dir: p2, thread: 't-resume', harness: 'claude-code', cwd, prompt, permission: 'workspace-write', ...extra});
+    fs.writeFileSync(rp, JSON.stringify({id, thread: 't-resume', harness: 'acp-test', state: 'starting', last_event_seq: 0})); return {id, rp}; };
+  const body = (rp, prompt, extra = {}) => ({run_path: rp, project_dir: p2, thread: 't-resume', harness: 'acp-test', cwd, prompt, permission: 'workspace-write', ...extra});
   const a = mk();
   await call(sock2, 'POST', '/turns', body(a.rp, 'history?'));
   const ra = await done(a.rp);
@@ -217,8 +217,27 @@ test('runner killed mid-turn: the turn is interrupted (not relaunched), the next
 
 test('validation: a run outside the data root or an unknown engine is refused', async () => {
   const {runPath} = newRun('t-x');
-  const r1 = await call(runner.sock, 'POST', '/turns', {run_path: runPath, project_dir: '/etc', thread: 't-x', harness: 'claude-code', cwd, prompt: 'x'});
+  const r1 = await call(runner.sock, 'POST', '/turns', {run_path: runPath, project_dir: '/etc', thread: 't-x', harness: 'acp-test', cwd, prompt: 'x'});
   assert.equal(r1.status, 403);
   const r2 = await call(runner.sock, 'POST', '/turns', {run_path: runPath, project_dir: pdir, thread: 't-x', harness: 'codex', cwd, prompt: 'x'});
   assert.equal(r2.status, 422);
+});
+
+test('claude-code: refused at the socket before anything, whatever the request carries (no account, folder or token accepted)', async () => {
+  const r0 = new Runner({root, drainCmd: null, env: {
+    PT_RUNNER_ADAPTERS: JSON.stringify({'claude-code': {command: process.execPath, args: [FAKE], env: {FAKE_ACP_STATE: state}}})}});
+  await r0.listen();
+  try {
+    const {runPath} = newRun('t-claude');
+    const before = fs.readFileSync(runPath, 'utf8');
+    for (const extra of [{}, {account: {id: 'x', login_dir: cwd}}, {env: {CLAUDE_CONFIG_DIR: cwd, CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat-fake'}}, {session_id: '11111111-2222-4333-8444-555555555555'}]) {
+      const r = await call(r0.sock, 'POST', '/turns', {run_path: runPath, project_dir: pdir, thread: 't-claude', harness: 'claude-code', cwd,
+        prompt: 'hello', permission: 'workspace-write', ...extra});
+      assert.equal(r.status, 409);
+      assert.equal(r.body.error, 'claude_account.unsupported');
+    }
+    assert.equal(fs.readFileSync(runPath, 'utf8'), before, 'run record untouched');
+    assert.equal(r0.store.session(r0.store.threadKey(path.resolve(pdir), 't-claude')), null, 'no session');
+    assert.equal(r0.threads.size, 0, 'no engine started');
+  } finally { await r0.close(); }
 });

@@ -33,6 +33,10 @@ const THREAD_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$/;
 const HARNESS_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,99}$/;
 const BODY_MAX = 512 * 1024;
+// Engines that may run ONLY on the account chosen in Hermes (Settings -> Providers). Hermes offers no public way
+// to hand that account to this process (scripts/pt_claude_account.py), so their turns are refused here too,
+// whatever the request carries: no account, folder, token or key is ever accepted from the socket.
+const ACCOUNT_HARNESSES = new Set(['claude-code']);
 
 const int = (v, d) => { const n = parseInt(v, 10); return Number.isFinite(n) && n > 0 ? n : d; };
 
@@ -127,6 +131,7 @@ export class Runner {
   // -- turns -------------------------------------------------------------------------------------
 
   validate(b) {
+    if (ACCOUNT_HARNESSES.has(b.harness)) throw httpError(409, 'claude_account.unsupported');
     const projectDir = path.resolve(String(b.project_dir || ''));
     if (!within(projectDir, this.root)) throw httpError(403, 'project_dir outside the data root');
     const runPath = path.resolve(String(b.run_path || ''));

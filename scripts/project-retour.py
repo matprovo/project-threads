@@ -1247,7 +1247,13 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                         out = PT.send(pj.parent, old_key, d['task'], 'coordinator', ref=ref, conf=conf)
                     except (PT.ThreadError, HX.HarnessError) as e:
                         log('%s/%s: suite non transmise au fil en direct (%s)' % (pid, old_key, e))
-                        write_project(pj, lambda p, r=ref: _finish_delegation(p, r))
+                        code = getattr(e, 'code', '') or ''
+
+                        def refused_live(p, r=ref, k=old_key, c=code):
+                            _finish_delegation(p, r)
+                            if str(c).startswith('claude_account.'):
+                                p['threads'][k]['harness_block'] = {'state': 'blocked_auth', 'category': c, 'decision': 'fail'}
+                        write_project(pj, refused_live)
                         continue
 
                     def done_live(p, k=old_key, r=ref, m=d.get('mandate')):
@@ -1275,7 +1281,12 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                                      mandate=d.get('mandate'))
                 except HX.HarnessError as e:
                     log('%s/%s: suite non lancée (%s)' % (pid, old_key, e))
-                    write_project(pj, lambda p, r=ref: _finish_delegation(p, r))
+
+                    def refused(p, r=ref, k=old_key, err=e):
+                        _finish_delegation(p, r)
+                        if isinstance(err, HX.AccountRefused):
+                            p['threads'][k]['harness_block'] = {'state': 'blocked_auth', 'category': err.code, 'decision': 'fail'}
+                    write_project(pj, refused)
                     continue
 
                 def relaunch(p, k=old_key, r=run):
@@ -1293,6 +1304,12 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
             shown = thread_harness(proj['threads'][ph]) if ph else NATIVE
             basis = dict(proj, defaults={**(proj.get('defaults') if isinstance(proj.get('defaults'), dict) else {}), 'harness': shown}) if shown != NATIVE else proj
             res = HX.resolve(conf, basis, d['bot'], None, HX.availability(conf, data_root()))
+            if res['decision'] == 'run' and res['harness'] != NATIVE:
+                try:
+                    HX.check_account(res['harness'], pj.parent, None)
+                except HX.AccountRefused as e:
+                    # No account Hermes can name for this engine: stated on the thread, nothing started.
+                    res = dict(res, decision='fail', refused={'harness': res['harness'], 'reason': e.code})
             if dry:
                 log('%s: [dry-run] moteur résolu %s (%s)' % (pid, res['harness'], ref))
                 return 0
@@ -1343,7 +1360,8 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
             if res['decision'] != 'run':
                 why = res['refused']['reason']
                 rec.update(status='error' if res['decision'] == 'fail' else 'idle',
-                           harness_block={'state': 'harness_unavailable', 'category': why, 'decision': res['decision']},
+                           harness_block={'state': 'blocked_auth' if str(why).startswith('claude_account.') else 'harness_unavailable',
+                                          'category': why, 'decision': res['decision']},
                            summary=T['refused' if res['decision'] == 'fail' else 'ask'].format(h=harness, why=why))
                 if res['decision'] == 'ask':
                     rec['review'] = 'awaiting_input'

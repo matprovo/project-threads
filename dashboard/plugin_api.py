@@ -2274,6 +2274,31 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
         h = PT.HX.runner_client().health(base.parent)
         return {'available': bool(h), **(h or {})}
 
+
+    # -- Claude account (Settings -> Providers -> Claude Code (subscription)) ----------------------------
+    def _raw_settings():
+        try:
+            raw = json.loads((base.parent / SETTINGS_FILE).read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            raw = {}
+        return raw if isinstance(raw, dict) else {}
+
+    @router.get('/claude-connection')
+    def claude_connection():
+        """Is Claude Code installed here, and is the runner up with its ACP adapter? Nothing is started,
+        written or read from an account: an executable is looked up (stat only) and the runner's health read."""
+        cli = runner = False
+        if HX is not None:
+            try:
+                cli = bool(HX.adapter('claude-code', _raw_settings()).binary())
+            except Exception:
+                cli = False
+            try:
+                runner = bool(HX.runner_client().serves('claude-code', base.parent))
+            except Exception:
+                runner = False
+        return {'cli': cli, 'runner': runner}
+
     @router.get('/projects/{project}/mandates/{mandate}')
     def mandate_get(project: str, mandate: str):
         def get(pfd):
