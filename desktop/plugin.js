@@ -2945,20 +2945,39 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   // supervisor records it, including when the complete turn falls between two polls.
   const pendingClaude = new Set();
   const waitingExternal = () => pendingClaude.size > 0 || Object.values(state.project?.threads || {}).some(r => r && isExternal(r) && ((r.status === 'creating' && !r.run) || (r.pending_followups || []).length));
+  // Leaving the project view (gallery, another page, another project) disposes this controller, but a
+  // wake-up it owes still goes out: otherwise the directive waits for the cron pass. Same connection
+  // and profile only (a profile change opens a new controller that catches up on its own); bounded by
+  // KICK_RETRY_MS, never a loop.
+  function kickRest() {
+    if (!disposed) return rest('/projects/' + projectId + '/supervisor/kick', {method: 'POST', body: {}});
+    if (!connection || h.state.connectionId.get() !== connection || (h.state.profile.get() ?? null) !== activeProfile) return Promise.resolve(null);
+    return ctx.rest('/projects/' + projectId + '/supervisor/kick', {method: 'POST', body: {}});
+  }
   function kickOnce() {
-    return rest('/projects/' + projectId + '/supervisor/kick', {method: 'POST', body: {}})
+    return kickRest()
       .then(r => { if (r?.started || r?.reason === 'recent') state.kick = {ok: true, at: Date.now()}; else if (r?.reason) state.kick = {ok: false, reason: r.reason, at: Date.now()}; emit(); })
       .catch(e => { state.kick = {ok: false, reason: /404|not found/i.test(String(e?.status || e?.message || e)) ? 'no-route' : 'error', at: Date.now()}; emit(); });
   }
   function kickSupervisor() {
     clearTimeout(kickTimer);
     kickTimer = setTimeout(() => {
-      if (disposed) return;
+      kickTimer = null;
       kickOnce();
       kickRetries.forEach(clearTimeout);
       // Again while a thread still waits (the coordinator's answer may not be stored yet at the first one).
-      kickRetries = KICK_RETRY_MS.map(ms => setTimeout(() => { if (!disposed && waitingExternal()) kickOnce(); }, ms));
+      // After the view closed, the last known state decides (nothing rereads project.json any more).
+      kickRetries = KICK_RETRY_MS.map(ms => setTimeout(() => { if (waitingExternal()) kickOnce(); }, ms));
     }, KICK_DEBOUNCE_MS);
+  }
+  // drop=true: forget the owed wake-ups (tests). Otherwise the pending debounced one goes out now.
+  function flushKicks(drop) {
+    if (drop) { clearTimeout(kickTimer); kickTimer = null; kickRetries.forEach(clearTimeout); kickRetries = []; return; }
+    if (kickTimer === null) return;
+    clearTimeout(kickTimer); kickTimer = null;
+    kickOnce();
+    kickRetries.forEach(clearTimeout);
+    kickRetries = KICK_RETRY_MS.map(ms => setTimeout(() => { if (waitingExternal()) kickOnce(); }, ms));
   }
   async function rest(path, opts) {
     scope();
@@ -4643,11 +4662,11 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       if (entry) return entry({storedSessionId: rec.session_id, sessionId: state.views[key]?.runtime || null, route});
       return h.openSession(rec.session_id, {route, awaitHydration: true});
     },
+    flushKicks: drop => flushKicks(drop),
     dispose() {
       if (disposed) return;
-      clearTimeout(kickTimer);
-      kickRetries.forEach(clearTimeout);
-      disposed = true; onEvent(); leases.forEach(f => f()); leases.clear(); subscribers.clear();
+      disposed = true;
+      flushKicks(false);                                    // an owed wake-up of the supervisor is not cancelled onEvent(); leases.forEach(f => f()); leases.clear(); subscribers.clear();
       // Never interrupts, deletes, archives, or changes a model on teardown.
     }
   };

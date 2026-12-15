@@ -3155,3 +3155,51 @@ test('ACP thread: expand without losing the draft, reopen the project and forget
   assert.ok(!f.calls.some(call=>call[1]==='prompt.submit'));
   cleanup();
 });
+
+// Délégation immédiate : quitter la vue du projet (galerie, autre page, autre projet) juste après la
+// réponse de Jarvis ne doit pas annuler le réveil du superviseur, sinon la consigne attend le cron.
+test('quitter la vue juste après une consigne Claude : le réveil du superviseur part quand même, une seule fois, borné', async () => {
+  const binding='b'.repeat(64);
+  const f=fixture({labels:{},default_bots:['alice'],harnesses:{enabled:['hermes-native','claude-code'],default:'claude-code',agents:{}}});
+  Object.assign(sdk.host,f.h);
+  const pj=JSON.parse(f.files['project.json'].text);
+  Object.assign(pj,{bots:['alice'],defaults:{harness:'claude-code',claude_binding:binding}});
+  f.files['project.json']={name:'project.json',text:JSON.stringify(pj),sha256:'cc'};
+  const rest=f.ctx.rest;const kicks=[];
+  f.ctx.rest=async(path,o)=>{if(path==='/projects/test/supervisor/kick'){kicks.push(Date.now());return {started:true};}return rest(path,o);};
+  const p=mod.createProjects(sdk.host,f.ctx);
+  await p.load();await p.openMain();await p.send('main','Lance le fil');
+  const d={chantier:'export',title:'Export',task:'Corrige.'};
+  f.emit({type:'message.complete',session_id:p.state.views.main.runtime,profile:'default',seq:9,
+    payload:{text:'```hermes-delegate\n'+JSON.stringify(d)+'\n```'}});
+  await until(()=>p.state.delegations?.some(x=>x.verifying));
+  assert.equal(kicks.length,0,'debounced: not sent yet');
+  p.dispose();                                   // the person leaves the project view right away
+  await until(()=>kicks.length===1,2500);
+  await new Promise(z=>setTimeout(z,300));
+  assert.equal(kicks.length,1,'one wake-up, not a loop');
+  assert.equal(f.calls.filter(c=>c[1]==='prompt.submit'||c[1]==='session.create').length,2,'nothing sent to a session after leaving');
+  p.flushKicks?.(true);                          // test hook: drop the bounded retries so the suite ends now
+});
+
+test('quitter la vue après un changement de profil : aucun réveil envoyé avec le mauvais profil', async () => {
+  const binding='b'.repeat(64);
+  const f=fixture({labels:{},default_bots:['alice'],harnesses:{enabled:['hermes-native','claude-code'],default:'claude-code',agents:{}}});
+  Object.assign(sdk.host,f.h);
+  const pj=JSON.parse(f.files['project.json'].text);
+  Object.assign(pj,{bots:['alice'],defaults:{harness:'claude-code',claude_binding:binding}});
+  f.files['project.json']={name:'project.json',text:JSON.stringify(pj),sha256:'cc'};
+  const rest=f.ctx.rest;const kicks=[];
+  f.ctx.rest=async(path,o)=>{if(path==='/projects/test/supervisor/kick'){kicks.push(Date.now());return {started:true};}return rest(path,o);};
+  const p=mod.createProjects(sdk.host,f.ctx);
+  await p.load();await p.openMain();await p.send('main','Lance le fil');
+  f.emit({type:'message.complete',session_id:p.state.views.main.runtime,profile:'default',seq:9,
+    payload:{text:'```hermes-delegate\n{"chantier":"export","title":"Export","task":"Corrige."}\n```'}});
+  await until(()=>p.state.delegations?.some(x=>x.verifying));
+  sdk.host.state.profile.set('alice');           // the new controller of the new profile catches up by itself
+  try{
+    p.dispose();
+    await new Promise(z=>setTimeout(z,1400));
+    assert.equal(kicks.length,0);
+  }finally{sdk.host.state.profile.set('default');p.flushKicks?.(true);}
+});
