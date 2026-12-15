@@ -6190,23 +6190,42 @@ export async function readClaudeConnection(bridge, scope) {
     account: row ? (typeof row.label === 'string' && row.label.trim() || row.id) : null};
 }
 
+function claudeScope(h) {
+  const state = h?.state;
+  // A tile can belong to a different connection with the same profile name.
+  // On a host that exposes owners, null means ambiguous. Never use the ambient profile then.
+  if (state?.focusedSessionOwner) {
+    const owner = state.focusedSessionOwner.get?.();
+    return owner?.connectionId && owner?.profile ? {connectionId: owner.connectionId, profile: owner.profile} : {};
+  }
+  return {connectionId: state?.connectionId?.get?.() || undefined, profile: state?.profile?.get?.()};
+}
+
 export function ClaudeConnection({h = host, bridge = desktopBridge}) {
   const [result, setResult] = useState(null);
   const sequence = useRef(0);
   const check = async () => {
     const id = ++sequence.current;
-    const connectionId = h?.state?.connectionId?.get?.() || undefined;
-    const profile = h?.state?.profile?.get?.();
+    const scope = claudeScope(h);
     setResult(null);
-    const data = await readClaudeConnection(bridge(), {connectionId, profile});
-    if (id === sequence.current && connectionId === (h?.state?.connectionId?.get?.() || undefined) &&
-        profile === h?.state?.profile?.get?.()) setResult(data);
+    const data = await readClaudeConnection(bridge(), scope);
+    const current = claudeScope(h);
+    if (id === sequence.current && scope.connectionId === current.connectionId &&
+        scope.profile === current.profile) setResult(data);
   };
   useEffect(() => {
-    const profile = h?.state?.profile?.listen?.(check);
-    const connection = h?.state?.connectionId?.listen?.(check);
-    check();
-    return () => { ++sequence.current; profile?.(); connection?.(); };
+    const owner = h?.state?.focusedSessionOwner;
+    const sources = owner ? [owner] : [h?.state?.profile, h?.state?.connectionId];
+    let previous;
+    const refresh = () => {
+      const scope = claudeScope(h);
+      if (previous && previous.connectionId === scope.connectionId && previous.profile === scope.profile) return;
+      previous = scope;
+      check();
+    };
+    const stops = sources.map(atom => atom?.listen?.(refresh));
+    refresh();
+    return () => { ++sequence.current; for (const stop of stops) stop?.(); };
   }, [h, bridge]);
   const signal = v => t(!result ? 'cc.checking' : v === true ? 'cc.yes' : v === false ? 'cc.no' : 'cc.unknown');
   return jsxs('section', {'data-testid': 'claude-connection', 'aria-label': 'Claude Code', style: {...S.col, gap: 6}, children: [

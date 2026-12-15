@@ -801,3 +801,23 @@ test('unsupported provider and missing profile fail closed without a root-profil
   assert.deepEqual(verdict,{state:'unsupported',account:null,cli:true,runner:false});
   assert.equal(count,2);
 });
+
+test('Claude uses the focused session owner and never falls through to the window on ambiguous owners',async()=>{
+  let owner={connectionId:'remote-A',profile:'default'},notify;
+  const calls=[];
+  const h={state:{connectionId:{get:()=> 'local'},profile:{get:()=>'default'},
+    focusedSessionOwner:{get:()=>owner,listen:fn=>{notify=fn;return ()=>{};}}}};
+  const api=async req=>{
+    calls.push(req);
+    return req.path.endsWith('/accounts')?{provider:'claude-subscription-directsdk-experimental',
+      accounts:[{state:'active',id:req.connectionId}]}:{cli:true,runner:false};
+  };
+  const v=render(React.createElement(mod.ClaudeConnection,{h,bridge:()=>({api})}));
+  await waitFor(()=>assert.match(v.container.textContent,/remote-A/));
+  owner={connectionId:'remote-B',profile:'default'};notify();
+  await waitFor(()=>assert.match(v.container.textContent,/remote-B/));
+  owner=null;notify();
+  await waitFor(()=>assert.match(v.container.textContent,/Account list unavailable/));
+  assert.doesNotMatch(v.container.textContent,/remote-A|remote-B/);
+  assert.deepEqual(calls.map(c=>c.connectionId),['remote-A','remote-A','remote-B','remote-B']);
+});
