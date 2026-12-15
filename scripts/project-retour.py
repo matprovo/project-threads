@@ -517,14 +517,15 @@ def last_answer(db, session_id):
         return ''
     order = pick(c, 'id', 'timestamp') or 'rowid'
     fin = 'finish_reason' in c
-    q = ('SELECT content%s FROM messages WHERE session_id=? AND role=\'assistant\' ORDER BY %s DESC LIMIT 40'
+    q = ("SELECT role, content%s FROM messages WHERE session_id=? AND role IN ('assistant','user') ORDER BY %s DESC LIMIT 40"
          % (', finish_reason' if fin else '', order))
     for row in db.execute(q, (session_id,)):
-        content = row[0]
-        if fin and row[1] not in (None, 'stop', 'end_turn'):
+        if row[0] == 'user':
+            break  # no final answer in this turn, never borrow one from a previous turn
+        if fin and row[2] not in (None, 'stop', 'end_turn'):
             continue
-        if isinstance(content, str) and content.strip():
-            return content
+        if isinstance(row[1], str) and row[1].strip():
+            return row[1]
     return ''
 
 
@@ -628,7 +629,7 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
                 seq0 = turn_seq(tdb, rec['session_id'])
         except sqlite3.Error:
             continue
-        if tstate == 'running':
+        if tstate == 'running' or rec.get('report_pending'):
             continue                                     # next pass, once the thread is idle
         rounds = int(rec.get('auto_rounds') or 0)
 
@@ -682,7 +683,7 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
                     seq0 = turn_seq(tdb, rec['session_id'])
             except sqlite3.Error:
                 continue
-            if tstate == 'running':
+            if tstate == 'running' or rec.get('report_pending'):
                 continue
             rounds, task, ref = int(rec.get('auto_rounds') or 0), q[0]['task'], str(q[0].get('ref') or 'queued')[:16]
             if dry:
@@ -734,6 +735,8 @@ def settle_thread(proj, key, state, answer=''):
     if not isinstance(r, dict):
         return
     if state == 'done' and str(answer or '').strip():
+        r.pop('summary_private', None)
+        r.pop('delegated_summary', None)
         r['summary'] = summarize(answer)
         r['deliverables'] = extract_deliverables(answer)
         rv = review_after_turn(r.get('review'), answer)
@@ -747,6 +750,12 @@ def settle_thread(proj, key, state, answer=''):
     if r.get('status') in ('creating', 'active'):
         r['status'] = 'error' if state == 'error' else 'idle'
     r['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+
+
+def shared_summary(rec):
+    # A personal reply may be shown on the local thread card, never in another
+    # engine's prompt or the result sent back to the bot that issued a mandate.
+    return (rec.get('delegated_summary') if rec.get('summary_private') else rec.get('summary')) or ''
 
 
 def already_reported(db, session_id, key, ref):
@@ -1181,7 +1190,7 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
     # 2) queued follow-ups of idle external threads
     for key, rec in list((proj.get('threads') or {}).items()):
         q = rec.get('pending_followups') if isinstance(rec, dict) else None
-        if thread_harness(rec) == NATIVE or not isinstance(q, list) or not q or rec.get('status') == 'active':
+        if thread_harness(rec) == NATIVE or not isinstance(q, list) or not q or rec.get('status') == 'active' or rec.get('report_pending'):
             continue
         sid = (rec.get('harness_session') or {}).get('session_id')
         if not sid or dry or not isinstance(q[0], dict) or not isinstance(q[0].get('task'), str):
@@ -1199,6 +1208,8 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                 t.pop('pending_followups')
             t['auto_rounds'] = int(t.get('auto_rounds') or 0) + 1
             _ext_record(t, r)
+            if q[0].get('from') == 'person':
+                t['report_pending'] = False
         write_project(pj, pop)
         log('%s/%s: consigne en attente envoyée (session %s conservée)' % (pid, key, sid))
         return 1
@@ -1247,7 +1258,7 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                     if ph and ph != k:
                         p['threads'].pop(ph, None)
                 write_project(pj, fold)
-                if old.get('status') == 'active':
+                if old.get('status') == 'active' or old.get('report_pending'):
                     def queue(p, k=old_key, r=ref, task=d['task']):
                         t = p['threads'][k]
                         t['pending_followups'] = ((t.get('pending_followups') if isinstance(t.get('pending_followups'), list) else []) + [{'ref': r, 'task': task}])[-5:]
@@ -1344,7 +1355,7 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
             prompt = T['identity'].format(bot=label(owner, conf), engine=engine_name) + context_block(pid, proj, pj.parent, lang)
             if old:
                 prompt += T['continues'].format(title=old.get('title') or old_key, h=thread_harness(old),
-                                               summary=old.get('summary') or '-')
+                                               summary=shared_summary(old) or '-')
             prompt += d['task']
 
             def add(p, k=key, r=rec):
@@ -2155,14 +2166,14 @@ def mandate_outcome(pid, pj, proj, rec, conf, now):
     parts = []
     for r in threads.values():
         answer = ''
-        if r.get('session_id'):
+        if r.get('session_id') and not r.get('summary_private') and r.get('report_pending') is not False:
             try:
                 with ro(state_db(r.get('bot') or '')) as db:
                     answer = last_answer(db, r['session_id'])
             except (sqlite3.Error, TypeError):
                 answer = ''
         head = '### %s (%s, %s)' % (str(r.get('title') or '').strip() or '—', r.get('bot') or '?', r.get('status') or '?')
-        parts.append(head + '\n' + (_clean_answer(answer) or str(r.get('summary') or '').strip() or '—'))
+        parts.append(head + '\n' + (_clean_answer(answer) or str(shared_summary(r)).strip() or '—'))
     return ('failed' if failed else 'done'), '\n\n'.join(parts)
 
 
@@ -2330,6 +2341,19 @@ def needs_clarification(db, sid, env, source, lang):
             and rows[1][1].strip() == env and receipt_only(rows[0][1], DELEG.sub('', source)))
 
 
+def settle_sent(pj, proj, key, state, answer):
+    # A crash after delivery can leave the turn pending. A second pass can
+    # acknowledge it from durable history, but never clear a newer turn.
+    def settle(p):
+        current = (p.get('threads') or {}).get(key)
+        expected = proj['threads'][key]
+        fields = ('session_id', 'run', 'ref', 'report_turn', 'report_pending', 'relaunch_seq', 'relaunched_at',
+                  'status', 'updated_at', 'review')
+        if current and all(current.get(f) == expected.get(f) for f in fields):
+            settle_thread(p, key, state, answer)
+    return write_project(pj, settle)
+
+
 def _pass(a, root, summary):
     conf = settings(root)
     lang = os.environ.get('HERMES_PROJECTS_LANG') or conf.get('language') or 'fr'
@@ -2371,6 +2395,11 @@ def _pass(a, root, summary):
             try:
                 with ro(cpath) as cdb:
                     if already_reported(cdb, msid, key, ref):
+                        if not a.dry_run:
+                            try:
+                                settle_sent(pj, proj, key, tstate, source)
+                            except (OSError, ValueError) as e:
+                                log('%s/%s: état du fil non mis à jour (%s)' % (pid, key, e))
                         continue
                     cstate, _ = latest_turn(cdb, msid)
             except sqlite3.Error as e:
@@ -2395,15 +2424,7 @@ def _pass(a, root, summary):
                 except OSError as e:
                     log('%s/%s: mémoire non mise à jour (%s)' % (pid, key, e))
                 try:
-                    def settle_sent(p):
-                        # Do not clear a new turn admitted by Desktop during delivery.
-                        current = (p.get('threads') or {}).get(key)
-                        expected = proj['threads'][key]
-                        fields = ('session_id', 'ref', 'report_turn', 'report_pending', 'relaunch_seq', 'relaunched_at',
-                                  'status', 'updated_at', 'review')
-                        if current and all(current.get(f) == expected.get(f) for f in fields):
-                            settle_thread(p, key, tstate, answer)
-                    saved = write_project(pj, settle_sent)
+                    saved = settle_sent(pj, proj, key, tstate, answer)
                     if code == 0 and answer and not saved.get('paused') and (saved.get('main') or {}).get('session_id') == msid:
                         with ro(cpath) as db:
                             clarify = needs_clarification(db, msid, env, source, lang)

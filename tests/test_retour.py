@@ -131,6 +131,16 @@ with sqlite3.connect(%r) as db:
             self.assertEqual(self.run_script(), 0)
         self.assertEqual(len(self.sent()), 2)
         self.assertNotEqual(self.sent()[0]['text'], self.sent()[1]['text'])
+        rec = json.loads((self.root / 'projects/demo/project.json').read_text())['threads']['thread-aaaa1111']
+        self.assertEqual(rec['status'], 'idle', 'delivery survived even when the final project write was lost')
+        self.assertFalse(rec.get('report_pending'))
+
+    def test_relaunch_with_no_final_answer_never_reuses_an_old_answer(self):
+        self.turn(self.alice, 'th-1', text='Ancien résultat privé')
+        self.alice.execute("INSERT INTO messages (session_id, role, content) VALUES ('th-1','user','Relance')")
+        self.turn(self.alice, 'th-1')
+        self.assertEqual(self.run_script(), 0)
+        self.assertFalse(any('Ancien résultat privé' in s['text'] for s in self.sent()))
 
     def test_finished_thread_is_reported_once_through_the_gateway_cli(self):
         self.turn(self.alice, 'th-1', text='Les deux correctifs sont faits.')

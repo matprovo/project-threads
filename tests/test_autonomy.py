@@ -189,6 +189,8 @@ class PersonWritesToExternalThread(TE.External):
         self.assertNotIn('pending_followups', self.proj()['threads'][key], 'taken off the queue when launched')
         self.run_script()
         self.assertEqual(len(self.runs()), 2, 'never sent twice')
+        self.assertEqual(len([s for s in self.sent() if '[THREAD REPORT ' in s['text']]), 1,
+                         'only the delegated turn goes to the coordinator')
 
 
 if __name__ == '__main__':

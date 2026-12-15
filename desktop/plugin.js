@@ -3090,6 +3090,16 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     const memory = '\n\n' + t('prompt.memoryRule') + (mem.length ? '\n' + t('prompt.memoryOpen') + '\n' + mem.map(i => '- ' + i).join('\n') + '\n' + t('prompt.memoryClose') : '');
     return t('prompt.ctxOpen') + projectName + ' — CONTEXT.md]\n' + role + extra + memory + '\n\n' + (text || t('prompt.emptyContext')) + '\n' + t('prompt.ctxClose') + '\n\n';
   }
+  function rememberSummary(r, text, delegated) {
+    if (delegated) {
+      delete r.summary_private;
+      delete r.delegated_summary;
+    } else {
+      if (!r.summary_private && r.summary) r.delegated_summary = r.summary;
+      r.summary_private = true;
+    }
+    r.summary = summarize(text);
+  }
   // What the coordinator knows of the threads when its context is (re)sent — a new or restarted
   // coordinator conversation picks the work up from here. Not part of the context hash: a thread
   // changing state does not re-send the whole context.
@@ -3099,8 +3109,9 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     if (!rows.length) return '';
     const chantiers = Object.entries(state.project?.chantiers || {});
     return t('prompt.threadsOpen') + '\n' + rows.map(([k, r]) => {
+      const summary = r.summary_private ? r.delegated_summary : r.summary;
       const slug = (chantiers.find(([, key]) => key === k) || [])[0];
-      return '- ' + [(r.title || k), botLabel(r.bot), slug ? t('prompt.chantier', {slug}) : '', bucketLabel(threadBucket(r))].filter(Boolean).join(' · ') + (r.summary ? ' — ' + r.summary : '');
+      return '- ' + [(r.title || k), botLabel(r.bot), slug ? t('prompt.chantier', {slug}) : '', bucketLabel(threadBucket(r))].filter(Boolean).join(' · ') + (summary ? ' — ' + summary : '');
     }).join('\n') + '\n' + t('prompt.threadsClose') + '\n\n';
   }
   async function compose(key, text, attachments) {
@@ -3174,14 +3185,18 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     return {refs, images, undo};
   }
 
+  // Only the supervisor can compare the new admission with the one before its
+  // detached relaunch. An idle Desktop snapshot may still show the old answer.
+  const supervisorTurn = r => Number.isInteger(r?.relaunch_seq) || typeof r?.relaunched_at === 'number';
   async function submit(key, text, attachments, uploads = [], opts = {}) {
     if (state.project?.paused) throw Error(t('err.paused'));
     const v = await refresh(key, false), rec = record(key);
-    if (v.running || h.state.busyBySession.get()[v.runtime]) throw Error(t('err.turnRunning'));
+    if (supervisorTurn(rec) || v.running || h.state.busyBySession.get()[v.runtime]) throw Error(t('err.turnRunning'));
     // Persist the origin only once we know this session is idle. A personal turn
     // on an existing chantier must stay private even if Desktop closes mid-turn.
     if (key !== 'main' && !opts?.auto) await update(p => {
       const r = p.threads[key]; if (!r) return;
+      if (supervisorTurn(r)) throw Error(t('err.turnRunning'));
       r.report_pending = !!opts?.fromCoordinator;
       if (opts?.turn) r.report_turn = opts.turn;
       else delete r.report_turn;
@@ -3249,18 +3264,33 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   // while this project was not on screen — Desktop closed, another page — gets its real final state
   // and, if the coordinator delegated that turn, its report. Read-only on the sessions.
   async function reconcileThreads() {
-    const keys = Object.entries(state.project?.threads || {}).filter(([, r]) => r && r.session_id && (r.report_pending || ['creating', 'active'].includes(r.status))).map(([k]) => k);
+    const keys = Object.entries(state.project?.threads || {}).filter(([, r]) => r && r.session_id && !supervisorTurn(r) && (r.report_pending || ['creating', 'active'].includes(r.status))).map(([k]) => k);
     for (const key of keys) {
       if (disposed) return;
       let v;
       try { v = await refresh(key, true); } catch { continue; }
       if (!v || v.running) continue;
-      const last = [...(v.messages || [])].reverse().find(m => m.role === 'assistant' && textOf(m).trim());
+      const last = [...(v.messages || [])].reverse().find(m => m.role === 'user' || (m.role === 'assistant' && textOf(m).trim()));
       const rec = record(key);
-      const finalText = last ? textOf(last) : '';
-      await update(p => { const r = p.threads[key]; if (!r) return; if (['creating', 'active'].includes(r.status)) r.status = 'idle'; if (finalText) { r.summary = summarize(finalText); r.deliverables = extractDeliverables(finalText); const rv = reviewAfterTurn(r.review, finalText); if (rv) r.review = rv; else delete r.review; } r.updated_at = now(); r.unread = !v.focused; delete r.report_pending; delete r.relaunched_at; delete r.relaunch_seq; }).catch(() => {});
-      if (finalText) { const ops = parseMemoryOps(finalText); if (ops.length) await applyMemory(ops).catch(() => {}); }
-      const delegated = rec?.report_pending ?? Object.values(state.project?.chantiers || {}).includes(key);
+      if (!rec || supervisorTurn(rec) || last?.role !== 'assistant') continue;
+      const finalText = textOf(last);
+      const delegated = rec.report_pending ?? Object.values(state.project?.chantiers || {}).includes(key);
+      let settled;
+      await update(p => {
+        const r = p.threads[key];
+        settled = false;
+        if (!r || supervisorTurn(r) || ['session_id','report_turn','report_pending','updated_at','status'].some(f => r[f] !== rec[f])) return;
+        if (['creating', 'active'].includes(r.status)) r.status = 'idle';
+        rememberSummary(r, finalText, delegated);
+        r.deliverables = extractDeliverables(finalText);
+        const rv = reviewAfterTurn(r.review, finalText);
+        if (rv) r.review = rv; else delete r.review;
+        r.updated_at = now(); r.unread = !v.focused;
+        delete r.report_pending;
+        settled = true;
+      }).catch(() => { settled = false; });
+      if (!settled) continue;
+      if (delegated) { const ops = parseMemoryOps(finalText); if (ops.length) await applyMemory(ops).catch(() => {}); }
       if (delegated && (rec?.report_pending || ['creating', 'active'].includes(rec?.status)) && finalText) queueReport({key, turn: rec.report_turn, bot: rec.bot || '', title: rec.title || '', status: 'done', text: finalText});
     }
     emit();
@@ -3439,6 +3469,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   }
   // Server truth (same check as submit): a stale local flag must never hold an instruction forever.
   async function threadBusy(key) {
+    if (supervisorTurn(record(key))) return true;
     let v = state.views[key];
     try { v = await refresh(key, false); } catch {}
     return !!(v && (v.running || (v.runtime && h.state.busyBySession.get()?.[v.runtime])));
@@ -3548,11 +3579,26 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       v.running = false;
       v.error = interrupted ? t('msg.interrupted') : failed ? t('msg.failed', {reason: String(p.error || t('msg.hermesError'))}) : '';
       v.completions = (v.completions || 0) + 1;
+      if (key !== 'main' && supervisorTurn(rec)) {
+        refresh(key).catch(() => {}); emit(); return;
+      }
       const status = failed ? 'error' : interrupted ? 'interrupted' : 'idle';
       // Stopped by a usage limit, with auto-continue on (default): remembered for resumeLimited();
       // a delegated turn keeps its report for when it really ends.
       const limited = failed && state.project?.auto_resume !== false && isLimitError(p.error || finalText);
-      update(r => { const t = key === 'main' ? r.main : r.threads[key]; if (!t) return; t.status = status; t.updated_at = now(); if (key !== 'main') t.unread = !v.focused; if (finalText && !failed) t.summary = summarize(finalText); if (key !== 'main' && finalText && !failed) { t.deliverables = extractDeliverables(finalText); const rv = reviewAfterTurn(t.review, finalText); if (rv) t.review = rv; else delete t.review; }
+      update(r => {
+        const t = key === 'main' ? r.main : r.threads[key];
+        if (!t || supervisorTurn(t)) return;
+        t.status = status;
+        t.updated_at = now();
+        if (key !== 'main') t.unread = !v.focused;
+        if (finalText && !failed && key === 'main') t.summary = summarize(finalText);
+        if (finalText && !failed && key !== 'main') {
+          rememberSummary(t, finalText, rec?.report_pending === true);
+          t.deliverables = extractDeliverables(finalText);
+          const rv = reviewAfterTurn(t.review, finalText);
+          if (rv) t.review = rv; else delete t.review;
+        }
         if (limited) { const tries = t.limit?.tries || 0; if (tries < LIMIT_TRIES) t.limit = {at: now(), tries, reason: String(p.error || '').slice(0, 200)}; else delete t.limit; }
         else if (!failed && !interrupted) delete t.limit;
         if (!interrupted && !(limited && t.limit)) delete t.report_pending; })
@@ -3565,7 +3611,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       }
       // Coordinator reply may carry hermes-delegate blocks → open/continue real threads.
       if (key === 'main' && !failed && !interrupted && finalText) { runDelegations(finalText); runThreadActions(finalText); }
-      if (!failed && finalText) {
+      if (!failed && finalText && (key === 'main' || rec?.report_pending)) {
         const ops = parseMemoryOps(finalText);
         if (ops.length) {
           if (key === 'main') { const mk = 'memRefs:' + projectId, refs = ctx.storage?.get?.(mk, null); if (Array.isArray(refs)) ctx.storage?.set?.(mk, [...refs, reportRef(finalText)].slice(-60)); }
@@ -3737,10 +3783,12 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     openKanban: () => { if (typeof h?.navigate !== 'function') return false; h.navigate('/kanban'); return true; },
     // External engine run of a thread: read-only state, and a stop request the supervisor applies.
     runInfo: async key => { const r = record(key); return r?.run ? rest('/projects/' + projectId + '/runs/' + r.run) : null; },
-    // While an external thread starts or runs: reread project.json only (never CONTEXT/MEMORY, which an
+    // While the supervisor owns a relaunch or an external run: reread project.json only (never CONTEXT/MEMORY, which an
     // editor may hold), in the write queue, so the run, its state and its result show within seconds.
     pollExternal: () => {
-      if (disposed || !qualified || !Object.values(state.project?.threads || {}).some(r => r && isExternal(r) && (r.status === 'creating' || r.status === 'active' || (r.pending_followups || []).length))) return Promise.resolve(false);
+      const watched = r => supervisorTurn(r) || (isExternal(r) && (r.report_pending || ['creating','active'].includes(r.status) || r.pending_followups?.length));
+      const keys = Object.keys(state.project?.threads || {}).filter(k => record(k) && watched(record(k)));
+      if (disposed || !qualified || !keys.length) return Promise.resolve(false);
       const run = queue.then(async () => {
         const f = await rest('/projects/' + projectId + '/files/project.json');
         if (!f || typeof f.text !== 'string' || f.text === state.files['project.json']?.text) return false;
@@ -3751,7 +3799,18 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         return true;
       });
       queue = run.catch(() => {});
-      return run.catch(() => false);
+      return run.then(async changed => {
+        if (changed && !disposed) {
+          const finished = keys.filter(k => record(k) && !watched(record(k)));
+          // The supervisor already sent the report. Reread the durable sessions,
+          // outside the write queue, without submitting another prompt.
+          if (finished.length) await Promise.all([...finished, 'main'].map(k => {
+            if (state.views[k] && record(k)?.session_id && !state.busy[k] && !state.views[k].running)
+              return refresh(k).catch(() => {});
+          }));
+        }
+        return changed;
+      }).catch(() => false);
     },
     kickState: () => state.kick || null,
     // Écrire directement dans un fil sur moteur externe : la consigne est mise en file dans le fil
@@ -3954,6 +4013,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const ups = Array.isArray(uploads) ? uploads : [];
       if (!text.trim() && !ups.length) throw Error(t('err.emptyMessage'));
       if (ups.length > UPLOAD_MAX_COUNT) throw Error(t('composer.tooMany', {n: UPLOAD_MAX_COUNT}));
+      if (supervisorTurn(record(key))) throw Error(t('err.turnRunning'));
       // The person steps in (writes to the coordinator, or in a thread): the automatic back-and-forth
       // counters start again from zero; a turn the person types in a thread is not reported back.
       if (!opts?.fromCoordinator && !opts?.auto) await update(p => { for (const [k, r] of Object.entries(p.threads || {})) if (r && (key === 'main' || k === key) && r.auto_rounds) r.auto_rounds = 0; });

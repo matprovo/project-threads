@@ -75,6 +75,13 @@ class MandateReturn(Base):
         finally:
             M.os.close(fd)
 
+    def test_private_answer_is_not_a_mandate_result(self):
+        self.threads(summary_private=True, summary='Réponse privée.', delegated_summary='Export prêt.')
+        self.turn(self.alice, 'th-1', text='Réponse privée.')
+        self.assertEqual(self.run_script(), 0)
+        self.assertNotIn('Réponse privée.', self.results()[0]['text'])
+        self.assertIn('Export prêt.', self.results()[0]['text'])
+
     def test_waits_while_a_thread_of_the_mandate_is_working_or_just_reported(self):
         self.threads(status='active', report_pending=True)
         self.turn(self.alice, 'th-1', text='Fini.')
