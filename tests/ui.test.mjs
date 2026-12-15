@@ -207,6 +207,7 @@ test('panel: the 5 Claude Projects states, a blocked thread sits under « Attend
   const sections=[...v.container.querySelectorAll('section[data-bucket]')].map(x=>x.getAttribute('data-bucket'));
   assert.deepEqual(sections,['waiting','review','running','done','closed']);
   assert.deepEqual(mod.LIST_GROUPS,['waiting','review','running','done','closed']);
+  assert.match(v.getByTestId('project-digest').textContent,/Besoin de toi 3.*En cours 1.*Terminé 1/);
   const waiting=v.getByRole('region',{name:'Attend ta réponse'});
   assert.ok(within(waiting).getByText('Fil bloqué'));assert.ok(within(waiting).getByText('Fil attente'));
   assert.equal(v.queryByText('Fil résolu'),null,'resolved folded by default');
@@ -3267,6 +3268,7 @@ test('décision du fil : la question partagée prime sur la salutation, un clic 
   v.rerender(React.createElement(mod.ProjectsPage,{ctx:f.ctx,controller:p}));
   const card=await waitFor(()=>v.getByTestId('decision-card'));
   assert.ok(within(card).getByText(question));
+  assert.match(v.getByTestId('project-digest').textContent,/Besoin de toi 1.*En cours 0.*Terminé 0/);
   const waiting=v.getByRole('region',{name:'Attend ta réponse'});
   assert.ok(within(waiting).getByText(question));
   const item=mod.pendingDecisions(p)[0];
@@ -3297,6 +3299,8 @@ test('décision du fil : la question partagée prime sur la salutation, un clic 
   assert.equal(v.queryByTestId('decision-card'),null);
   const replay={state:{project:p.state.project,views:{main:{messages:session.messages}}}};
   assert.deepEqual(mod.pendingDecisions(replay),[]);
+  assert.equal(mod.liveBucket(replay,key,r),'running');
+  assert.match(mod.liveReason({...replay,coordinatorLabel:'Julien'},key),/Attend Julien/);
   replay.state.project.threads[key].title='Renommé';
   assert.deepEqual(mod.pendingDecisions(replay),[],'renaming cannot revive a submitted choice');
   session.messages.push({id:25,role:'user',content:raw});
@@ -3328,4 +3332,17 @@ test('permission ACP en cours : remonte sans rapport et sans accorder de droit n
   await until(()=>mod.liveBucket(p,key,r)==='running');
   assert.equal(approvals,0);assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,0);
   p.dispose();
+});
+
+test('bilan : les échanges techniques restent consultables, une vraie réponse reste visible',()=>{
+  const prompt='Claude Code demande date pour le mandat en cours. Le projet te délègue la décision. AUTORISER UNE FOIS p-0123456789ab';
+  const ack='AUTORISER UNE FOIS p-0123456789ab';
+  const messages=[{role:'user',content:prompt},{role:'assistant',content:ack},
+    {role:'user',content:'Ma décision'},{role:'assistant',content:ack}];
+  const v=render(React.createElement(mod.Transcript,{view:{messages},name:'Jarvis'}));
+  const details=v.getByText('Décision de diagnostic local').closest('details');
+  assert.equal(details.open,false);
+  assert.equal(within(details).getByText(ack).textContent,ack);
+  assert.equal(v.getAllByText(ack).length,2);
+  v.unmount();
 });

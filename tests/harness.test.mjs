@@ -541,3 +541,56 @@ test('coordinator diagnostic opt-in and pending human card are distinct', () => 
   emit('resolved','other'); assert.equal(mod.needsHumanApproval(info),false);
   emit('human'); assert.equal(mod.needsHumanApproval(info),true);
 });
+
+test('ACP: restore draft and reading position only in the original scope and session', async () => {
+  const values=new Map(), notices=[];
+  const storage={get:k=>values.get(k),set:(k,v)=>values.set(k,v),remove:k=>values.delete(k)};
+  const rec={harness:'claude-code',transport:'acp',title:'Test',claude_binding:'account',
+    harness_session:{session_id:'session-1'},status:'idle',review:'awaiting_input'};
+  const p={record:()=>rec,coordinatorLabel:'Jarvis',state:{project:{threads:{a:rec}},views:{}},
+    liveEvents:async()=>({runs:[{run:{id:'r1',state:'completed'},events:[{seq:1,kind:'message.delta',data:{text:'Question'}}]}]}),
+    liveSend:async()=>{throw Error('refused')}};
+  async function open(scope='profile/project',k='a') {
+    const tree=()=>React.createElement(mod.MediaContext.Provider,{value:{scope,storage,record:p.record}},
+      React.createElement(mod.LiveThreadView,{p,k,onBack(){},setNotice:m=>notices.push(m)}));
+    const v=render(tree());
+    await v.findByTestId('live-text');
+    const scroll=v.getByTestId('live-scroll');
+    Object.defineProperties(scroll,{scrollHeight:{value:1400},clientHeight:{value:300}});
+    return {v,scroll,refresh:()=>v.rerender(tree()),box:v.getByTestId('live-input').querySelector('textarea')};
+  }
+  try {
+    rec.harness_session.session_id='';
+    let a=await open();
+    assert.match(a.v.getByTestId('live-meta').textContent,/Attend ta réponse/);
+    fireEvent.change(a.box,{target:{value:'à garder'}});
+    rec.harness_session.session_id='session-1';a.refresh();assert.equal(a.box.value,'à garder');
+    a.scroll.scrollTop=123;fireEvent.scroll(a.scroll);
+    a.v.unmount();
+    for (const args of [['profile/project','b'],['other/project']]) {
+      const other=await open(...args);
+      assert.equal(other.box.value,'');assert.notEqual(other.scroll.scrollTop,123);other.v.unmount();
+    }
+    rec.harness_session.session_id='session-2';
+    const other=await open();assert.equal(other.box.value,'');other.v.unmount();
+    rec.harness_session.session_id='session-1';rec.report_pending=true;
+    a=await open();
+    assert.match(a.v.getByTestId('live-meta').textContent,/Attend Jarvis/);
+    assert.equal(a.box.value,'à garder');assert.equal(a.scroll.scrollTop,123);
+    fireEvent.keyDown(a.box,{key:'Enter'});
+    await waitFor(()=>assert.deepEqual(notices,['refused']));
+    assert.equal(a.box.value,'à garder');
+    fireEvent.click(a.v.getByTestId('live-to-bottom'));
+    let finish;
+    p.liveSend=()=>new Promise(resolve=>{finish=resolve});
+    fireEvent.keyDown(a.box,{key:'Enter'});
+    a.v.unmount();
+    a=await open();fireEvent.change(a.box,{target:{value:'plus récent'}});
+    finish(true);await Promise.resolve();a.v.unmount();
+    a=await open();assert.equal(a.box.value,'plus récent');assert.notEqual(a.scroll.scrollTop,123);
+    p.liveSend=async()=>true;
+    fireEvent.keyDown(a.box,{key:'Enter'});
+    await waitFor(()=>assert.equal(a.box.value,''));
+    a.v.unmount();assert.equal((await open()).box.value,'');
+  } finally {cleanup()}
+});

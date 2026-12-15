@@ -444,6 +444,9 @@ export const MESSAGES = {
     'row.thread': 'Thread',
     'row.newResult': 'New result',
     'overview.title': 'Project tracking',
+    'overview.need': 'Needs you', 'overview.done': 'Done',
+    'live.awaitCoordinator': 'Waiting for {name}', 'tr.diagnostic': 'Local diagnostic decision',
+    'tr.allowed': 'ALLOW ONCE', 'tr.escalated': 'ASK USER',
     'overview.summary': 'Project tracking · {n} to look at',
     'overview.running': '{n} running',
     'overview.hint': 'Write to {name} in the centre to start a thread.',
@@ -1561,6 +1564,9 @@ export const MESSAGES = {
     'row.thread': 'Fil',
     'row.newResult': 'Nouveau résultat',
     'overview.title': 'Suivi du projet',
+    'overview.need': 'Besoin de toi', 'overview.done': 'Terminé',
+    'live.awaitCoordinator': 'Attend {name}', 'tr.diagnostic': 'Décision de diagnostic local',
+    'tr.allowed': 'AUTORISER UNE FOIS', 'tr.escalated': 'À LA PERSONNE',
     'overview.summary': 'Suivi du projet · {n} à regarder',
     'overview.running': '{n} en cours',
     'overview.hint': 'Écris à {name} au centre pour lancer un fil.',
@@ -3019,7 +3025,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   }
   function kickSupervisor() {
     clearTimeout(kickTimer);
-    kickTimer = setTimeout(flushKick, KICK_DEBOUNCE_MS);
+    // Coalesce the delegations of one answer without holding an already bound Claude turn for a second.
+    kickTimer = setTimeout(flushKick, pendingClaude.size ? 120 : KICK_DEBOUNCE_MS);
   }
   async function rest(path, opts) {
     scope();
@@ -3995,6 +4002,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     runInfo: async key => { const r = record(key); return r?.run ? rest('/projects/' + projectId + '/runs/' + r.run) : null; },
     // While the supervisor owns a relaunch or an external run: reread project.json only (never CONTEXT/MEMORY, which an
     // editor may hold), in the write queue, so the run, its state and its result show within seconds.
+    externalHandoff: () => pendingClaude.size > 0,
     pollExternal: () => {
       const watched = r => supervisorTurn(r) || (isExternal(r) && (r.report_pending || ['creating','active'].includes(r.status) || r.pending_followups?.length));
       const keys = Object.keys(state.project?.threads || {}).filter(k => record(k) && watched(record(k)));
@@ -4012,7 +4020,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       return run.then(async changed => {
         if (!disposed) {
           const accepted = doneRefs().filter(ref => pendingClaude.delete(ref));
-          keys.forEach(checkApproval);
+          Object.keys(state.project?.threads || {}).filter(k => record(k) && watched(record(k))).forEach(checkApproval);
           if (!changed && !accepted.length) return false;
           const finished = keys.filter(k => record(k) && !watched(record(k)));
           // The supervisor already sent the report. Reread the durable sessions,
@@ -4990,6 +4998,79 @@ export function mediaAsNames(text) {
 
 // Lecteur d'images du projet affiché (fourni par ProjectView) ; cache borné des images déjà lues.
 export const MediaContext = createContext(null);
+
+// Device-local reading state. Never put unsent text in project.json, a report or a prompt.
+// A replacement session must not inherit a draft, even when the thread key is reused.
+function useReadingSlot(k, kind) {
+  const reader = useContext(MediaContext);
+  const rec = reader?.record?.(k);
+  const session = rec?.harness_session?.session_id || rec?.session_id;
+  const scope = reader?.scope && k ? JSON.stringify([reader.scope, k, rec?.created_at || '', rec?.claude_binding || '', kind]) : null;
+  const key = scope && session ? 'reading:' + JSON.stringify([scope, session]) : null;
+  const storage = reader?.storage;
+  return useMemo(() => ({
+    scope, key,
+    get() { try { return key ? storage?.get?.(key, null) : null; } catch { return null; } },
+    put(value) {
+      if (!key) return;
+      try {
+        if (value == null && storage?.remove) storage.remove(key);
+        else storage?.set?.(key, value);
+      } catch { /* A full or unavailable device store must not block typing or sending. */ }
+    }
+  }), [scope, key, storage]);
+}
+
+function useThreadDraft(k) {
+  const slot = useReadingSlot(k, 'draft');
+  function read(previous) {
+    const saved = slot.get();
+    // Carry typing across the first session assignment only, never between accounts or sessions.
+    const initial = !previous?.slot.key && previous?.slot.scope === slot.scope ? previous?.text : '';
+    return {slot, text: initial || (typeof saved === 'string' ? saved : '')};
+  }
+  const [draft, setDraft] = useState(() => read());
+  if (draft.slot !== slot) setDraft(read(draft));
+  useEffect(() => {
+    if (draft.slot === slot && draft.text && slot.key && slot.get() == null) slot.put(draft.text);
+  }, [slot, draft]);
+  return [draft.text, value => {
+    const next = typeof value === 'function' ? value(draft.text) : value;
+    if (next === draft.text) return;
+    // An acknowledgement from a closed pane cannot erase newer edits in the reopened pane.
+    if (next || slot.get() === draft.text) slot.put(next || null);
+    setDraft(current => {
+      if (current.slot !== slot) return current;
+      const text = typeof value === 'function' ? value(current.text) : value;
+      return {...current, text};
+    });
+  }];
+}
+
+function useReadingPosition(k, ready) {
+  const slot = useReadingSlot(k, 'scroll');
+  const scroller = useRef(null), stick = useRef(true);
+  const [away, setAway] = useState(false);
+  useEffect(() => {
+    if (!ready || !scroller.current) return;
+    const top = slot.get();
+    stick.current = !Number.isFinite(top);
+    setAway(!stick.current);
+    if (!stick.current) scroller.current.scrollTop = top;
+  }, [slot, ready]);
+  function onScroll({currentTarget: el}) {
+    if (!ready) return;
+    const bottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+    if (!bottom || !stick.current) slot.put(bottom ? null : Math.max(0, el.scrollTop));
+    stick.current = bottom;
+    setAway(!bottom);
+  }
+  return {scroller, stick, away, onScroll, follow() {
+    if (!stick.current) slot.put(null);
+    stick.current = true;
+    setAway(false);
+  }};
+}
 const MEDIA_CACHE = new Map();
 const MEDIA_CACHE_MAX = 48;
 export function mediaErrorCode(e) {
@@ -5462,19 +5543,37 @@ function CoordinatorLinks({text, project, prsOf, onOpenThread}) {
   return jsx('div', {'data-testid': 'thread-mentions', 'aria-label': t('card.mentions'), style: {display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 2, marginTop: 6}, children: links});
 }
 
-export function Transcript({view, name, empty, onReact, onReply, storage, asides, onDismissAside, onOpenThread, project, commands, onDismissCommand, compactPrompts}) {
+export function Transcript({threadKey = 'main', view, name, empty, onReact, onReply, storage, asides, onDismissAside, onOpenThread, project, commands, onDismissCommand, compactPrompts}) {
   const end = useRef(null);
   // Links found in each thread's reports in this conversation (for the « Review PR » of the bubbles).
   const prsBy = {};
   for (const m of view?.messages || []) if (m.role === 'user') { const r = splitPrompt(textOf(m)).report; if (r?.key) prsBy[r.key] = [...prLinks(r.answer), ...(prsBy[r.key] || [])].filter((x, i, a) => a.findIndex(y => y.url === x.url) === i); }
   const prsOf = key => prsBy[key] || [];
   const count = (view?.messages?.length || 0) + (view?.live?.length || 0);
-  useEffect(() => { end.current?.scrollIntoView?.({block: 'end'}); }, [count, asides?.length, commands?.length]);
+  const {scroller, onScroll, stick} = useReadingPosition(threadKey, count > 0);
+  useEffect(() => { if (stick.current) end.current?.scrollIntoView?.({block: 'end'}); }, [count, asides?.length, commands?.length]);
   const mark = useSeenMarker(storage, view?.stored, view?.messages?.length || 0);
   const total = view?.messages?.length || 0;
   const live = liveText(view?.live || '');
+  const diagnosticRef = m => {
+    if (threadKey !== 'main' || m?.role !== 'user') return null;
+    const prompt = textOf(m);
+    if (!/^(?:Claude Code demande .* pour le mandat en cours\. Le projet te délègue|Claude Code requests .* for the current task\. The project delegates)/.test(prompt)) return null;
+    return prompt.match(/(?:AUTORISER UNE FOIS|ALLOW ONCE) (p-[a-f0-9]{12})\b/)?.[1];
+  };
   const rows = (view?.messages || []).flatMap((m, i) => {
     const divider = mark != null && mark > 0 && mark < total && i === mark ? [jsx(NewDivider, {}, 'new')] : [];
+    // Fold only a matching diagnostic exchange. Keep both original messages inspectable.
+    const start = m.role === 'user' ? i : i - 1;
+    const ref = diagnosticRef(view.messages[start]);
+    const reply = view.messages[start + 1];
+    if (ref && reply?.role === 'assistant' && [...MARK('tr.allowed'), ...MARK('tr.escalated')]
+        .some(prefix => textOf(reply).trim() === prefix + ' ' + ref)) {
+      if (i !== start) return divider;
+      return [...divider, jsxs('details', {style: {...S.small, ...S.muted, margin: '8px 0', overflowWrap: 'anywhere'}, children: [
+        jsx('summary', {style: {cursor: 'pointer'}, children: t('tr.diagnostic')}),
+        jsx('p', {children: textOf(m)}), jsx('p', {children: textOf(reply)})]}, i)];
+    }
     if (m.role === 'user') {
       const {body: full, context, files, via, report} = splitPrompt(textOf(m));
       if (report) {
@@ -5500,7 +5599,7 @@ export function Transcript({view, name, empty, onReact, onReply, storage, asides
     ]}, i)];
   });
   useEffect(() => { ensureTextSelectable(); }, []);
-  return jsxs('div', {'data-deltas': view?.deltas || 0, 'data-session': view?.stored || '', 'data-selectable-text': 'true', [TEXT_SCOPE]: '', style: {flex: 1, overflowY: 'auto', minHeight: 0, ...SELECTABLE, ...CONVERSATION_SCOPE}, children: [
+  return jsxs('div', {ref: scroller, onScroll, 'data-deltas': view?.deltas || 0, 'data-session': view?.stored || '', 'data-selectable-text': 'true', [TEXT_SCOPE]: '', style: {flex: 1, overflowY: 'auto', minHeight: 0, ...SELECTABLE, ...CONVERSATION_SCOPE}, children: [
     jsxs('div', {style: {...S.column, padding: '8px 24px 24px', fontSize: 'var(--conversation-text-font-size, 0.8125rem)', lineHeight: 'var(--conversation-line-height, 1.125rem)'}, children: [
       rows.length || view?.live ? null : jsx('p', {style: {...S.muted, ...S.caption, marginTop: 40, textAlign: 'center'}, children: empty}),
       ...rows,
@@ -5661,9 +5760,9 @@ function CompletionMenu({menu, onPick, onHover}) {
 }
 
 const isEditableEl = el => !!el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
-function Composer({placeholder, disabled, onSend, attachments, onDrop, hint, controls, voice, uploadsBlocked, capturePaste, reply, onReplyMode, onCancelReply, slash, submitLabel = t('composer.send')}) {
+function Composer({threadKey, placeholder, disabled, onSend, attachments, onDrop, hint, controls, voice, uploadsBlocked, capturePaste, reply, onReplyMode, onCancelReply, slash, submitLabel = t('composer.send')}) {
   const boxRef = useRef(null);
-  const [text, setTextRaw] = useState('');
+  const [text, setTextRaw] = useThreadDraft(threadKey);
   // Complétion « / » et « @ » (slash = {complete, path, run} fourni par la page ; absent = champ simple).
   const [menu, setMenu] = useState(null);
   const seq = useRef(0), hushed = useRef(null), timer = useRef(null);
@@ -5728,7 +5827,7 @@ function Composer({placeholder, disabled, onSend, attachments, onDrop, hint, con
     }
     if (uploads.length && uploadsBlocked) { setUploadErr(t('composer.noSteerUploads')); return; }
     setSending(true);
-    try { if (await onSend(text, uploads)) { setText(''); setUploads([]); setUploadErr(''); } } finally { setSending(false); }
+    try { if (await onSend(text, uploads)) { setText(cur => cur === text ? '' : cur); setUploads([]); setUploadErr(''); } } finally { setSending(false); }
   };
   const onKeyDown = e => {
     if (e.nativeEvent?.isComposing) return;
@@ -5846,8 +5945,24 @@ export function threadCardIds(p, key) {
   const linked = Object.entries(coordinatorCardLinks(p.state.views?.main, p.state.project).links).filter(([, k]) => k === key).map(([id]) => id);
   return threadWork(rec, p.state.views?.[key], p.state.project, linked).kanban;
 }
+// A completed ACP turn can still have a human question or a report in transit.
+function awaitingCoordinator(p, key, rec) {
+  if (!rec || rec.summary_private || rec.status !== 'idle' || ['blocked','resolved','ready_review'].includes(rec.review)) return false;
+  if (rec.report_pending || rec.pending_followups?.length) return true;
+  if (rec.review !== 'awaiting_input' || !p?.state?.views?.main) return false;
+  const answered = new Set();
+  pendingDecisions(p, answered);
+  if (!answered.has(key)) return false;
+  const main = p.state.views.main;
+  // A final reply without a handoff must not leave an unanswered thread spinning forever.
+  const last = main.messages?.at(-1);
+  return !!(main.running || p.state.busy?.main || p.externalHandoff?.() || last?.role === 'user' ||
+    (last?.role === 'assistant' && textOf(last).includes('hermes-delegate') && p.state.project.main?.status === 'active'));
+}
+const waitingFor = p => t('live.awaitCoordinator', {name: p.coordinatorLabel || t('coordinator')});
 export function liveBucket(p, key, rec, nowMs = Date.now()) {
   if (activeApprovals(p, key, rec)) return 'waiting';
+  if (awaitingCoordinator(p, key, rec)) return 'running';
   const base = threadBucket(rec, nowMs);
   if (base !== 'done') return base;
   if (p?.state?.views?.[key]?.running) return 'running';
@@ -5856,6 +5971,7 @@ export function liveBucket(p, key, rec, nowMs = Date.now()) {
 }
 export function liveReason(p, key) {
   if (activeApprovals(p, key, p.state.project?.threads?.[key])) return t('decision.permission');
+  if (awaitingCoordinator(p, key, p.state.project?.threads?.[key])) return waitingFor(p);
   if (p?.state?.views?.[key]?.running) return t('tm.liveTurn');
   const cards = p?.state?.kanban || {};
   const c = threadCardIds(p, key).map(id => cards[id]).find(x => KANBAN_BUSY.has(x?.status));
@@ -6042,15 +6158,39 @@ function SchedulesPanel({p, setNotice}) {
 }
 
 function ProjectOverview({p, onOpen}) {
+  const [expanded, setExpanded] = useState(false);
   const threads = Object.entries(p.state.project?.threads || {}).filter(([, r]) => !!r);
-  const urgent = threads.filter(([,r]) => ['waiting','blocked','review'].includes(threadBucket(r)));
-  return jsxs('details', {style: {padding: '6px 12px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', ...S.small}, children: [
-    jsx('summary', {style: {cursor: 'pointer', color: 'var(--ui-text-secondary)', padding: '2px 0'}, children: t('overview.summary', {n: urgent.length})}),
-    jsx('section', {'aria-label': t('overview.title'), children: jsxs('div', {style: {...S.col, gap: 4}, children: [
-      jsx('span', {style: S.small, children: t('overview.running', {n: threads.filter(([k, r]) => liveBucket(p, k, r) === 'running').length})}),
+  const reports = new Map();
+  for (const m of p.state.views?.main?.messages || []) {
+    if (m.role !== 'user') continue;
+    const report = unwrapThreadReport(textOf(m));
+    if (report?.key) reports.set(report.key, report);
+  }
+  const groups = [
+    {label: t('overview.need'), rows: []},
+    {label: t('bucket.running'), rows: []},
+    {label: t('overview.done'), rows: []}
+  ];
+  for (const [k, r] of threads.sort((a,b) => String(b[1].updated_at || '').localeCompare(a[1].updated_at || ''))) {
+    const bucket = liveBucket(p, k, r);
+    const report = !r.summary_private && reports.get(k);
+    const group = ['waiting','blocked','review'].includes(bucket) ? 0 : bucket === 'running' ? 1
+      : bucket === 'closed' || report?.status === 'done' || r.run_state === 'completed' ? 2 : -1;
+    if (group < 0) continue; // Idle alone is not proof of completion.
+    const note = expanded && (liveReason(p, k) || (group === 2 && report?.status === 'done' ? rowLine(report.answer) : ''));
+    groups[group].rows.push(jsx('button', {type: 'button', onClick: () => onOpen(k), ...ND,
+      style: {...NO_DRAG, ...ELLIPSIS, textAlign: 'left', cursor: 'pointer', padding: '3px 8px'},
+      children: (r.title || k) + (note ? ' · ' + note : '')}, k));
+  }
+  return jsxs('details', {onToggle: e => setExpanded(e.currentTarget.open), style: {padding: '6px 12px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', ...S.small}, children: [
+    jsx('summary', {style: {cursor: 'pointer', color: 'var(--ui-text-secondary)', padding: '2px 0'}, 'data-testid': 'project-digest',
+      children: groups.map(g => g.label + ' ' + g.rows.length).join('   ·   ')}),
+    jsx('section', {'aria-label': t('overview.title'), children: jsxs('div', {style: {...S.col, gap: 4, maxHeight: '30vh', overflowY: 'auto'}, children: [
       p.state.views?.main?.running ? jsxs('span', {'data-testid': 'coordinator-live', style: {...S.small, display: 'inline-flex', alignItems: 'center', gap: 4}, children: [jsx(Dot, {tone: 'warn'}), t('live.coordinatorWorking', {name: p.coordinatorLabel})]}) : null,
       (a => jsx('span', {'data-testid': 'overview-autonomy', title: t('autonomy.desc.' + a.level), style: {...S.small, ...S.muted}, children: t('autonomy.current', {level: t('autonomy.' + a.level)}) + ' · ' + t({project: 'autonomy.fromProject', install: 'autonomy.fromInstall', default: 'autonomy.fromDefault'}[a.from])}))(effectiveAutonomy(p.state.project)),
-      ...urgent.map(([k,r]) => jsx(ThreadRow,{rec:r,onOpen:()=>onOpen(k)},k)),
+      ...groups.filter(g => expanded && g.rows.length).map(g => jsxs('div', {style: {...S.col, flexShrink: 0}, children: [
+        jsx('strong', {style: {marginTop: 4}, children: g.label}), ...g.rows
+      ]}, g.label)),
       // Les fils ne se créent jamais à la main : on écrit au coordinateur, qui délègue et ouvre le fil.
       jsx('span', {style: {...S.small, ...S.muted}, children: t('overview.hint', {name: p.coordinatorLabel})})
     ]})})
@@ -6142,7 +6282,7 @@ function ThreadList({p, onOpen, view}) {
       ...shown.map(group => {
         const rows = all.filter(([k, r]) => listBucket(liveBucket(p, k, r)) === group);
         if (!rows.length) return null;
-        const label = bucketLabel(group);
+        const label = group === 'done' && rows.every(([, r]) => r.run_state === 'completed') ? t('overview.done') : bucketLabel(group);
         const folded = !!fold[group] && !q.trim();
         return jsxs('section', {'aria-label': label, 'data-bucket': group, children: [
           jsx('button', {type: 'button', ...ND, 'aria-expanded': !folded, 'data-testid': group === 'closed' ? 'closed-toggle' : 'group-toggle', onClick: () => setFold(f => ({...f, [group]: !f[group]})),
@@ -7211,11 +7351,11 @@ export function ExternalThreadView({p, k, onBack, setNotice}) {
 // Saisie directe d'un fil externe : honnête sur le délai (la tâche de fond prend la consigne à son
 // prochain passage) et sur la reprise (même session du moteur).
 function ExternalInput({p, k, engine, busy, setNotice}) {
-  const [text, setText] = useState(''), [sending, setSending] = useState(false);
+  const [text, setText] = useThreadDraft(k), [sending, setSending] = useState(false);
   const send = async () => {
     if (!text.trim() || sending) return;
     setSending(true);
-    try { await p.queueExternal(k, text); setText(''); } catch (e) { setNotice(e.message || String(e)); } finally { setSending(false); }
+    try { if (await p.queueExternal(k, text)) setText(cur => cur === text ? '' : cur); } catch (e) { setNotice(e.message || String(e)); } finally { setSending(false); }
   };
   return jsxs('div', {'data-testid': 'ext-input', style: {...S.col, gap: 6, padding: '8px 16px 12px', borderTop: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
     jsx(Textarea, {'aria-label': t('ext.inputAria', {engine}), rows: 3, value: text, placeholder: t('ext.inputPlaceholder', {engine}), onChange: e => setText(e.target.value),
@@ -7235,8 +7375,13 @@ export const LIVE_BUSY = ['queued', 'starting', 'running', 'waiting_approval'];
 export function liveRows(runs) {
   const rows = [];
   for (const {run, events} of runs || []) {
-    const tools = {}, resolved = {};
-    for (const e of events || []) if (e?.kind === 'permission.resolved') resolved[e.data?.request_id] = e.data;
+    const tools = {}, resolved = {}, consulting = new Set();
+    for (const e of events || []) {
+      const id = e?.data?.request_id;
+      if (e?.kind === 'permission.resolved') resolved[id] = e.data;
+      if (e?.kind === 'permission.consulting') consulting.add(id);
+      if (e?.kind === 'permission.human') consulting.delete(id);
+    }
     let last = null;
     for (const e of events || []) {
       const d = e?.data || {};
@@ -7256,7 +7401,7 @@ export function liveRows(runs) {
         rows.push(tools[d.id]);
       } else if (e?.kind === 'permission.request') {
         rows.push({kind: 'approval', run: run.id, key: run.id + ':' + e.seq, req: d, resolved: resolved[d.request_id] || null,
-          open: !resolved[d.request_id] && run.state === 'waiting_approval'});
+          consulting: consulting.has(d.request_id), open: !resolved[d.request_id] && run.state === 'waiting_approval'});
       } else if (['user.message', 'plan', 'progress', 'question', 'result.submitted', 'error'].includes(e?.kind)) {
         rows.push({kind: e.kind, run: run.id, key: run.id + ':' + e.seq, at: e.at, data: d});
       } else if (e?.kind === 'mode' && d.forced) {
@@ -7291,13 +7436,13 @@ function LiveTool({tool}) {
         children: String(x.new || '').split('\n').slice(0, 200).map(l => '+ ' + l).join('\n')})]}, 'd' + i)),
     tool.output ? jsx('pre', {style: {margin: '4px 0 4px 20px', maxHeight: 200, overflow: 'auto', whiteSpace: 'pre-wrap', ...S.caption, ...S.muted}, children: String(tool.output)}) : null]});
 }
-function LiveApproval({row, onDecide}) {
+function LiveApproval({row, coordinator, onDecide}) {
   const {req, resolved, open} = row;
   const choices = Array.isArray(req.choices) ? req.choices : ['allow_once', 'deny'];
   const what = req.title || req.tool || '';
   return jsxs('div', {'data-testid': 'live-approval', role: open ? 'alertdialog' : undefined, 'aria-label': t('live.approvalAria'),
     style: {margin: '10px 0', padding: '8px 10px', borderRadius: 6, border: '1px solid ' + (open ? 'var(--ui-accent, var(--ui-stroke-secondary))' : 'var(--ui-stroke-secondary)'), ...S.small}, children: [
-    jsx('div', {style: {fontWeight: 600, marginBottom: 4}, children: open ? t('live.approvalAsk') : t('live.approvalPast')}),
+    jsx('div', {style: {fontWeight: 600, marginBottom: 4}, children: open && row.consulting ? t('live.awaitCoordinator', {name: coordinator}) : open ? t('live.approvalAsk') : t('live.approvalPast')}),
     jsx('code', {style: {display: 'block', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere'}, children: what + (req.input && typeof req.input === 'object' && req.input.command ? '\n' + req.input.command : '')}),
     req.policy === 'gate' ? jsx('div', {style: {...S.caption, ...S.muted, marginTop: 4}, children: t('live.gate')}) : null,
     open ? jsxs('div', {style: {display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap'}, children: choices.map(c =>
@@ -7379,7 +7524,7 @@ function LiveRow({row, speaker, coordinator, streaming, onDecide}) {
     case 'thought': return jsxs('details', {style: {margin: '2px 0', ...S.caption, ...S.muted}, children: [jsx('summary', {style: {cursor: 'pointer', padding: '2px 0'}, children: t('live.thought')}),
       jsx('div', {style: {whiteSpace: 'pre-wrap', ...LIVE_WRAP, paddingLeft: 14}, children: row.text})]});
     case 'tool': return jsx(LiveTool, {tool: row.tool});
-    case 'approval': return jsx(LiveApproval, {row, onDecide});
+    case 'approval': return jsx(LiveApproval, {row, coordinator, onDecide});
     case 'plan': return jsxs('div', {style: {margin: '6px 0', ...S.small}, children: [label(t('live.plan')),
       ...(d.entries || []).map((x, i) => jsx('div', {style: x.status === 'completed' ? {...S.muted, textDecoration: 'line-through'} : null, children: (x.status === 'in_progress' ? '▸ ' : '· ') + x.content}, i))]});
     case 'progress': return jsx('div', {'data-testid': 'live-progress', style: {margin: '4px 0', ...S.caption, ...S.muted}, children: t('live.progress', {summary: d.summary}) + (d.percent != null ? ' (' + d.percent + ' %)' : '')});
@@ -7446,18 +7591,24 @@ export function LiveThreadView({p, k, onBack, setNotice}) {
   const decide = (run, request_id, decision) => p.liveApprove(k, run, request_id, decision).then(refresh).catch(e => setNotice(e.message || String(e)));
   const state = current?.state || '';
   const branch = data.thread?.branch || rec?.worktree?.branch;
-  const metaText = [engine, current?.model, branch, state === 'waiting_approval' ? t('live.waitingApproval') : (RUN_STATES.includes(state) ? t('ext.st.' + state) : ''),
+  const bucket = rec && liveBucket(p, k, rec);
+  const consulting = state === 'waiting_approval' && !needsHumanApproval({...current, events: data.runs.at(-1)?.events});
+  const label = consulting ? waitingFor(p)
+    : state === 'waiting_approval' || activeApprovals(p, k, rec) ? t('live.waitingApproval')
+    : awaitingCoordinator(p, k, rec) ? waitingFor(p)
+    : ['waiting', 'blocked', 'review', 'closed'].includes(bucket) ? t('bucket.' + bucket)
+    : bucket === 'running' && !busy ? t('bucket.running')
+    : RUN_STATES.includes(state) ? t('ext.st.' + state) : '';
+  const metaText = [engine, current?.model, branch, label,
     meta.turns === 1 ? t('live.turn') : meta.turns ? t('live.turns', {n: meta.turns}) : '', meta.cost].filter(Boolean).join(' · ');
   useEffect(() => { ensureTextSelectable(); }, []);
   // Follow new messages only while the reader is at the bottom; reading history stops the follow.
-  const scroller = useRef(null), stick = useRef(true);
-  const [away, setAway] = useState(false), [fresh, setFresh] = useState(false);
-  const shown = useRef(0);
-  const toBottom = () => { const el = scroller.current; if (el) el.scrollTop = el.scrollHeight; stick.current = true; setAway(false); setFresh(false); };
-  const onScroll = e => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48; setAway(!stick.current); };
-  useEffect(() => { stick.current = true; setAway(false); setFresh(false); shown.current = 0; }, [k]);
-  // While the reader is up in the history, new rows never move the view: the button says they exist.
   const rowCount = rows.length + (data.queue || []).length;
+  const {scroller, stick, away, onScroll, follow} = useReadingPosition(k, rows.length > 0);
+  const [fresh, setFresh] = useState(false);
+  const shown = useRef(0);
+  const toBottom = () => { const el = scroller.current; if (el) el.scrollTop = el.scrollHeight; follow(); setFresh(false); };
+  useEffect(() => { setFresh(false); shown.current = 0; }, [k]);
   useEffect(() => {
     if (stick.current) toBottom();
     // The first history can paint before this effect runs. Scrolling it is not a new reply.
@@ -7488,10 +7639,10 @@ export function LiveThreadView({p, k, onBack, setNotice}) {
         display: 'inline-flex', alignItems: 'center', justifyContent: 'center', whiteSpace: 'nowrap', ...S.caption,
         background: 'var(--ui-bg-elevated)', color: 'var(--ui-text-primary)', border: '1px solid var(--ui-stroke-secondary)', boxShadow: 'var(--portal-shadow-popover, none)'},
       children: [jsx(Icon, {name: 'arrow-down', size: 12}), fresh ? t('live.newMessages') : null]}) : null]}),
-    rec?.harness === 'claude-code' && !rec.claude_binding ? jsx(Note, {tone: 'warn', children: t('cc.binding')}) : jsx(LiveInput, {p, k, engine, busy, setNotice, onSent: () => { stick.current = true; refresh(); }})]});
+    rec?.harness === 'claude-code' && !rec.claude_binding ? jsx(Note, {tone: 'warn', children: t('cc.binding')}) : jsx(LiveInput, {p, k, engine, busy, setNotice, onSent: () => { follow(); refresh(); }})]});
 }
 function LiveInput({p, k, engine, busy, setNotice, onSent}) {
-  const [text, setText] = useState(''), [sending, setSending] = useState(false);
+  const [text, setText] = useThreadDraft(k), [sending, setSending] = useState(false);
   const send = async interrupt => {
     if (!text.trim() || sending) return;
     setSending(true);
@@ -7547,10 +7698,10 @@ function ThreadView({p, k, onBack, onMain, attachments, onDrop, setNotice}) {
     ]}),
     resolved && !running ? jsx('div', {style: {padding: '4px 16px', ...S.small, ...S.muted}, children: t('thread.resolvedNote')}) : null,
     rec?.limit && !running ? jsx('div', {role: 'status', 'data-testid': 'limit-note', style: {padding: '4px 16px', ...S.small, ...S.muted}, children: t('limit.waiting', {at: new Date(Date.parse(rec.limit.at) + limitDelay(rec.limit.tries)).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})})}) : null,
-    jsx(Transcript, {view, name: botLabel(rec?.bot), compactPrompts: true, empty: t('thread.loading'), onReact: view ? (m, e) => p.react(k, m, e).catch(err => setNotice(err.message || String(err))) : null,
+    jsx(Transcript, {threadKey: k, view, name: botLabel(rec?.bot), compactPrompts: true, empty: t('thread.loading'), onReact: view ? (m, e) => p.react(k, m, e).catch(err => setNotice(err.message || String(err))) : null,
       commands: view ? p.commandNotes(k) : [], onDismissCommand: idv => p.dismissCommand(k, idv)}),
     uncertain ? jsxs('div', {role: 'alert', style: {padding: '8px 16px', ...S.small}, children: [t('thread.unconfirmed'), jsx(Button, {variant: 'link', size: 'xs', onClick: () => p.verify(k).catch(e => setNotice(e.message)), children: t('thread.verify')})]}) : null,
-    p.state.project?.paused ? jsx(PausedBanner, {p, setNotice}) : jsx(Composer, {placeholder: running ? t('thread.steerPh') : t('thread.replyPh', {bot: botLabel(rec?.bot)}), disabled: !view || uncertain, attachments: running ? [] : attachments, onDrop,
+    p.state.project?.paused ? jsx(PausedBanner, {p, setNotice}) : jsx(Composer, {threadKey: k, placeholder: running ? t('thread.steerPh') : t('thread.replyPh', {bot: botLabel(rec?.bot)}), disabled: !view || uncertain, attachments: running ? [] : attachments, onDrop,
       submitLabel: running ? t('thread.sendSteer') : t('composer.send'), hint: running ? t('thread.steerHint') : '',
       controls: jsx(ComposerModelBar, {p, k, setNotice}),
       voice: composerVoice(p, k, setNotice),
@@ -7923,7 +8074,7 @@ export function needsHumanApproval(info) {
 }
 
 function activeApprovals(p, key, rec) {
-  return rec?.transport === 'acp' && rec.status === 'active' && rec.run && p.state.approvals?.[key] === rec.run;
+  return rec?.transport === 'acp' && rec.status === 'active' && rec.run && p.state?.approvals?.[key] === rec.run;
 }
 
 function decisionSnippet(item) {
@@ -7945,7 +8096,7 @@ export async function sendDecisionChoice(p, item, option) {
   await p.send('main', quoteBlock(decisionSnippet(item)) + '\n\n' + option, [], [], {decision: item});
 }
 
-export function pendingDecisions(p) {
+export function pendingDecisions(p, answered) {
   const pending = [];
   const threads = p.state.project?.threads || {};
   for (const [key, rec] of Object.entries(threads)) {
@@ -7986,6 +8137,7 @@ export function pendingDecisions(p) {
       question, target, run: rec.run, id: m.id || reportRef(raw)};
     const prefix = quoteBlock(decisionSnippet(item)) + '\n\n';
     if (!decisionChoices(question).some(choice => replies.has(prefix + choice))) pending.push(item);
+    else answered?.add(key);
   }
   return pending;
 }
@@ -8051,7 +8203,25 @@ function ProjectView({ctx, p, onBack}) {
     return () => clearInterval(h);
   }, [p]);
   // External engines: the supervisor writes their run and result in project.json; reread it while one starts or runs.
-  useEffect(() => { const h = setInterval(() => { Promise.resolve(p.pollExternal?.()).catch(() => {}); }, EXTERNAL_POLL_MS); return () => clearInterval(h); }, [p]);
+  useEffect(() => {
+    let timer, stopped = false, reading = false, fast = 0, expedited = false;
+    const schedule = () => {
+      if (stopped || reading) return;
+      clearTimeout(timer);
+      expedited = !!p.externalHandoff?.() && fast < 8;
+      timer = setTimeout(async () => {
+        reading = true;
+        try { await p.pollExternal?.(); } catch { /* retry on the next tick */ }
+        reading = false;
+        if (!p.externalHandoff?.()) fast = 0;
+        else fast++;
+        schedule();
+      }, expedited ? 750 : EXTERNAL_POLL_MS);
+    };
+    schedule();
+    const off = p.subscribe(() => { if (!expedited && !fast && p.externalHandoff?.()) schedule(); });
+    return () => { stopped = true; clearTimeout(timer); off?.(); };
+  }, [p]);
   // Turns stopped by a usage limit continue on their own (Settings → General → Usage limits).
   useEffect(() => { const h = setInterval(() => { Promise.resolve(p.resumeLimited?.()).catch(() => {}); }, 60000); return () => clearInterval(h); }, [p]);
   const st = p.state, main = st.views.main;
@@ -8099,7 +8269,8 @@ function ProjectView({ctx, p, onBack}) {
   };
   const minW = 280, maxW = 690;
   const applyWidth = w => { const c = Math.min(maxW, Math.max(minW, Math.round(w))); setWidth(c); ctx.storage?.set?.('threadsWidth', c); };
-  const mediaReader = useMemo(() => ({read: p.readMedia ? path => p.readMedia(path) : null, key: (host.state?.connectionId?.get?.() || '') + '/' + p.projectId}), [p]);
+  const mediaReader = useMemo(() => ({storage: ctx.storage, record: p.record,
+    scope: JSON.stringify([selectionKey, st.project?.fixture_id]), read: p.readMedia ? path => p.readMedia(path) : null, key: (host.state?.connectionId?.get?.() || '') + '/' + p.projectId}), [p, ctx.storage, selectionKey, st.project?.fixture_id]);
   const [look, setLook] = useState(() => appearance(ctx));
   useEffect(() => onAppearanceChange(() => setLook(appearance(ctx))), []);
   useProjectKanban(p);
@@ -8177,8 +8348,8 @@ function ProjectView({ctx, p, onBack}) {
         knownTab === 'context' ? jsx(ContextPanel, {ctx, p, attachments, onAttach: toggleAttach, setNotice, onOpenThread: openThread}) :
           currentView?.kind === 'schedules' ? jsx(SchedulesPanel, {p, setNotice}, currentView.id) :
             open && isExternal(p.record(open)) && p.record(open)?.transport === 'acp' ? jsx(LiveThreadView, {p, k: open, setNotice, onBack: closeThread}, open) :
-            open && isExternal(p.record(open)) ? jsx(ExternalThreadView, {p, k: open, setNotice, onBack: closeThread}) :
-            open ? jsx(ThreadView, {p, k: open, onMain: returnToMain, attachments, onDrop: drop, setNotice, onBack: closeThread}) :
+            open && isExternal(p.record(open)) ? jsx(ExternalThreadView, {p, k: open, setNotice, onBack: closeThread}, open) :
+            open ? jsx(ThreadView, {p, k: open, onMain: returnToMain, attachments, onDrop: drop, setNotice, onBack: closeThread}, open) :
               jsx(ThreadList, {p, onOpen: openThread, view: currentView})
       ]}) : null
     ]}),
