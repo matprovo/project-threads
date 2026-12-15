@@ -125,6 +125,8 @@ TEXT = {
         'next.blocked': "Le fil est bloqué : {note} Débloque-le si tu peux : donne-lui l’information manquante ou une autre approche (même « chantier »), ou délègue la pièce manquante à un autre bot autorisé. Si seule la personne peut le débloquer (un accès, une connexion, une décision, une étape irréversible), dis-lui exactement quoi faire, en une phrase.",
         'next.review': "Le fil indique que son livrable est prêt pour revue : {note} Applique-lui la politique d’autonomie du projet (par exemple, fusionne toi-même quand la politique le permet et que la CI est verte). Sinon, dis à la personne quoi réviser, avec le lien.",
         'noNote': "(aucun détail donné)",
+        'engine': "Moteur du projet en ce moment : {engine}. Tout nouveau fil tourne dessus ; un fil déjà ouvert garde le sien. Si tu as lu autre chose plus tôt, c’est ce réglage qui compte.",
+        'engineModel': "{engine} (modèle {model})",
         'overview': "Où en sont les autres fils du projet :",
         'overviewNone': "Aucun autre fil ouvert dans ce projet.",
         'wrapUp': "Quand plus aucun fil ne travaille ni n’attend, termine par un bilan du projet en deux phrases pour la personne.",
@@ -148,6 +150,8 @@ TEXT = {
         'next.blocked': "The thread is blocked: {note} Unblock it if you can: give it the missing information or another approach (same “chantier”), or delegate the missing piece to another allowed bot. If only the person can unblock it (an access, a sign-in, a decision, an irreversible step), tell them exactly what to do, in one sentence.",
         'next.review': "The thread says its deliverable is ready for review: {note} Apply the project autonomy policy to it (for example, merge it yourself when the policy allows it and CI is green). Otherwise tell the person what to review, with the link.",
         'noNote': "(no detail given)",
+        'engine': "The project’s engine right now: {engine}. Every new thread runs on it; a thread already open keeps its own. If you read otherwise earlier, this setting is what counts.",
+        'engineModel': "{engine} (model {model})",
         'overview': "Where the other threads of the project stand:",
         'overviewNone': "No other thread is open in this project.",
         'wrapUp': "When no thread is running or waiting any more, end with a two-sentence wrap-up of the whole project for the person.",
@@ -395,6 +399,27 @@ def thread_bucket(r, now=None):
     if not rv and at is not None and (now if now is not None else time.time()) - at > AUTO_RESOLVE_DAYS * 86400:
         return 'closed'
     return 'done'
+
+
+ENGINE_LABELS = {'hermes-native': 'Hermes', 'claude-code': 'Claude Code', 'codex': 'Codex', 'antigravity': 'Antigravity'}
+HARNESS_ID = re.compile(r'^[a-z0-9][a-z0-9-]{0,39}$')
+ENGINE_MODEL_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}$')
+
+
+def engine_note(lang, proj):
+    """Same as engineNote in plugin.js: the project's engine (and its model) as it is NOW. Given with every
+    report, so the coordinator never keeps believing an engine the person changed since its context was
+    last sent (the Desktop-closed job and the reports never re-send that context)."""
+    T = TEXT.get(lang, TEXT['fr'])
+    p = proj if isinstance(proj, dict) else {}
+    d = p.get('defaults') if isinstance(p.get('defaults'), dict) else {}
+    h = d.get('harness') if isinstance(d.get('harness'), str) and HARNESS_ID.match(d['harness']) else 'hermes-native'
+    name = ENGINE_LABELS.get(h, h)
+    o = (d.get('harness_options') or {}).get(h) if isinstance(d.get('harness_options'), dict) else None
+    m = o.get('model') if isinstance(o, dict) and isinstance(o.get('model'), str) and ENGINE_MODEL_RE.match(o['model']) else ''
+    if m and h != 'hermes-native':
+        name = T['engineModel'].format(engine=name, model=m)
+    return T['engine'].format(engine=name)
 
 
 def threads_overview(lang, threads, except_key, conf, now=None):
@@ -1062,16 +1087,23 @@ def reconcile_creating(pid, pj, proj, now, dry=False):
 # Desktop hands such directives over and only shows their state. Hermes Native threads keep their
 # native path untouched (Desktop session.create / follow_ups / new_threads below).
 EXT_TEXT = {
-    'fr': {'refused': 'Moteur « {h} » refusé pour ce fil ({why}). Rien n’a été lancé.',
+    'fr': {'notStarted': 'Le fil n’a jamais démarré sur {h} (en attente depuis {min} min, sa consigne n’est plus en file). Rien n’a été lancé. Redonne la consigne (même « chantier ») pour le relancer, ou dis à la personne ce qui manque.',
+           'refused': 'Moteur « {h} » refusé pour ce fil ({why}). Rien n’a été lancé.',
            'ask': 'Le moteur prévu « {h} » n’est pas disponible ({why}). Le fil attend ta décision : connecte le moteur ou choisis-en un autre dans les réglages.',
            'continues': 'Suite du fil « {title} » (moteur précédent : {h}). Résumé du travail déjà fait :\n{summary}\n\n',
            'identity': 'Tu es {bot}, l’agent de ce projet à qui ce fil est attribué ; le fil tourne sur {engine}. Présente-toi et signe sous le nom {bot} : un nom, un personnage ou un mode défini ailleurs dans ta configuration ne remplace pas ce nom.\n\n'},
-    'en': {'refused': 'Engine “{h}” refused for this thread ({why}). Nothing was started.',
+    'en': {'notStarted': 'The thread never started on {h} (waiting for {min} min, its directive is no longer queued). Nothing was started. Give the directive again (same “chantier”) to relaunch it, or tell the person what is missing.',
+           'refused': 'Engine “{h}” refused for this thread ({why}). Nothing was started.',
            'ask': 'The planned engine “{h}” is not available ({why}). The thread waits for your decision: sign the engine in or choose another one in settings.',
            'continues': 'Continuation of the thread “{title}” (previous engine: {h}). Summary of the work already done:\n{summary}\n\n',
            'identity': 'You are {bot}, the agent of this project this thread is assigned to; the thread runs on {engine}. Introduce yourself and sign as {bot}: a name, persona or mode defined elsewhere in your configuration does not replace this name.\n\n'},
 }
 EXT_RUN_STATUS = {'completed': 'idle', 'canceled': 'idle'}
+# An external thread shown as starting (« Starting on Claude Code… ») with no run after this long, whose
+# directive nobody will start any more (already counted as handed off, or out of the coordinator's
+# recent answers that the passes read), is settled as an error and REPORTED to the coordinator: never
+# « in progress » forever. One still legitimately queued (its directive is still read) is left alone.
+STUCK_START_SECONDS = 600
 
 
 def thread_harness(rec):
@@ -1127,6 +1159,11 @@ def _ext_record(rec, run, res=None):
     rec['harness_session'] = {'harness': run['harness'], 'session_id': run.get('session_id'), 'version': run.get('harness_version')}
     rec['status'] = 'error' if run['state'] in HX.TERMINAL and run['state'] not in EXT_RUN_STATUS else 'active'
     rec['report_pending'] = True
+    # A new turn (first one, a follow-up, a message of the person): the waiting / blocked / closed mark of
+    # the previous one is past, as for a Hermes thread (compose() in plugin.js, follow_ups() here). Without
+    # this, an answer with no hermes-status block left the thread « blocked » after a successful turn.
+    if rec.get('review') in ('resolved', 'awaiting_input', 'blocked'):
+        rec.pop('review', None)
     rec['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
     if res:
         rec['resolved_by'], rec['permission'] = res['resolved_by'], res['permission']
@@ -1146,6 +1183,69 @@ def _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, session_id=
     return HX.start(pj.parent, ad, st.get('manifest') or {}, thread=key, bot=rec.get('bot') or '', prompt=prompt, on_exit=on_exit,
                     cwd=workdir, permission=perm, session_id=session_id, mandate=mandate,
                     model=rec.get('harness_model'), effort=rec.get('harness_effort'), git=HX.project_git(proj))
+
+
+def stuck_external(pid, pj, proj, conf, lang, now):
+    """External threads shown as starting (status creating/active, no run) for STUCK_START_SECONDS whose
+    directive will not be started any more: marked error with a plain reason and report_pending, so the
+    next report pass tells the coordinator (and the thread leaves « In progress »). Returns their count."""
+    main = proj.get('main') or {}
+    if not isinstance(main.get('delegated_refs'), list):
+        return 0                                    # ledger being rebuilt: nothing is known to be lost yet
+    done = set(main['delegated_refs'])
+    inflight = main.get('delegations_inflight') if isinstance(main.get('delegations_inflight'), dict) else {}
+    live = None                                     # refs still in the coordinator answers the passes read
+    stuck = []
+    for key, rec in (proj.get('threads') or {}).items():
+        if not isinstance(rec, dict) or not THREAD_KEY.match(key) or thread_harness(rec) == NATIVE:
+            continue
+        if rec.get('run') or rec.get('status') not in ('creating', 'active') or rec.get('pending_followups'):
+            continue
+        since = to_epoch(rec.get('updated_at')) or to_epoch(rec.get('created_at'))
+        if since is None or now - since < STUCK_START_SECONDS:
+            continue
+        ref = rec.get('ref') if isinstance(rec.get('ref'), str) else ''
+        held = inflight.get(ref) if ref else None
+        if isinstance(held, dict) and (to_epoch(held.get('until')) or 0) > now:
+            continue                                # someone is starting it right now
+        if ref and ref not in done:
+            if live is None:
+                live = set()
+                msid, mbot = main.get('session_id'), coord_bot(proj, conf)
+                if msid and BOT.match(mbot):
+                    try:
+                        with ro(state_db(mbot)) as cdb:
+                            live = {delegation_ref(d) for text, _ in recent_answers(cdb, msid) for d in parse_delegations(text)}
+                    except sqlite3.Error:
+                        live = None
+                if live is None:
+                    return 0                        # cannot tell: never settle on a guess
+            if ref in live:
+                continue                            # still queued: a pass will start it
+        stuck.append((key, int((now - since) // 60)))
+    if not stuck:
+        return 0
+    T = EXT_TEXT.get(lang, EXT_TEXT['fr'])
+
+    def settle(p):
+        for key, mins in stuck:
+            t = (p.get('threads') or {}).get(key)
+            if not isinstance(t, dict) or t.get('run') or t.get('status') not in ('creating', 'active'):
+                continue
+            h = thread_harness(t)
+            try:
+                name = getattr(HX.adapter(h, conf), 'label', '') or h
+            except Exception:
+                name = h
+            t.update(status='error', report_pending=True, harness_block={'state': 'not_started', 'category': 'not_started'},
+                     summary=T['notStarted'].format(h=name, min=mins),
+                     updated_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
+            if t.get('ref'):
+                _finish_delegation(p, t['ref'])     # never started later behind the coordinator's back
+    write_project(pj, settle)
+    for key, mins in stuck:
+        log('%s/%s: fil externe jamais démarré depuis %d min → signalé au coordinateur' % (pid, key, mins))
+    return len(stuck)
 
 
 def external_threads(pid, pj, proj, conf, lang, now, dry):
@@ -1182,6 +1282,9 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
         elif run.get('session_id') and run['session_id'] != (rec.get('harness_session') or {}).get('session_id') and not dry:
             write_project(pj, lambda p, k=key, r=run: (p['threads'][k].setdefault('harness_session', {}).update(session_id=r['session_id'])))
     proj = json.loads(pj.read_text(encoding='utf-8'))
+    # 1b) threads that never started and never will: settled as an error and reported (see STUCK_START_SECONDS)
+    if not dry and stuck_external(pid, pj, proj, conf, lang, now):
+        proj = json.loads(pj.read_text(encoding='utf-8'))
     # 2) queued follow-ups of idle external threads
     for key, rec in list((proj.get('threads') or {}).items()):
         q = rec.get('pending_followups') if isinstance(rec, dict) else None
@@ -1376,7 +1479,7 @@ def external_report(rec, pdir, lang):
     """(state, text) of an external thread's last finished run, for the coordinator report."""
     if HX is None:
         return None
-    if rec.get('harness_block', {}).get('state') == 'harness_unavailable' and not rec.get('run'):
+    if (rec.get('harness_block') or {}).get('state') in ('harness_unavailable', 'not_started') and not rec.get('run'):
         return 'error', rec.get('summary') or ''
     run = HX.load_run(pdir, rec['run']) if rec.get('run') else None
     if not run or run.get('state') not in HX.TERMINAL:
@@ -1559,7 +1662,7 @@ def candidates(pid, proj, conf, lang, settle, now):
                 continue
             state, text = rep
             lab = '%s · %s' % (label(rec['bot'], conf), thread_harness(rec))
-            found.append((mbot, msid, key, report_ref(text), wrap_report(lang, key, rec['bot'], lab, rec.get('title'), state, text, threads_overview(lang, proj.get('threads'), key, conf, now)), state))
+            found.append((mbot, msid, key, report_ref(text), wrap_report(lang, key, rec['bot'], lab, rec.get('title'), state, text, engine_note(lang, proj) + '\n' + threads_overview(lang, proj.get('threads'), key, conf, now)), state))
             continue
         if not isinstance(rec, dict) or not THREAD_KEY.match(key) or not rec.get('session_id'):
             continue
@@ -1594,7 +1697,7 @@ def candidates(pid, proj, conf, lang, settle, now):
             continue
         if state == 'error':
             text = ('Le tour du fil a échoué' if lang == 'fr' else 'The thread turn failed') + ' (%s).' % time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(ended or now))
-        env = wrap_report(lang, key, bot, label(bot, conf), rec.get('title'), state, text, threads_overview(lang, proj.get('threads'), key, conf, now))
+        env = wrap_report(lang, key, bot, label(bot, conf), rec.get('title'), state, text, engine_note(lang, proj) + '\n' + threads_overview(lang, proj.get('threads'), key, conf, now))
         ref = report_ref(text)
         found.append((mbot, msid, key, ref, env, state))
     return found

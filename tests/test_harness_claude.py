@@ -139,14 +139,50 @@ class Command(ClaudeBase):
         self.assertIn('Bash(git push *)', rules(ww, '--disallowedTools'))
         self.assertEqual(ww[ww.index('--permission-mode') + 1], 'acceptEdits')
         self.assertNotIn('bypassPermissions', ' '.join(ww))
-        # read-only project, or git off for the project: nothing pre-approved, push still refused
+        # read-only project, or git off for the project: no git rule pre-approved (only the harmless
+        # utilities), push still refused
         ro = ad.command(m, session_id=sid, resume=False, permission='read-only', git='local')
-        self.assertNotIn('--allowedTools', ro)
+        self.assertFalse([r for r in rules(ro, '--allowedTools') if 'git' in r])
         off = ad.command(m, session_id=sid, resume=False, permission='workspace-write', git='none')
-        self.assertNotIn('--allowedTools', off)
+        self.assertFalse([r for r in rules(off, '--allowedTools') if 'git' in r])
+        self.assertEqual(ww.count('--allowedTools'), 1, 'one allow list')
         self.assertIn('Bash(git push *)', rules(off, '--disallowedTools'))
         self.assertEqual(H.project_git({}), 'local')
         self.assertEqual(H.project_git({'security': {'git': 'none'}}), 'none')
+
+    def test_harmless_utilities_pre_approved_at_every_level(self):
+        """GX10 recette 0.9.5: in « write in the folder » mode, `date` was refused (no one answers a prompt
+        in a background run) and the thread called itself blocked. The harmless utilities go by rule."""
+        import fnmatch
+        ad = self.ad()
+        m, sid = ad.probe(), '11111111-2222-4333-8444-555555555555'
+
+        def rules(argv, flag):
+            out = []
+            for a in argv[argv.index(flag) + 1:] if flag in argv else []:
+                if a.startswith('--'):
+                    break
+                out.append(a)
+            return out
+
+        def hit(rule, cmd):   # Claude Code rule shape: * = any text; « X * » also matches the bare X
+            inner = rule[len('Bash('):-1]
+            return fnmatch.fnmatchcase(cmd, inner) or (inner.endswith(' *') and cmd == inner[:-2])
+
+        for perm in ('read-only', 'workspace-write', 'full'):
+            argv = ad.command(m, session_id=sid, resume=False, permission=perm, git='local')
+            allow, deny = rules(argv, '--allowedTools'), rules(argv, '--disallowedTools')
+            self.assertNotIn('bypassPermissions', ' '.join(argv))
+
+            def ok(cmd):
+                return any(hit(r, cmd) for r in allow) and not any(hit(r, cmd) for r in deny)
+            for cmd in ('date', 'date +%Y-%m-%d', 'date -u +%H:%M:%S', 'date -Iseconds', 'uname -a', 'whoami', 'hostname', 'sleep 2'):
+                self.assertTrue(ok(cmd), '%s should run without a prompt at %s' % (cmd, perm))
+            for cmd in ('date -f /etc/shadow', 'date +%s --file=x', 'date -r secret.txt', 'date -s 2020-01-01', 'date --set=x',
+                        'env', 'printenv', 'sort -o out in', 'jq . ~/.codex/auth.json', 'xargs rm', 'curl x', 'hostname evil',
+                        'python3 -c 1', 'rm -rf /'):
+                self.assertFalse(ok(cmd), '%s must not be pre-approved at %s' % (cmd, perm))
+        self.assertFalse([r for r in H.SAFE_SHELL_RULES if r.startswith('Bash(git')])
 
     def test_denials_become_a_blocked_status_with_the_setting(self):
         run = {'state': 'completed', 'result': {'result': 'Analyse faite.'}, 'denials': 2, 'permission': 'workspace-write',

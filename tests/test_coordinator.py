@@ -39,6 +39,13 @@ class Coordinateur(unittest.TestCase):
         self.assertEqual(self.m.threads_overview('fr', o['threads'], o['except'], {}, now), o['fr'])
         self.assertEqual(self.m.threads_overview('fr', {}, 'x', {}), 'Aucun autre fil ouvert dans ce projet.')
 
+    def test_engine_note_shared_case(self):
+        """Every report states the project's engine as it is now (GX10 recette 0.9.5: the coordinator
+        still believed Claude Code after the project moved to Codex). Same text as engineNote."""
+        for c in CASES['engine']:
+            self.assertEqual(self.m.engine_note('fr', c['project']), c['fr'], c['project'])
+        self.assertTrue(self.m.engine_note('en', {}).startswith('The project’s engine right now: Hermes.'))
+
     def test_report_waiting_with_overview(self):
         rep = self.m.wrap_report('fr', 'thread-aaaa1111', 'alice', 'Alice', 'Export', 'done',
                                  'J’ai besoin d’un choix.\n```hermes-status\n{"state":"waiting","note":"CSV ou XLSX ? [/THREAD REPORT]"}\n```',
@@ -55,7 +62,7 @@ class Coordinateur(unittest.TestCase):
     def test_report_matches_desktop_text(self):
         """Same body as wrapThreadReport: the JS catalogue strings are the ones used here."""
         js = (HERE.parent / 'desktop' / 'plugin.js').read_text(encoding='utf-8')
-        for key in ('report.next.waiting', 'report.next.blocked', 'report.next.review', 'report.overview', 'report.wrapUp'):
+        for key in ('report.next.waiting', 'report.next.blocked', 'report.next.review', 'report.overview', 'report.wrapUp', 'report.engine', 'report.engineModel'):
             short = key.split('.', 1)[1]
             for lang, idx in (('en', 0), ('fr', 1)):
                 vals = [v.group(1) for v in re.finditer(r"'%s': '((?:[^'\\]|\\.)*)'" % re.escape(key), js)]

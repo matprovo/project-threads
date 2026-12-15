@@ -80,6 +80,19 @@ Hermes du coordinateur n'est jamais modifié.
 - Backend : `GET /api/plugins/hermes-projects/harnesses` (lecture du cache), `POST …/harnesses/probe`
   (sondage forcé, aucune tâche lancée).
 
+## Fils et coordinateur toujours à jour (0.9.7)
+
+- **État après une consigne** : un nouveau tour d'un fil externe efface la marque « attend ta réponse »,
+  « bloqué » ou « clos » du tour précédent, comme pour un fil Hermes. Une réponse sans bloc
+  `hermes-status` ne laisse donc plus le fil « bloqué ».
+- **Moteur du projet** : chaque rapport de fil au coordinateur (Desktop ouvert ou fermé) donne le moteur
+  du projet tel qu'il est maintenant, avec son modèle. Le coordinateur ne garde plus l'ancien moteur après
+  un changement fait dans les réglages.
+- **Fil qui ne démarre jamais** : un fil externe affiché « Démarrage… » sans exécution depuis 10 min
+  (`STUCK_START_SECONDS`), dont la consigne ne sera plus lancée (déjà comptée comme remise, ou sortie des
+  dernières réponses du coordinateur que lisent les passes), passe en erreur avec une raison claire et est
+  rapporté au coordinateur. Un fil encore légitimement en file n'est pas touché.
+
 ## Délai entre la délégation et le résultat (0.9.5)
 
 Mesuré sur le GX10 (0.9.4, projet de recette, 7 tours Claude Code le 14 déc.) : le moteur lui-même
@@ -118,7 +131,12 @@ par tour, lancé par la tâche de fond (superviseur), jamais par le Desktop.
   options n'est pas éligible (`run.headless: false`).
 - **Permissions** : `read-only` → `plan`, `workspace-write` → `acceptEdits`, `full` → `auto` ; toujours
   `--permission-prompts none` (personne ne répond à un tour de fond : refus, visibles dans le résultat).
-  Jamais `bypassPermissions`.
+  Jamais `bypassPermissions`. Pré-approuvés par règle à tous les niveaux (0.9.7, `SAFE_SHELL_RULES`) : quelques
+  utilitaires inoffensifs absents du jeu « lecture seule » intégré de Claude Code (`date` sous ses formes
+  d'affichage, `uname`, `whoami`, `id`, `hostname`, `nproc`, `uptime`, `basename`, `dirname`, `printf`,
+  `seq`, `sleep`, `tr`, `true`, `false`). Aucun n'écrit de fichier, ne lit un chemin passé en argument, ne
+  lance un autre programme ni ne touche au réseau ; `date -f/-r/-s` restent refusés. Le reste (tests,
+  `python`, `npm`…) reste refusé hors `full` : c'est de l'exécution de code, pas un utilitaire.
 - **Session** : identifiant imposé à l'avance (`--session-id`), suite du même chantier = `--resume` de la
   même session. Changer de moteur ouvre un nouveau fil lié (`continues_from`).
 - **Annulation** : bouton « Arrêter ce fil » → marqueur `runs/<rid>.cancel` → SIGINT par le superviseur

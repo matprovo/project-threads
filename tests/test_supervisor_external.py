@@ -97,6 +97,42 @@ class External(TS.Supervisor):
         self.assertEqual(argv[argv.index('--resume') + 1], sid)
         self.assertEqual(len(self.proj()['threads']), 1)
 
+    def test_follow_up_clears_blocked_and_reports_carry_the_current_engine(self):
+        """GX10 recette 0.9.5: after a successful instruction the thread stayed « blocked » (the answer had
+        no hermes-status block), and the coordinator still believed the engine of before. A new turn clears
+        the waiting / blocked mark; every report states the project's engine as it is now."""
+        self.directive()
+        self.run_script()
+        self.wait_run()
+        self.run_script()
+        (key, rec), = self.proj()['threads'].items()
+        first = [x for x in self.sent() if '[THREAD REPORT' in x['text']][-1]['text']
+        self.assertIn('Moteur du projet en ce moment : Claude Code.', first)
+        self.coord.execute('INSERT INTO messages (session_id, role, content) VALUES (?,?,?)', ('main-1', 'user', first))
+        self.coord.commit()
+        # the previous turn ended blocked (e.g. a refused command)
+        pj = self.root / 'projects' / 'demo' / 'project.json'
+        p = json.loads(pj.read_text())
+        p['threads'][key]['review'] = 'blocked'
+        # meanwhile the person moved the project to Codex, with a model of their choice
+        p['defaults'] = {**p['defaults'], 'harness': 'codex', 'harness_options': {'codex': {'model': 'gpt-6-astra'}}}
+        pj.write_text(json.dumps(p))
+        self.directive(text=FOLLOW)
+        self.run_script()
+        rec = self.proj()['threads'][key]
+        self.assertEqual(rec['harness'], 'claude-code', 'an open thread keeps its engine')
+        self.assertNotIn('review', rec, 'the new turn clears the blocked mark at once')
+        self.wait_run(2)
+        self.run_script()
+        rec = self.proj()['threads'][key]
+        self.assertEqual(rec['status'], 'idle')
+        self.assertNotIn('review', rec, 'an answer without a status block leaves no stale « blocked »')
+        import test_coordinator as TC
+        self.assertEqual(TC.load().thread_bucket(rec), 'done')
+        last = [x for x in self.sent() if '[THREAD REPORT' in x['text']][-1]['text']
+        self.assertIn('Moteur du projet en ce moment : Codex (modèle gpt-6-astra).', last)
+        self.assertIn('status=done', last)
+
     def _ref(self):
         from importlib import util
         spec = util.spec_from_file_location('retour_x', TS.SCRIPT)
@@ -110,6 +146,54 @@ class External(TS.Supervisor):
         p.setdefault('threads', {})['thread-desk0001'] = {'session_id': None, 'bot': 'alice', 'harness': 'claude-code', 'status': 'creating',
                                                          'title': 'Export', 'summary': 'D\u00e9marrage', 'created_by': 'desktop', 'ref': ref, 'chantier': 'export-csv'}
         pj.write_text(json.dumps(p))
+
+    def _stuck(self, ref, minutes, done=True):
+        self._placeholder(ref)
+        pj = self.root / 'projects' / 'demo' / 'project.json'
+        p = json.loads(pj.read_text())
+        at = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - minutes * 60))
+        p['threads']['thread-desk0001'].update(created_at=at, updated_at=at)
+        if done:   # counted as handed off although nothing started (the 0.9.5 ledger case on hermes-dev)
+            p['main']['delegated_refs'] = list(p['main'].get('delegated_refs') or []) + [ref]
+        pj.write_text(json.dumps(p))
+
+    def test_thread_that_never_starts_is_reported_not_left_in_progress(self):
+        """hermes-dev: « Starting on Claude Code… » for an hour. A thread shown as starting whose directive
+        nobody will start any more ends as an error, with a plain reason, reported to the coordinator."""
+        self.directive(age=3600)
+        ref = self._ref()
+        self._stuck(ref, 60)
+        self.run_script()
+        rec = self.proj()['threads']['thread-desk0001']
+        self.assertEqual((rec['status'], rec['harness_block']['state']), ('error', 'not_started'))
+        self.assertIn('n’a jamais démarré sur Claude Code', rec['summary'])
+        self.assertFalse(rec.get('run'), 'nothing launched behind the coordinator\'s back')
+        self.assertEqual(self.runs(), [])
+        self.run_script()
+        reports = [x for x in self.sent() if '[THREAD REPORT thread=thread-desk0001' in x['text']]
+        self.assertEqual(len(reports), 1)
+        self.assertIn('status=error', reports[0]['text'])
+        self.assertIn('jamais démarré', reports[0]['text'])
+        self.assertNotIn('report_pending', self.proj()['threads']['thread-desk0001'])
+        self.coord.execute('INSERT INTO messages (session_id, role, content) VALUES (?,?,?)', ('main-1', 'user', reports[0]['text']))
+        self.coord.commit()
+        self.run_script()
+        self.assertEqual(len([x for x in self.sent() if '[THREAD REPORT thread=thread-desk0001' in x['text']]), 1, 'reported once')
+
+    def test_queued_or_young_starting_thread_is_left_alone(self):
+        # Young: the Desktop just showed it; nothing to say yet.
+        self._stuck('deadbeef', 3)
+        self.run_script()
+        self.assertEqual(self.proj()['threads']['thread-desk0001']['status'], 'creating')
+        # Old but its directive is still read by the passes: it is started, not failed.
+        self.directive(age=3600)
+        ref = self._ref()
+        self._stuck(ref, 60, done=False)
+        self.run_script()
+        rec = self.proj()['threads']['thread-desk0001']
+        self.assertEqual(rec['status'], 'active')
+        self.assertTrue(rec.get('run'))
+        self.wait_run()
 
     def test_the_thread_the_desktop_already_shows_is_the_one_started(self):
         self.directive()
