@@ -64,6 +64,8 @@ export function preferredHarness(conf, project) { return projectEngine(project);
 export const isExternal = rec => !!rec && typeof rec.harness === 'string' && rec.harness !== NATIVE_HARNESS;
 const ENGINE_LABELS = {'hermes-native': 'Hermes', 'claude-code': 'Claude Code', codex: 'Codex', antigravity: 'Antigravity'};
 export const engineLabel = id => ENGINE_LABELS[id] || String(id || '');
+// Conversation names follow the thread's own engine, even after a project changes engines.
+const speakerName = id => id === 'claude-code' ? 'Claude' : id === 'antigravity' ? 'Gems' : engineLabel(id);
 const externalEngines = () => (SETTINGS.harnesses?.enabled || []).filter(h => h !== NATIVE_HARNESS);
 // Ce que le coordinateur doit savoir des moteurs : un seul, celui du projet, qu'il ne choisit pas.
 // Coordinator rules when the project runs on an external engine: the same protocol without any agent.
@@ -487,7 +489,8 @@ export const MESSAGES = {
     'live.choice.allow_once': 'Allow once', 'live.choice.allow_always': 'Always for this thread', 'live.choice.deny': 'Deny',
     'live.decided.allow': 'Allowed ({by})', 'live.decided.deny': 'Denied ({by})', 'live.notAnswered': 'Not answered (turn ended)',
     'live.byYou': 'by you', 'live.byPolicy': 'by policy', 'live.byTimeout': 'no answer in time',
-    'live.waitingApproval': 'waiting for your approval', 'live.turns': '{n} turns',
+    'live.waitingApproval': 'waiting for your approval', 'live.turn': '1 turn', 'live.turns': '{n} turns',
+    'live.readError': 'Cannot refresh this thread. Retrying… {error}',
     'live.empty': 'No message yet. Write to {engine} below.', 'live.working': '{engine} is working…',
     'live.hint': 'Sent to {engine} right away, in this same session.',
     'live.hintBusy': '{engine} is working: your message waits for the end of this turn, or interrupt it.',
@@ -818,7 +821,7 @@ export const MESSAGES = {
     'deleg.handedShort': 'handed off',
     'deleg.followups': '{n} follow-ups',
     'live.kanban': 'Working on the Kanban: card {id} is {col}',
-    'live.coordinator': '{name} is working now',
+    'live.coordinatorWorking': '{name} is working now',
     'kb.coordTitle': 'Kanban cards cited by {name}',
     'kb.thread': 'Open the thread {title}',
     'kb.noThread': 'no thread',
@@ -1592,7 +1595,8 @@ export const MESSAGES = {
     'live.choice.allow_once': 'Autoriser une fois', 'live.choice.allow_always': 'Toujours pour ce fil', 'live.choice.deny': 'Refuser',
     'live.decided.allow': 'Autorisé ({by})', 'live.decided.deny': 'Refusé ({by})', 'live.notAnswered': 'Sans réponse (tour terminé)',
     'live.byYou': 'par toi', 'live.byPolicy': 'par la règle', 'live.byTimeout': 'pas de réponse à temps',
-    'live.waitingApproval': 'attend ton approbation', 'live.turns': '{n} tours',
+    'live.waitingApproval': 'attend ton approbation', 'live.turn': '1 tour', 'live.turns': '{n} tours',
+    'live.readError': 'Impossible d’actualiser ce fil. Nouvelle tentative en cours… {error}',
     'live.empty': 'Aucun message pour l’instant. Écris à {engine} ci-dessous.', 'live.working': '{engine} travaille…',
     'live.hint': 'Envoyé tout de suite à {engine}, dans cette même session.',
     'live.hintBusy': '{engine} travaille : ton message attend la fin de ce tour, ou interromps-le.',
@@ -1919,7 +1923,7 @@ export const MESSAGES = {
     'deleg.handedShort': 'confié',
     'deleg.followups': '{n} relances',
     'live.kanban': 'Travail sur le Kanban : la carte {id} est {col}',
-    'live.coordinator': '{name} travaille en ce moment',
+    'live.coordinatorWorking': '{name} travaille en ce moment',
     'kb.coordTitle': 'Cartes Kanban citées par {name}',
     'kb.thread': 'Ouvrir le fil {title}',
     'kb.noThread': 'aucun fil',
@@ -2907,7 +2911,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   // (p.ex. un pont distant qui n'expose que certains profils), on choisit un bot réellement exposé.
   // Le projet d'origine (dossier `test` d'une install antérieure) reste verrouillé sur `default`.
   const coordinatorBot = () => isPilot ? COORDINATOR : (state.project?.coordinator_bot || fallbackCoordinator());
-  const coordinatorLabel = () => isPilot ? botLabel(COORDINATOR) : coordinatorName();
+  const coordinatorLabel = () => isPilot ? botLabel(COORDINATOR)
+    : SETTINGS.coordinator_label || SETTINGS.labels[coordinatorBot()] || t('coordinator');
   // Profil Hermes actif au moment d'ouvrir le projet. Il ne choisit RIEN côté sessions : le
   // coordinateur et les fils passent par des routes explicites (host.requestProfile vers
   // coordinator_bot / le bot du fil). Il ne sert qu'à ctx.rest, qui suit le profil actif : on fige
@@ -5292,12 +5297,14 @@ export function ReportCard({report, onOpenThread, defaultOpen = false, record}) 
   const text = report.answer || '';
   const long = text.length > REPORT_FOLD;
   const title = report.title || record?.title || '';
+  const speaker = isExternal(record) ? speakerName(record.harness) : '';
   return jsxs('div', {'data-testid': 'thread-report', 'data-report-key': report.key, 'data-thread': report.key, role: 'group', tabIndex: -1,
-    'aria-label': t('report.row', {title, bot: botLabel(report.bot), status: t('report.status.' + report.status)}), style: {margin: '16px 0 8px'}, children: [
+    'aria-label': t('report.row', {title, bot: speaker || botLabel(report.bot), status: t('report.status.' + report.status)}), style: {margin: '16px 0 8px'}, children: [
+      speaker && !failed ? jsx('div', {style: {...S.caption, ...S.muted, marginBottom: 4}, children: speaker}) : null,
       jsx(ThreadLink, {threadKey: report.key, title, onOpenThread, record, bot: report.bot, tone: failed ? 'bad' : undefined,
         statusKey: failed ? 'error' : record?.status, gist: text ? summarize(text, 400) : t('report.empty'), prs: prLinks(text)}),
       jsxs('div', {'data-testid': 'report-body', style: {marginTop: 4}, children: [
-        failed ? jsx('div', {style: {...S.caption, color: TONE_COLOR.bad}, children: t('report.meta', {bot: botLabel(report.bot), status: t('report.status.error')})}) : null,
+        failed ? jsx('div', {style: {...S.caption, color: TONE_COLOR.bad}, children: t('report.meta', {bot: speaker || botLabel(report.bot), status: t('report.status.error')})}) : null,
         text ? jsx('div', {'data-testid': 'report-answer', children: jsx(Markdown, {text: long && !open ? text.slice(0, REPORT_FOLD).trimEnd() + '…' : text})})
           : jsx('div', {style: {...S.caption, ...S.muted}, children: t('report.empty')}),
         long ? jsx(Ghost, {icon: open ? 'chevron-up' : 'chevron-down', 'aria-expanded': open, onClick: () => setOpen(v => !v), style: {marginTop: 2}, children: t(open ? 'report.hide' : 'report.show')}) : null]})]});
@@ -5908,7 +5915,7 @@ function ProjectOverview({p, onOpen}) {
     jsx('summary', {style: {cursor: 'pointer', color: 'var(--ui-text-secondary)', padding: '2px 0'}, children: t('overview.summary', {n: urgent.length})}),
     jsx('section', {'aria-label': t('overview.title'), children: jsxs('div', {style: {...S.col, gap: 4}, children: [
       jsx('span', {style: S.small, children: t('overview.running', {n: threads.filter(([k, r]) => liveBucket(p, k, r) === 'running').length})}),
-      p.state.views?.main?.running ? jsxs('span', {'data-testid': 'coordinator-live', style: {...S.small, display: 'inline-flex', alignItems: 'center', gap: 4}, children: [jsx(Dot, {tone: 'warn'}), t('live.coordinator', {name: p.coordinatorLabel})]}) : null,
+      p.state.views?.main?.running ? jsxs('span', {'data-testid': 'coordinator-live', style: {...S.small, display: 'inline-flex', alignItems: 'center', gap: 4}, children: [jsx(Dot, {tone: 'warn'}), t('live.coordinatorWorking', {name: p.coordinatorLabel})]}) : null,
       (a => jsx('span', {'data-testid': 'overview-autonomy', title: t('autonomy.desc.' + a.level), style: {...S.small, ...S.muted}, children: t('autonomy.current', {level: t('autonomy.' + a.level)}) + ' · ' + t({project: 'autonomy.fromProject', install: 'autonomy.fromInstall', default: 'autonomy.fromDefault'}[a.from])}))(effectiveAutonomy(p.state.project)),
       ...urgent.map(([k,r]) => jsx(ThreadRow,{rec:r,onOpen:()=>onOpen(k)},k)),
       // Les fils ne se créent jamais à la main : on écrit au coordinateur, qui délègue et ouvre le fil.
@@ -7054,7 +7061,9 @@ export function ExternalThreadView({p, k, onBack, setNotice}) {
       declared ? jsxs('div', {'data-testid': 'run-declared', style: {display: 'flex', gap: 4, alignItems: 'flex-start'}, children: [
         jsx(Dot, {tone: DECLARED_TONE[declared.state], title: t('ext.decl.' + declared.state)}),
         jsx('span', {children: declared.note ? t('ext.declared', {state: t('ext.decl.' + declared.state), note: declared.note}) : t('ext.decl.' + declared.state)})]}) : null,
-      shown ? jsx('div', {'data-testid': 'run-result', children: jsx(Markdown, {text: shown})}) : null,
+      shown ? jsxs('div', {children: [
+        jsx('div', {style: {...S.caption, ...S.muted}, children: speakerName(rec?.harness)}),
+        jsx('div', {'data-testid': 'run-result', children: jsx(Markdown, {text: shown})})]}) : null,
       ...(rec?.pending_followups || []).filter(x => x && typeof x.task === 'string').map((x, i) =>
         jsxs('div', {'data-testid': 'ext-queued', style: {...S.muted, whiteSpace: 'pre-wrap', borderLeft: '2px solid var(--ui-stroke-secondary)', paddingLeft: 8}, children: [
           jsx('div', {style: S.caption, children: x.from === 'person' ? t('ext.queuedYou') : t('ext.queuedCoord')}), x.task]}, x.ref || i)),
@@ -7159,13 +7168,17 @@ function LiveApproval({row, onDecide}) {
       : jsx('div', {'data-testid': 'live-approval-outcome', style: {...S.caption, ...S.muted, marginTop: 4},
           children: resolved ? t('live.decided.' + (String(resolved.decision).startsWith('allow') ? 'allow' : 'deny'), {by: resolved.by === 'policy' ? t('live.byPolicy') : resolved.by === 'timeout' ? t('live.byTimeout') : t('live.byYou')}) : t('live.notAnswered')})]});
 }
-function LiveRow({row, engine, onDecide}) {
+function LiveRow({row, speaker, coordinator, streaming, onDecide}) {
   const d = row.data || {};
   const label = txt => jsx('div', {style: {...S.muted, ...S.caption, marginBottom: 4}, children: txt});
   switch (row.kind) {
-    case 'user.message': return jsxs('div', {'data-testid': 'live-user', style: {margin: '18px 0 6px'}, children: [label(d.from === 'person' ? t('live.you') : t('live.coordinator')),
+    case 'user.message': return jsxs('div', {'data-testid': 'live-user', style: {margin: '18px 0 6px'}, children: [label(d.from === 'person' ? t('live.you') : coordinator || t('live.coordinator')),
       jsx('div', {style: {whiteSpace: 'pre-wrap', overflowWrap: 'anywhere'}, children: d.text})]});
-    case 'text': return jsxs('div', {'data-testid': 'live-text', style: {margin: '6px 0'}, children: [jsx(Markdown, {text: row.text})]});
+    case 'text': {
+      const text = streaming ? liveText(row.text).text : stripDelegations(row.text);
+      return text ? jsxs('div', {style: {margin: '14px 0 6px'}, children: [
+        label(speaker), jsx('div', {'data-testid': 'live-text', children: jsx(Markdown, {text})})]}) : null;
+    }
     case 'thought': return jsxs('details', {style: {margin: '4px 0', ...S.caption, ...S.muted}, children: [jsx('summary', {style: {cursor: 'pointer'}, children: t('live.thought')}),
       jsx('div', {style: {whiteSpace: 'pre-wrap'}, children: row.text})]});
     case 'tool': return jsx(LiveTool, {tool: row.tool});
@@ -7173,8 +7186,8 @@ function LiveRow({row, engine, onDecide}) {
     case 'plan': return jsxs('div', {style: {margin: '6px 0', ...S.small}, children: [label(t('live.plan')),
       ...(d.entries || []).map((x, i) => jsx('div', {style: x.status === 'completed' ? {...S.muted, textDecoration: 'line-through'} : null, children: (x.status === 'in_progress' ? '▸ ' : '· ') + x.content}, i))]});
     case 'progress': return jsx('div', {'data-testid': 'live-progress', style: {margin: '4px 0', ...S.caption, ...S.muted}, children: t('live.progress', {summary: d.summary}) + (d.percent != null ? ' (' + d.percent + ' %)' : '')});
-    case 'question': return jsxs('div', {'data-testid': 'live-question', style: {margin: '8px 0', padding: '6px 10px', borderLeft: '2px solid var(--ui-accent, var(--ui-stroke-secondary))', ...S.small}, children: [label(t('live.question')), d.question]});
-    case 'result.submitted': return jsxs('div', {'data-testid': 'live-result', style: {margin: '8px 0', ...S.small}, children: [label(t('live.result')), jsx(Markdown, {text: String(d.result?.summary || d.summary || '')})]});
+    case 'question': return jsxs('div', {'data-testid': 'live-question', style: {margin: '8px 0', padding: '6px 10px', borderLeft: '2px solid var(--ui-accent, var(--ui-stroke-secondary))', ...S.small}, children: [label(speaker + ' · ' + t('live.question')), d.question]});
+    case 'result.submitted': return jsxs('div', {'data-testid': 'live-result', style: {margin: '8px 0', ...S.small}, children: [label(speaker + ' · ' + t('live.result')), jsx(Markdown, {text: stripDelegations(d.result?.summary || d.summary)})]});
     case 'mode': return jsx('div', {style: {...S.caption, ...S.muted}, children: t('live.modeForced', {mode: d.mode})});
     case 'error': return jsx('div', {role: 'alert', style: {margin: '6px 0', ...S.small, color: 'var(--ui-text-danger, var(--ui-text-secondary))'}, children: d.message});
     case 'end': return jsx('div', {'data-testid': 'live-end', style: {margin: '6px 0', ...S.caption, ...S.muted}, children: RUN_STATES.includes(row.state) ? t('ext.st.' + row.state) : row.state});
@@ -7184,16 +7197,18 @@ function LiveRow({row, engine, onDecide}) {
 export function LiveThreadView({p, k, onBack, setNotice}) {
   const rec = p.record(k);
   const [data, setData] = useState({runs: [], queue: [], thread: null});
+  const [readError, setReadError] = useState('');
   const [tick, setTick] = useState(0);
   const seen = useRef({}), runsRef = useRef({}), order = useRef([]);
   const engine = engineLabel(rec?.harness);
-  useEffect(() => { seen.current = {}; runsRef.current = {}; order.current = []; setData({runs: [], queue: [], thread: null}); }, [k]);
+  useEffect(() => { setReadError(''); seen.current = {}; runsRef.current = {}; order.current = []; setData({runs: [], queue: [], thread: null}); }, [k]);
   const current = order.current.length ? runsRef.current[order.current[order.current.length - 1]]?.run : null;
   const busy = !!current && LIVE_BUSY.includes(current.state);
   useEffect(() => {
     let off = false;
     p.liveEvents(k, seen.current).then(out => {
       if (off || !out) return;
+      setReadError('');
       for (const r of out.runs || []) {
         const id = r.run?.id;
         if (!id) continue;
@@ -7205,7 +7220,7 @@ export function LiveThreadView({p, k, onBack, setNotice}) {
         seen.current[id] = Math.max(maxSeen, ...fresh.map(e => e.seq || 0));
       }
       setData({runs: order.current.map(id => runsRef.current[id]), queue: out.queue || [], thread: out.thread || null});
-    }).catch(e => { if (!off) setNotice(e.message || String(e)); });
+    }).catch(e => { if (!off) setReadError(e.message || String(e)); });
     const timer = setTimeout(() => setTick(x => x + 1), busy ? 1000 : 4000);
     return () => { off = true; clearTimeout(timer); };
   }, [k, tick]);
@@ -7220,12 +7235,14 @@ export function LiveThreadView({p, k, onBack, setNotice}) {
       jsxs('div', {style: {...S.col, flex: 1}, children: [
         jsx('strong', {style: {fontSize: 13, fontWeight: 600}, children: rec?.title || t('row.thread')}),
         jsx('span', {'data-testid': 'live-meta', style: {...S.small, ...S.muted}, children: [engine, current?.model, branch, state === 'waiting_approval' ? t('live.waitingApproval') : (RUN_STATES.includes(state) ? t('ext.st.' + state) : ''),
-          meta.turns ? t('live.turns', {n: meta.turns}) : '', meta.cost].filter(Boolean).join(' · ')})]}),
+          meta.turns === 1 ? t('live.turn') : meta.turns ? t('live.turns', {n: meta.turns}) : '', meta.cost].filter(Boolean).join(' · ')})]}),
       busy ? jsx(Ghost, {icon: 'debug-stop', onClick: () => p.liveInterrupt(k).then(() => setTick(x => x + 1)).catch(e => setNotice(e.message)), children: t('thread.stop')}) : null]}),
     jsx('div', {'data-selectable-text': 'true', [TEXT_SCOPE]: '', style: {flex: 1, overflowY: 'auto', minHeight: 0, ...SELECTABLE, ...CONVERSATION_SCOPE}, children:
       jsxs('div', {style: {...S.column, padding: '8px 24px 24px', fontSize: 'var(--conversation-text-font-size, 0.8125rem)', lineHeight: 'var(--conversation-line-height, 1.125rem)'}, children: [
-        rows.length ? null : jsx('p', {style: {...S.muted, ...S.caption, marginTop: 40, textAlign: 'center'}, children: t('live.empty', {engine})}),
-        ...rows.map(row => jsx(LiveRow, {row, engine, onDecide: decide}, row.key)),
+        readError ? jsx('div', {role: 'alert', style: S.small, children: t('live.readError', {error: readError})}) : null,
+        rows.length || readError ? null : jsx('p', {style: {...S.muted, ...S.caption, marginTop: 40, textAlign: 'center'}, children: t('live.empty', {engine})}),
+        ...rows.map(row => jsx(LiveRow, {row, speaker: speakerName(rec?.harness), coordinator: p.coordinatorLabel,
+          streaming: busy && current.id === row.run, onDecide: decide}, row.key)),
         busy && state !== 'waiting_approval' ? jsx('div', {role: 'status', style: {...S.caption, ...S.muted, margin: '8px 0'}, children: t('live.working', {engine})}) : null,
         ...(data.queue || []).map((x, i) => jsxs('div', {'data-testid': 'live-queued', style: {...S.muted, whiteSpace: 'pre-wrap', borderLeft: '2px solid var(--ui-stroke-secondary)', paddingLeft: 8, margin: '6px 0'}, children: [
           jsx('div', {style: S.caption, children: x.from === 'person' ? t('ext.queuedYou') : t('ext.queuedCoord')}), x.task]}, x.ref || i))]})}),

@@ -209,7 +209,7 @@ test('live thread (acp): streamed text, tool diff, approval buttons, queue, inte
     liveInterrupt:async()=>({canceled:true})};
   const v=render(React.createElement(mod.LiveThreadView,{p,k:'thread-x',onBack(){},setNotice(){}}));
   await waitFor(()=>assert.equal(v.getAllByTestId('live-text')[0].textContent,'Bonjour Mathieu'));
-  assert.match(v.getByTestId('live-meta').textContent,/fixture · claude-test · threads\/x-export · attend ton approbation · 1 tours/);
+  assert.match(v.getByTestId('live-meta').textContent,/fixture · claude-test · threads\/x-export · attend ton approbation · 1 tour$/);
   assert.match(v.getByTestId('live-tool').textContent,/a\.js \+1 −0/);
   assert.ok(v.getByText('Toujours pour ce fil'));
   fireEvent.click(v.getByText('Autoriser une fois'));
@@ -304,4 +304,65 @@ test('bound Claude delegation without placeholder wakes the supervisor and disco
     assert.equal(await p.pollExternal(),false);
     assert.equal(count(),before,'only reread the finished project and coordinator history');
   }finally{p.dispose();}
+});
+
+test('conversation names follow the saved engine and hide status envelopes only in answers', async () => {
+  const status='\n\n```hermes-status\n{"state":"done","note":"internal"}\n```';
+  const code='```json\n{"visible":true}\n```';
+  try {
+    for (const lang of ['fr','en']) for (const [harness,name] of [['claude-code','Claude'],['codex','Codex'],['antigravity','Gems']]) {
+      mod.setLocale(lang);
+      const rec={bot:'default',harness,transport:'acp',title:'Calcul',status:'idle'};
+      const p={record:()=>rec,coordinatorLabel:'Jarvis',liveEvents:async()=>({runs:[{
+        run:{id:'r1',state:'completed'},events:[
+          {seq:1,kind:'user.message',data:{text:'Calculate',from:'coordinator'}},
+          {seq:2,kind:'message.delta',data:{text:'4055'+status.slice(0,12)}},
+          {seq:3,kind:'message.delta',data:{text:status.slice(12)}},
+          {seq:4,kind:'user.message',data:{text:'Show JSON',from:'person'}},
+          {seq:5,kind:'message.delta',data:{text:code+status}}
+        ]}]})};
+      const v=render(React.createElement(mod.LiveThreadView,{p,k:'thread-x',onBack(){},setNotice(){}}));
+      await waitFor(()=>assert.equal(v.getAllByTestId('live-text').length,2));
+      assert.equal(v.getAllByTestId('live-text')[0].textContent,'4055');
+      assert.match(v.getAllByTestId('live-text')[1].textContent,/visible/);
+      assert.equal(v.getAllByText(name).length,2);
+      assert.ok(v.getByText('Jarvis'));
+      assert.ok(v.getByText(mod.t('live.you')));
+      assert.doesNotMatch(v.container.textContent,/internal|hermes-status|\{name\}/);
+      assert.match(mod.t('live.coordinatorWorking',{name:'Jarvis'}),/Jarvis/);
+      assert.doesNotMatch(mod.t('live.coordinator'),/\{name\}/);
+      cleanup();
+      const r=render(React.createElement(mod.ReportCard,{record:rec,report:{key:'thread-x',title:'Calcul',bot:'default',status:'done',answer:'4055'}}));
+      assert.ok(r.getByText(name));
+      assert.ok(r.getByText('4055'));
+      assert.match(r.getByTestId('thread-report').getAttribute('aria-label'),new RegExp(name));
+      cleanup();
+    }
+  } finally {cleanup();mod.setLocale('fr');}
+});
+
+test('a configured coordinator name overrides the selected profile label', () => {
+  const p=mod.createProjects(sdk.host,fixture().ctx,undefined,{id:'demo'});
+  try {
+    mod.applySettings({labels:{default:'Jarvis'}});
+    assert.equal(p.coordinatorLabel,'Jarvis');
+    mod.applySettings({labels:{default:'Jarvis'},coordinator_label:'Chef'});
+    assert.equal(p.coordinatorLabel,'Chef');
+  } finally {p.dispose();mod.applySettings(null);}
+});
+
+test('a transient events 404 stays local and clears when the thread recovers', async () => {
+  let attempts=0;
+  const notices=[];
+  const p={record:()=>({harness:'codex',transport:'acp',title:'Calcul'}),liveEvents:async()=>{
+    if (!attempts++) throw Error('404 Not Found');
+    return {runs:[{run:{id:'r1',state:'completed'},events:[{seq:1,kind:'message.delta',data:{text:'4055'}}]}]};
+  }};
+  const v=render(React.createElement(mod.LiveThreadView,{p,k:'thread-x',onBack(){},setNotice:x=>notices.push(x)}));
+  try {
+    await waitFor(()=>assert.match(v.getByRole('alert').textContent,/404 Not Found/));
+    await waitFor(()=>assert.equal(v.getByTestId('live-text').textContent,'4055'),{timeout:6500});
+    assert.equal(v.queryByRole('alert'),null);
+    assert.deepEqual(notices,[]);
+  } finally {cleanup();}
 });
