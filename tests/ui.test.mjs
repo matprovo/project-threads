@@ -2124,8 +2124,14 @@ test('ACP: fold a delivered report only after a matching final reply, keep the s
   }
   v.rerender(draw([envelope(),{role:'user',content:'Message suivant'},response]));
   assert.ok(v.getByTestId('report-answer'));
+  v.rerender(draw([response,envelope()]));
+  assert.ok(v.getByTestId('report-answer'),'a reply before a report is not its answer');
+  v.rerender(draw([envelope('done','Premier résultat'),envelope(),response]));
+  assert.equal(v.getAllByTestId('report-answer').length,1);
+  assert.equal(v.getByTestId('report-answer').textContent,'Premier résultat');
+  v.rerender(delivered());
   v.rerender(draw([envelope(),response],{...record,status:'active'}));
-  assert.ok(v.getByTestId('report-answer'));
+  assert.equal(v.queryByTestId('report-answer')?.textContent,undefined,'a private follow-up must not reopen a delivered report');
   v.rerender(draw([envelope('done','4055'),{role:'assistant',content:title+' : 4055.'}]));
   assert.equal(v.queryByTestId('report-answer'),null);
   v.unmount();

@@ -5298,7 +5298,8 @@ const REPORT_FOLD = 700;
 // Collapse only a finished ACP source whose result is quoted in the adjacent
 // saved reply. Keep the original available for review and every uncertain case open.
 function quotedReport(report, record, next) {
-  if (record?.transport !== 'acp' || record.status !== 'idle' || report.status !== 'done' ||
+  // The thread may now be active again for an unrelated private follow-up.
+  if (record?.transport !== 'acp' || report.status !== 'done' ||
       !report.answer || !report.title || next?.role !== 'assistant') return false;
   const reply = stripDelegations(textOf(next));
   if (!reply.includes(report.title)) return false;
