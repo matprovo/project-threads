@@ -98,6 +98,9 @@ test('approval: the request appears in the journal, the person allows once', asy
   assert.equal(readRun(runPath).state, 'waiting_approval');
   assert.deepEqual(req.data.choices, ['allow_once', 'allow_always', 'deny']);
   assert.equal(req.data.policy, 'ask');
+  const external = await call(runner.sock, 'POST', '/approvals', {project_dir:pdir, run_id:id,
+    request_id:req.data.request_id, decision:'allow_once', by:'coordinator'});
+  assert.equal(external.status,403);
   const a = await call(runner.sock, 'POST', '/approvals', {project_dir: pdir, run_id: id, request_id: req.data.request_id, decision: 'allow_once'});
   assert.equal(a.status, 200);
   const run = await done(runPath);

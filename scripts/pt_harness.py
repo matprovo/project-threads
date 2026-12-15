@@ -180,7 +180,7 @@ def project_harness(project) -> dict:
         'permission': _level(security.get('permission')),
         'network': security.get('network') if security.get('network') in ('none', 'any') else 'any',
         'data': security.get('data') if security.get('data') in ('local-only', 'any') else 'any',
-        'approvals': security.get('approvals') if security.get('approvals') in ('human', 'policy') else 'policy',
+        'approvals': security.get('approvals') if security.get('approvals') in ('human', 'policy', 'coordinator') else 'policy',
         'on_unavailable': security.get('on_unavailable') if security.get('on_unavailable') in ON_UNAVAILABLE else '',
         'agent_prefs': {b: v['harness'] for b, v in prefs.items()
                         if BOT.match(str(b)) and isinstance(v, dict) and isinstance(v.get('harness'), str) and HARNESS_ID.match(v['harness'])},
@@ -266,7 +266,7 @@ def security_gaps(project, manifest) -> list[str]:
         gaps.append('network')
     if p['data'] == 'local-only' and caps.get('model.local') is not True:
         gaps.append('data')
-    if p['approvals'] == 'human' and caps.get('approvals.delegated') is not True:
+    if p['approvals'] in ('human', 'coordinator') and caps.get('approvals.delegated') is not True:
         gaps.append('approvals')
     return gaps
 

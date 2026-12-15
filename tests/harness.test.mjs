@@ -529,3 +529,15 @@ test('a send during an in-flight read queues a single immediate refresh', async 
     assert.equal(maxInflight,1);
   } finally {cleanup();}
 });
+
+test('coordinator diagnostic opt-in and pending human card are distinct', () => {
+  assert.equal(mod.cleanHarnessPolicy({security:{approvals:'coordinator'}}).security.approvals,'coordinator');
+  assert.equal(mod.cleanHarnessPolicy({}).security.approvals,'');
+  const info={state:'waiting_approval',events:[]};
+  const emit=(name,id='p')=>info.events.push({kind:'permission.'+name,data:{request_id:id}});
+  emit('request'); assert.equal(mod.needsHumanApproval(info),true);
+  emit('consulting'); assert.equal(mod.needsHumanApproval(info),false);
+  emit('request','other'); assert.equal(mod.needsHumanApproval(info),true);
+  emit('resolved','other'); assert.equal(mod.needsHumanApproval(info),false);
+  emit('human'); assert.equal(mod.needsHumanApproval(info),true);
+});

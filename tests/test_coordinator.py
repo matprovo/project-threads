@@ -26,6 +26,24 @@ class Coordinateur(unittest.TestCase):
     def setUpClass(cls):
         cls.m = load()
 
+    def test_only_new_uninterrupted_diagnostic_decision_counts(self):
+        import sqlite3
+        db = sqlite3.connect(':memory:')
+        db.executescript("""
+            CREATE TABLE session_admissions (seq INTEGER, target_session_id TEXT, status TEXT, outcome TEXT);
+            CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, finish_reason TEXT);
+            INSERT INTO session_admissions VALUES (2,'main','terminal','completed');
+            INSERT INTO messages VALUES (2,'main','user','question',NULL),(3,'main','assistant','ALLOW ONCE ref','stop');
+        """)
+        def check(seq=1, expected='ALLOW ONCE ref'):
+            return self.m.diagnostic_reply(db, 'main', seq, 1, 'question', expected)
+        self.assertTrue(check())
+        self.assertFalse(check(2))
+        self.assertFalse(check(expected='ALLOW ONCE other'))
+        db.execute("INSERT INTO messages VALUES(4,'main','user','another turn',NULL)")
+        self.assertFalse(check())
+        db.close()
+
     def test_parse_and_review_shared_cases(self):
         for c in CASES['parse']:
             self.assertEqual(self.m.parse_thread_status(c['text']), c['out'], c['text'])

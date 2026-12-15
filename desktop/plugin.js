@@ -83,7 +83,7 @@ export function coordinatorEngines(project, bots, coord = '') {
 // Politique de moteurs d'un projet, validée avant écriture (mêmes valeurs que scripts/pt_harness.py
 // project_harness). allowed = null : tous les moteurs activés globalement ; Hermes Native y est toujours.
 export const PROJECT_SECURITY = Object.freeze({permission: ['read-only', 'workspace-write', 'full'], network: ['none', 'any'], data: ['local-only', 'any'],
-  approvals: ['human', 'policy'], git: ['local', 'none'], on_unavailable: ['ask', 'next', 'fail']});
+  approvals: ['human', 'policy', 'coordinator'], git: ['local', 'none'], on_unavailable: ['ask', 'next', 'fail']});
 // Same rules as MODEL_RE / EFFORT_RE in scripts/pt_harness.py.
 export const ENGINE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}$/;
 export const ENGINE_EFFORT_RE = /^[a-z][a-z0-9-]{1,23}$/;
@@ -1211,6 +1211,9 @@ export const MESSAGES = {
     'pe.data.any': 'Local or cloud',
     'pe.approvals.human': 'Always a person',
     'pe.approvals.policy': 'Engine policy',
+    'pe.approvals.coordinator': 'Coordinator for diagnostics',
+    'pe.diagnostics': 'For shared Claude Code threads only. The coordinator can approve one exact diagnostic at a time. Other requests need your decision in the thread.',
+    'live.byCoordinator': 'by the coordinator',
     'pe.git': 'Local git (branch, commit) in the working folder',
     'pe.git.local': 'Allowed',
     'pe.git.none': 'Refused',
@@ -2319,6 +2322,9 @@ export const MESSAGES = {
     'pe.data.any': 'Local ou cloud',
     'pe.approvals.human': 'Toujours une personne',
     'pe.approvals.policy': 'Politique du moteur',
+    'pe.approvals.coordinator': 'Coordinateur pour les diagnostics',
+    'pe.diagnostics': 'Fils partagés de Claude Code uniquement. Le coordinateur peut autoriser un diagnostic précis une seule fois. Les autres demandes attendent ta décision dans le fil.',
+    'live.byCoordinator': 'par le coordinateur',
     'pe.git': 'Git local (branche, commit) dans le dossier de travail',
     'pe.git.local': 'Autorisé',
     'pe.git.none': 'Refusé',
@@ -2970,7 +2976,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     // project.json can stay unchanged for the entire permission prompt. Keep only the run ID.
     api.runInfo(key).then(info => {
       if (disposed || closing || record(key)?.run !== rec.run || info?.id !== rec.run || info.thread !== key) return;
-      const current = info.state === 'waiting_approval' ? rec.run : null;
+      const current = needsHumanApproval(info) ? rec.run : null;
       if ((state.approvals?.[key] || null) === current) return;
       state.approvals = {...state.approvals, [key]: current};
       emit();
@@ -6696,7 +6702,7 @@ export function SettingsEngines({ctx, p, setNotice}) {
   const running = threads.filter(r => r.status === 'active' || r.status === 'creating').length;
   const seg = (k, label) => jsxs('label', {style: {...S.field, flexDirection: 'row', alignItems: 'center', gap: 8}, children: [jsx('span', {style: {flex: 1}, children: label}),
     jsx(Choice, {'aria-label': label, value: sec[k], style: {width: 'auto'}, onChange: e => { setSaved(''); setSec(x => ({...x, [k]: e.target.value})); }, children: [
-      jsx('option', {value: '', children: t('pe.inherit')}, ''), ...PROJECT_SECURITY[k].map(v => jsx('option', {value: v, children: t('pe.' + k + '.' + v)}, v))]})]});
+      jsx('option', {value: '', children: t('pe.inherit')}, ''), ...PROJECT_SECURITY[k].filter(v => v !== 'coordinator' || def === 'claude-code' || sec[k] === v).map(v => jsx('option', {value: v, children: t('pe.' + k + '.' + v)}, v))]})]});
   const changed = def !== current;
   const saved0 = (project.defaults?.harness_options || {})[def] || {};
   const [opt, setOpt] = useState({});
@@ -6741,6 +6747,8 @@ export function SettingsEngines({ctx, p, setNotice}) {
     jsxs('section', {'aria-label': t('pe.security'), style: {...S.col, gap: 8}, children: [
       jsx(SectionLabel, {style: {padding: '4px 0'}, children: t('pe.security')}),
       seg('permission', t('pe.permission')), seg('network', t('pe.network')), seg('data', t('pe.data')), seg('approvals', t('pe.approvals')),
+      sec.approvals === 'coordinator' ? jsxs('div', {style: {...S.small, ...S.muted}, children: [
+        t('pe.diagnostics'), jsx('div', {children: jsx('code', {children: '/usr/bin/getconf LONG_BIT · /usr/bin/getconf PAGESIZE · /usr/bin/uname -m · /usr/bin/date -u'})})]}) : null,
       def !== NATIVE_HARNESS ? seg('git', t('pe.git')) : null,
       def !== NATIVE_HARNESS ? jsx('p', {'data-testid': 'pe-git-hint', style: {...S.small, ...S.muted, margin: 0}, children: t('pe.gitHint')}) : null,
       jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.securityHint')})]}),
@@ -7298,7 +7306,7 @@ function LiveApproval({row, onDecide}) {
       jsx(Button, {size: 'sm', variant: c === 'deny' ? 'ghost' : (c === 'allow_once' ? 'default' : 'secondary'), ...ND, style: NO_DRAG,
         onClick: () => onDecide(row.run, req.request_id, c), children: t('live.choice.' + c)}, c))})
       : jsx('div', {'data-testid': 'live-approval-outcome', style: {...S.caption, ...S.muted, marginTop: 4},
-          children: resolved ? t('live.decided.' + (String(resolved.decision).startsWith('allow') ? 'allow' : 'deny'), {by: resolved.by === 'policy' ? t('live.byPolicy') : resolved.by === 'timeout' ? t('live.byTimeout') : t('live.byYou')}) : t('live.notAnswered')})]});
+          children: resolved ? t('live.decided.' + (String(resolved.decision).startsWith('allow') ? 'allow' : 'deny'), {by: resolved.by === 'coordinator' ? t('live.byCoordinator') : resolved.by === 'policy' ? t('live.byPolicy') : resolved.by === 'timeout' ? t('live.byTimeout') : t('live.byYou')}) : t('live.notAnswered')})]});
 }
 // Conversation look of the native Threads panel: instructions (coordinator, person) in rounded bubbles
 // on the right, the engine's answers on the left without background, long ones folded.
@@ -7899,6 +7907,21 @@ export function decisionQuestion(raw) {
 export function decisionChoices(question) {
   const pair = /(?:^|[:：])\s*«?([\p{L}\p{N}][\p{L}\p{N} .’-]{0,31}?)»?\s+(?:ou|or)\s+«?([\p{L}\p{N}][\p{L}\p{N} .’-]{0,31}?)»?\s*\?$/iu.exec(question);
   return pair && pair[1] !== pair[2] ? [pair[1], pair[2]] : [];
+}
+
+// The runner is already asking the coordinator. Avoid flashing a human
+// decision card unless there is another request, a fallback, or incomplete data.
+export function needsHumanApproval(info) {
+  if (info?.state !== 'waiting_approval') return false;
+  const active = new Map();
+  for (const e of info.events || []) {
+    const id = e.data?.request_id;
+    if (!id) continue;
+    if (e.kind === 'permission.request' || e.kind === 'permission.human') active.set(id, true);
+    if (e.kind === 'permission.consulting' && active.has(id)) active.set(id, false);
+    if (e.kind === 'permission.resolved') active.delete(id);
+  }
+  return !active.size || [...active.values()].some(Boolean);
 }
 
 function activeApprovals(p, key, rec) {

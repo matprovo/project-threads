@@ -109,16 +109,27 @@ export class ApprovalBroker {
       };
       const timer = setTimeout(() => finish('timeout', 'timeout'), this.timeoutMs);
       timer.unref?.();
-      this.pending.set(requestId, {finish, timer, runId: ctx.runId, policy, choices});
+      const ticket = {finish, timer, runId: ctx.runId, policy, choices};
+      this.pending.set(requestId, ticket);
+      if (policy !== 'ask' || !ctx.consult || this.pendingFor(ctx.runId).length !== 1) return;
+      let review;
+      try { review = ctx.consult(requestId); } catch { return; }
+      if (!review) return;
+      ctx.emit('permission.consulting', {request_id: requestId});
+      Promise.resolve(review).catch(() => false).then(ok => {
+        if (this.pending.get(requestId) !== ticket) return; // person, timeout or cancellation won
+        if (ok === true && this.pendingFor(ctx.runId).length === 1) finish('allow_once', 'coordinator');
+        else ctx.emit('permission.human', {request_id: requestId});
+      });
     });
   }
 
   /** The person's answer from the thread chat. `decision` in allow_once | allow_always | deny. */
-  decide(requestId, decision, by = 'person') {
+  decide(requestId, decision) {
     const p = this.pending.get(requestId);
     if (!p) return {ok: false, error: 'unknown_or_answered'};
     if (!p.choices.includes(decision)) return {ok: false, error: 'not_offered'};
-    p.finish(decision, by);
+    p.finish(decision, 'person');
     return {ok: true};
   }
 

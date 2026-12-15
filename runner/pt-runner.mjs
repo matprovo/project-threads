@@ -23,6 +23,7 @@ import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {AcpSession, AcpError} from './lib/acp.mjs';
+import {consultDiagnostic} from './lib/diagnostics.mjs';
 import {ApprovalBroker} from './lib/broker.mjs';
 import {RunWriter, Store, TERMINAL, RUN_ID, nowIso, readJson} from './lib/store.mjs';
 import {redact} from './lib/normalize.mjs';
@@ -186,6 +187,7 @@ export class Runner {
       state: 'starting', instance: this.instance});
     const entry = t || {harness: b.harness, acp: null, token: null, idleTimer: null};
     if (b.harness === 'claude-code') entry.binding = identityFor.get(b).binding;
+    entry.sender = b.from; // refresh on every turn, including a private follow-up on a warm session
     entry.run = writer;
     clearTimeout(entry.idleTimer);
     this.threads.set(key, entry);
@@ -212,6 +214,8 @@ export class Runner {
         const w = entry.run;
         if (!w) return Promise.resolve({outcome: {outcome: 'cancelled'}});
         return this.broker.request(params, {runId: w.run.id, thread: key, emit: (k, d) => w.event(k, d),
+          consult: requestId => consultDiagnostic({entry, writer: w, root: this.root, env: this.env,
+            script: path.join(SCRIPTS, 'project-retour.py'), params, requestId}),
           setState: s => { if (!TERMINAL.has(w.run.state)) w.save({state: s}); }});
       }});
     entry.acp = acp;  // _turn must close it even if opening the requested session fails.
@@ -331,7 +335,8 @@ export class Runner {
     const t = this.findRun(b);
     if (!t) return {status: 404, body: {error: 'not_running'}};
     if (!this.broker.pendingFor(t.run.run.id).includes(b.request_id)) return {status: 404, body: {error: 'unknown_or_answered'}};
-    const r = this.broker.decide(String(b.request_id), String(b.decision), b.by === 'coordinator' ? 'coordinator' : 'person');
+    if (b.by != null && b.by !== 'person') return {status: 403, body: {error: 'person_only'}};
+    const r = this.broker.decide(String(b.request_id), String(b.decision));
     return {status: r.ok ? 200 : 409, body: r};
   }
 

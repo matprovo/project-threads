@@ -2350,9 +2350,48 @@ def log(msg):
         pass
 
 
+def diagnostic_reply(db, sid, seq, last_id, prompt, expected):
+    # No searching history for a magic phrase. Only the exact, fresh, uninterrupted
+    # coordinator exchange counts. Tool use, extra turns and uncertainties go to the person.
+    if latest_turn(db, sid)[0] != 'done' or turn_seq(db, sid) <= seq:
+        return False
+    rows = db.execute('SELECT role,content,finish_reason FROM messages WHERE session_id=? AND id>? ORDER BY id LIMIT 3',
+                      (sid, last_id)).fetchall()
+    return (len(rows) == 2 and rows[0][:2] == ('user', prompt) and rows[1][0] == 'assistant'
+            and rows[1][2] in ('stop', 'end_turn') and (rows[1][1] or '').strip() == expected)
+
+
+def review_diagnostic(q):
+    """One consultation from the local ACP runner. No authority to approve a request here."""
+    bot, sid, ref, cmd = (q.get(k) for k in ('bot', 'session', 'request', 'command'))
+    if (not all(isinstance(v, str) for v in (bot, sid, ref, cmd)) or not BOT.fullmatch(bot)
+            or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,150}', sid) or not re.fullmatch(r'p-[0-9a-f]{12}', ref)
+            or cmd not in ('/usr/bin/getconf LONG_BIT', '/usr/bin/getconf PAGESIZE', '/usr/bin/uname -m', '/usr/bin/date -u')):
+        return False
+    en = settings(data_root()).get('language') == 'en'
+    expected = ('ALLOW ONCE ' if en else 'AUTORISER UNE FOIS ') + ref
+    prompt = (f'Claude Code requests {cmd} for the current task. The project delegates one-time local diagnostic '
+              f'decisions to you. If appropriate and within scope, reply exactly "{expected}". Otherwise reply '
+              f'"ASK USER {ref}". No tools, execution or delegation. The runner checks the decision.'
+              if en else
+              f'Claude Code demande {cmd} pour le mandat en cours. Le projet te délègue la décision pour ce diagnostic '
+              f'local ponctuel. Si la commande est justifiée et conforme au mandat, réponds exactement « {expected} ». '
+              f'Sinon réponds « À LA PERSONNE {ref} ». Aucun outil, exécution ou délégation. Le runner vérifie ta décision.')
+    with ro(state_db(bot)) as db:
+        if latest_turn(db, sid)[0] != 'done':
+            return False
+        seq = turn_seq(db, sid)
+        last_id = db.execute('SELECT MAX(id) FROM messages WHERE session_id=?', (sid,)).fetchone()[0]
+    if not last_id or not seq or send_to_coordinator(bot, sid, prompt, timeout=60)[0] != 0:
+        return False
+    with ro(state_db(bot)) as db:
+        return diagnostic_reply(db, sid, seq, last_id, prompt, expected)
+
+
 def main(argv=None):
     global LOG
     ap = argparse.ArgumentParser(description='Thread reports to the coordinator (Project Threads).')
+    ap.add_argument('--review-diagnostic', action='store_true', help=argparse.SUPPRESS)
     ap.add_argument('--dry-run', action='store_true')
     ap.add_argument('--settle', type=float, default=90.0)
     ap.add_argument('--inbox-settle', type=float, default=60.0)
@@ -2362,6 +2401,11 @@ def main(argv=None):
                     help='seconds to wait for a running pass instead of skipping (kicks and finished turns)')
     ap.add_argument('--new-thread-settle', type=float, default=NEW_THREAD_SETTLE)
     a = ap.parse_args(argv)
+    if a.review_diagnostic:
+        q = json.loads(sys.stdin.read(2048))
+        if not a.dry_run and isinstance(q, dict) and review_diagnostic(q):
+            print(q['request'])
+        return 0
     root = data_root()
     LOG = root / 'retour.log'
     if not a.dry_run and root.is_dir():
@@ -2399,13 +2443,13 @@ def prewarm_engines(root):
         log('pré-détection des moteurs non faite (%s)' % e)
 
 
-def send_to_coordinator(mbot, msid, env):
+def send_to_coordinator(mbot, msid, env, timeout=900):
     with tempfile.NamedTemporaryFile('w', encoding='utf-8', suffix='.txt', delete=False) as f:
         f.write(env)
         qpath = f.name
     cmd = hermes_cmd() + ([] if mbot == 'default' else ['-p', mbot]) + ['chat', '--resume', msid, '--query-file', qpath, '--oneshot', '-Q']
     try:
-        r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900, text=True)
+        r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout, text=True)
         code, err = r.returncode, (r.stderr or '')[-400:]
     except (OSError, subprocess.TimeoutExpired) as e:
         code, err = -1, str(e)
