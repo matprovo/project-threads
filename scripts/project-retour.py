@@ -748,6 +748,9 @@ def already_reported(db, session_id, key, ref):
 # A single pass at a time across the install: supervisor.lease (data root) names the live holder. A
 # second pass started while one is still running (slow send, overlapping cron ticks) does nothing.
 LEASE_FILE, STATUS_FILE, LEASE_SECONDS = 'supervisor.lease', 'supervisor.status.json', 300
+LEASE_POLL = 0.5
+# A pass may hold the lease for minutes (a report is a coordinator turn): a finished turn waits for it.
+ON_EXIT_WAIT_LEASE = 600
 INFLIGHT_SECONDS = 600          # a delegation claimed by someone (Desktop or a pass) is theirs for this long
 EXT_STARTS_PER_PASS = 4        # external-engine directives started per project and pass (concurrency still applies)
 NEW_THREAD_SETTLE = 180.0       # an open Desktop creates a thread within seconds: only older directives here
@@ -1117,7 +1120,10 @@ def _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, session_id=
     workdir = proj.get('workdir') if isinstance(proj.get('workdir'), str) and proj.get('workdir') else str(pj.parent)
     rec = (proj.get('threads') or {}).get(key) or {}
     perm = (res or {}).get('permission') or rec.get('permission') or HX.effective_permission(conf, proj, rec.get('bot'))
-    return HX.start(pj.parent, ad, st.get('manifest') or {}, thread=key, bot=rec.get('bot') or '', prompt=prompt,
+    # When the turn ends, the wrapper starts this project's pass at once (settle + report), instead of
+    # the run waiting minutes, finished, for the next cron pass.
+    on_exit = [sys.executable, str(Path(__file__).resolve()), '--once-project', pid, '--wait-lease', str(int(ON_EXIT_WAIT_LEASE))]
+    return HX.start(pj.parent, ad, st.get('manifest') or {}, thread=key, bot=rec.get('bot') or '', prompt=prompt, on_exit=on_exit,
                     cwd=workdir, permission=perm, session_id=session_id, mandate=mandate,
                     model=rec.get('harness_model'), effort=rec.get('harness_effort'), git=HX.project_git(proj))
 
@@ -2216,20 +2222,45 @@ def main(argv=None):
     ap.add_argument('--inbox-settle', type=float, default=60.0)
     ap.add_argument('--no-inbox', action='store_true')
     ap.add_argument('--once-project')
+    ap.add_argument('--wait-lease', type=float, default=0.0,
+                    help='seconds to wait for a running pass instead of skipping (kicks and finished turns)')
     ap.add_argument('--new-thread-settle', type=float, default=NEW_THREAD_SETTLE)
     a = ap.parse_args(argv)
     root = data_root()
     LOG = root / 'retour.log'
-    if not a.dry_run and root.is_dir() and not acquire_lease(root, time.time()):
-        log('passe précédente encore en cours : rien à faire')
-        return 0
+    if not a.dry_run and root.is_dir():
+        deadline = time.monotonic() + max(0.0, min(a.wait_lease, 900.0))
+        while not acquire_lease(root, time.time()):
+            if time.monotonic() >= deadline:
+                log('passe précédente encore en cours : rien à faire')
+                return 0
+            time.sleep(LEASE_POLL)
     summary = {'started_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'threads_started': 0, 'version': plugin_version()}
     try:
-        return _pass(a, root, summary)
+        rc = _pass(a, root, summary)
+        if not a.once_project and not a.dry_run:
+            prewarm_engines(root)
+        return rc
     finally:
         if not a.dry_run:
             summary['finished_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
             release_lease(root, summary)
+
+
+def prewarm_engines(root):
+    """Cron pass only: re-probe the enabled external engines (`--version`, `auth status`, `--help`, a few
+    seconds of CLI start-up each) BEFORE their cached status gets stale, so a delegation never pays
+    for the probe. The status stays at most STATUS_MAX_AGE old, as before: the billing and sign-in
+    guards still run on a fresh probe, just off the critical path."""
+    if HX is None:
+        return
+    try:
+        conf = settings(root)
+        if not [h for h in HX.harness_settings(conf).get('enabled') or [] if h != HX.NATIVE]:
+            return
+        HX.availability(conf, root, max_age=HX.STATUS_MAX_AGE / 2)
+    except Exception as e:                                # never fails the pass
+        log('pré-détection des moteurs non faite (%s)' % e)
 
 
 def _pass(a, root, summary):
