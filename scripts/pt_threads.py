@@ -11,8 +11,7 @@ One logic for every writer, under the same flock as the plugin backend and the s
   drain()  called by the runner at the end of every turn (`pt_threads.py drain --pdir P --thread K`):
            the next queued message, if any. Desktop open or closed, nothing waits for the 2-minute pass.
 
-The coordinator only gets a one-line note of what the person wrote directly (report_mode "summary",
-person_notes), never the transcript.
+Only delegated turns are sent back to the coordinator. Direct messages stay in the thread.
 """
 from __future__ import annotations
 
@@ -21,6 +20,7 @@ import fcntl
 import json
 import os
 import sys
+import subprocess
 import time
 import uuid
 from pathlib import Path
@@ -29,7 +29,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pt_harness as HX  # noqa: E402
 
 QUEUE_MAX = 5
-NOTE_MAX = 3
 TEXT_MAX = 20000
 NATIVE = HX.NATIVE
 
@@ -42,11 +41,6 @@ class ThreadError(Exception):
 
 def now_iso() -> str:
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
-
-
-def summarize(text: str, n: int = 160) -> str:
-    t = ' '.join(str(text or '').split())
-    return t if len(t) <= n else t[:n - 1] + '…'
 
 
 def _settings(root: Path) -> dict:
@@ -112,6 +106,12 @@ def _account_first(pdir: Path, key: str) -> None:
         _account(pdir, key, rec)
 
 
+def _owes_report(proj, rec):
+    # Do not replace the delegated run id with a follow-up before the report is durable.
+    return bool((proj.get('main') or {}).get('session_id') and rec.get('report_pending')
+                and rec.get('report_mode') != 'summary')
+
+
 def _busy(pdir: Path, rec: dict) -> dict | None:
     run = HX.load_run(pdir, rec['run']) if rec.get('run') else None
     return run if run and run.get('state') not in HX.TERMINAL else None
@@ -139,15 +139,13 @@ def _start(pdir: Path, proj: dict, key: str, rec: dict, text: str, sender: str, 
     rec['run'] = run['id']
     rec['runs'] = ((rec.get('runs') or []) + [run['id']])[-50:]
     rec['status'] = 'error' if run.get('state') in HX.TERMINAL else 'active'
-    rec['report_pending'] = True
+    rec['report_pending'] = sender == 'coordinator'
+    rec['report_turn'] = run['id']
     rec['updated_at'] = now_iso()
     if rec.get('review') in ('awaiting_input', 'blocked'):
         rec.pop('review')                                 # the thread got its answer
-    if sender == 'person':
-        rec['report_mode'] = 'summary'
-        rec['person_notes'] = ((rec.get('person_notes') or []) + [summarize(text)])[-NOTE_MAX:]
-    else:
-        rec.pop('report_mode', None)
+    rec.pop('report_mode', None)
+    rec.pop('person_notes', None)
     return run
 
 
@@ -170,7 +168,7 @@ def send(pdir: Path, key: str, text: str, sender: str = 'person', interrupt: boo
         _account(pdir, key, rec)
         busy = _busy(pdir, rec)
         q = rec.get('pending_followups') if isinstance(rec.get('pending_followups'), list) else []
-        if busy or q:
+        if busy or q or _owes_report(lk.proj, rec):
             if any(isinstance(x, dict) and x.get('ref') == ref for x in q):
                 return {'queued': True, 'duplicate': True, 'position': [x.get('ref') for x in q].index(ref) + 1}
             if len(q) >= QUEUE_MAX:
@@ -210,6 +208,8 @@ def drain(pdir: Path, key: str, conf: dict | None = None) -> dict:
             return {'sent': False, 'why': e.code}
         if _busy(pdir, rec):
             return {'sent': False, 'why': 'busy'}
+        if _owes_report(lk.proj, rec):
+            return {'sent': False, 'why': 'report_pending'}
         q = [x for x in (rec.get('pending_followups') or []) if isinstance(x, dict) and isinstance(x.get('task'), str)]
         if not q:
             return {'sent': False, 'why': 'empty'}
@@ -261,6 +261,26 @@ def thread_events(pdir: Path, rec: dict, since: dict | None = None, limit_runs: 
                                    for x in (rec.get('pending_followups') or []) if isinstance(x, dict)]}
 
 
+def _settle_finished(pdir, key):
+    """Runner completion hook only. Never wait for a supervisor while holding the project lock."""
+    try:
+        with _Locked(pdir) as lk:
+            project = lk.proj
+            rec = (project.get('threads') or {}).get(key) or {}
+            # A fast first turn can finish before the supervisor saves the run id.
+            # Its lease protects that write. Never hold the file lock waiting for the lease.
+            if (not (project.get('main') or {}).get('session_id') or project.get('paused')
+                    or rec.get('transport') != 'acp' or _busy(pdir, rec)):
+                return
+        # Use the same lease, delivery checks and native chat path as a scheduled pass.
+        # No executable or argument list from the engine, socket client or run record.
+        subprocess.run([sys.executable, '-I', str(Path(__file__).with_name('project-retour.py')),
+                        '--once-project', pdir.name, '--no-inbox', '--wait-lease', '600'],
+                       stdin=subprocess.DEVNULL, check=False)
+    except (OSError, ValueError):
+        return  # The scheduled supervisor remains the fallback.
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     sub = ap.add_subparsers(dest='cmd', required=True)
@@ -271,8 +291,9 @@ def main(argv=None) -> int:
     if a.cmd == 'drain':
         pdir = Path(a.pdir).resolve()
         root = Path(os.environ.get('HERMES_PROJECTS_HOME') or (Path.home() / 'hermes-projects')).resolve()
-        if pdir.parent.parent != root:
+        if pdir.parent != root / 'projects':
             return 2
+        _settle_finished(pdir, a.thread)
         res = drain(pdir, a.thread)
         try:
             with open(root / 'runner.log', 'a', encoding='utf-8') as f:

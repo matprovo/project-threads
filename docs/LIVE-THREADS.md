@@ -98,8 +98,8 @@ Desktop ──HTTP──> plugin backend ──Unix socket──> runner (pt-run
 - **Coordinator**: the thread can call three tools of the `project-threads` MCP server the runner gives
   it: `report_progress`, `ask_coordinator` (the question reaches the coordinator with the thread's
   report; the answer comes back through the same workstream), `submit_result` (summary, files changed,
-  tests run, risks, open questions). What you write directly reaches the coordinator as a one-line note,
-  never as a transcript.
+  tests run, risks, open questions). Direct messages and their replies stay in the thread.
+  Each delegated turn has its own report identity, even when two answers are identical.
 
 ## Restarts
 
@@ -127,6 +127,7 @@ for connection diagnostics or as evidence of a Hermes-bound identity.
 ## Limits (0.10.0)
 
 - Claude Code only. Codex and Antigravity are not on the runner yet.
-- A new thread starts at the supervisor's next pass (up to 2 minutes); after that, messages are immediate.
+- Desktop requests a project supervisor pass on delegation. The runner requests a pass at the end
+  of a turn before draining queued messages. A scheduled pass covers a busy coordinator or a missed wake-up.
 - The coordinator is not notified while a thread waits for an approval; the thread shows it.
-- Several queued messages sent during one turn are reported to the coordinator together at the end.
+- A queued message waits for the preceding delegated result to be acknowledged by the supervisor.

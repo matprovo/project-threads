@@ -53,7 +53,7 @@ await import(%s);
 """ % json.dumps(FAKE_AGENT.as_uri()))
         source = """
 import {Runner} from %s;
-const r = new Runner({drainCmd:null});
+const r = new Runner();
 Object.assign(r.adapters['claude-code'], {command:process.execPath, args:[%s]});
 r.reconcile();
 await r.listen();
@@ -61,7 +61,7 @@ process.on('SIGTERM', async () => {await r.close(); process.exit(0);});
 """ % (json.dumps(RUNNER.as_uri()), json.dumps(str(test_adapter)))
 
         def start():
-            env = dict(os.environ, ANTHROPIC_API_KEY='must-not-pass', CLAUDE_CONFIG_DIR='/wrong',
+            env = dict(self.env, ANTHROPIC_API_KEY='must-not-pass', CLAUDE_CONFIG_DIR='/wrong',
                        CLAUDE_CODE_OAUTH_TOKEN='must-not-pass')
             proc = subprocess.Popen([NODE, '--input-type=module', '-e', source], cwd=root, env=env)
             def stop():
@@ -111,7 +111,8 @@ get_provider_profile(key).auth_handler('add', SimpleNamespace(api_key=str(folder
             return wait(lambda: (r if (r := H.load_run(pdir, rid)) and r['state'] in H.TERMINAL else None))
         r = done(rec['run'])
         self.assertEqual(r['state'], 'completed', r)
-        self.assertEqual(self.run_script(), 0)
+        # No manual second supervisor pass. The runner must cause a report on completion.
+        wait(lambda: self.sent() and not self.proj()['threads'][key].get('report_pending'))
         reports = [msg for msg in self.sent() if '[THREAD REPORT' in msg['text']]
         self.assertEqual(len(reports), 1, self.proj()['threads'][key])
         self.assertEqual(reports[0]['argv'][:3], ['chat', '--resume', 'main-1'])
@@ -124,6 +125,18 @@ get_provider_profile(key).auth_handler('add', SimpleNamespace(api_key=str(folder
         second = done(PT.send(pdir, key, 'history?', 'person')['run'])
         self.assertEqual(second['session_id'], r['session_id'])
         self.assertEqual(second['result']['result'], 'prompts in this session: 2')
+        wait(lambda: self.proj()['threads'][key]['status'] == 'idle')
+        self.assertEqual(len(self.sent()), 1, 'the direct message must stay in the thread')
+        # A new delegated turn may have exactly the same answer. Its report must still arrive once.
+        again = PT.send(pdir, key, 'PT-BRIDGE-TEST', 'coordinator', ref='repeat-result')
+        third = done(again['run'])
+        self.assertEqual(third['session_id'], r['session_id'])
+        wait(lambda: len(self.sent()) == 2 and not self.proj()['threads'][key].get('report_pending'))
+        self.assertIn('PT-BRIDGE-RESULT', self.sent()[1]['text'])
+        self.assertNotIn('history?', self.sent()[1]['text'])
+        self.assertNotEqual(self.sent()[0]['text'].splitlines()[0], self.sent()[1]['text'].splitlines()[0])
+        self.assertEqual(self.run_script(), 0)
+        self.assertEqual(len(self.sent()), 2)
         before = (pj.read_bytes(), sorted(H.runs_dir(pdir).iterdir()))
         for email, reason in [('b@example.invalid', 'mismatch'), ('', 'unavailable')]:
             login(email)

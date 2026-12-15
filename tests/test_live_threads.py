@@ -134,8 +134,9 @@ class LiveThreads(unittest.TestCase):
         self.assertEqual(r2['result']['result'], 'prompts in this session: 2')
         rec = self.rec()
         self.assertEqual(rec['harness_session']['session_id'], r1['session_id'])
-        self.assertEqual(rec['report_mode'], 'summary')
-        self.assertEqual(rec['person_notes'], ['history?'])
+        self.assertFalse(rec['report_pending'], 'a private turn cannot be forwarded')
+        self.assertNotIn('person_notes', rec)
+        self.assertEqual(rec['report_turn'], r2['id'])
         tv = PT.thread_events(self.pdir, rec)
         self.assertEqual([x['run']['id'] for x in tv['runs']], [r1['id'], r2['id']])
         since = {x['run']['id']: x['run']['last_event_seq'] for x in tv['runs']}

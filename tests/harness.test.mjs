@@ -278,3 +278,30 @@ test('Claude ACP and legacy threads remain readable and refuse a follow-up witho
     }finally{p.dispose();cleanup();}
   }
 });
+
+test('bound Claude delegation without placeholder wakes the supervisor and discovers a fast completed run',async()=>{
+  const binding='b'.repeat(64);
+  const f=fixture(SETTINGS,{bots:['alice'],defaults:{harness:'claude-code',claude_binding:binding}});
+  Object.assign(sdk.host,f.h);
+  const p=mod.createProjects(sdk.host,f.ctx);
+  try{
+    await p.load();await p.openMain();await p.send('main','Salut');
+    const d={chantier:'export',title:'Export',task:'Corrige.'};
+    const count=()=>f.calls.filter(c=>c[1]==='prompt.submit'||c[1]==='session.create').length;
+    const before=count();
+    f.emit({type:'message.complete',session_id:p.state.views.main.runtime,profile:'default',seq:5,
+      payload:{text:'```hermes-delegate\n'+JSON.stringify(d)+'\n```'}});
+    await until(()=>f.calls.some(c=>c[1]==='POST'&&c[2]==='/projects/test/supervisor/kick'),4000);
+    assert.equal(Object.keys(p.state.project.threads).length,0);
+    const pj=JSON.parse(f.files['project.json'].text);
+    const ref=mod.delegationRef(d);
+    pj.main.delegated_refs=[ref];
+    pj.threads['thread-fast']={ref,status:'idle',harness:'claude-code',transport:'acp',claude_binding:binding,
+      run:'r-111111111111',summary:'Complete',bot:'default'};
+    f.files['project.json']={name:'project.json',text:JSON.stringify(pj),sha256:'complete'};
+    assert.equal(await p.pollExternal(),true);
+    assert.equal(p.record('thread-fast').summary,'Complete');
+    assert.equal(await p.pollExternal(),false);
+    assert.equal(count(),before,'only reread the finished project and coordinator history');
+  }finally{p.dispose();}
+});

@@ -2930,7 +2930,10 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   // The answer of the kick is kept (state.kick): when this backend has no kick route (not reloaded since
   // 0.9.4), the thread view says honestly that the background task starts it at its next pass.
   let kickTimer = null, kickRetries = [];
-  const waitingExternal = () => Object.values(state.project?.threads || {}).some(r => r && isExternal(r) && ((r.status === 'creating' && !r.run) || (r.pending_followups || []).length));
+  // Bound Claude threads have no Desktop placeholder. Watch the directive until the
+  // supervisor records it, including when the complete turn falls between two polls.
+  const pendingClaude = new Set();
+  const waitingExternal = () => pendingClaude.size > 0 || Object.values(state.project?.threads || {}).some(r => r && isExternal(r) && ((r.status === 'creating' && !r.run) || (r.pending_followups || []).length));
   function kickOnce() {
     return rest('/projects/' + projectId + '/supervisor/kick', {method: 'POST', body: {}})
       .then(r => { if (r?.started || r?.reason === 'recent') state.kick = {ok: true, at: Date.now()}; else if (r?.reason) state.kick = {ok: false, reason: r.reason, at: Date.now()}; emit(); })
@@ -3506,6 +3509,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         const existing = shown || openChantier || pendingChantier?.[1];
         const binding = existing ? existing.claude_binding : state.project.defaults?.claude_binding;
         if (intended === 'claude-code' && binding && (!route || route === intended)) {
+          pendingClaude.add(ref);
           noteDelegation({bot: coordinatorBot(), title: d.title, verifying: true});
           kickSupervisor();
         } else noteDelegation({bot: coordinatorBot(), title: d.title, error: t('cc.binding')});
@@ -3905,7 +3909,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     pollExternal: () => {
       const watched = r => supervisorTurn(r) || (isExternal(r) && (r.report_pending || ['creating','active'].includes(r.status) || r.pending_followups?.length));
       const keys = Object.keys(state.project?.threads || {}).filter(k => record(k) && watched(record(k)));
-      if (disposed || !qualified || !keys.length) return Promise.resolve(false);
+      if (disposed || !qualified || (!keys.length && !pendingClaude.size)) return Promise.resolve(false);
       const run = queue.then(async () => {
         const f = await rest('/projects/' + projectId + '/files/project.json');
         if (!f || typeof f.text !== 'string' || f.text === state.files['project.json']?.text) return false;
@@ -3917,11 +3921,13 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       });
       queue = run.catch(() => {});
       return run.then(async changed => {
-        if (changed && !disposed) {
+        if (!disposed) {
+          const accepted = doneRefs().filter(ref => pendingClaude.delete(ref));
+          if (!changed && !accepted.length) return false;
           const finished = keys.filter(k => record(k) && !watched(record(k)));
           // The supervisor already sent the report. Reread the durable sessions,
           // outside the write queue, without submitting another prompt.
-          if (finished.length) await Promise.all([...finished, 'main'].map(k => {
+          if (finished.length || accepted.length) await Promise.all([...finished, 'main'].map(k => {
             if (state.views[k] && record(k)?.session_id && !state.busy[k] && !state.views[k].running)
               return refresh(k).catch(() => {});
           }));
@@ -4628,6 +4634,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     },
     dispose() {
       if (disposed) return;
+      clearTimeout(kickTimer);
+      kickRetries.forEach(clearTimeout);
       disposed = true; onEvent(); leases.forEach(f => f()); leases.clear(); subscribers.clear();
       // Never interrupts, deletes, archives, or changes a model on teardown.
     }

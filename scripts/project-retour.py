@@ -752,7 +752,7 @@ def settle_thread(proj, key, state, answer=''):
     r.pop('report_pending', None)
     r.pop('relaunched_at', None)
     r.pop('relaunch_seq', None)
-    r.pop('report_mode', None)                            # the person's direct notes went in this report
+    r.pop('report_mode', None)
     r.pop('person_notes', None)
     if r.get('status') in ('creating', 'active'):
         r['status'] = 'error' if state == 'error' else 'idle'
@@ -1184,7 +1184,11 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
         if run['state'] in HX.TERMINAL and not dry:
             def settle(p, k=key, r=run):
                 t = p['threads'][k]
+                if t.get('run') != r['id']:
+                    return  # a newer live turn already owns this thread
                 t['status'] = EXT_RUN_STATUS.get(r['state'], 'error')
+                if t.get('transport') == 'acp' and t.get('report_mode') == 'summary':
+                    t['report_pending'] = False  # legacy private follow-up
                 t['run_state'] = r['state']
                 t['harness_session'] = {'harness': r['harness'], 'session_id': r.get('session_id'), 'version': r.get('harness_version')}
                 if r.get('error'):
@@ -1457,6 +1461,8 @@ def external_report(rec, pdir, lang):
     """(state, text) of an external thread's last finished run, for the coordinator report."""
     if HX is None:
         return None
+    if rec.get('transport') == 'acp' and rec.get('report_mode') == 'summary':
+        return None  # never forward a legacy private note
     if rec.get('harness_block', {}).get('state') == 'harness_unavailable' and not rec.get('run'):
         return 'error', rec.get('summary') or ''
     run = HX.load_run(pdir, rec['run']) if rec.get('run') else None
