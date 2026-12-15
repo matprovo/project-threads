@@ -713,6 +713,9 @@ test('création de projet : le moteur se choisit dans le formulaire (Native + mo
   assert.equal(sel.value, 'hermes-native');
   fireEvent.change(sel, {target: {value: 'claude-code'}});
   await waitFor(() => assert.equal(got, 'claude-code'));
+  assert.match(v.container.textContent,/cannot bind/);
+  fireEvent.change(sel, {target: {value: 'hermes-native'}});
+  assert.doesNotMatch(v.container.textContent,/cannot bind/);
   v.unmount();
   const bodies = [];
   const ctx = {rest: async (path, o) => { bodies.push(o.body); return {project: o.body.id}; }};

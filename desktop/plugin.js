@@ -6653,6 +6653,7 @@ function EnginePill({ctx, p, engine, open, onToggle, onClose, setNotice}) {
     jsx(Pill, {testid: 'engine-pill', label, aria: t('eng.aria', {engine: harnessLabel(engine)}), expanded: open, onClick: onToggle}),
     jsx(Popover, {open, onClose, width: 340, children: jsxs('div', {'data-testid': 'engine-pop', style: {padding: 12, ...S.col, gap: 8}, children: [
       jsx('p', {style: {...S.small, margin: 0, color: 'var(--ui-text-secondary)'}, children: t('eng.what', {engine: harnessLabel(engine)})}),
+      engine === 'claude-code' ? jsx(Note, {tone: 'warn', children: t('cc.binding')}) : null,
       jsx(EngineModel, {ctx, harness: engine, value: cur, onChange: v => { setOk(''); setCur(c => ({...c, ...v})); }}),
       jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [
         jsx(Button, {size: 'sm', ...ND, style: NO_DRAG, 'data-testid': 'engine-save', disabled: cur.model === (saved.model || '') && cur.effort === (saved.effort || ''), onClick: save, children: t('save')}),
@@ -7462,6 +7463,7 @@ export function NewProjectEngine({value, onChange, disabled}) {
     jsxs('label', {style: S.field, children: [t('gallery.engine'),
       jsx(Choice, {'aria-label': t('gallery.engine'), 'data-testid': 'new-project-engine', value: value || def, disabled, onChange: e => onChange(e.target.value),
         children: choices.map(h => jsx('option', {value: h, children: harnessLabel(h)}, h))})]}),
+    (value || def) === 'claude-code' ? jsx(Note, {tone: 'warn', children: t('cc.binding')}) : null,
     jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: choices.length > 1 ? t('gallery.engineHint') : t('gallery.engineOnlyNative')})]});
 }
 export async function createProject(ctx, name, workdir = '', engine = '') {
