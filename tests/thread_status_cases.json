@@ -27,5 +27,12 @@
     },
     "except": "thread-aaaa1111",
     "fr": "Où en sont les autres fils du projet :\n- Base de données (Bob) · Attend ta réponse\n- Bloqué (Bob) · Bloqué"
-  }
+  },
+  "engine": [
+    {"project": {}, "fr": "Moteur du projet en ce moment : Hermes. Tout nouveau fil tourne dessus ; un fil déjà ouvert garde le sien. Si tu as lu autre chose plus tôt, c’est ce réglage qui compte."},
+    {"project": {"defaults": {"harness": "codex", "harness_options": {"codex": {"model": "gpt-6-astra"}, "claude-code": {"model": "opus"}}}}, "fr": "Moteur du projet en ce moment : Codex (modèle gpt-6-astra). Tout nouveau fil tourne dessus ; un fil déjà ouvert garde le sien. Si tu as lu autre chose plus tôt, c’est ce réglage qui compte."},
+    {"project": {"defaults": {"harness": "claude-code", "harness_options": {"codex": {"model": "gpt-6-astra"}}}}, "fr": "Moteur du projet en ce moment : Claude Code. Tout nouveau fil tourne dessus ; un fil déjà ouvert garde le sien. Si tu as lu autre chose plus tôt, c’est ce réglage qui compte."},
+    {"project": {"defaults": {"harness": "codex", "harness_options": {"codex": {"model": "bad model; rm"}}}}, "fr": "Moteur du projet en ce moment : Codex. Tout nouveau fil tourne dessus ; un fil déjà ouvert garde le sien. Si tu as lu autre chose plus tôt, c’est ce réglage qui compte."},
+    {"project": {"defaults": {"harness": "Not An Id"}}, "fr": "Moteur du projet en ce moment : Hermes. Tout nouveau fil tourne dessus ; un fil déjà ouvert garde le sien. Si tu as lu autre chose plus tôt, c’est ce réglage qui compte."}
+  ]
 }

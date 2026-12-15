@@ -16,7 +16,7 @@ const KICK_DEBOUNCE_MS = 1000, KICK_RETRY_MS = [6000, 15000, 40000];
 // While an external thread starts or runs, project.json is reread this often (the supervisor writes the
 // run, its end and the result there; the Desktop used to see them only at its next own write).
 export const EXTERNAL_POLL_MS = 3000;
-export const VERSION = '0.9.5';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.9.7';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -320,6 +320,8 @@ export const MESSAGES = {
     'report.next.blocked': 'The thread is blocked: {note} Unblock it if you can: give it the missing information or another approach (same “chantier”), or delegate the missing piece to another allowed bot. If only the person can unblock it (an access, a sign-in, a decision, an irreversible step), tell them exactly what to do, in one sentence.',
     'report.next.review': 'The thread says its deliverable is ready for review: {note} Apply the project autonomy policy to it (for example, merge it yourself when the policy allows it and CI is green). Otherwise tell the person what to review, with the link.',
     'report.noNote': '(no detail given)',
+    'report.engine': 'The project’s engine right now: {engine}. Every new thread runs on it; a thread already open keeps its own. If you read otherwise earlier, this setting is what counts.',
+    'report.engineModel': '{engine} (model {model})',
     'report.overview': 'Where the other threads of the project stand:',
     'report.overviewNone': 'No other thread is open in this project.',
     'report.state.running': 'In progress',
@@ -1386,6 +1388,8 @@ export const MESSAGES = {
     'report.next.blocked': 'Le fil est bloqué : {note} Débloque-le si tu peux : donne-lui l’information manquante ou une autre approche (même « chantier »), ou délègue la pièce manquante à un autre bot autorisé. Si seule la personne peut le débloquer (un accès, une connexion, une décision, une étape irréversible), dis-lui exactement quoi faire, en une phrase.',
     'report.next.review': 'Le fil indique que son livrable est prêt pour revue : {note} Applique-lui la politique d’autonomie du projet (par exemple, fusionne toi-même quand la politique le permet et que la CI est verte). Sinon, dis à la personne quoi réviser, avec le lien.',
     'report.noNote': '(aucun détail donné)',
+    'report.engine': 'Moteur du projet en ce moment : {engine}. Tout nouveau fil tourne dessus ; un fil déjà ouvert garde le sien. Si tu as lu autre chose plus tôt, c’est ce réglage qui compte.',
+    'report.engineModel': '{engine} (modèle {model})',
     'report.overview': 'Où en sont les autres fils du projet :',
     'report.overviewNone': 'Aucun autre fil ouvert dans ce projet.',
     'report.state.running': 'En cours',
@@ -2576,6 +2580,16 @@ export function threadsOverview(threads, exceptKey, nowMs = Date.now()) {
   if (!rows.length) return t('report.overviewNone');
   return t('report.overview') + '\n' + rows.map(([, r]) => '- ' + String(r.title || '').replace(/[\r\n]/g, ' ').slice(0, 80) + ' (' + botLabel(r.bot) + ') · ' + t('report.state.' + threadBucket(r, nowMs))).join('\n');
 }
+// The project's engine (and its model) as it is NOW, given with every report: the coordinator's context
+// only goes again when the Desktop composes a message, so after a change of engine a report could
+// otherwise reach a coordinator that still believes the old one. Same text in project-retour.py engine_note.
+export function engineNote(project) {
+  const [h] = projectEngine(project);
+  const o = (project?.defaults?.harness_options && typeof project.defaults.harness_options === 'object') ? project.defaults.harness_options[h] : null;
+  const m = o && typeof o.model === 'string' && ENGINE_MODEL_RE.test(o.model) ? o.model : '';
+  const name = m && h !== NATIVE_HARNESS ? t('report.engineModel', {engine: engineLabel(h), model: m}) : engineLabel(h);
+  return t('report.engine', {engine: name});
+}
 // A retry of one turn is a duplicate. A new turn with the same answer is not.
 const reportIdentity = (text, turn) => reportRef(typeof turn === 'string' && turn ? 'turn:' + turn : text);
 export function wrapThreadReport({key, bot, title, status, text, overview, turn}) {
@@ -3333,10 +3347,21 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   const doneRefs = () => Array.isArray(state.project?.main?.delegated_refs) ? state.project.main.delegated_refs : [];
   const handedOff = new Set();
   // Ledger seed = every directive already in the loaded coordinator conversation (never replayed).
-  const seedRefs = () => (state.views.main?.messages || []).filter(m => m.role === 'assistant').flatMap(m => parseDelegations(textOf(m))).map(delegationRef);
+  // Not a directive still on its way (same rule as scripts/project-retour.py seed_pending): one queued
+  // here and not run yet, one shown as a thread not started (placeholder), or one reserved. After a
+  // restart the ledger is rebuilt on a NEW coordinator conversation: recording those would leave
+  // their thread « creating » forever.
+  const queuedRefs = new Set();
+  const seedRefs = (p = state.project) => {
+    const pending = new Set(queuedRefs);
+    for (const r of Object.values(p?.threads || {})) if (r && r.ref && r.status === 'creating' && !r.run && !r.session_id) pending.add(r.ref);
+    const inf = p?.main?.delegations_inflight;
+    if (inf && typeof inf === 'object') for (const k of Object.keys(inf)) pending.add(k);
+    return (state.views.main?.messages || []).filter(m => m.role === 'assistant').flatMap(m => parseDelegations(textOf(m))).map(delegationRef).filter(r => !pending.has(r));
+  };
   const markDone = ref => update(p => {
     if (!p.main) return;
-    const l = Array.isArray(p.main.delegated_refs) ? p.main.delegated_refs : seedRefs();
+    const l = Array.isArray(p.main.delegated_refs) ? p.main.delegated_refs : seedRefs(p);
     p.main.delegated_refs = [...new Set([...l, ref])].slice(-60);
     const inf = p.main.delegations_inflight;
     if (inf && typeof inf === 'object') { delete inf[ref]; if (!Object.keys(inf).length) delete p.main.delegations_inflight; }
@@ -3500,8 +3525,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     const v = state.views.main;
     if (disposed || !state.project?.main || !v?.loaded) return;
     if (!Array.isArray(state.project.main.delegated_refs)) {
-      const refs = [...new Set(seedRefs())].slice(-60);
-      await update(p => { if (p.main && !Array.isArray(p.main.delegated_refs)) p.main.delegated_refs = refs; });
+      await update(p => { if (p.main && !Array.isArray(p.main.delegated_refs)) p.main.delegated_refs = [...new Set(seedRefs(p))].slice(-60); });
       return;
     }
     for (const k of Object.keys(state.project.threads || {})) if (record(k)?.pending_followups?.length) flushPending(k).catch(() => {});
@@ -3533,6 +3557,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   }
   function runDelegationItems(items) {
     if (!items.length) return;
+    for (const d of items) queuedRefs.add(delegationRef(d));
     delegating = delegating.then(async () => {
       for (const d of items) {
         try { await delegateOne(d); }
@@ -3540,7 +3565,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
           if (disposed) continue;
           noteDelegation({bot: d.bot, title: d.title, error: e.message || String(e)});
           releaseDelegation(delegationRef(d)).catch(() => {});  // failed here: let a retry (or the Desktop-closed job) take it
-        }
+        } finally { queuedRefs.delete(delegationRef(d)); }
       }
     }).catch(() => {});
   }
@@ -4152,7 +4177,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         state.reportsPending = loadReports().length; emit();
         return 0;
       }
-      const envelope = wrapThreadReport({...item, overview: threadsOverview(state.project?.threads, item.key)});
+      const envelope = wrapThreadReport({...item, overview: engineNote(state.project) + '\n' + threadsOverview(state.project?.threads, item.key)});
       sentReport = {session: main.stored, envelope};
       try { await api.send('main', envelope, [], [], {auto: true}); }
       catch (e) { sentReport = null; state.error = t('err.reportSend', {reason: e.message || e}); emit(); return 0; }

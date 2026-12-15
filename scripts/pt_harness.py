@@ -203,6 +203,22 @@ GIT_LOCAL_RULES = tuple('Bash(git %s *)' % c for c in (
     'stash', 'restore', 'worktree', 'ls-files', 'blame'))
 GIT_NEVER_RULES = ('Bash(git push *)', 'Bash(git remote *)', 'Bash(gh pr merge *)')
 
+# Harmless shell utilities pre-approved by rule for every level (the documented allow-list, never a
+# bypass). Claude Code runs a built-in read-only set (ls, cat, grep, pwd, …) without a prompt, but not
+# `date`, `uname` or `whoami`; a background run has nobody to answer the prompt (--permission-prompts
+# none), so the thread refused them and called itself blocked. Each one here prints facts about the
+# clock or the machine, or transforms its arguments / stdin: none writes a file, reads a file named in
+# its arguments, runs another program or reaches the network. Not here on purpose: env/printenv
+# (secrets), sort/uniq/tree (-o writes), cut/jq/sha256sum (read any path), xargs/find -exec (run others).
+# `date` only in its display forms: -f/--file reads a file, -r/--reference stats one, -s/--set sets it.
+SAFE_SHELL_RULES = (
+    'Bash(date)', 'Bash(date +*)', 'Bash(date -u)', 'Bash(date -u +*)', 'Bash(date -I*)', 'Bash(date -R)',
+    'Bash(uname)', 'Bash(uname -*)', 'Bash(whoami)', 'Bash(id)', 'Bash(hostname)', 'Bash(nproc)', 'Bash(uptime)',
+    'Bash(basename *)', 'Bash(dirname *)', 'Bash(printf *)', 'Bash(true)', 'Bash(false)', 'Bash(seq *)',
+    'Bash(sleep *)', 'Bash(tr *)')
+SAFE_SHELL_NEVER = ('Bash(date *-f*)', 'Bash(date *--file*)', 'Bash(date *-r*)', 'Bash(date *--reference*)',
+                    'Bash(date *-s*)', 'Bash(date *--set*)')
+
 
 def project_git(project) -> str:
     p = project if isinstance(project, dict) else {}
