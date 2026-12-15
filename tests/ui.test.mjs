@@ -3238,10 +3238,10 @@ test('le départ avant la réponse du coordinateur garde seulement le tour lié,
   }
 });
 
-test('décision du fil : la question partagée prime sur la salutation, le choix reste un brouillon',async()=>{
+test('décision du fil : la question partagée prime sur la salutation, un clic envoie seulement le choix au coordinateur',async()=>{
   const f=fixture();Object.assign(sdk.host,f.h);
   const key='thread-aaaa1111', question='Quel nom préfères-tu : Noroît ou Alizé ?';
-  const entry={key,bot:'alice',title:'Choix de recette',status:'done',
+  const entry={key,bot:'alice',title:'Choix de recette',chantier:'choix-a',status:'done',
     text:'Bonjour.\n```hermes-status\n'+JSON.stringify({state:'waiting',note:question})+'\n```'};
   const raw=mod.wrapThreadReport(entry);
   assert.equal(mod.decisionQuestion(raw),question);
@@ -3250,6 +3250,7 @@ test('décision du fil : la question partagée prime sur la salutation, le choix
   const pj=JSON.parse(f.files['project.json'].text);
   pj.threads={[key]:{title:entry.title,bot:'alice',transport:'acp',harness:'claude-code',run:'r-one',
     status:'idle',review:'awaiting_input',summary:'Bonjour.',updated_at:new Date().toISOString()}};
+  pj.chantiers={'choix-a':key};
   f.files['project.json'].text=JSON.stringify(pj);
   const p=mod.createProjects(sdk.host,f.ctx);
   const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx,controller:p}));
@@ -3268,11 +3269,41 @@ test('décision du fil : la question partagée prime sur la salutation, le choix
   assert.ok(within(card).getByText(question));
   const waiting=v.getByRole('region',{name:'Attend ta réponse'});
   assert.ok(within(waiting).getByText(question));
-  fireEvent.click(within(card).getByRole('button',{name:'Noroît'}));
-  await waitFor(()=>assert.ok(v.getByDisplayValue('Noroît')));
-  assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,0);
-  main.messages.push({role:'user',content:mod.wrapThreadReport({...entry,text:'Fini.'})});
-  assert.deepEqual(mod.pendingDecisions(p),[]);
+  const item=mod.pendingDecisions(p)[0];
+  const box=v.getByRole('textbox',{name:'Écrire à Agent principal…'});
+  fireEvent.change(box,{target:{value:'brouillon privé'}});
+  const session=f.sessions[main.stored];
+  session.messages=[...main.messages];
+  const submissions=()=>f.calls.filter(c=>c[1]==='prompt.submit');
+  await assert.rejects(mod.sendDecisionChoice(p,item,'Autre'));
+  await assert.rejects(mod.sendDecisionChoice(p,{...item,run:'previous'},'Alizé'));
+  await assert.rejects(mod.sendDecisionChoice(p,{...item,approval:true},'Alizé'));
+  assert.equal(submissions().length,0);
+  fireEvent.click(within(card).getByRole('button',{name:'Répondre'}));
+  assert.equal(box.value,'brouillon privé');
+  assert.equal(submissions().length,0);
+  fireEvent.click(v.getByRole('button',{name:'Annuler la réponse'}));
+  const pick=within(v.getByTestId('decision-card')).getByRole('button',{name:'Alizé'});
+  fireEvent.click(pick);fireEvent.click(pick);
+  await waitFor(()=>assert.equal(submissions().length,1));
+  await waitFor(()=>assert.ok(!p.state.busy.main));
+  const [[profile,,params]]=submissions();
+  assert.equal(profile,'default');
+  assert.equal(params.session_id,main.runtime);
+  assert.equal(mod.splitPrompt(params.text).body,'> Choix de recette (chantier=choix-a) — '+question+'\n\nAlizé');
+  assert.ok(!params.text.includes('brouillon privé'));
+  assert.equal(params.attachments,undefined);
+  assert.equal(box.value,'brouillon privé');
+  assert.equal(v.queryByTestId('decision-card'),null);
+  const replay={state:{project:p.state.project,views:{main:{messages:session.messages}}}};
+  assert.deepEqual(mod.pendingDecisions(replay),[]);
+  replay.state.project.threads[key].title='Renommé';
+  assert.deepEqual(mod.pendingDecisions(replay),[],'renaming cannot revive a submitted choice');
+  session.messages.push({id:25,role:'user',content:raw});
+  assert.equal(mod.pendingDecisions(replay)[0].id,25,'a new report can repeat a question');
+  replay.state.project.chantiers={'another':key};
+  assert.deepEqual(mod.pendingDecisions(replay),[],'a stale route must not get a choice');
+  assert.equal(submissions().length,1);
   v.unmount();p.dispose();
 });
 

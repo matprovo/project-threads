@@ -3351,7 +3351,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   const supervisorTurn = r => Number.isInteger(r?.relaunch_seq) || typeof r?.relaunched_at === 'number';
   async function submit(key, text, attachments, uploads = [], opts = {}) {
     if (state.project?.paused) throw Error(t('err.paused'));
-    const v = await refresh(key, false), rec = record(key);
+    const v = await refresh(key, !!opts.decision), rec = record(key);
+    if (opts.decision) checkDecision(api, opts.decision);
     if (supervisorTurn(rec) || v.running || h.state.busyBySession.get()[v.runtime]) throw Error(t('err.turnRunning'));
     // Persist the origin only once we know this session is idle. A personal turn
     // on an existing chantier must stay private even if Desktop closes mid-turn.
@@ -5772,7 +5773,6 @@ function Composer({placeholder, disabled, onSend, attachments, onDrop, hint, con
     return () => window.removeEventListener('paste', onWin, true);
   }, [capturePaste]);
   useEffect(() => {
-    if (reply?.option) setTextRaw(previous => previous || reply.option);
     if (reply) boxRef.current?.querySelector?.('textarea')?.focus?.();
   }, [reply?.key]);
   const ring = sdk.composerSurfaceRing || '';
@@ -7901,7 +7901,7 @@ export function decisionQuestion(raw) {
   return '';
 }
 
-// Offer only explicit short alternatives. These are editable drafts, never approval commands.
+// Offer only explicit short alternatives. These are conversation replies, never approval commands.
 export function decisionChoices(question) {
   const pair = /(?:^|[:：])\s*«?([\p{L}\p{N}][\p{L}\p{N} .’-]{0,31}?)»?\s+(?:ou|or)\s+«?([\p{L}\p{N}][\p{L}\p{N} .’-]{0,31}?)»?\s*\?$/iu.exec(question);
   return pair && pair[1] !== pair[2] ? [pair[1], pair[2]] : [];
@@ -7926,6 +7926,25 @@ function activeApprovals(p, key, rec) {
   return rec?.transport === 'acp' && rec.status === 'active' && rec.run && p.state.approvals?.[key] === rec.run;
 }
 
+function decisionSnippet(item) {
+  return (item.reportTitle || item.title) + (item.target ? ' (chantier=' + item.target + ')' : '') + ' — ' + item.question;
+}
+
+function checkDecision(p, item) {
+  const main = p.state.views.main;
+  if (!main || main.running || main.uncertain || p.state.project?.paused || item.approval ||
+      !pendingDecisions(p).some(d => !d.approval && d.key === item.key && d.target === item.target &&
+        d.id === item.id && d.run === item.run && d.question === item.question && d.title === item.title && d.reportTitle === item.reportTitle))
+    throw Error(t('decision.stale'));
+}
+
+// Same quoted reply as Enter, but never submit or clear a draft, upload or selected project file.
+export async function sendDecisionChoice(p, item, option) {
+  checkDecision(p, item);
+  if (!decisionChoices(item.question).includes(option)) throw Error(t('decision.stale'));
+  await p.send('main', quoteBlock(decisionSnippet(item)) + '\n\n' + option, [], [], {decision: item});
+}
+
 export function pendingDecisions(p) {
   const pending = [];
   const threads = p.state.project?.threads || {};
@@ -7934,13 +7953,21 @@ export function pendingDecisions(p) {
       pending.push({key, title: rec.title || key, approval: true});
   }
   if (!Object.values(threads).some(r => r && threadBucket(r) === 'waiting')) return pending;
-  const latest = new Set();
+  const latest = new Set(), replies = new Set();
   const messages = p.state.views.main?.messages || [];
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
     if (m.role !== 'user') continue;
     const raw = textOf(m);
-    if (!raw.trimStart().startsWith('[THREAD REPORT ')) continue;
+    if (!raw.trimStart().startsWith('[THREAD REPORT ')) {
+      // Scan newest first. A later reply consumes just this card, even after reopening
+      // Desktop. An identical question asked in a new report remains answerable.
+      if (raw.includes('> ')) {
+        const {body, via} = splitPrompt(raw);
+        if (!via && body.startsWith('> ')) replies.add(body.trimEnd());
+      }
+      continue;
+    }
     const report = unwrapThreadReport(raw);
     if (!report?.key || latest.has(report.key)) continue;
     const key = report.key, rec = threads[key];
@@ -7948,7 +7975,17 @@ export function pendingDecisions(p) {
     if (report.status !== 'waiting' || !rec || rec.summary_private || rec.report_pending || rec.pending_followups?.length ||
         threadBucket(rec) !== 'waiting') continue;
     const question = decisionQuestion(raw) || rowLine(report.answer);
-    if (question) pending.push({key, title: rec.title || report.title || key, question, target: threadTarget(p.state.project, key), run: rec.run, id: m.id || reportRef(raw)});
+    if (!question) continue;
+    // Quote the immutable report title even if the sidebar title changes. A reassigned
+    // chantier must not receive a reply to its old thread.
+    const target = threadTarget(p.state.project, key);
+    const header = raw.split(/\r?\n/, 2)[1] || '';
+    if (MARK('decision.route').some(template => header.includes(template.split('{slug}')[0]) &&
+        (!target || !header.endsWith(template.replace('{slug}', target))))) continue;
+    const item = {key, title: rec.title || report.title || key, reportTitle: report.title,
+      question, target, run: rec.run, id: m.id || reportRef(raw)};
+    const prefix = quoteBlock(decisionSnippet(item)) + '\n\n';
+    if (!decisionChoices(question).some(choice => replies.has(prefix + choice))) pending.push(item);
   }
   return pending;
 }
@@ -8095,12 +8132,14 @@ function ProjectView({ctx, p, onBack}) {
           jsx(Button, {variant: 'outline', size: 'xs', disabled: !!st.busy.main, onClick: openMain, children: t('page.retry')}),
           p.isPilot ? null : jsx(Button, {variant: 'link', size: 'xs', onClick: () => setSettingsOpen(true), children: t('page.pickCoordinator')})]}) : null,
         mainStatus === 'uncertain' ? jsxs('div', {role: 'alert', style: {padding: '8px 16px', ...S.small}, children: [t('page.mainUnconfirmed'), jsx(Button, {variant: 'link', size: 'xs', onClick: () => p.recreateMain().catch(e => setNotice(e.message)), children: t('page.newConversation')})]}) : null,
-        main && !st.project?.paused && !reply ? jsx(DecisionPanel, {items: decisions, onOpen: openThread, disabled: main.running || main.uncertain,
-          onReply: (item, option) => setReply({key: Date.now(), name: item.title, mode: 'quote', decision: item, option,
-            snippet: item.title + (item.target ? ' (chantier=' + item.target + ')' : '') + ' — ' + item.question})}) : null,
+        main && !st.project?.paused && !reply ? jsx(DecisionPanel, {items: decisions, onOpen: openThread, disabled: main.running || main.uncertain || !!st.busy.main,
+          onReply: (item, option) => {
+            if (!option) return setReply({key: Date.now(), name: item.title, mode: 'quote', decision: item, snippet: decisionSnippet(item)});
+            if (!st.busy.main) sendDecisionChoice(p, item, option).catch(e => setNotice(e.message || String(e)));
+          }}) : null,
         main && !st.project?.paused ? jsx(SuggestedThreads, {p, setNotice}) : null,
         jsx(DelegationNotices, {items: st.delegations, p, onOpen: openThread, onDismiss: i => p.dismissDelegation(i)}),
-        st.project?.paused ? jsx(PausedBanner, {p, setNotice}) : jsx(Composer, {placeholder: t('page.writeTo', {name: master}), disabled: !main || main.running || main.uncertain, attachments: open ? [] : attachments, onDrop: drop,
+        st.project?.paused ? jsx(PausedBanner, {p, setNotice}) : jsx(Composer, {placeholder: t('page.writeTo', {name: master}), disabled: !main || main.running || main.uncertain || !!st.busy.main, attachments: open ? [] : attachments, onDrop: drop,
           hint: main?.running ? t('page.replying', {name: master}) : t('page.coordinatorHint', {name: master}),
           controls: main ? jsx(ComposerModelBar, {p, k: 'main', setNotice, ctx}) : null,
           voice: main ? composerVoice(p, 'main', setNotice) : null,
@@ -8109,8 +8148,7 @@ function ProjectView({ctx, p, onBack}) {
           onSend: async (text, uploads) => {
             try {
               if (reply?.mode === 'aside') { if (!text.trim()) return false; await p.askAside('main', text, reply); setReply(null); return true; }
-              if (reply?.decision && !pendingDecisions(p).some(d => d.key === reply.decision.key && d.target === reply.decision.target && d.id === reply.decision.id && d.run === reply.decision.run))
-                throw Error(t('decision.stale'));
+              if (reply?.decision) checkDecision(p, reply.decision);
               const body = reply ? quoteBlock(reply.snippet) + '\n\n' + text : text;
               await p.send('main', body, open ? [] : attachments, uploads); if (!open) setAttachments([]); setReply(null); return true;
             } catch (e) { setNotice(e.message || String(e)); return false; } }})
