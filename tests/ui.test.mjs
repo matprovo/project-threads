@@ -1913,6 +1913,30 @@ test('thread report: a delegated thread that ends reports back to the coordinato
   p.dispose();
 });
 
+test('thread report: request the missing result once on receipt, without re-running the thread',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const entry={key:'thread-aaaa1111',bot:'alice',title:'Calcul',status:'done',text:'37 × 13 = 481.',at:'t'};
+  f.ctx.storage.get=(k,d)=>k.startsWith('reports:')?[entry]:d;
+  const p=mod.createProjects(sdk.host,f.ctx,()=>'receipt1234');
+  await p.load();await p.openMain();await p.drainReports();
+  const main=f.sessions[p.record('main').session_id];
+  const ack=seq=>{
+    const text='Calcul — résultat vérifié et consigné.';
+    main.messages.push({role:'assistant',content:text});
+    f.emit({type:'message.complete',session_id:main.rt,profile:'default',seq,payload:{text}});
+  };
+  ack(1);
+  await until(()=>main.messages.length===3);
+  assert.match(main.messages[2].content,/Suivi automatique du projet/);
+  assert.equal(mod.receiptOnly('Résultat vérifié, 481.',entry.text),false);
+  assert.equal(mod.receiptOnly('Vérifié, vert.','Vert.'),false);
+  await until(()=>!p.state.busy.main);
+  ack(2);
+  await new Promise(resolve=>setTimeout(resolve,30));
+  assert.equal(main.messages.length,4);
+  p.dispose();
+});
+
 for (const delivered of [false,true]) test('thread report retry checks durable history after lost acknowledgement, delivered='+delivered,async()=>{
   const f=fixture(),request=f.h.requestProfile;
   let failed=false;

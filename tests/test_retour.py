@@ -78,6 +78,30 @@ class Base(unittest.TestCase):
 
 
 class Retour(Base):
+    def test_acknowledgement_prompts_one_clarification_and_never_restarts_thread(self):
+        self.turn(self.alice, 'th-1', text='37 × 13 = 481.')
+        self.turn(self.coord, 'main-1', text='Je délègue.')
+        self.env['FAKE_REPLY'] = 'Calcul — résultat vérifié et consigné.'
+        self.assertEqual(self.run_script(), 0)
+        self.assertEqual(self.run_script(), 0)
+        report, clarify = self.sent()
+        self.assertTrue(report['text'].startswith('[THREAD REPORT '))
+        self.assertTrue(clarify['text'].startswith('Suivi automatique du projet'))
+        self.assertEqual(clarify['argv'][1:3], ['--resume', 'main-1'])
+        self.assertNotIn('481', clarify['text'])
+
+    def test_no_clarification_for_result_answer_or_approval(self):
+        self.turn(self.alice, 'th-1', text='37 × 13 = 481.')
+        self.turn(self.coord, 'main-1', text='Je délègue.')
+        self.env['FAKE_REPLY'] = 'Résultat vérifié, 481.'
+        self.assertEqual(self.run_script(), 0)
+        self.assertEqual(len(self.sent()), 1)
+        self.turn(self.alice, 'th-2', text='Autre valeur.')
+        self.project({'thread-bbbb2222': {'session_id': 'th-2', 'bot': 'alice', 'report_pending': True}})
+        self.env['FAKE_REPLY'] = 'Reçu.'
+        self.assertEqual(self.run_script(code=3), 0)
+        self.assertEqual(len(self.sent()), 2)
+
     def test_private_reply_during_coordinator_turn_does_not_replace_report(self):
         self.turn(self.alice, 'th-1', text='Le résultat est 42.')
         fake = self.tmp / 'fake_hermes.py'

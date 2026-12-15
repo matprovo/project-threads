@@ -913,7 +913,8 @@ def poll(pdir: Path, rid: str, ad: Adapter) -> dict | None:
         elif kind == 'session.started' and data.get('session_id') and data['session_id'] != run.get('session_id'):
             run['session_note'] = 'tool reported another session id'
         if kind == 'session.started':
-            run['model'] = data.get('model')
+            # Codex thread.started supplies an id but no model. Retain the explicit CLI selection.
+            run['model'] = data.get('model') or run.get('model')
             if run.get('state') == 'starting':
                 run['state'] = 'running'
         elif kind == 'retry':
