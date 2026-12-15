@@ -5295,7 +5295,25 @@ function CommandNotes({items, onDismiss}) {
 // A thread's report in the coordinator chat: « ⌒ Title » (hover = bubble), then the thread's answer as
 // text, long answers folded. The envelope stays the coordinator's real input and is never shown raw.
 const REPORT_FOLD = 700;
-export function ReportCard({report, onOpenThread, defaultOpen = false, record}) {
+// Collapse only a finished ACP source whose result is quoted in the adjacent
+// saved reply. Keep the original available for review and every uncertain case open.
+function quotedReport(report, record, next) {
+  if (record?.transport !== 'acp' || record.status !== 'idle' || report.status !== 'done' ||
+      !report.answer || !report.title || next?.role !== 'assistant') return false;
+  const reply = stripDelegations(textOf(next));
+  if (!reply.includes(report.title)) return false;
+  const rest = reply.replaceAll(report.title, '');
+  // Look for a complete answer or a single emphasized numeric result outside the title.
+  const highlights = [...report.answer.matchAll(/\*\*([^*\n]+)\*\*/g)];
+  const value = highlights.length === 1 && /^[+-]?\d[\d\s.,]*$/.test(highlights[0][1])
+    ? highlights[0][1] : report.answer;
+  const normalize = s => s.replace(/\*\*|\x60/g, '').replace(/\s+/g, ' ').trim();
+  const phrase = normalize(value).replace(/[.!?]$/, '');
+  const words = normalize(rest).replace(/[.,!?:;()«»“”]+(?= |$)/g, '');
+  return phrase.length >= 2 && (' ' + words + ' ').includes(' ' + phrase + ' ');
+}
+
+export function ReportCard({report, onOpenThread, defaultOpen = false, record, quoted = false}) {
   const [open, setOpen] = useState(!!defaultOpen);
   const failed = report.status === 'error';
   const text = report.answer || '';
@@ -5309,9 +5327,9 @@ export function ReportCard({report, onOpenThread, defaultOpen = false, record}) 
         statusKey: failed ? 'error' : record?.status, gist: text ? summarize(text, 400) : t('report.empty'), prs: prLinks(text)}),
       jsxs('div', {'data-testid': 'report-body', style: {marginTop: 4}, children: [
         failed ? jsx('div', {style: {...S.caption, color: TONE_COLOR.bad}, children: t('report.meta', {bot: speaker || botLabel(report.bot), status: t('report.status.error')})}) : null,
-        text ? jsx('div', {'data-testid': 'report-answer', children: jsx(Markdown, {text: long && !open ? text.slice(0, REPORT_FOLD).trimEnd() + '…' : text})})
+        quoted && !open ? null : text ? jsx('div', {'data-testid': 'report-answer', children: jsx(Markdown, {text: long && !open ? text.slice(0, REPORT_FOLD).trimEnd() + '…' : text})})
           : jsx('div', {style: {...S.caption, ...S.muted}, children: t('report.empty')}),
-        long ? jsx(Ghost, {icon: open ? 'chevron-up' : 'chevron-down', 'aria-expanded': open, onClick: () => setOpen(v => !v), style: {marginTop: 2}, children: t(open ? 'report.hide' : 'report.show')}) : null]})]});
+        long || quoted ? jsx(Ghost, {icon: open ? 'chevron-up' : 'chevron-down', 'aria-expanded': open, onClick: () => setOpen(v => !v), style: {marginTop: 2}, children: t(open ? 'report.hide' : 'report.show')}) : null]})]});
 }
 
 // Under a coordinator message: « ⌒ Title » links (with the bubble) for the threads it delegates to and
@@ -5356,7 +5374,11 @@ export function Transcript({view, name, empty, onReact, onReply, storage, asides
     const divider = mark != null && mark > 0 && mark < total && i === mark ? [jsx(NewDivider, {}, 'new')] : [];
     if (m.role === 'user') {
       const {body: full, context, files, via, report} = splitPrompt(textOf(m));
-      if (report) return [...divider, jsx(ReportCard, {report, onOpenThread, record: project?.threads?.[report.key]}, i)];
+      if (report) {
+        const record = project?.threads?.[report.key];
+        return [...divider, jsx(ReportCard, {report, onOpenThread, record,
+          quoted: quotedReport(report, record, view.messages[i + 1])}, i + ':' + report.key + ':' + (m.id ?? reportRef(full)))];
+      }
       const {quote, rest: body} = splitQuote(full);
       return [...divider, jsxs(MessageRow, {m, align: 'end', onReact, onReply, children: [
         quote ? jsx('div', {'data-testid': 'message-quote', style: {...S.caption, ...S.muted, borderLeft: '2px solid var(--ui-stroke-secondary)', padding: '2px 0 2px 8px', marginBottom: 4, maxWidth: '85%', whiteSpace: 'pre-wrap'}, children: quote}) : null,

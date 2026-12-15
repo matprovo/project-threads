@@ -484,11 +484,18 @@ test('slow runner: one read at a time, every answer kept, next read armed after 
     assert.equal(maxInflight,1,'never two reads in flight');
     assert.match(v.getByTestId('live-meta').textContent,/terminé/);
     assert.equal(v.getAllByTestId('live-user').length,1,'cursor keeps events unique');
-    // Switch thread while a read of A is in flight: A's late answer must not show in B.
+    // Hold a real pending read across the switch instead of sleeping after a completed one.
+    let resolveLate;
+    const pending = new Promise(resolve => { resolveLate = resolve; });
+    const waiting = {...p,liveEvents:()=>pending};
+    v.rerender(React.createElement(mod.LiveThreadView,{p:waiting,k:'thread-pending',onBack(){},setNotice(){}}));
     const before=calls;
     v.rerender(React.createElement(mod.LiveThreadView,{p,k:'thread-b',onBack(){},setNotice(){}}));
     await waitFor(()=>assert.equal(v.getByTestId('live-text').textContent,'réponse B'));
-    await sleep(1600);
+    await React.act(async () => {
+      resolveLate({runs:[{run:{id:'late',state:'completed'},events:[{seq:1,kind:'message.delta',data:{text:'late answer'}}]}]});
+      await pending;
+    });
     assert.equal(v.getAllByTestId('live-text').length,1);
     assert.equal(v.getByTestId('live-text').textContent,'réponse B');
     assert.ok(calls>before);
@@ -499,20 +506,24 @@ test('slow runner: one read at a time, every answer kept, next read armed after 
   } finally {cleanup();}
 });
 
-test('send and approval read right away, even with a read in flight', async () => {
-  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+test('a send during an in-flight read queues a single immediate refresh', async () => {
+  let release;
+  const first = new Promise(resolve => { release = resolve; });
   let calls=0, inflight=0, maxInflight=0, sent=false;
   const p={record:()=>({harness:'codex',transport:'acp',title:'Fil'}),coordinatorLabel:'Jarvis',
     liveSend:async()=>{sent=true;},
     liveEvents:async()=>{calls++;inflight++;maxInflight=Math.max(maxInflight,inflight);
-      try { await sleep(300); return {runs:[{run:{id:'r1',state:'completed'},events:sent?[{seq:1,kind:'message.delta',data:{text:'avant'}},{seq:2,kind:'user.message',data:{text:'Encore',from:'person'}},{seq:3,kind:'message.delta',data:{text:'après envoi'}}]:[{seq:1,kind:'message.delta',data:{text:'avant'}}]}]}; }
+      try { const delivered=sent; if(calls===1) await first; return {runs:[{run:{id:'r1',state:'completed'},events:delivered?[{seq:1,kind:'message.delta',data:{text:'avant'}},{seq:2,kind:'user.message',data:{text:'Encore',from:'person'}},{seq:3,kind:'message.delta',data:{text:'après envoi'}}]:[{seq:1,kind:'message.delta',data:{text:'avant'}}]}]}; }
       finally {inflight--;}}};
   const v=render(React.createElement(mod.LiveThreadView,{p,k:'thread-x',onBack(){},setNotice(){}}));
   try {
-    await waitFor(()=>assert.equal(v.getByTestId('live-text').textContent,'avant'));
+    assert.equal(inflight,1);
     const input=v.getByRole('textbox');
     fireEvent.change(input,{target:{value:'Encore'}});
     fireEvent.keyDown(input,{key:'Enter'});
+    await waitFor(()=>assert.ok(sent));
+    assert.equal(calls,1);
+    release();
     // Idle polling is every 4 s: the send must trigger a read well before.
     await waitFor(()=>assert.ok(v.getAllByTestId('live-text').some(e=>e.textContent==='après envoi')),{timeout:2500});
     assert.equal(maxInflight,1);

@@ -2096,6 +2096,41 @@ test('supervisor relaunch: reopening before admission never reports the previous
   reopened.dispose();
 });
 
+test('ACP: fold a delivered report only after a matching final reply, keep the source accessible', () => {
+  const key='thread-bbbb2222', title='Vérification du panneau', answer='Le calcul donne **6 926**.\n\nVérification faite.';
+  const record={title,harness:'claude-code',transport:'acp',status:'idle'};
+  const envelope=(status='done',text=answer)=>({role:'user',content:mod.wrapThreadReport({key,bot:'default',title,status,text})});
+  const response={role:'assistant',content:title+' — résultat de Claude Code : 6 926.'};
+  const draw=(messages,rec=record)=>React.createElement(mod.Transcript,{view:{messages},project:{threads:{[key]:rec}},name:'Jarvis'});
+  const v=render(draw([envelope()]));
+  assert.ok(v.getByTestId('report-answer'));
+  const delivered=()=>draw([envelope(),response]);
+  v.rerender(delivered());
+  assert.equal(v.queryByTestId('report-answer'),null);
+  assert.equal(v.container.textContent.split('6 926').length,2,'one visible result');
+  assert.ok(v.getByTestId('thread-link'));
+  fireEvent.click(v.getByRole('button',{name:'Voir tout le retour'}));
+  v.rerender(delivered());
+  assert.match(v.getByTestId('report-answer').textContent,/Vérification faite/);
+  fireEvent.click(v.getByRole('button',{name:'Réduire'}));
+  assert.equal(v.queryByTestId('report-answer'),null);
+  for(const status of ['error','waiting','blocked','review']){
+    v.rerender(draw([envelope(status),response]));
+    assert.ok(v.getByTestId('report-answer'),status);
+  }
+  for(const content of [title+' reçu.',title+' : 6 9260.', 'Autre fil : 6 926.', '']){
+    v.rerender(draw([envelope(),{role:'assistant',content}]));
+    assert.ok(v.getByTestId('report-answer'),content);
+  }
+  v.rerender(draw([envelope(),{role:'user',content:'Message suivant'},response]));
+  assert.ok(v.getByTestId('report-answer'));
+  v.rerender(draw([envelope(),response],{...record,status:'active'}));
+  assert.ok(v.getByTestId('report-answer'));
+  v.rerender(draw([envelope('done','4055'),{role:'assistant',content:title+' : 4055.'}]));
+  assert.equal(v.queryByTestId('report-answer'),null);
+  v.unmount();
+});
+
 test('thread report row: the coordinator chat shows « Retour du fil » with a button that opens the thread on the right',async()=>{
   const f=fixture();Object.assign(sdk.host,f.h);
   const report=mod.wrapThreadReport({key:'thread-bbbb2222',bot:'alice',title:'Export CSV',status:'done',text:'Export corrigé.'});
