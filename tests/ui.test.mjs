@@ -1253,6 +1253,76 @@ function workdirFixture() {
   return {f, h, ctx, projects, snapshots, calls, root, legacyRoot};
 }
 
+test('native Chats: one main per project, worker history separate, explicit filing wins', async () => {
+  const w = workdirFixture(); Object.assign(sdk.host, w.h);
+  await mod.createProject(w.ctx, 'Chantier');
+  const folders = [{name:'Chantier', id:'personal'}], writes = [], creates = [];
+  const gateway = w.h.requestProfile;
+  w.h.requestProfile = async (route, method, params) => {
+    if (method === 'projects.list') return {projects:folders};
+    if (method === 'projects.create') {
+      const project = {...params, id:'folder-' + folders.length};
+      folders.push(project);
+      return {project};
+    }
+    if (method === 'session.create') creates.push(params);
+    return gateway(route, method, params);
+  };
+  let membership = null, n = 0;
+  const desktop = {api: async o => {
+    const sid = o.path.split('/')[3];
+    if (o.method === 'GET') return {session_id:sid, exists:true, runtime_revision:23, runtime_generation:9, project_id:membership};
+    writes.push(o);
+    membership = o.body.project_membership.project_id;
+    return {project_id:membership};
+  }};
+  const make = () => mod.createProjects(w.h,w.ctx,()=> 'native-xyz-' + (++n),{id:'chantier', desktop});
+  const p = make(); await p.load(); await p.openMain();
+  assert.equal(creates[0].project_id, 'folder-1');
+  assert.equal(folders[1].use, false);
+  assert.deepEqual(folders[1].folders, []);
+  assert.equal(folders[1].profile, 'default');
+  const sid = p.record('main').session_id;
+  await p.openMain(); await p.openMain();
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].body.expected_revision,23);
+  assert.equal(writes[0].body.expected_generation,9);
+  assert.equal(writes[0].body.project_membership.project_id,'folder-1');
+  assert.equal(writes[0].path,'/api/sessions/'+sid);
+  for (const manual of ['', 'personal']) {
+    membership = manual;
+    await p.openMain();
+    assert.equal(writes.length,1);
+  }
+  await p.newThread('alice','Worker','',[]);
+  assert.equal(creates[1].project_id,'folder-2');
+  assert.equal(folders[2].profile, 'alice');
+  p.dispose();
+  const q=make(); await q.load(); await q.openMain();
+  assert.equal(q.record('main').session_id,sid);
+  assert.equal(creates.length,2);
+  assert.equal(folders.length,3);
+  q.dispose();
+});
+
+test('a stale Desktop cannot replace a coordinator on a project.json revision conflict', async () => {
+  const w = workdirFixture(); Object.assign(sdk.host, w.h);
+  await mod.createProject(w.ctx, 'Chantier');
+  const rest = w.ctx.rest;
+  w.ctx.rest = async (path,o) => {
+    if (o?.method === 'PUT' && path.endsWith('project.json') && o.body.expected_sha256 !== w.projects.chantier['project.json'].sha256)
+      throw Object.assign(Error('Revision conflict'), {status:409});
+    return rest(path,o);
+  };
+  const make = key => mod.createProjects(w.h,w.ctx,()=>key,{id:'chantier'});
+  const a = make('desktop-1'), b = make('desktop-2');
+  await a.load(); await b.load(); await a.openMain();
+  await b.openMain();
+  assert.equal(a.record('main').session_id,b.record('main').session_id);
+  assert.equal(w.calls.filter(c=>c[0]==='session.create').length,1);
+  a.dispose(); b.dispose();
+});
+
 test('workdirError translates backend codes; repoKey compares https and scp forms', () => {
   assert.equal(mod.workdirError(Object.assign(Error('HTTP 422: {"detail":"workdir.dangerous"}'), {status: 422})), 'Refusé : les dossiers protégés ne peuvent pas servir de dossier de travail. Choisis un sous-dossier de projet.');
   assert.equal(mod.workdirError(Error('autre')), 'autre');
@@ -1577,7 +1647,7 @@ test('lifecycleError translates backend codes, leaves other errors as they are',
   assert.equal(mod.lifecycleError(Error('project.json id must match')), 'project.json id must match');
 });
 
-test('a coordinator conversation created from another Desktop connection resumes here, or is replaced; never stuck', async () => {
+test('a coordinator conversation created from another Desktop connection resumes here or reports the failure without replacing the chat', async () => {
   // Bug multi-postes : le projet a été ouvert la 1re fois sur le Desktop de la machine des bots (route « host-local »). Depuis
   // le portable (connexion « local » ici, pont HTTPS en vrai) la route diffère : avant, « aucune
   // reprise de remplacement » et chargement infini.
@@ -1623,15 +1693,14 @@ test('a coordinator conversation created from another Desktop connection resumes
   assert.ok(calls.some(c => c[0] === 'local' && c[1] === 'prompt.submit'));
   p.dispose();
 
-  // 2) La session n’est pas joignable d’ici : nouvelle conversation coordinateur, l’ancienne gardée (jamais supprimée).
-  ({p, projects, id} = mk({sessionExists: false}));
+  // 2) Temporary route failure must never fork an existing main.
+  ({p, projects, id, calls} = mk({sessionExists: false}));
   await p.load();
-  await p.openMain();
-  assert.notEqual(p.record('main').session_id, 'dur-old');
-  assert.equal(p.record('main').route.connectionId, 'local');
-  assert.match(p.state.coordNotice, /ancienne/i);
-  const saved = JSON.parse(projects[id]['project.json'].text);
-  assert.deepEqual(saved.previous_mains.map(m => m.session_id), ['dur-old']);
+  const original = projects[id]['project.json'].text;
+  await assert.rejects(() => p.openMain(), /joignable/);
+  assert.equal(p.record('main').session_id, 'dur-old');
+  assert.equal(projects[id]['project.json'].text, original);
+  assert.ok(!calls.some(c => c[1] === 'session.create'));
   p.dispose();
 
   // 3) Projet d’origine : jamais recréé automatiquement ; erreur lisible au lieu d’un chargement infini.

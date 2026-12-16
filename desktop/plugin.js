@@ -182,7 +182,8 @@ export const MESSAGES = {
     'err.routeChanged': 'The route of {bot} changed: no substitute resume.',
     'err.routeLost': 'The conversation of {bot} cannot be reached from this connection ({reason}).',
     'coord.autoSwitched': '{from} is not reachable on this connection: the coordinator now runs on {to}. You can change it in Settings → Agents & models.',
-    'coord.recreated': 'The previous {bot} conversation cannot be reached from this connection: a new coordinator conversation was opened. The old one is kept in Hermes.',
+    'coord.historyFolder': 'Project Threads · Threads and history',
+    'coord.folderError': 'Could not file the chat in Hermes. Reopen the project to retry.',
     'page.mainBlocked': 'The {name} conversation could not be opened.',
     'page.retry': 'Retry',
     'page.pickCoordinator': 'Pick the coordinator bot',
@@ -1307,7 +1308,8 @@ export const MESSAGES = {
     'err.routeChanged': 'La route de {bot} a changé : aucune reprise de remplacement.',
     'err.routeLost': 'La conversation de {bot} n’est pas joignable depuis cette connexion ({reason}).',
     'coord.autoSwitched': '{from} n’est pas joignable sur cette connexion : le coordinateur tourne maintenant sur {to}. Tu peux le changer dans Réglages → Agents & modèles.',
-    'coord.recreated': 'L’ancienne conversation {bot} n’est pas joignable depuis cette connexion : une nouvelle conversation coordinateur a été ouverte. L’ancienne reste dans Hermes.',
+    'coord.historyFolder': 'Project Threads · Fils et historique',
+    'coord.folderError': 'Classement du chat impossible dans Hermes. Rouvre le projet pour réessayer.',
     'page.mainBlocked': 'La conversation {name} n’a pas pu s’ouvrir.',
     'page.retry': 'Réessayer',
     'page.pickCoordinator': 'Choisir le bot du coordinateur',
@@ -2931,6 +2933,59 @@ const visibleMessages = messages => (messages || []).filter(m => (m.role === 'us
 
 // ---------------------------------------------------------------------------
 // Controller: one per mounted page. Dependencies are injected for offline tests only.
+// Native Chats folders belong to an agent, not to the currently selected chat.
+// Folderless projects are intentional: never move cwd or infer ownership from a shared repo.
+const folderRequests = new Map();
+async function nativeFolder(rpc, route, projectId, projectName, history = false) {
+  const marker = history ? 'Project Threads / sessions' : 'Project Threads / project / ' + projectId;
+  const slug = history ? 'pt-sessions' : ('pt-project-' + projectId).slice(0, 64).replace(/-+$/, '');
+  const name = history ? t('coord.historyFolder') : projectName;
+  const key = JSON.stringify([route.connectionId, route.profile, route.targetProfile, marker]);
+  if (folderRequests.has(key)) return folderRequests.get(key);
+  const pending = (async () => {
+    const {projects} = await rpc(route, 'projects.list', {});
+    if (!Array.isArray(projects)) throw Error(t('coord.folderError'));
+    const matches = projects.filter(p => p.description === marker);
+    if (matches.length > 1 || matches[0]?.archived) throw Error(t('coord.folderError'));
+    const folder = matches[0] || (await rpc(route, 'projects.create', {
+      name, slug, description: marker, folders: [], use: false
+    })).project;
+    // Never infer ownership from a matching display name or a shared working directory.
+    if (!folder?.id || folder.description !== marker || folder.archived) throw Error(t('coord.folderError'));
+    return folder.id;
+  })();
+  folderRequests.set(key, pending);
+  try { return await pending; } finally { folderRequests.delete(key); }
+}
+
+// Only for an exact, verified durable session. A null membership means automatic filing.
+// An empty string is the user's explicit "Home"; never take it or a manually filed chat.
+async function fileNativeChat(rpc, route, bridge, projectId, name, sid, history, check) {
+  if (!sid || !/^[a-zA-Z0-9_-]+$/.test(sid)) throw Error(t('err.noDurable'));
+  const path = '/api/sessions/' + encodeURIComponent(sid), profile = route.targetProfile;
+  const request = async opts => {
+    check();
+    const result = await bridge.api({connectionId: route.connectionId, profile: route.profile, priority: 'foreground', ...opts});
+    check();
+    return result;
+  };
+  const snap = await request({method: 'GET', path: path + '/mutation-snapshot?profile=' + encodeURIComponent(profile)});
+  if (snap?.session_id !== sid || !snap.exists || !Object.hasOwn(snap, 'project_id')) throw Error(t('coord.folderError'));
+  if (snap.project_id !== null) {
+    if (!history || !snap.project_id) return;
+    // An explicit change of coordinator can retire only our own former main.
+    const {projects} = await rpc(route, 'projects.list', {});
+    if (!projects.some(p => p.id === snap.project_id && !p.archived && p.description === 'Project Threads / project / ' + projectId)) return;
+  }
+  if (!Number.isSafeInteger(snap.runtime_revision) || !Number.isSafeInteger(snap.runtime_generation)) throw Error(t('coord.folderError'));
+  const project_id = await nativeFolder(rpc, route, projectId, name, history);
+  const result = await request({method: 'PATCH', path, body: {
+    profile, request_id: crypto.randomUUID(), expected_revision: snap.runtime_revision,
+    expected_generation: snap.runtime_generation, project_membership: {state: 'assigned', project_id}
+  }});
+  if ((result?.project_id ?? result?.project_membership?.project_id) !== project_id) throw Error(t('coord.folderError'));
+}
+
 export function createProjects(h, ctx, id = () => crypto.randomUUID(), options = {}) {
   const projectId = options.id || PROJECT_ID;
   if (!SLUG.test(projectId)) throw Error(t('err.badProjectId'));
@@ -3300,23 +3355,58 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     return {text: out + text, sha};
   }
 
-  async function createSession(key, bot, title) {
+  function retireMain(p) {
+    if (p.main?.session_id) p.previous_mains = [...(Array.isArray(p.previous_mains) ? p.previous_mains : []),
+      {session_id: p.main.session_id, bot: p.main.bot, detached_at: now()}];
+    p.main = null;
+  }
+  const sameMain = (a, b) => a?.bot === b?.bot && a?.session_id === b?.session_id && a?.request_id === b?.request_id;
+  function folderBridge() {
+    return !isPilot && (options.desktop || desktopBridge());
+  }
+  async function fileChat(rec, history) {
+    const bridge = folderBridge();
+    if (!bridge?.api || !rec?.session_id) return;
+    try {
+      const route = await routeFor(rec.bot, rec.route);
+      await retain(route);
+      await fileNativeChat(rpc, route, bridge, projectId, projectName, rec.session_id, history, () => {
+        live();
+        if (connection !== h.state.connectionId.get() || (!history && !sameMain(rec, state.project.main))) throw Error(t('err.idChanged'));
+      });
+    } catch { state.coordNotice = t('coord.folderError'); }
+  }
+
+  async function createSession(key, bot, title, replace = false) {
+    const previous = key === 'main' ? state.project.main : null;
     const route = await routeFor(bot);
     await retain(route);
     const request_id = id(), cwd = workRoot();
-    await update(p => {
-      const rec = {session_id: null, bot, route, status: 'creating', request_id, title, summary: '', cwd, created_at: now(), updated_at: now()};
-      if (key === 'main') {
-        // A replaced coordinator conversation is detached, never deleted in Hermes: keep its id.
-        if (p.main?.session_id) p.previous_mains = [...(Array.isArray(p.previous_mains) ? p.previous_mains : []),
-          {session_id: p.main.session_id, bot: p.main.bot, detached_at: now()}].slice(-10);
-        p.main = rec;
-      } else p.threads[key] = rec;
-    });
+    const claimed = Error(t('err.coordUnconfirmed'));
+    try {
+      await update(p => {
+        const rec = {session_id: null, bot, route, status: 'creating', request_id, title, summary: '', cwd, created_at: now(), updated_at: now()};
+        if (key === 'main') {
+          // Re-evaluate after every CAS retry. Never race another Desktop into two chats.
+          if (p.coordinator_bot !== bot || !sameMain(p.main, previous) || (p.main && !replace)) throw claimed;
+          retireMain(p);
+          p.main = rec;
+        } else p.threads[key] = rec;
+      });
+    } catch (e) {
+      const main = state.project.main;
+      if (e !== claimed || replace || main?.bot !== bot || !main.session_id || coordinatorBot() !== bot) throw e;
+      // A peer has already finished opening this exact project on the same bot.
+      return refresh('main');
+    }
     let snap;
     // Project model defaults apply to NEW sessions only (never a running thread). Empty = the
     // profile's own default model. A slug Hermes rejects surfaces as "création non confirmée".
     const create = {request_id, source: 'gui', cwd, cwd_explicit: true, title: projectName + ' · ' + title};
+    if (folderBridge()?.api) {
+      try { create.project_id = await nativeFolder(rpc, route, projectId, projectName, key !== 'main'); }
+      catch { state.coordNotice = t('coord.folderError'); }
+    }
     const model = key === 'main' ? (state.project?.coordinator_model || '') : (state.project?.thread_model || '');
     const provider = key === 'main' ? (state.project?.coordinator_provider || '') : (state.project?.thread_provider || '');
     if (model) create.model = model;
@@ -3324,11 +3414,20 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     try {
       snap = await rpc(route, 'session.create', create);
     } catch (e) {
-      await update(p => { const r = key === 'main' ? p.main : p.threads[key]; r.status = 'uncertain'; r.error = String(e.message || e).slice(0, 300); }).catch(() => {});
+      await update(p => {
+        const r = key === 'main' ? p.main : p.threads[key];
+        if (r?.request_id !== request_id) return;
+        r.status = 'uncertain'; r.error = String(e.message || e).slice(0, 300);
+      }).catch(() => {});
       throw Error(t('err.createUnconfirmed', {reason: e.message || e}));
     }
     adopt(key, snap);
-    await update(p => { const r = key === 'main' ? p.main : p.threads[key]; r.session_id = snap.stored_session_id; r.status = 'idle'; r.updated_at = now(); });
+    await update(p => {
+      const r = key === 'main' ? p.main : p.threads[key];
+      if (r?.request_id !== request_id || r.bot !== bot || r.session_id) throw Error(t('err.idChanged'));
+      r.session_id = snap.stored_session_id; r.status = 'idle'; r.updated_at = now();
+    });
+    if (previous?.session_id) await fileChat(previous, true);
     return state.views[key];
   }
 
@@ -4173,7 +4272,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         const next = normalize(base);
         if (JSON.stringify(next) !== JSON.stringify(parsed)) {
           state.project = parsed ? normalize(parsed) : next;
-          await update(p => Object.assign(p, next));
+          await update(p => Object.assign(p, normalize(p)));
         } else state.project = next;
         if (state.files['CONTEXT.md'] == null) await writeFile('CONTEXT.md', '# ' + projectName + '\n');
         await recomputeBots();
@@ -4188,17 +4287,14 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       } catch (e) { state.phase = 'error'; state.error = e.message || String(e); throw e; }
       finally { emit(); }
     },
-    // Never leaves the coordinator stuck on « Opening… »: an unreachable coordinator bot falls back to
-    // a reachable one (settings.json default, else the first reachable bot), and a coordinator
-    // conversation that cannot be resumed from this connection is replaced by a new one (the old one
-    // stays in Hermes, its id kept in previous_mains). The original project stays locked on its bot.
+    // A connection change or a temporary outage must never replace a coordinator.
     openMain: () => guard('main', async () => {
       state.mainError = ''; state.coordNotice = '';
       try {
         let want = coordinatorBot();
         const choices = state.coordinatorChoices || [];
         if (!choices.includes(want)) {
-          if (isPilot || !choices.length)
+          if (state.project.main || isPilot || !choices.length)
             throw Error(t('err.coordUnroutable', {bot: botLabel(want), list: choices.map(botLabel).join(', ') || t('none')}));
           const fallback = choices.includes(SETTINGS.default_coordinator_bot) ? SETTINGS.default_coordinator_bot
             : (choices.find(b => b !== COORDINATOR) || choices[0]);
@@ -4207,17 +4303,14 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
           want = fallback;
         }
         const rec = state.project.main;
-        if (!rec || rec.bot !== want) return await createSession('main', want, coordinatorLabel());
-        if (!rec.session_id) throw Error(t('err.coordUnconfirmed'));
-        try { return await refresh('main'); }
-        catch (e) {
-          if (e?.code !== 'routeLost' || isPilot) throw e;
-          state.coordNotice = t('coord.recreated', {bot: botLabel(want)});
-          return await createSession('main', want, coordinatorLabel());
-        }
+        if (!rec) return await createSession('main', want, coordinatorLabel());
+        if (!rec.session_id || rec.bot !== want) throw Error(t('err.coordUnconfirmed'));
+        const view = await refresh('main');
+        await fileChat(rec, false);
+        return view;
       } catch (e) { state.mainError = e?.message || String(e); throw e; }
     }),
-    recreateMain: () => guard('main', async () => createSession('main', coordinatorBot(), coordinatorLabel())),
+    recreateMain: () => guard('main', async () => createSession('main', coordinatorBot(), coordinatorLabel(), true)),
     // Restart (Claude Projects → Project settings → Advanced → Restart Claude): stop the coordinator's
     // turn, then a NEW coordinator conversation; the old one is detached (kept in previous_mains and in
     // Hermes Chats), threads are untouched. Its first turn gets the context and the threads snapshot.
@@ -4236,6 +4329,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         return null;
       }
       const v = await refresh(key);
+      if (!restore && key !== 'main') await fileChat(record(key), true);
       if (!restore && record(key)?.unread) await update(p => { p.threads[key].unread = false; });
       for (const k of Object.keys(state.views)) state.views[k].focused = k === key;
       if (!restore && record(key)?.status === 'awaiting_input') await update(p => { p.threads[key].status = 'idle'; });
@@ -4518,13 +4612,18 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       if (!b || hidden(b)) throw Error(t('err.pickCoord'));
       await routeFor(b);                                       // refuse un bot non routable sur cette connexion
       const changed = (state.project?.coordinator_bot || fallbackCoordinator()) !== b;
+      const prior = state.project.main;
       await update(p => {
+        if (!sameMain(prior, p.main) || p.main?.status === 'creating') throw Error(t('err.coordUnconfirmed'));
         p.coordinator_bot = b;
         p.bots = (p.bots || []).filter(x => x !== b);           // le coordinateur n'est pas aussi un bot délégué
         if (!p.bots.includes(p.default_bot)) p.default_bot = p.bots[0] || '';
-        if (changed && p.main && p.main.bot !== b) p.main = null; // détache l'ancien coordinateur (non supprimé côté Hermes)
+        if (changed && p.main && p.main.bot !== b) retireMain(p);
       });
-      if (changed) delete state.views.main;
+      if (changed) {
+        delete state.views.main;
+        if (prior?.session_id && prior.bot !== b) await fileChat(prior, true);
+      }
       await recomputeBots();
       emit();
     },
