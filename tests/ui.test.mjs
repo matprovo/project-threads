@@ -3471,3 +3471,92 @@ test('bilan : les échanges techniques restent consultables, une vraie réponse 
   assert.equal(v.getAllByText(ack).length,2);
   v.unmount();
 });
+
+test('transfer to an exact project session, reject stale routing and double clicks', async () => {
+  const w = workdirFixture(); Object.assign(sdk.host,w.h);
+  const rest=w.ctx.rest;
+  w.ctx.rest=async(path,o)=>{
+    if (path==='/status') return {...await rest(path,o),inbox_enabled:true};
+    if (path.endsWith('/supervisor/kick')) return {started:true};
+    return rest(path,o);
+  };
+  const make=async id=>{
+    await mod.createProject(w.ctx,id);
+    const p=mod.createProjects(w.h,w.ctx,()=>crypto.randomUUID(),{id});
+    await p.load(); await p.openMain();
+    return p;
+  };
+  const p=await make('source'), dest=await make('target');
+  const key=await p.newThread('alice','test','',[]);
+  const dst=w.projects.target['project.json'], doc=JSON.parse(dst.text);
+  doc.workdir='/home/u/Dev/repo'; dst.text=JSON.stringify(doc);
+  const plan=await p.transferDestination('target');
+  await assert.rejects(p.transferDestination('source'));
+  await assert.rejects(p.transferThread(key,{...plan,destination:'elsewhere'},'task'));
+  const request=w.h.requestProfile;
+  w.h.requestProfile=async(route,method,params)=>{
+    if(method==='session.cwd.set'){
+      const snap=w.snapshots.get(dest.record('main').session_id);
+      assert.equal(params.session_id,snap.session_id);
+      snap.info.cwd=params.cwd;return snap.info;
+    }
+    return request(route,method,params);
+  };
+  const id=await p.transferThread(key,plan,'task');
+  assert.equal(p.record(key).handoff.id,id);
+  assert.equal(p.record(key).handoff.session,p.record(key).session_id);
+  assert.equal(p.record(key).handoff.destination,dest.record('main').session_id);
+  await assert.rejects(p.transferThread(key,plan,'task'));
+  assert.equal(p.record('main').handoff,undefined);
+  p.dispose();dest.dispose();
+});
+
+test('permission popup sends one scoped reply and never a runner permission',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const key='thread-aaaa1111', question='Mathieu autorise-t-il une lecture fictive ?';
+  const entry={key,bot:'alice',title:'Choix de recette',chantier:'choix-a',status:'done',
+    text:'Bonjour.\n```hermes-status\n'+JSON.stringify({state:'waiting',note:question})+'\n```'};
+  const raw=mod.wrapThreadReport(entry);
+  assert.equal(mod.decisionQuestion(raw),question);
+  const pj=JSON.parse(f.files['project.json'].text);
+  pj.threads={[key]:{title:entry.title,bot:'alice',transport:'acp',harness:'claude-code',run:'r-one',
+    status:'idle',review:'awaiting_input',summary:'Bonjour.',updated_at:new Date().toISOString()}};
+  pj.chantiers={'choix-a':key};
+  f.files['project.json'].text=JSON.stringify(pj);
+  const p=mod.createProjects(sdk.host,f.ctx);
+  const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx,controller:p}));
+  fireEvent.click(await waitFor(()=>v.getByRole('button',{name:'Ouvrir Projet d’origine'})));
+  await waitFor(()=>assert.ok(p.state.views.main?.loaded));
+  const main=p.state.views.main;
+  main.messages.push({id:23,role:'user',content:raw},{role:'assistant',content:question});
+  const r=p.state.project.threads[key];
+  assert.equal(mod.pendingDecisions(p).length,1);
+  for(const skip of [{summary_private:true},{report_pending:true},{review:'resolved'},{status:'active'}]){
+    const save={...r};Object.assign(r,skip);assert.deepEqual(mod.pendingDecisions(p),[]);
+    for(const k of Object.keys(skip))r[k]=save[k];
+  }
+  v.rerender(React.createElement(mod.ProjectsPage,{ctx:f.ctx,controller:p}));
+  const card=await waitFor(()=>v.getByTestId('decision-card'));
+  assert.ok(within(card).getByText(question));
+  assert.match(v.getByTestId('project-digest').textContent,/Besoin de toi 1.*En cours 0.*Terminé 0/);
+  const waiting=v.getByRole('region',{name:'Attend ta réponse'});
+  assert.ok(within(waiting).getByText(question));
+  const item=mod.pendingDecisions(p)[0];
+  const box=v.getByRole('textbox',{name:'Écrire à Agent principal…'});
+  fireEvent.change(box,{target:{value:'brouillon privé'}});
+  const session=f.sessions[main.stored];
+  session.messages=[...main.messages];
+  const submissions=()=>f.calls.filter(c=>c[1]==='prompt.submit');
+  assert.ok(mod.permissionQuestion(item));
+  assert.equal(mod.permissionQuestion({...item,approval:true}),false);
+  fireEvent.click(within(card).getByRole('button',{name:'Demande d’autorisation'}));
+  const dialog=await waitFor(()=>v.getByRole('dialog',{name:'Demande d’autorisation'}));
+  assert.ok(within(dialog).getByText(question));
+  assert.equal(submissions().length,0);
+  const allow=within(dialog).getByRole('button',{name:'Autoriser une fois'});
+  fireEvent.click(allow);fireEvent.click(allow);
+  await waitFor(()=>assert.equal(submissions().length,1));
+  assert.equal(mod.splitPrompt(submissions()[0][2].text).body,'> Choix de recette (chantier=choix-a) — '+question+'\n\nAutoriser une fois');
+  assert.equal(box.value,'brouillon privé');
+  v.unmount();p.dispose();
+});

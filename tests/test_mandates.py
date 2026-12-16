@@ -470,3 +470,72 @@ class AutonomieDuCoordinateur(unittest.TestCase):
                 doc['autonomy'] = value
                 r = c.put('/projects/demo/files/project.json', json={'text': json.dumps(doc), 'expected_sha256': cur['sha256']})
                 self.assertEqual(r.status_code, code, r.text)
+
+
+class CrossProject(unittest.TestCase):
+    def test_exact_session_once(self):
+        import sqlite3
+        module = importlib.util.spec_from_file_location('retour_cross', ROOT / 'scripts' / 'project-retour.py')
+        r = importlib.util.module_from_spec(module)
+        module.loader.exec_module(r)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        for name in ('src', 'dst'):
+            (base / 'projects' / name).mkdir(parents=True)
+        src, dst = (base / 'projects' / name / 'project.json' for name in ('src', 'dst'))
+        key, req = 'thread-12345678', 'a'*32
+        h = dict(id=req, state='queued', via='default', bot='worker', session='native-1', target='dst',
+                 destination='coord-2', coordinator='agent', task='private question', cwd=str(base))
+        doc = dict(id='src', main=dict(bot='default'), threads={key: dict(bot='worker', session_id=h['session'], handoff=h)})
+        src.write_text(json.dumps(doc))
+        target = dict(id='dst', workdir=str(base), main=dict(bot='agent', session_id='coord-2'))
+        ref = (base, 'src', key, req)
+        dst.write_text(json.dumps(dict(target, inbox_allowed_from=['other'])))
+        with self.assertRaises(M.SenderNotAllowed):
+            M.handoff(*ref)
+        dst.write_text(json.dumps(target))
+        r.core_live_delivery = lambda: True
+        sent = []
+        def deliver(_, bot, delivery, msg):
+            sent.append((bot, delivery, msg))
+            return 'admitted', '', 'queued'
+        r.gateway_deliver = deliver
+        r.dispatch_handoffs('src', src, doc)
+        self.assertEqual(sent[0][0], 'default')
+        self.assertNotIn('private question', sent[0][2])
+        pid, item = M.handoff_item(*ref)
+        self.assertEqual(pid, 'dst')
+        fd = M.open_dir(dst.parent)
+        self.addCleanup(os.close, fd)
+        mid = M.submit(fd, pid, item)['mandate_id']
+        self.assertTrue(M.submit(fd, pid, item)['duplicate'])
+        self.assertIsNone(M.claim(fd, 'desktop'))
+        M.claim(fd, 'supervisor:9')
+        M.ack(fd, [mid], 'supervisor:9')
+        rec = M.read_record(fd, mid)
+        dst.write_text(json.dumps(dict(target, workdir=str(dst.parent))))
+        with self.assertRaises(ValueError):
+            M.handoff(*ref)
+        dst.write_text(json.dumps(target))
+        r.state_db = lambda bot: base / (bot+'.db')
+        db = sqlite3.connect(r.state_db('worker'))
+        self.addCleanup(db.close)
+        db.executescript("CREATE TABLE sessions(id TEXT); INSERT INTO sessions VALUES('native-1');"
+                         "CREATE TABLE messages(session_id TEXT, role TEXT, content TEXT);")
+        def reply(bot, sid, text):
+            self.assertEqual((bot, sid), ('worker', 'native-1'))
+            db.execute("INSERT INTO messages VALUES(?, 'user', ?)", (sid, text))
+            db.commit()
+            return 0, ''
+        r.send_to_coordinator = reply
+        args = (pid, dst, fd, rec, 'done', 'result-42', time.time())
+        routed = src.read_text()
+        src.write_text(routed.replace('"session_id": "native-1"', '"session_id": "other"'))
+        with self.assertRaises(ValueError):
+            r.thread_return(*args)
+        src.write_text(routed)
+        self.assertEqual(r.thread_return(*args), 1)
+        self.assertEqual(r.thread_return(*args), 0)
+        self.assertEqual(M.read_record(fd, mid)['return']['transport'], 'thread')
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM messages WHERE content LIKE '%result-42%'").fetchone()[0], 1)

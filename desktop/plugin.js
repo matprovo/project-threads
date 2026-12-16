@@ -843,6 +843,22 @@ export const MESSAGES = {
     'kb.col.running': 'Running', 'kb.col.blocked': 'Blocked', 'kb.col.review': 'Review', 'kb.col.done': 'Done', 'kb.col.archived': 'Archived',
     'gallery.engine': 'Default engine of the project',
     'thread.back': 'Back to threads',
+    'transfer.open': 'Ask another project',
+    'transfer.target': 'Destination project',
+    'transfer.task': 'What should the other project do?',
+    'transfer.hint': 'Only this request is shared. The coordinator will use the folder shown above and the result will return here.',
+    'transfer.send': 'Send request',
+    'transfer.invalid': 'Check the project, coordinator session, working folder and Bot Mode access.',
+    'transfer.pending': 'Waiting for the other project',
+    'transfer.done': 'Result returned',
+    'transfer.failed': 'Transfer failed or blocked',
+    'transfer.uncertain': 'Delivery unconfirmed. Check the thread before retrying.',
+    'decision.review': 'Review permission request',
+    'decision.grantOnce': 'Allow once',
+    'decision.decline': 'Deny',
+    'decision.context': 'Read the report',
+    'decision.scope': 'Sends your answer to the coordinator for this request only. Native tool approvals are separate.',
+    'decision.sent': 'Answer submitted',
     'thread.toMain': 'Back to {name}',
     'thread.openInHermes': 'Open in Hermes',
     'thread.openInHermesTitle': 'Open the same session in Hermes (model, approvals, tools)',
@@ -1963,6 +1979,22 @@ export const MESSAGES = {
     'kb.col.running': 'En cours', 'kb.col.blocked': 'Bloquée', 'kb.col.review': 'En revue', 'kb.col.done': 'Terminée', 'kb.col.archived': 'Archivée',
     'gallery.engine': 'Moteur par défaut du projet',
     'thread.back': 'Retour aux fils',
+    'transfer.open': 'Demander à un autre projet',
+    'transfer.target': 'Projet destinataire',
+    'transfer.task': 'Que doit faire l’autre projet ?',
+    'transfer.hint': 'Seule cette consigne est transmise. Le coordinateur utilisera le dossier indiqué et le résultat reviendra ici.',
+    'transfer.send': 'Transmettre',
+    'transfer.invalid': 'Vérifie le projet, la session du coordinateur, le dossier et les accès Bot Mode.',
+    'transfer.pending': 'En attente de l’autre projet',
+    'transfer.done': 'Résultat reçu',
+    'transfer.failed': 'Transfert bloqué ou en échec',
+    'transfer.uncertain': 'Envoi non confirmé. Vérifie le fil avant de réessayer.',
+    'decision.review': 'Demande d’autorisation',
+    'decision.grantOnce': 'Autoriser une fois',
+    'decision.decline': 'Refuser',
+    'decision.context': 'Lire le rapport',
+    'decision.scope': 'Ta réponse sera transmise au coordinateur pour cette demande seulement. Les permissions des outils restent distinctes.',
+    'decision.sent': 'Réponse envoyée',
     'thread.toMain': 'Retour à {name}',
     'thread.openInHermes': 'Ouvrir dans Hermes',
     'thread.openInHermesTitle': 'Ouvrir la même session dans Hermes (modèle, approbations, outils)',
@@ -2744,6 +2776,8 @@ export function receiptOnly(reply, answer) {
 
 export function splitPrompt(text) {
   let body = String(text || ''), context = false, via = '';
+  const result = /^\[MANDATE RESULT id=m-[0-9a-f]{12} project=([a-z0-9-]+)\]\nRésultat du projet [^\n]+\n"/.exec(body);
+  if (result) return {body:t('transfer.done') + ' · ' + result[1], context:false, files:[], via:''};
   const early = unwrapOutOfBand(body);
   if (early) ({body, via} = early);
   const files = [];
@@ -4133,7 +4167,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     // editor may hold), in the write queue, so the run, its state and its result show within seconds.
     externalHandoff: () => pendingClaude.size > 0,
     pollExternal: () => {
-      const watched = r => supervisorTurn(r) || (isExternal(r) && (r.report_pending || ['creating','active'].includes(r.status) || r.pending_followups?.length));
+      const watched = r => handoffBusy(r) || supervisorTurn(r) || (isExternal(r) && (r.report_pending || ['creating','active'].includes(r.status) || r.pending_followups?.length));
       const keys = Object.keys(state.project?.threads || {}).filter(k => record(k) && watched(record(k)));
       if (disposed || !qualified || (!keys.length && !pendingClaude.size)) return Promise.resolve(false);
       const run = queue.then(async () => {
@@ -4366,6 +4400,55 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       return v;
     }),
     closeThread() { for (const k of Object.keys(state.views)) state.views[k].focused = false; emit(); },
+    async transferTargets() {
+      const rows = await rest('/projects');
+      return (rows.projects || []).filter(row => SLUG.test(row.id) && row.id !== PROJECT_ID && row.id !== projectId && !row.paused && !row.archived);
+    },
+    async transferDestination(target) {
+      if (isPilot || !qualified || !state.backend?.inbox_enabled || !SLUG.test(target) || target === PROJECT_ID || target === projectId)
+        throw Error(t('transfer.invalid'));
+      const dst = JSON.parse((await rest('/projects/' + target + '/files/project.json')).text);
+      const m = dst.main, via = state.project.main?.bot, allowed = dst.inbox_allowed_from;
+      if (!via || dst.id !== target || dst.paused || dst.archived || !m?.session_id || !m.bot || !dst.workdir ||
+          (allowed != null && (!Array.isArray(allowed) || (allowed.length && !allowed.includes(via)))))
+        throw Error(t('transfer.invalid'));
+      return {target, via, destination: m.session_id, coordinator: m.bot, cwd: dst.workdir};
+    },
+    transferThread: (key, plan, text) => guard(key, async () => {
+      const rec = record(key), task = text.trim();
+      const eligible = r => r && !r.transport && r.session_id && !r.mandates?.length && !r.report_pending &&
+        !handoffBusy(r) && !['active','creating','uncertain_submission'].includes(r.status) && r.review !== 'resolved';
+      if (!THREAD_KEY.test(key) || !eligible(rec) || state.project.paused || state.views[key]?.running || state.views[key]?.uncertain ||
+          !task || task.length > 3000 || /^\[MANDATE RESULT\b/.test(task)) throw Error(t('transfer.invalid'));
+      const dest = await api.transferDestination(plan.target);
+      if (Object.keys(dest).some(k => dest[k] !== plan[k])) throw Error(t('transfer.invalid'));
+      const checked = await api.checkWorkdir(dest.cwd);
+      if (checked?.path !== dest.cwd) throw Error(t('err.wrongCwd'));
+      const route = await routeFor(dest.coordinator);
+      await retain(route);
+      const resume = async () => {
+        const snap = await rpc(route, 'session.resume', {session_id: dest.destination, omit_messages: true});
+        if (!snap?.session_id || snap.stored_session_id !== dest.destination || snap.running ||
+            (snap.info?.profile_name && snap.info.profile_name !== dest.coordinator)) throw Error(t('transfer.invalid'));
+        return snap;
+      };
+      let snap = await resume();
+      // Only move a legacy metadata-folder session. Never redirect a chosen worktree.
+      if (snap.info?.cwd === state.backend.root + '/' + dest.target && snap.info.cwd !== dest.cwd) {
+        await rpc(route, 'session.cwd.set', {session_id: snap.session_id, cwd: dest.cwd});
+        snap = await resume();
+      }
+      if (snap.info?.cwd !== dest.cwd) throw Error(t('err.wrongCwd'));
+      const request = id();
+      await update(p => {
+        const r = p.threads[key];
+        if (!eligible(r) || p.paused || r.session_id !== rec.session_id || r.bot !== rec.bot || p.main?.bot !== dest.via)
+          throw Error(t('transfer.invalid'));
+        r.handoff = {...dest, id: request, state: 'queued', bot: r.bot, session: r.session_id, task};
+      });
+      await kickOnce(kickRetries);
+      return request;
+    }),
     newThread: (bot, title, text, attachments, opts) => guard('new', async () => {
       if (!state.project.bots.includes(bot)) throw Error(t('err.threadBotNotAllowed'));
       if (Object.values(state.project.threads).filter(Boolean).length >= MAX_THREADS) throw Error(t('err.threadLimit', {n: MAX_THREADS}));
@@ -4557,6 +4640,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       if (!item) { emit(); return 0; }
       const ack = ref => rest('/projects/' + projectId + '/inbox/ack', {method: 'POST', body: claimMode ? {ids: [item.id], holder: inboxHolder, ref} : {ids: [item.id]}});
       const release = reason => claimMode ? rest('/projects/' + projectId + '/inbox/release', {method: 'POST', body: {id: item.id, holder: inboxHolder, error: String(reason || '').slice(0, 300)}}).catch(() => {}) : Promise.resolve();
+      // An older running gateway can still claim a cross-project item.
+      if (item.origin) { await release('supervisor checks workspace'); kickSupervisor(); return 0; }
       // A previous claim expired (crash, timeout) or a send was closed by Hermes as not processed: the
       // conversation decides. Answered → acknowledge only; still running → leave it; not processed → resend.
       if (attempt > 1) {
@@ -7792,10 +7877,44 @@ function LiveInput({p, k, engine, busy, setNotice, onSent}) {
         : jsx(Button, {size: 'sm', disabled: off, ...ND, style: NO_DRAG, onClick: () => send(false), children: sendLabel})]})]})});
 }
 
+function handoffBusy(r) {
+  return ['queued','routing','waiting','sending','uncertain'].includes(r?.handoff?.state);
+}
+
+function Transfer({p, k, rec, disabled, setNotice}) {
+  const [rows, setRows] = useState(null), [plan, setPlan] = useState(null), [text, setText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const h = rec.handoff;
+  const run = async fn => {
+    setBusy(true);
+    try { await fn(); } catch (e) { setNotice(e.message || String(e)); } finally { setBusy(false); }
+  };
+  if (p.isPilot || !p.state.backend?.inbox_enabled || rec.mandates?.length || rec.transport || !rec.session_id) return null;
+  return jsxs('div', {style:{...S.small, padding:'4px 16px'},children:[
+    h ? jsx('span',{role:'status',children:h.target + ' · ' + t('transfer.' + (h.state === 'uncertain' ? 'uncertain' : handoffBusy(rec) ? 'pending' : h.state === 'done' ? 'done' : 'failed'))}) : null,
+    !handoffBusy(rec) ? jsx(Button,{variant:'link',size:'xs',disabled:busy || disabled || rec.report_pending,
+      onClick:()=>run(async()=>setRows(await p.transferTargets())),children:t('transfer.open')}) : null,
+    rows ? jsx(Modal,{title:t('transfer.open'),height:'auto',width:500,onClose:()=>{if (!busy) setRows(null);},
+      children:jsxs('div',{style:{...S.col,gap:12,padding:16,overflow:'auto'},children:[
+        jsx('strong',{children:rec.title}),
+        jsx(Choice,{'aria-label':t('transfer.target'),value:plan?.target || '',disabled:busy,
+          onChange:e=>{const id=e.target.value;setPlan(null);if(id)run(async()=>setPlan(await p.transferDestination(id)));},
+          children:[jsx('option',{value:'',children:t('transfer.target')}),...rows.map(r=>jsx('option',{value:r.id,children:r.name || r.id},r.id))]}),
+        plan ? jsx('div',{style:{overflowWrap:'anywhere'},children:botLabel(plan.via)+' → '+botLabel(plan.coordinator)+' · '+plan.cwd}) : null,
+        jsx('textarea',{rows:4,maxLength:3000,value:text,disabled:busy,placeholder:t('transfer.task'),'aria-label':t('transfer.task'),onChange:e=>setText(e.target.value)}),
+        jsx('div',{children:t('transfer.hint')}),
+        jsx(Button,{disabled:busy || !plan || !text.trim() || disabled, onClick:()=>run(async()=>{
+          await p.transferThread(k,plan,text);setRows(null);setText('');setPlan(null);
+        }),children:t('transfer.send')})
+      ]})}) : null
+  ]});
+}
+
 function ThreadView({p, k, onBack, onMain, attachments, onDrop, setNotice}) {
   const rec = p.record(k), view = p.state.views[k];
   const running = !!view?.running;
   const uncertain = view?.uncertain || rec?.status === 'uncertain_submission';
+  const decision = pendingDecisions(p).find(item => item.key === k && permissionQuestion(item));
   const resolved = !!rec && threadBucket(rec) === 'closed';
   return jsxs('div', {style: {...S.col, flex: 1}, children: [
     jsxs('div', {style: {...S.bar, padding: '6px 8px'}, children: [
@@ -7822,6 +7941,10 @@ function ThreadView({p, k, onBack, onMain, attachments, onDrop, setNotice}) {
     ]}),
     resolved && !running ? jsx('div', {style: {padding: '4px 16px', ...S.small, ...S.muted}, children: t('thread.resolvedNote')}) : null,
     rec?.limit && !running ? jsx('div', {role: 'status', 'data-testid': 'limit-note', style: {padding: '4px 16px', ...S.small, ...S.muted}, children: t('limit.waiting', {at: new Date(Date.parse(rec.limit.at) + limitDelay(rec.limit.tries)).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})})}) : null,
+    decision && !p.state.project?.paused ? jsx(PermissionDialog,{item:decision,initial:true,
+      disabled:running || uncertain || !!p.state.busy.main || p.state.views.main?.running,
+      onReply:(item,option)=>sendDecisionChoice(p,item,option).catch(e=>{setNotice(e.message);throw e;})}, k+':'+decision.id) : null,
+    rec && !p.state.project?.paused ? jsx(Transfer,{p,k,rec,disabled:running || uncertain || resolved || !!p.state.busy[k],setNotice},k) : null,
     jsx(Transcript, {threadKey: k, view, name: botLabel(rec?.bot), compactPrompts: true, empty: t('thread.loading'), onReact: view ? (m, e) => p.react(k, m, e).catch(err => setNotice(err.message || String(err))) : null,
       commands: view ? p.commandNotes(k) : [], onDismissCommand: idv => p.dismissCommand(k, idv)}),
     uncertain ? jsxs('div', {role: 'alert', style: {padding: '8px 16px', ...S.small}, children: [t('thread.unconfirmed'), jsx(Button, {variant: 'link', size: 'xs', onClick: () => p.verify(k).catch(e => setNotice(e.message)), children: t('thread.verify')})]}) : null,
@@ -8209,14 +8332,14 @@ function checkDecision(p, item) {
   const main = p.state.views.main;
   if (!main || main.running || main.uncertain || p.state.project?.paused || item.approval ||
       !pendingDecisions(p).some(d => !d.approval && d.key === item.key && d.target === item.target &&
-        d.id === item.id && d.run === item.run && d.question === item.question && d.title === item.title && d.reportTitle === item.reportTitle))
+        d.id === item.id && d.run === item.run && d.details === item.details && d.question === item.question && d.title === item.title && d.reportTitle === item.reportTitle))
     throw Error(t('decision.stale'));
 }
 
 // Same quoted reply as Enter, but never submit or clear a draft, upload or selected project file.
 export async function sendDecisionChoice(p, item, option) {
   checkDecision(p, item);
-  if (!decisionChoices(item.question).includes(option)) throw Error(t('decision.stale'));
+  if (!decisionResponses(item).includes(option)) throw Error(t('decision.stale'));
   await p.send('main', quoteBlock(decisionSnippet(item)) + '\n\n' + option, [], [], {decision: item});
 }
 
@@ -8258,11 +8381,11 @@ export function pendingDecisions(p, answered) {
     if (MARK('decision.route').some(template => header.includes(template.split('{slug}')[0]) &&
         (!target || !header.endsWith(template.replace('{slug}', target))))) continue;
     const item = {key, title: rec.title || report.title || key, reportTitle: report.title,
-      question, target, run: rec.run, id: m.id || reportRef(raw)};
+      question, details: report.answer, target, run: rec.run, id: m.id || reportRef(raw)};
     const prefix = quoteBlock(decisionSnippet(item)) + '\n\n';
     // Inspect only the response to this exact choice. An unrelated delegation
     // (or the session's persistent 'active' flag) is not a handoff to this thread.
-    const index = Math.max(-1, ...decisionChoices(question).map(choice => replies.get(prefix + choice) ?? -1));
+    const index = Math.max(-1, ...decisionResponses(item).map(choice => replies.get(prefix + choice) ?? -1));
     if (index < 0) { pending.push(item); continue; }
     let routed = false, inFlight = true;
     for (let j = index + 1; j < messages.length; j++) {
@@ -8279,6 +8402,43 @@ export function pendingDecisions(p, answered) {
   return pending;
 }
 
+// A conversational decision goes back through the coordinator. It is never a
+// permission.request response, a command, or a persistent permission change.
+export function permissionQuestion(item) {
+  return !!item?.target && !item.approval && !decisionChoices(item.question).length &&
+    !/[.…]{2,}$|…$/.test(item.question) &&
+    /\b(?:autoris(?:er|e|es|ation|ez)|accordes?|approuv(?:er|e|es|ez)|allow|approve|permission|authorize)\b/iu.test(item.question);
+}
+function decisionResponses(item) {
+  return permissionQuestion(item) ? [t('decision.grantOnce'), t('decision.decline')] : decisionChoices(item.question);
+}
+function PermissionDialog({item, onReply, disabled, initial = false}) {
+  const [show, setShow] = useState(initial);
+  const [sent, setSent] = useState(false);
+  const lock = useRef(false);
+  if (sent) return jsx('span',{role:'status',children:t('decision.sent')});
+  const choose = async option => {
+    if (disabled || lock.current) return;
+    lock.current = true;
+    try { await onReply(item, option); setSent(true); setShow(false); }
+    catch { lock.current = false; }
+  };
+  return jsxs('div',{children:[
+    jsx(Button,{size:'xs',variant:'outline',onClick:()=>setShow(true),children:t('decision.review')}),
+    show ? jsx(Modal,{title:t('decision.review'),height:'auto',width:520,onClose:()=>setShow(false),
+      children:jsxs('div',{style:{...S.col, gap:12, padding:16, overflow:'auto', overflowWrap:'anywhere'},children:[
+        jsx('strong',{children:item.title}),
+        jsx('div',{style:{whiteSpace:'pre-wrap'},children:item.question}),
+        item.details && item.details !== item.question ? jsxs('details',{children:[jsx('summary',{children:t('decision.context')}),jsx('div',{style:{whiteSpace:'pre-wrap'},children:item.details})]}) : null,
+        jsx('span',{style:{...S.small,...S.muted},children:t('decision.scope')}),
+        jsxs('div',{style:{...S.bar,justifyContent:'flex-end',gap:8},children:[
+          jsx(Button,{variant:'outline',disabled,onClick:()=>choose(t('decision.decline')),children:t('decision.decline')}),
+          jsx(Button,{disabled,onClick:()=>choose(t('decision.grantOnce')),children:t('decision.grantOnce')})
+        ]})
+      ]})}) : null
+  ]});
+}
+
 function DecisionPanel({items, onOpen, onReply, disabled}) {
   if (!items.length) return null;
   return jsx('section', {'aria-label': t('decision.title'), style: {margin: '6px 16px', maxHeight: 184, overflowY: 'auto', flexShrink: 0},
@@ -8291,6 +8451,10 @@ function DecisionPanel({items, onOpen, onReply, disabled}) {
         item.approval ? jsx('div', {children: t('decision.open')}) : jsxs('div', {children: [
           jsx('div', {style: {margin: '6px 0'}, children: item.question}),
           jsx('div', {style: {display: 'flex', gap: 6, flexWrap: 'wrap'}, children:
+            permissionQuestion(item) ? jsxs('div',{style:{...S.bar,gap:6},children:[
+              jsx(PermissionDialog,{item,onReply,disabled},item.key+':'+item.id),
+              jsx(Button,{variant:'ghost',size:'xs',disabled,onClick:()=>onReply(item,''),children:t('decision.reply')})
+            ]}) :
             [...decisionChoices(item.question), ''].map(option => jsx(Button, {variant: option ? 'outline' : 'ghost', size: 'xs',
               disabled, onClick: () => onReply(item, option), children: option || t('decision.reply')}, option))})]})
       ]}, item.key))});
@@ -8443,6 +8607,7 @@ function ProjectView({ctx, p, onBack}) {
         main && !st.project?.paused && !reply ? jsx(DecisionPanel, {items: decisions, onOpen: openThread, disabled: main.running || main.uncertain || !!st.busy.main,
           onReply: (item, option) => {
             if (!option) return setReply({key: Date.now(), name: item.title, mode: 'quote', decision: item, snippet: decisionSnippet(item)});
+            if (permissionQuestion(item)) return sendDecisionChoice(p,item,option).catch(e=>{setNotice(e.message);throw e;});
             if (!st.busy.main) sendDecisionChoice(p, item, option).catch(e => setNotice(e.message || String(e)));
           }}) : null,
         main && !st.project?.paused ? jsx(SuggestedThreads, {p, setNotice}) : null,

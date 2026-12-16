@@ -215,6 +215,8 @@ def main():
     ap.add_argument('--json', action='store_true', help='machine-readable output on stdout')
     ap.add_argument('--http', action='store_true', help='deliver through the plugin endpoint instead of the local queue')
     ap.add_argument('--start', action=argparse.BooleanOptionalAction, help='wake the local supervisor after a new deposit')
+    ap.add_argument('--forward', nargs=3, metavar=('ORIGIN', 'THREAD', 'REQUEST'),
+                    help='deliver an existing Desktop request from its coordinator Bot Chat')
     a = ap.parse_args()
     if a.start and (a.http or a.list or a.status):
         ap.error('--start requires a local deposit')
@@ -238,6 +240,20 @@ def main():
     tok = token(root)
     if not tok:
         die(3, f'bot inbox disabled: create {root / "inbox.token"} (chmod 600) or set HERMES_PROJECTS_INBOX_TOKEN')
+    if a.forward:
+        if a.http or a.text or a.source or a.idempotency_key or a.chantier:
+            die(2, 'forward takes only a stored request')
+        try:
+            pid, item = M.handoff_item(root, *a.forward)
+        except (OSError, ValueError, M.SenderNotAllowed) as exc:
+            die(2, 'handoff unavailable: ' + str(exc))
+        if os.environ.get('HERMES_PROFILE', 'default') != item['via']:
+            die(2, 'wrong Bot Mode profile')
+        res = queue_local({'dir': root / 'projects' / pid, 'id': pid}, item)
+        if not res['duplicate']:
+            res['wake_requested'] = wake_project(root, pid, res['mandate_id'], local_interpreter(root))
+        print(json.dumps({'ok': True, 'project': pid, **res}))
+        return
     if not a.project:
         die(2, 'which project? use --project (or HERMES_PROJECTS_DEFAULT); --list shows them')
     text = ' '.join(a.text).strip() or sys.stdin.read().strip()

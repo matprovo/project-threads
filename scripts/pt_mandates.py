@@ -134,7 +134,7 @@ def _read_json(dir_fd: int, name: str):
     with os.fdopen(fd, 'rb') as f:
         if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
             return None
-        raw = f.read(LIMIT + 1)
+        raw = f.read((4 * 1024 * 1024 if name == 'project.json' else LIMIT) + 1)
     try:
         data = json.loads(raw.decode('utf-8') or 'null')
     except ValueError:
@@ -312,12 +312,81 @@ def check_sender(pfd: int, sender: str) -> None:
         raise SenderNotAllowed(sender)
 
 
+# Cross-project requests are issued explicitly by Desktop. Never take a return
+# address, task, identity or target from the Bot Chat's free-form response.
+def handoff(root, source, thread, request):
+    if not re.fullmatch(r'thread-[a-zA-Z0-9-]{8,80}', thread) or not re.fullmatch(r'[a-f0-9-]{32,40}', request):
+        raise ValueError('invalid handoff reference')
+
+    def load(pid):
+        base = Path(root) / 'projects'
+        if not re.fullmatch('[a-z0-9][a-z0-9-]{0,62}', pid) or pid == 'test' or base.is_symlink():
+            raise ValueError('invalid project')
+        fd = open_dir(base / pid)
+        try:
+            doc = _read_json(fd, 'project.json')
+        finally:
+            os.close(fd)
+        if not doc or doc.get('id') != pid or doc.get('paused') or doc.get('archived'):
+            raise ValueError('project unavailable')
+        return doc
+
+    p = load(source)
+    r = p.get('threads', {}).get(thread) or {}
+    h = r.get('handoff') or {}
+    bot = (p.get('main') or {}).get('bot')
+    if (h.get('id') != request or not SLUG.fullmatch(bot or '') or bot != h.get('via')
+            or r.get('bot') != h.get('bot') or not SLUG.fullmatch(r.get('bot') or '')
+            or not re.fullmatch('[A-Za-z0-9_-]{1,160}', r.get('session_id') or '')
+            or r['session_id'] != h.get('session') or r.get('transport') or r.get('mandates')
+            or h.get('target') == source or r.get('review') == 'resolved'):
+        raise ValueError('source session changed or ineligible')
+    task = h.get('task')
+    if not isinstance(task, str) or not task.strip() or len(task) > 3000 or is_mandate_result(task):
+        raise ValueError('invalid handoff task')
+    target = h.get('target') or ''
+    dst = load(target)
+    main = dst.get('main') or {}
+    if not main.get('session_id') or main['session_id'] != h.get('destination') or main.get('bot') != h.get('coordinator'):
+        raise ValueError('destination coordinator changed')
+    cwd = dst.get('workdir')
+    if (not isinstance(cwd, str) or not Path(cwd).is_absolute() or not Path(cwd).is_dir()
+            or str(Path(cwd).resolve()) != cwd or cwd != h.get('cwd')
+            or not SLUG.fullmatch(main.get('bot') or '') or not re.fullmatch('[A-Za-z0-9_-]{1,160}', main['session_id'])):
+        raise ValueError('destination folder or profile changed')
+    allowed = clean_allowed(dst.get('inbox_allowed_from'))
+    if allowed is None or (allowed and bot not in allowed):
+        raise SenderNotAllowed(bot)
+    # Bind the entire immutable request, not just the title or project name.
+    parts = [source, thread, request, bot, r['bot'], r['session_id'], target, main['bot'], main['session_id'], cwd, task]
+    digest = hashlib.sha256(json.dumps(parts, separators=(',', ':')).encode()).hexdigest()
+    return h, digest
+
+
+def handoff_item(root, source, thread, request):
+    h, digest = handoff(root, source, thread, request)
+    if h.get('state') != 'routing' or h.get('delivery') != digest:
+        raise ValueError('request not awaiting Bot Mode')
+    item = new_item(h['via'], h['task'], key='handoff:' + digest)
+    item['id'] = 'm-' + digest[:12]
+    item['origin'] = {'project': source, 'thread': thread, 'request': request}
+    return h['target'], item
+
+
 def submit(pfd: int, project: str, item: dict, now: float | None = None) -> dict:
     """Queue a mandate unless its key is already known. Returns {mandate_id, duplicate, status, pending}."""
     now = time.time() if now is None else now
     check_sender(pfd, item.get('from') or '')
     q = read_queue(pfd)
     key = item.get('key') or ''
+    if item.get('origin'):
+        # The normal key cache lasts 24 hours. A replay of this exact transfer
+        # must still resolve to the original mandate after that window.
+        previous = read_record(pfd, item['id'])
+        if previous:
+            if previous.get('key') != key or previous.get('origin') != item['origin']:
+                raise ValueError('handoff id collision')
+            return {'mandate_id': item['id'], 'duplicate': True, 'status': previous['status'], 'pending': len(q['items'])}
     if key:
         for i in q['items']:
             if i.get('key') == key:
@@ -334,6 +403,8 @@ def submit(pfd: int, project: str, item: dict, now: float | None = None) -> dict
            'source': {'agent': item.get('source') or '', 'via': item.get('via') or item.get('from') or ''},
            'from': item.get('from') or '', 'chantier': item.get('chantier') or '', 'text': item.get('text') or '',
            'created_at': item.get('at') or now_iso(now), 'updated_at': now_iso(now)}
+    if item.get('origin'):
+        rec['origin'] = item['origin']
     _event(rec, 'queued', now)
     _save_record(pfd, rec)
     return {'mandate_id': item['id'], 'duplicate': False, 'status': 'queued', 'pending': len(q['items'])}
@@ -346,6 +417,8 @@ def claim(pfd: int, holder: str, now: float | None = None, *, settle: float = 0,
     now = time.time() if now is None else now
     q = read_queue(pfd)
     for it in q['items']:
+        if it.get('origin') and not holder.startswith('supervisor:'):
+            continue  # only the supervisor checks both sessions and the target cwd
         at = to_epoch(it.get('at'))
         if settle and (at is None or now - at < settle):
             continue

@@ -5,13 +5,23 @@ up in the project's coordinator conversation **as a message from you**, tagged w
 it ("Sent by Alice on your behalf"). The coordinator then handles it like anything you type: it answers
 and delegates it to a real thread. Work ends up inside the project instead of scattered across bots.
 
-## The one limit
+## Ask another project from a native thread
 
-**A task reaches the coordinator only while the project is open in Hermes Desktop.** The coordinator
-conversation is driven by the Desktop plugin; the plugin moves queued tasks in when the project opens,
-after each coordinator reply, and every 15 seconds. While Desktop is closed (or another project is
-open), tasks wait in the project's queue, in order, and nothing is lost. The project's
-Settings → Environment → *Bot inbox* section shows this limit and the number of waiting tasks.
+In an idle Hermes Native thread, choose **Ask another project**, select the project, verify
+the coordinator and working folder, then send a self-contained question. Only this question
+is shared. The source coordinator's Bot Chat gets an opaque request reference and runs
+`project-inbox.py --forward`. The scheduled supervisor can process the request even with Desktop
+closed. It checks the target project's allowed senders, stored session and real workspace before
+resuming the coordinator. A legacy session in the plugin metadata directory is aligned to the
+displayed folder via Hermes on submission. A different custom workspace is refused.
+
+Requires an active Bot Chat, inbox, scheduled supervisor, returns enabled, and an existing
+destination coordinator with a configured working folder. Results are quoted in the originating
+thread only. A changed identity, ambiguous send or unavailable session never redirects the
+answer to a generic chat. Check the history before retrying an unconfirmed delivery.
+
+**Allow once** and **Deny** answer the displayed conversational question via the coordinator.
+Native tool approval requests still use their own controls. Closing the dialog sends nothing.
 
 ## 1. Enable it (once, on the machine that hosts the Hermes data)
 
