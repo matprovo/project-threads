@@ -2945,13 +2945,25 @@ async function nativeFolder(rpc, route, projectId, projectName, history = false)
   const pending = (async () => {
     const {projects} = await rpc(route, 'projects.list', {});
     if (!Array.isArray(projects)) throw Error(t('coord.folderError'));
-    const matches = projects.filter(p => p.description === marker);
-    if (matches.length > 1 || matches[0]?.archived) throw Error(t('coord.folderError'));
-    const folder = matches[0] || (await rpc(route, 'projects.create', {
+    const matches = projects.filter(p => p.description === marker && !p.archived);
+    if (matches.length === 1 && matches[0].id) return matches[0].id;
+    if (matches.length || projects.some(p => p.description === marker || p.slug === slug)) throw Error(t('coord.folderError'));
+    const {project: folder} = await rpc(route, 'projects.create', {
       name, slug, description: marker, folders: [], use: false
-    })).project;
-    // Never infer ownership from a matching display name or a shared working directory.
+    });
     if (!folder?.id || folder.description !== marker || folder.archived) throw Error(t('coord.folderError'));
+    // Hermes suffixes a conflicting slug. Only retire our own brand-new empty
+    // duplicate, before exposing its id. Never archive an existing or active folder.
+    if (folder.slug !== slug) {
+      const latest = await rpc(route, 'projects.list', {});
+      const winner = latest.projects.find(p => p.slug === slug && p.description === marker && !p.archived);
+      const ours = latest.projects.find(p => p.id === folder.id && p.slug === folder.slug && p.description === marker);
+      if (!winner?.id || !ours || ours.id === winner.id || latest.active_id === ours.id) throw Error(t('coord.folderError'));
+      const {project} = await rpc(route, 'projects.project_sessions', {project_id: ours.id, limit: 1});
+      if (project?.id !== ours.id || project.sessionCount !== 0) throw Error(t('coord.folderError'));
+      await rpc(route, 'projects.archive', {id: ours.id});
+      return winner.id;
+    }
     return folder.id;
   })();
   folderRequests.set(key, pending);
@@ -3213,7 +3225,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     if (disposed) { release(); return; }
     leases.set(k, release);
   }
-  function adopt(key, snap, expectedId) {
+  function validateSession(key, snap, expectedId) {
     if (!snap?.session_id || !snap.stored_session_id) throw Error(t('err.noSession'));
     if (expectedId && snap.stored_session_id !== expectedId) throw Error(t('err.idChanged'));
     if (snap.info?.profile_name && snap.info.profile_name !== botOf(key)) throw Error(t('err.notOwner', {bot: botLabel(botOf(key))}));
@@ -3222,6 +3234,9 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     // current working folder. Anything else is not this project's session.
     const rec0 = record(key), okCwd = new Set([rec0?.cwd, root, workRoot()].filter(Boolean));
     if (snap.info?.cwd && !okCwd.has(snap.info.cwd)) throw Error(t('err.wrongCwd'));
+  }
+  function adopt(key, snap, expectedId) {
+    validateSession(key, snap, expectedId);
     const prior = state.views[key] || {};
     state.views[key] = {
       ...prior, runtime: snap.session_id, stored: snap.stored_session_id, generation: snap.execution_generation,
@@ -3421,12 +3436,14 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       }).catch(() => {});
       throw Error(t('err.createUnconfirmed', {reason: e.message || e}));
     }
-    adopt(key, snap);
+    // Validate first, then publish the runtime only after the durable claim commits.
+    validateSession(key, snap);
     await update(p => {
       const r = key === 'main' ? p.main : p.threads[key];
       if (r?.request_id !== request_id || r.bot !== bot || r.session_id) throw Error(t('err.idChanged'));
       r.session_id = snap.stored_session_id; r.status = 'idle'; r.updated_at = now();
     });
+    adopt(key, snap, record(key)?.session_id);
     if (previous?.session_id) await fileChat(previous, true);
     return state.views[key];
   }

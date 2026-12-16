@@ -1305,6 +1305,50 @@ test('native Chats: one main per project, worker history separate, explicit fili
   q.dispose();
 });
 
+test('two Desktops filing at once use the winning native folder, never archive the winner', async () => {
+  const w=workdirFixture(); Object.assign(sdk.host,w.h);
+  await mod.createProject(w.ctx,'Chantier');
+  const gateway=w.h.requestProfile, folders=[], archived=[];
+  w.h.requestProfile=async (route,method,params)=>{
+    if (method==='projects.list') return {projects:folders};
+    if (method==='projects.create') {
+      folders.push({...params,id:'peer'}, {...params,id:'mine',slug:params.slug+'-2'});
+      return {project:folders[1]};
+    }
+    if (method==='projects.project_sessions') return {project:{id:params.project_id,sessionCount:0}};
+    if (method==='projects.archive') {archived.push(params.id); return {};}
+    return gateway(route,method,params);
+  };
+  const p=mod.createProjects(w.h,w.ctx,()=> 'desktop-1',{id:'chantier',desktop:{api: async()=>{}}});
+  await p.load(); await p.openMain();
+  assert.deepEqual(archived,['mine']);
+  assert.equal(w.calls.find(c=>c[0]==='session.create')[1].project_id,'peer');
+  p.dispose();
+});
+
+test('a final write conflict never exposes a discarded coordinator runtime', async () => {
+  const w=workdirFixture(); Object.assign(sdk.host,w.h);
+  await mod.createProject(w.ctx,'Chantier');
+  const rest=w.ctx.rest;
+  let lost=false;
+  w.ctx.rest=async(path,o)=>{
+    if (!lost && path.endsWith('project.json') && o?.method==='PUT' && JSON.parse(o.body.text).main?.session_id) {
+      lost=true;
+      const file=w.projects.chantier['project.json'], doc=JSON.parse(file.text);
+      doc.main.session_id='peer'; doc.main.request_id='peer-request';
+      file.text=JSON.stringify(doc); file.sha256='peer-revision';
+      throw Object.assign(Error('Revision conflict'),{status:409});
+    }
+    return rest(path,o);
+  };
+  const p=mod.createProjects(w.h,w.ctx,()=> 'desktop-1',{id:'chantier'});
+  await p.load();
+  await assert.rejects(()=>p.openMain(),/identifiant durable/);
+  assert.equal(p.record('main').session_id,'peer');
+  assert.equal(p.state.views.main?.runtime,undefined);
+  p.dispose();
+});
+
 test('a stale Desktop cannot replace a coordinator on a project.json revision conflict', async () => {
   const w = workdirFixture(); Object.assign(sdk.host, w.h);
   await mod.createProject(w.ctx, 'Chantier');
