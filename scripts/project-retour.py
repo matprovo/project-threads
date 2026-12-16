@@ -1881,7 +1881,7 @@ def inbox_task(pid, pj, proj, conf, lang, settle, now, dry, expected=None):
                     # A Desktop or cron pass may have won the race. Never consume a
                     # different task, skip the queue or steal even an expired claim.
                     items = M.read_queue(d)['items']
-                    if (len(items) != 1 or items[0].get('id') != expected
+                    if (not items or items[0].get('id') != expected
                             or items[0].get('claim') or items[0].get('attempts')):
                         return 0
                 item = M.claim(d, holder, now, settle=settle)

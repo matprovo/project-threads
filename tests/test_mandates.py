@@ -148,6 +148,28 @@ class Cli(unittest.TestCase):
         self.assertEqual(json.loads(out)['status'], 'queued')
         self.assertEqual(len(json.loads((self.root / 'projects' / 'demo-a' / 'inbox.json').read_text())['items']), 1)
 
+    def test_default_wake_is_local_direct_and_opt_out(self):
+        from unittest.mock import patch
+        import io
+        spec = importlib.util.spec_from_file_location('inbox_test', INBOX)
+        inbox = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(inbox)
+        self.assertIsNone(inbox.local_interpreter(self.root))
+        def drop(sender, *flags):
+            argv = ['inbox', '--from', sender, '--project', 'demo-a', '--json', *flags, 'Task ' + str(flags)]
+            with patch.object(sys, 'argv', argv), patch('sys.stdout', new_callable=io.StringIO) as out:
+                inbox.main()
+                return json.loads(out.getvalue())
+        with patch.dict(os.environ, self.env), patch.object(inbox, 'local_interpreter', return_value=Path('/test/python')), \
+                patch.object(inbox, 'wake_project', return_value=True) as wake:
+            r = drop('default')
+            self.assertTrue(r['wake_requested'])
+            self.assertFalse(drop('default')['wake_requested'])
+            drop('default', '--no-start')
+            drop('default', '--source', 'bravo')
+            drop('bravo')
+            wake.assert_called_once_with(self.root, 'demo-a', r['mandate_id'], Path('/test/python'))
+
     def test_start_never_wakes_duplicates_or_remote_projects(self):
         args = ('--project', 'demo-a', '--from', 'bravo', '-k', 'dlv-42', '--json', 'Task')
         self.assertEqual(self.run_cli('--http', '--start', *args)[0], 2)
@@ -237,6 +259,11 @@ class SupervisorInbox(Base):
         self.assertEqual(self.run_script('--once-project', 'demo', '--wake-mandate', mid), 0)
         self.assertEqual(len(self.queue()), 2)
         self.assertEqual(self.sent(), [])
+        head = self.queue()[0]['id']
+        self.assertEqual(self.run_script('--once-project', 'demo', '--wake-mandate', head), 0)
+        self.assertEqual([i['id'] for i in self.queue()], [mid])
+        self.assertEqual(len(self.sent()), 1)
+        self.assertIn(head, self.sent()[0]['text'])
 
     def test_delivered_once_with_the_mandate_envelope(self):
         mid = self.drop()

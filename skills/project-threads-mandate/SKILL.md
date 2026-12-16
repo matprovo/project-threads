@@ -28,7 +28,8 @@ PT=~/.hermes/plugins/hermes-projects/scripts/project-inbox.py
 python3 $PT --list
 ```
 
-Use the project **id** shown there. Names and aliases match exactly (case and accents ignored), never a
+If the person gave an exact name, id or alias, use it directly and skip the list. Otherwise use the list
+to ask for clarification. Names and aliases match exactly (case and accents ignored), never a
 part of a name. If the project is unknown or several match, the script refuses and lists the candidates:
 ask whoever asked you which one they mean. Never create a project yourself.
 
