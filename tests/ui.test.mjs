@@ -3607,3 +3607,24 @@ test('private permission repaints after a slow project write without reopening t
   ready();await until(()=>seen);
   p.dispose();
 });
+
+test('two Desktop windows racing the same private permission submit one answer',async()=>{
+  const f=fixture(); Object.assign(sdk.host,f.h);
+  const a=mod.createProjects(sdk.host,f.ctx);
+  await a.load();await a.openMain();
+  const key=await a.newThread('alice','Review','',[]), sid=a.record(key).session_id;
+  const doc=JSON.parse(f.files['project.json'].text);
+  Object.assign(doc.threads[key],{review:'awaiting_input',summary_private:true});
+  f.files['project.json'].text=JSON.stringify(doc);
+  f.sessions[sid].messages=[{id:87,role:'assistant',content:'```hermes-status\n{"state":"waiting","note":"Mathieu autorise-t-il le test ?"}\n```'}];
+  a.dispose();
+  const windows=await Promise.all([1,2].map(async()=>{
+    const p=mod.createProjects(sdk.host,f.ctx);await p.load();await p.openThread(key,{restore:true});return p;
+  }));
+  const decisions=windows.map(p=>mod.directPermission(p,key));
+  assert.ok(decisions.every(Boolean));
+  const results=await Promise.allSettled(windows.map((p,i)=>mod.sendDecisionChoice(p,decisions[i],i?'Autoriser une fois':'Refuser')));
+  assert.equal(results.filter(x=>x.status==='fulfilled').length,1);
+  assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,1);
+  windows.forEach(p=>p.dispose());
+});

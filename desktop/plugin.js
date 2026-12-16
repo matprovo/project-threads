@@ -3543,6 +3543,24 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     const body = [refs.join('\n'), text.trim() ? text : ''].filter(Boolean).join('\n\n') || (uploads.some(u => u.kind === 'image') ? t('composer.imageOnly') : '');
     let full, sha;
     try { ({text: full, sha} = await compose(key, body, attachments)); } catch (e) { await undo(); throw e; }
+    // A per-component click lock cannot arbitrate between two Desktop windows.
+    // Reserve the exact permission turn in the shared project before native
+    // submission. An ambiguous RPC failure stays reserved until a new question.
+    const permission = opts.directPermission || opts.decision;
+    if (permissionQuestion(permission)) {
+      const owner = state.project.threads[permission.key];
+      const stamp = reportRef(JSON.stringify([v.stored, permission.key, permission.id, permission.question, permission.details]));
+      const field = permission.direct ? 'private_permission_reply' : 'coordinator_permission_reply';
+      await update(p => {
+        const r = p.threads[permission.key];
+        if (p.paused || !r || r[field] === stamp || threadBucket(r) !== 'waiting' ||
+            r.session_id !== owner.session_id || r.bot !== owner.bot || r.run !== owner.run ||
+            (permission.direct ? !r.summary_private || r.session_id !== v.stored :
+              r.summary_private || p.main?.session_id !== v.stored || threadTarget(p, permission.key) !== permission.target))
+          throw Error(t('decision.stale'));
+        r[field] = stamp;
+      });
+    }
     const images = uploads.filter(u => u.kind === 'image').map(u => ({name: u.name, src: u.dataUrl}));
     v.messages = [...v.messages, {role: 'user', content: opts.display || full, ...(images.length ? {images} : null)}];
     v.running = true; v.live = ''; v.error = '';
@@ -8424,7 +8442,7 @@ export function directPermission(p,key) {
   if (last?.role!=='assistant') return null;
   const raw=textOf(last), status=parseThreadStatus(raw);
   if (status?.state!=='waiting' || !status.note || status.note.length>=STATUS_NOTE_MAX) return null;
-  const item={key,title:rec.title,session:rec.session_id,bot:rec.bot,id:last.id || reportRef(raw),
+  const item={key,title:rec.title,session:rec.session_id,bot:rec.bot,id:last.id || (reportRef(raw) + '-' + view.messages.length),
     question:status.note,details:stripDelegations(raw),direct:true};
   return permissionQuestion(item) ? item : null;
 }
