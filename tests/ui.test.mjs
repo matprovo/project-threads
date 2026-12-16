@@ -3301,6 +3301,18 @@ test('décision du fil : la question partagée prime sur la salutation, un clic 
   assert.deepEqual(mod.pendingDecisions(replay),[]);
   assert.equal(mod.liveBucket(replay,key,r),'running');
   assert.match(mod.liveReason({...replay,coordinatorLabel:'Julien'},key),/Attend Julien/);
+  replay.state.project.main.status='active';
+  const replyTo=chantier=>({role:'assistant',content:'```hermes-delegate\n'+JSON.stringify({chantier,task:'Suite'})+'\n```'});
+  session.messages.push(replyTo('ailleurs'));
+  assert.equal(mod.liveBucket(replay,key,r),'waiting','another handoff cannot hide the unanswered question');
+  assert.equal(mod.pendingDecisions(replay)[0]?.key,key);
+  session.messages.pop();
+  session.messages.push(replyTo('choix-a'));
+  assert.equal(mod.liveBucket(replay,key,r),'running');
+  assert.deepEqual(mod.pendingDecisions(replay),[]);
+  session.messages.push({role:'user',content:'Autre tâche'},{role:'assistant',content:'Merci'});
+  assert.deepEqual(mod.pendingDecisions(replay),[],'an unrelated later turn cannot revive a routed choice');
+  session.messages.splice(-3);
   replay.state.project.threads[key].title='Renommé';
   assert.deepEqual(mod.pendingDecisions(replay),[],'renaming cannot revive a submitted choice');
   session.messages.push({id:25,role:'user',content:raw});

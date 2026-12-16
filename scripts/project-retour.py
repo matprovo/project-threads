@@ -1836,7 +1836,7 @@ def _inbox_rw(pdir: Path, change):
         os.close(d)
 
 
-def inbox_task(pid, pj, proj, conf, lang, settle, now, dry):
+def inbox_task(pid, pj, proj, conf, lang, settle, now, dry, expected=None):
     """Deliver ONE queued mandate to the coordinator while Desktop is closed. Returns 1 sent, 0 none, 4 failure.
     Exactly once: the mandate is CLAIMED (lease) under the shared lock before it is sent, acknowledged after
     the send, released after a failure. A re-claimed mandate (attempt > 1: an earlier claimer crashed) is
@@ -1877,6 +1877,13 @@ def inbox_task(pid, pj, proj, conf, lang, settle, now, dry):
         d = M.open_dir(pdir)
         try:
             with M.Locked(d):
+                if expected:
+                    # A Desktop or cron pass may have won the race. Never consume a
+                    # different task, skip the queue or steal even an expired claim.
+                    items = M.read_queue(d)['items']
+                    if (len(items) != 1 or items[0].get('id') != expected
+                            or items[0].get('claim') or items[0].get('attempts')):
+                        return 0
                 item = M.claim(d, holder, now, settle=settle)
         finally:
             os.close(d)
@@ -2003,10 +2010,12 @@ def coordinator_reply_after(db, session_id, mid):
     if not row:
         return None
     fin = 'finish_reason' in c
-    q = "SELECT content%s FROM messages WHERE session_id=? AND role='assistant' AND %s > ? ORDER BY %s LIMIT 20" % (
-        ', finish_reason' if fin else '', order, order)
+    q = ("SELECT content,role%s FROM messages WHERE session_id=? AND role IN ('user','assistant') "
+         "AND %s > ? ORDER BY %s LIMIT 20") % (', finish_reason' if fin else '', order, order)
     for r in db.execute(q, (session_id, row[0])):
-        if fin and r[1] not in (None, 'stop', 'end_turn'):
+        if r[1] == 'user':
+            return ''  # never borrow the answer to a later, possibly private, request
+        if fin and r[2] not in (None, 'stop', 'end_turn'):
             continue
         if isinstance(r[0], str) and r[0].strip():
             if turn_notice(r[0]):
@@ -2053,6 +2062,11 @@ def core_live_delivery():
     if 'mod' in _CORE:
         return _CORE['mod']
     root = os.environ.get('HERMES_AGENT_ROOT', '').strip()
+    # A CLI completion hook has a deliberately minimal environment. When
+    # running under Hermes' own venv, recover its core without passing
+    # the parent's environment (or any credentials) to the provider.
+    if not root and Path(sys.prefix).resolve() == (hermes_home() / 'hermes-agent' / 'venv').resolve():
+        root = str(hermes_home() / 'hermes-agent')
     if root and (Path(root) / 'bots' / 'live_delivery.py').is_file() and root not in sys.path:
         sys.path.insert(0, root)
     mod = None
@@ -2217,6 +2231,51 @@ def _stuck_summary(threads):
                                                r.get('status') or '?') for r in threads.values())
 
 
+def external_mandate_answer(pdir, key, thread, mid):
+    """Only a completed run tied to this mandate can expand the public summary."""
+    fallback = shared_summary(thread) if thread.get('mandates') == [mid] else ''
+    if HX is None or thread.get('summary_private') or thread.get('report_pending') is False:
+        return fallback
+    for rid in [thread.get('run'), *reversed((thread.get('runs') or [])[-20:])]:
+        run = HX.load_run(pdir, rid) if rid else None
+        if not run or run.get('mandate') != mid:
+            continue
+        if (run.get('id') != rid or run.get('thread') != key or run.get('harness') != thread_harness(thread)
+                or run.get('state') != 'completed'):
+            return ''
+        return _clean_answer(HX.result_text(run)) or fallback
+    return fallback
+
+
+def confirmed_single_result(proj, conf, mid, threads):
+    """Skip the quiet period only for one unambiguous, fully acknowledged external turn."""
+    if len(threads) != 1:
+        return False
+    key, thread = next(iter(threads.items()))
+    sid, bot = (proj.get('main') or {}).get('session_id'), coord_bot(proj, conf)
+    if (not sid or not BOT.match(bot) or thread_harness(thread) == NATIVE
+            or thread.get('mandates') != [mid] or thread.get('summary_private')
+            or thread.get('status') != 'idle' or thread.get('review') or not thread.get('summary')):
+        return False
+    try:
+        with ro(state_db(bot)) as db:
+            if latest_turn(db, sid)[0] != 'done':
+                return False
+            order = pick(cols(db, 'messages'), 'id', 'timestamp') or 'rowid'
+            rows = db.execute("SELECT role,content FROM messages WHERE session_id=? AND role IN ('user','assistant') "
+                              "AND trim(coalesce(content,'')) != '' ORDER BY %s DESC LIMIT 4" % order, (sid,)).fetchall()
+    except (OSError, sqlite3.Error):
+        return False
+    if [r[0] for r in rows] != ['assistant', 'user', 'assistant', 'user']:
+        return False
+    reply, report, delegation, envelope = (str(r[1]).strip() for r in rows)
+    items = parse_delegations(delegation)
+    return (('[OUT-OF-BAND USER MESSAGE ' in envelope and ' mandate=' + mid + ']' in envelope)
+            and len(items) == 1 and items[0].get('mandate') == mid and delegation_ref(items[0]) == thread.get('ref')
+            and report.startswith('[THREAD REPORT thread=' + key + ' ') and ' status=done ' in report.splitlines()[0]
+            and not parse_delegations(reply) and thread['summary'] in reply)
+
+
 def mandate_outcome(pid, pj, proj, rec, conf, now):
     """(status, summary) when the mandate is finished, else None. status: done | failed."""
     mid = rec['id']
@@ -2257,30 +2316,40 @@ def mandate_outcome(pid, pj, proj, rec, conf, now):
             # Never created (or not confirmed): finished, failed. Nothing will ever report from it.
             last = max(last, to_epoch(r.get('updated_at')) or now)
             continue
-        if not r.get('session_id') or r.get('report_pending') or st in ('creating', 'active') \
-                or r.get('pending_followups'):
+        # A CLI/ACP run never owns a Hermes session. Completion is recorded by
+        # external_threads; a provider session id alone proves neither completion
+        # nor consent to read its transcript. Never query the provider session.
+        external = thread_harness(r) != NATIVE
+        finished = (st == 'idle' and r.get('run') and r.get('run_state') == 'completed'
+                    and r.get('review') not in ('awaiting_input', 'blocked') and shared_summary(r))
+        ready = finished if external else r.get('session_id')
+        if not ready or r.get('report_pending') or st in ('creating', 'active') or r.get('pending_followups'):
             if now - (_delivered_at(rec) or now) > RETURN_GIVE_UP:
                 return 'failed', _stuck_summary(threads)
             return None
         last = max(last, to_epoch(r.get('updated_at')) or now)
-    if now - last < RESULT_SETTLE:
+    if now - last < RESULT_SETTLE and not confirmed_single_result(proj, conf, mid, threads):
         return None
     failed = any(str(r.get('status') or '') in NOT_CREATED for r in threads.values())
     parts = []
-    for r in threads.values():
+    for key, r in threads.items():
         answer = ''
-        if r.get('session_id') and not r.get('summary_private') and r.get('report_pending') is not False:
+        if thread_harness(r) != NATIVE:
+            answer = external_mandate_answer(pj.parent, key, r, mid)
+        elif r.get('session_id') and not r.get('summary_private') and r.get('report_pending') is not False:
             try:
                 with ro(state_db(r.get('bot') or '')) as db:
                     answer = last_answer(db, r['session_id'])
             except (sqlite3.Error, TypeError):
                 answer = ''
         head = '### %s (%s, %s)' % (str(r.get('title') or '').strip() or '—', r.get('bot') or '?', r.get('status') or '?')
-        parts.append(head + '\n' + (_clean_answer(answer) or str(shared_summary(r)).strip() or '—'))
+        if thread_harness(r) == NATIVE and not _clean_answer(answer):
+            answer = shared_summary(r)
+        parts.append(head + '\n' + (_clean_answer(answer) or '—'))
     return ('failed' if failed else 'done'), '\n\n'.join(parts)
 
 
-def mandate_returns(pid, pj, proj, conf, lang, now, dry):
+def mandate_returns(pid, pj, proj, conf, lang, now, dry, only=None):
     """Send at most one mandate result per call. Returns 1 sent, 0 nothing, 4 failure."""
     if M is None or (conf.get('mandates') or {}).get('return_to_bot_chat') is False:
         return 0
@@ -2290,6 +2359,8 @@ def mandate_returns(pid, pj, proj, conf, lang, now, dry):
         return 0
     try:
         for rec in M.list_records(pfd, ('delivered',)):
+            if only and rec.get('id') != only:
+                continue
             ret = rec.get('return') if isinstance(rec.get('return'), dict) else {}
             if ret and not M.return_due(ret, now):
                 continue
@@ -2397,10 +2468,13 @@ def main(argv=None):
     ap.add_argument('--inbox-settle', type=float, default=60.0)
     ap.add_argument('--no-inbox', action='store_true')
     ap.add_argument('--once-project')
+    ap.add_argument('--wake-mandate', help=argparse.SUPPRESS)
     ap.add_argument('--wait-lease', type=float, default=0.0,
                     help='seconds to wait for a running pass instead of skipping (kicks and finished turns)')
     ap.add_argument('--new-thread-settle', type=float, default=NEW_THREAD_SETTLE)
     a = ap.parse_args(argv)
+    if a.wake_mandate is not None and (not a.once_project or not M or not M.MANDATE_ID.fullmatch(a.wake_mandate)):
+        ap.error('--wake-mandate requires one project and a valid mandate id')
     if a.review_diagnostic:
         q = json.loads(sys.stdin.read(2048))
         if not a.dry_run and isinstance(q, dict) and review_diagnostic(q):
@@ -2506,6 +2580,25 @@ def _pass(a, root, summary):
     lang = os.environ.get('HERMES_PROJECTS_LANG') or conf.get('language') or 'fr'
     lang = 'en' if str(lang).lower().startswith('en') else 'fr'
     now = time.time()
+    if getattr(a, 'wake_mandate', None):
+        if a.no_inbox or not inbox_enabled(root):
+            return 0
+        for pid, pj in projects(root):
+            if pid != a.once_project:
+                continue
+            proj = json.loads(pj.read_text(encoding='utf-8'))
+            if proj.get('paused'):
+                return 0
+            result = inbox_task(pid, pj, proj, conf, lang, 0, now, a.dry_run, expected=a.wake_mandate)
+            if result != 1:
+                return result
+            # Process the new delegation under this same lease. No second
+            # inbox delivery or recursive wake. Normal admission checks still apply.
+            a.no_inbox = True
+            break
+        else:
+            return 0
+        now = time.time()
     for pid, pj in projects(root):
         if a.once_project and pid != a.once_project:
             continue
@@ -2578,6 +2671,10 @@ def _pass(a, root, summary):
                         if clarify:
                             rc, _ = send_to_coordinator(mbot, msid, TEXT[lang]['clarify'])
                             log('%s/%s: précision du résultat demandée (ref=%s, code %s)' % (pid, key, ref, rc))
+                        elif a.once_project and key in saved['threads'] and thread_harness(saved['threads'][key]) != NATIVE:
+                            ids = saved['threads'][key].get('mandates') or []
+                            if len(ids) == 1:
+                                mandate_returns(pid, pj, saved, conf, lang, time.time(), False, only=ids[0])
                 except (OSError, ValueError, sqlite3.Error) as e:
                     log('%s/%s: état du fil non mis à jour (%s)' % (pid, key, e))
                 return 0

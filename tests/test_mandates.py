@@ -148,6 +148,14 @@ class Cli(unittest.TestCase):
         self.assertEqual(json.loads(out)['status'], 'queued')
         self.assertEqual(len(json.loads((self.root / 'projects' / 'demo-a' / 'inbox.json').read_text())['items']), 1)
 
+    def test_start_never_wakes_duplicates_or_remote_projects(self):
+        args = ('--project', 'demo-a', '--from', 'bravo', '-k', 'dlv-42', '--json', 'Task')
+        self.assertEqual(self.run_cli('--http', '--start', *args)[0], 2)
+        self.assertEqual(self.run_cli(*args)[0], 0)
+        code, out, _ = self.run_cli('--start', *args)
+        self.assertEqual(code, 0)
+        self.assertFalse(json.loads(out)['wake_requested'])
+
     def test_partial_or_unknown_project_is_refused_with_candidates(self):
         code, out, err = self.run_cli('--project', 'Électros', '--from', 'bravo', '--json', 'X')
         self.assertEqual(code, 2)
@@ -211,6 +219,24 @@ class SupervisorInbox(Base):
     def queue(self):
         p = self.root / 'projects' / 'demo' / 'inbox.json'
         return json.loads(p.read_text())['items'] if p.exists() else []
+
+    def test_immediate_wake_owns_only_its_fresh_local_mandate(self):
+        mid = self.drop(age=0)
+        args = ('--once-project', 'demo', '--wake-mandate')
+        self.assertEqual(self.run_script(*args, 'm-aaaaaaaaaaaa'), 0)
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(self.run_script(*args, mid), 0)
+        self.assertEqual(self.queue(), [])
+        self.assertEqual(self.run_script(*args, mid), 0)
+        self.assertEqual(len(self.sent()), 1)
+        self.assertIn(mid, self.sent()[0]['text'])
+
+    def test_immediate_wake_does_not_skip_backlog(self):
+        self.drop('Earlier', age=0)
+        mid = self.drop('New', age=0)
+        self.assertEqual(self.run_script('--once-project', 'demo', '--wake-mandate', mid), 0)
+        self.assertEqual(len(self.queue()), 2)
+        self.assertEqual(self.sent(), [])
 
     def test_delivered_once_with_the_mandate_envelope(self):
         mid = self.drop()

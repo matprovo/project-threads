@@ -5952,12 +5952,7 @@ function awaitingCoordinator(p, key, rec) {
   if (rec.review !== 'awaiting_input' || !p?.state?.views?.main) return false;
   const answered = new Set();
   pendingDecisions(p, answered);
-  if (!answered.has(key)) return false;
-  const main = p.state.views.main;
-  // A final reply without a handoff must not leave an unanswered thread spinning forever.
-  const last = main.messages?.at(-1);
-  return !!(main.running || p.state.busy?.main || p.externalHandoff?.() || last?.role === 'user' ||
-    (last?.role === 'assistant' && textOf(last).includes('hermes-delegate') && p.state.project.main?.status === 'active'));
+  return answered.has(key);
 }
 const waitingFor = p => t('live.awaitCoordinator', {name: p.coordinatorLabel || t('coordinator')});
 export function liveBucket(p, key, rec, nowMs = Date.now()) {
@@ -8104,7 +8099,7 @@ export function pendingDecisions(p, answered) {
       pending.push({key, title: rec.title || key, approval: true});
   }
   if (!Object.values(threads).some(r => r && threadBucket(r) === 'waiting')) return pending;
-  const latest = new Set(), replies = new Set();
+  const latest = new Set(), replies = new Map();
   const messages = p.state.views.main?.messages || [];
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
@@ -8115,7 +8110,7 @@ export function pendingDecisions(p, answered) {
       // Desktop. An identical question asked in a new report remains answerable.
       if (raw.includes('> ')) {
         const {body, via} = splitPrompt(raw);
-        if (!via && body.startsWith('> ')) replies.add(body.trimEnd());
+        if (!via && body.startsWith('> ') && !replies.has(body.trimEnd())) replies.set(body.trimEnd(), i);
       }
       continue;
     }
@@ -8136,8 +8131,21 @@ export function pendingDecisions(p, answered) {
     const item = {key, title: rec.title || report.title || key, reportTitle: report.title,
       question, target, run: rec.run, id: m.id || reportRef(raw)};
     const prefix = quoteBlock(decisionSnippet(item)) + '\n\n';
-    if (!decisionChoices(question).some(choice => replies.has(prefix + choice))) pending.push(item);
-    else answered?.add(key);
+    // Inspect only the response to this exact choice. An unrelated delegation
+    // (or the session's persistent 'active' flag) is not a handoff to this thread.
+    const index = Math.max(-1, ...decisionChoices(question).map(choice => replies.get(prefix + choice) ?? -1));
+    if (index < 0) { pending.push(item); continue; }
+    let routed = false, inFlight = true;
+    for (let j = index + 1; j < messages.length; j++) {
+      const next = messages[j];
+      if (next.role === 'user') { inFlight = false; break; }
+      if (next.role !== 'assistant') continue;
+      inFlight = false;
+      routed = parseDelegations(textOf(next)).some(d => d.chantier && target && projectSlug(d.chantier) === target);
+      if (routed) break;
+    }
+    if (routed || inFlight || (index === messages.length - 2 && p.state.views.main.running)) answered?.add(key);
+    else pending.push(item);
   }
   return pending;
 }

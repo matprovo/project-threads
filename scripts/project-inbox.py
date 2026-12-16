@@ -39,6 +39,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 import urllib.error
@@ -170,6 +171,22 @@ def queue_http(pid: str, item: dict, tok: str) -> dict:
         die(4, f'cannot reach {url}: {e}')
 
 
+def wake_project(root: Path, pid: str, mid: str) -> bool:
+    """Wake only the new local mandate. A durable enqueue never fails because the wake failed."""
+    script = Path(__file__).resolve().with_name('project-retour.py')
+    if not script.is_file() or not PID.fullmatch(pid) or not M.MANDATE_ID.fullmatch(mid):
+        return False
+    try:
+        subprocess.Popen([sys.executable, '-I', str(script), '--once-project', pid,
+                          '--wake-mandate', mid, '--wait-lease', '180'],
+                         env={**os.environ, 'HERMES_PROJECTS_HOME': str(root)},
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, close_fds=True)
+    except OSError:
+        return False
+    return True
+
+
 def main():
     global JSON_OUT
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
@@ -184,7 +201,10 @@ def main():
     ap.add_argument('--status', metavar='MANDATE_ID', help='show the state of a mandate (needs --project)')
     ap.add_argument('--json', action='store_true', help='machine-readable output on stdout')
     ap.add_argument('--http', action='store_true', help='deliver through the plugin endpoint instead of the local queue')
+    ap.add_argument('--start', action='store_true', help='wake the local supervisor after a new deposit')
     a = ap.parse_args()
+    if a.start and (a.http or a.list or a.status):
+        ap.error('--start requires a local deposit')
     JSON_OUT = a.json
     root = data_root()
     if a.list:
@@ -234,6 +254,8 @@ def main():
     key = key_in or M.derive_key(pid, source or sender, text, chantier)
     item = M.new_item(sender, text, chantier, key=key, source=source, via=sender)
     res = queue_http(pid, item, tok) if a.http else queue_local(p, item)
+    if a.start:
+        res['wake_requested'] = not res['duplicate'] and wake_project(root, pid, res['mandate_id'])
     if a.json:
         print(json.dumps({'ok': True, 'project': pid, **res}, ensure_ascii=False))
         return
