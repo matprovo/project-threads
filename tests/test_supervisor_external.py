@@ -119,12 +119,18 @@ class External(TS.Supervisor):
         self.run_script()
         self.assertEqual(len([s for s in self.sent() if '[THREAD REPORT' in s['text']]), 1, 'reported once')
         self.assertEqual(len(self.runs()), 1, 'never launched twice')
-        # follow-up on the same chantier: same provider session resumed
+        # Changing the default must not relocate an existing provider session.
+        other = self.tmp / 'new-workspace'
+        other.mkdir()
+        pj = self.root / 'projects' / 'demo' / 'project.json'
+        pj.write_text(json.dumps({**self.proj(), 'workdir': str(other)}))
+        self.assertEqual(self.runs()[0]['cwd'], rec['cwd'])
         self.directive(text=FOLLOW)
         self.run_script()
         self.wait_run(2)
         argv = self.runs()[-1]['argv']
         self.assertEqual(argv[argv.index('--resume') + 1], sid)
+        self.assertEqual(self.runs()[-1]['cwd'], rec['cwd'])
         self.assertEqual(len(self.proj()['threads']), 1)
 
     def _ref(self):

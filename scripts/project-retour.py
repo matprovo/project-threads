@@ -1162,8 +1162,10 @@ def _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, session_id=
     st = HX.availability(conf, data_root()).get(harness) or {}
     workdir = proj.get('workdir') if isinstance(proj.get('workdir'), str) and proj.get('workdir') else str(pj.parent)
     rec = (proj.get('threads') or {}).get(key) or {}
-    if rec.get('transport') == 'acp' and rec.get('cwd'):
-        workdir = rec['cwd']                              # its own worktree
+    # Every provider session owns its initial directory, including print-mode
+    # resumes. HX.start rejects a missing directory instead of silently switching.
+    if rec.get('cwd'):
+        workdir = rec['cwd']
     perm = (res or {}).get('permission') or rec.get('permission') or HX.effective_permission(conf, proj, rec.get('bot'))
     # When the turn ends, the wrapper starts this project's pass at once (settle + report), instead of
     # the run waiting minutes, finished, for the next cron pass.

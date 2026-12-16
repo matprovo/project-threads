@@ -916,6 +916,9 @@ export const MESSAGES = {
     'gallery.create': 'Create',
     'gallery.folder': 'Working folder (optional)',
     'gallery.folderAria': 'Working folder of the new project',
+    'gallery.folderAuto': 'New folder on {machine} — {path}. Choose an existing folder to use it instead.',
+    'gallery.folderExists': 'The folder {path} already exists. Select it explicitly or choose another name.',
+    'gallery.folderChanged': 'The project folder setting changed or is invalid. Reload Projects and check the path.',
     'gallery.folderHint': 'Empty = a folder managed by the plugin. Or give an existing folder (e.g. a repository you already have) checked on {machine}: the plugin writes nothing in it.',
     'gallery.newProject': 'New project',
     'gallery.open': 'Open {name}',
@@ -2031,6 +2034,9 @@ export const MESSAGES = {
     'gallery.create': 'Créer',
     'gallery.folder': 'Dossier de travail (facultatif)',
     'gallery.folderAria': 'Dossier de travail du nouveau projet',
+    'gallery.folderAuto': 'Nouveau dossier sur {machine} — {path}. Tu peux aussi choisir un dossier existant.',
+    'gallery.folderExists': 'Le dossier {path} existe déjà. Sélectionne-le explicitement ou choisis un autre nom.',
+    'gallery.folderChanged': 'Le réglage du dossier des projets a changé ou est invalide. Recharge les projets et vérifie le chemin.',
     'gallery.folderHint': 'Vide = un dossier géré par le plugin. Ou donne un dossier existant (p.ex. un dépôt que tu as déjà), vérifié sur {machine} : le plugin n’y écrit rien.',
     'gallery.newProject': 'Nouveau projet',
     'gallery.open': 'Ouvrir {name}',
@@ -3397,9 +3403,16 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     const route = await routeFor(bot);
     await retain(route);
     const request_id = id(), cwd = workRoot();
+    // Hermes can substitute the gateway's cwd for a missing GUI directory.
+    // Refuse before claiming the chat, so no dangling creating record remains.
+    if (!isPilot && state.project?.workdir && state.backend?.workdir) {
+      const verified = await api.checkWorkdir(cwd);
+      if (verified?.path !== cwd) throw Error(t('wd.err.notCanonical'));
+    }
     const claimed = Error(t('err.coordUnconfirmed'));
     try {
       await update(p => {
+        if (!isPilot && (p.workdir || root) !== cwd) throw Error(t('gallery.folderChanged'));
         const rec = {session_id: null, bot, route, status: 'creating', request_id, title, summary: '', cwd, created_at: now(), updated_at: now()};
         if (key === 'main') {
           // Re-evaluate after every CAS retry. Never race another Desktop into two chats.
@@ -8503,7 +8516,11 @@ export async function projectsCatalog(ctx) {
   applySettings(info.settings);
   if (!info.multiproject) return {canCreate: false, projects: [{id: PROJECT_ID, name: pilotName(), coordinator: COORDINATOR}]};
   const rows = await ctx.rest('/projects');
-  return {canCreate: true, workdir: info.workdir === true, lifecycle: info.lifecycle === true, machine: typeof info.machine === 'string' ? info.machine : '', projects: (rows.projects || []).filter(row => SLUG.test(row.id))};
+  // A settings outage must not hide existing projects. Refuse implicit
+  // creation until we can preview a verified default again.
+  const workspaceRoot = info.workdir && info.settings_page && ctx.projectConnection
+    ? await workspaceBase(ctx).catch(() => false) : null;
+  return {canCreate: true, workspaceRoot, workdir: info.workdir === true, lifecycle: info.lifecycle === true, machine: typeof info.machine === 'string' ? info.machine : '', projects: (rows.projects || []).filter(row => SLUG.test(row.id))};
 }
 
 // Engine of a new project, chosen in the creation form: Hermes Native or an engine enabled in
@@ -8519,12 +8536,50 @@ export function NewProjectEngine({value, onChange, disabled}) {
     (value || def) === 'claude-code' ? jsx(Note, {tone: 'warn', children: t('cc.binding')}) : null,
     jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: choices.length > 1 ? t('gallery.engineHint') : t('gallery.engineOnlyNative')})]});
 }
-export async function createProject(ctx, name, workdir = '', engine = '') {
+// The default is owned by the gateway, including for remote Desktop clients.
+// Keep the plugin data root separate from the directory given to agents.
+async function workspaceBase(ctx) {
+  const meta = await ctx.rest('/settings');
+  const base = meta?.settings?.project_workspace_root ?? '';
+  if (!meta?.valid || typeof base !== 'string' || (base && (!base.startsWith('/') ||
+      base.slice(1).split('/').some(part => !part || part === '.' || part === '..' || part.includes('\\')))))
+    throw Error(t('gallery.folderChanged'));
+  return base;
+}
+
+async function newWorkspace(ctx, id, preview) {
+  const base = await workspaceBase(ctx);
+  if (preview !== undefined && base !== preview) throw Error(t('gallery.folderChanged'));
+  if (!base) return '';
+  const check = path => ctx.rest('/workdir/check', {method: 'POST', body: {path}});
+  const verify = async path => {
+    const result = await check(path);
+    if (result?.path !== path || result.writable !== true) throw Error(t('gallery.folderChanged'));
+  };
+  await verify(base);
+  const path = base + '/' + id;
+  // An archived/deleted project may have left a repository here. Never adopt
+  // that directory automatically. Only an explicit notFound permits mkdir.
+  let missing = false;
+  try { await check(path); }
+  catch (e) {
+    if (![e?.detail, e?.body?.detail, e?.message].some(x => typeof x === 'string' && /\bworkdir\.notFound\b/.test(x))) throw e;
+    missing = true;
+  }
+  if (!missing) throw Error(t('gallery.folderExists', {path}));
+  const created = await ctx.mkdirWorkspace(path);
+  if (!created?.ok || created.path !== path) throw Error(t('gallery.folderChanged'));
+  await verify(path);
+  return path;
+}
+
+export async function createProject(ctx, name, workdir = '', engine = '', preview) {
   name = String(name).trim();
   const id = projectSlug(name);
   if (!id || id === PROJECT_ID || name.length > 120) throw Error(t('err.invalidName'));
   workdir = String(workdir || '').trim();
   const body = {id, name};
+  if (!workdir && ctx.mkdirWorkspace && preview !== null) workdir = await newWorkspace(ctx, id, preview);
   if (workdir) body.workdir = workdir;
   if (engine && HARNESS_ID.test(engine)) body.engine = engine;
   const receipt = await ctx.rest('/projects', {method: 'POST', body});
@@ -8612,7 +8667,7 @@ function ProjectsPageBody({ctx, controller}) {
     e.preventDefault();
     if (busy.current) return;
     busy.current = true; setCreating(true); setError('');
-    try { const entry = await createProject(ctx, newName, rows?.workdir ? newFolder : '', newEngine); if (withSession) ctx.storage?.set?.('openImport:' + entry.id, true); setName(''); setFolder(''); setWithSession(false); setForm(false); setOpened(entry); }
+    try { const entry = await createProject(ctx, newName, rows?.workdir ? newFolder : '', newEngine, rows.workspaceRoot); if (withSession) ctx.storage?.set?.('openImport:' + entry.id, true); setName(''); setFolder(''); setWithSession(false); setForm(false); setOpened(entry); }
     catch (err) { setError((err?.status === 409 || /(^|\D)409\b/.test(String(err?.message || ''))) ? t('err.projectExists') : workdirError(err)); }
     finally { busy.current = false; setCreating(false); }
   };
@@ -8678,7 +8733,9 @@ function ProjectsPageBody({ctx, controller}) {
         jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('gallery.createHint')}),
         jsxs('label', {style: S.field, children: [t('gallery.projectName'), jsx(Field, {'aria-label': t('gallery.projectName'), autoFocus: true, required: true, maxLength: 120, value: newName, onChange: e => setName(e.target.value)})]}),
         rows.workdir ? jsxs('label', {style: S.field, children: [t('gallery.folder'), jsx(FolderField, {ctx, value: newFolder, onChange: setFolder, label: t('gallery.folderAria'), disabled: creating})]}) : null,
-        rows.workdir ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('gallery.folderHint', {machine: rows.machine || t('wd.thisHost')})}) : null,
+        rows.workdir ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: rows.workspaceRoot === false ? t('gallery.folderChanged') : rows.workspaceRoot && !newFolder.trim()
+          ? t('gallery.folderAuto', {machine: rows.machine || t('wd.thisHost'), path: rows.workspaceRoot + '/' + (projectSlug(newName) || '…')})
+          : t('gallery.folderHint', {machine: rows.machine || t('wd.thisHost')})}) : null,
         jsx(NewProjectEngine, {value: newEngine, onChange: setEngine, disabled: creating}),
         jsxs('label', {style: {display: 'flex', alignItems: 'center', gap: 8, ...S.small}, children: [jsx(Check, {label: t('import.withSession'), checked: withSession, onChange: () => setWithSession(v => !v), disabled: creating}), t('import.withSession')]}),
         error ? jsx('p', {role: 'alert', style: {margin: 0, color: 'var(--ui-red)', ...S.small}, children: error}) : null,
@@ -8747,7 +8804,7 @@ function ProjectCardButton({entry, onOpen, pinned}) {
   const meta = [];
   meta.push(jsxs('span', {title: t('gallery.coordinator', {bot: cardCoordinator(entry)}), style: META, children: [jsx(Icon, {name: 'hubot', size: 12}), cardCoordinator(entry)]}));
   if (entry.repo_url) meta.push(jsxs('span', {title: t('gallery.repo', {repo: entry.repo_url}), style: META, children: [jsx(Icon, {name: 'github', size: 12}), shortRepo(entry.repo_url) + (entry.repo_branch ? ' · ' + entry.repo_branch : '')]}));
-  else if (entry.workdir) meta.push(jsxs('span', {title: t('gallery.folderOf', {path: entry.workdir}), style: META, children: [jsx(Icon, {name: 'folder-opened', size: 12}), shortPath(entry.workdir)]}));
+  if (entry.workdir) meta.push(jsxs('span', {title: t('gallery.folderOf', {path: entry.workdir}), style: META, children: [jsx(Icon, {name: 'folder-opened', size: 12}), shortPath(entry.workdir)]}));
   const when = entry.updated_at ? ago(entry.updated_at) : '';
   const states = GROUPS.filter(g => BUCKET_TONE[g] && stats.counts[g]);
   return jsxs('button', {type: 'button', 'aria-label': t('gallery.open', {name: entry.name}), onClick: onOpen, ...ND, onMouseEnter: () => setHover(true), onMouseLeave: () => setHover(false),
@@ -9429,11 +9486,14 @@ export function projectContext(ctx, h = host, bridge = desktopBridge) {
       throw Error(t('err.connectionChanged', {app: DISPLAY_NAME}));
   }
   async function rest(path, opts = {}) {
-    check();
     const suffix = path.startsWith('/') ? path : '/' + path;
     const parts = decodeURIComponent(suffix.split(/[?#]/, 1)[0]).split('/');
     if (parts.some(part => part === '..' || part.includes('\\') || part.includes('%')))
       throw Error('Invalid Project Threads path');
+    return request('/api/plugins/hermes-projects' + suffix, opts);
+  }
+  async function request(path, opts) {
+    check();
     const b = bridge();
     if (typeof b?.api !== 'function' || typeof h.profileRoutes !== 'function') throw Error(t('err.noRoutes'));
     const routes = (await h.profileRoutes(connectionId)).filter(r =>
@@ -9445,14 +9505,15 @@ export function projectContext(ctx, h = host, bridge = desktopBridge) {
     if (opts.owner && (opts.owner.connectionId !== connectionId || opts.owner.profile !== profile))
       throw Error(t('cc.mismatch'));
     const result = await b.api({connectionId, profile, priority: 'foreground',
-      path: '/api/plugins/hermes-projects' + suffix, method: opts.method || 'GET',
+      path, method: opts.method || 'GET',
       ...(opts.body !== undefined ? {body: opts.body} : {}),
       ...(opts.upload !== undefined ? {upload: opts.upload} : {}),
       ...(opts.timeoutMs !== undefined ? {timeoutMs: opts.timeoutMs} : {})});
     check();
     return result;
   }
-  return Object.create(ctx, {rest: {value: rest}, projectConnection: {value: connectionId}});
+  const mkdirWorkspace = path => request('/api/files/mkdir', {method: 'POST', body: {path}});
+  return Object.create(ctx, {rest: {value: rest}, projectConnection: {value: connectionId}, mkdirWorkspace: {value: mkdirWorkspace}});
 }
 
 // Capture the connection for the lifetime of a view, never for the lifetime of the plugin.

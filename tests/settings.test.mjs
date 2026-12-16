@@ -346,7 +346,7 @@ test('project data, settings and creation use one explicit route, independently 
   const {ctx,h,owner,root}=galleryHost();
   root.profile='desktop-alias';
   const calls=[];
-  const scoped=mod.projectContext(ctx,h,()=>({api:async req=>{calls.push(req);return {project:req.body?.id};}}));
+  const scoped=mod.projectContext(ctx,h,()=>({api:async req=>{calls.push(req);return req.path.endsWith("/settings") ? {valid:true,settings:{}} : {project:req.body?.id};}}));
   mod.applySettings({default_coordinator_bot:'coord-x'});
   try{
     await mod.createProject(scoped,'Example');
@@ -354,14 +354,14 @@ test('project data, settings and creation use one explicit route, independently 
     await scoped.rest('/projects/example/files/project.json');
     await scoped.rest('/settings',{method:'PUT',body:{x:1}});
     assert.deepEqual(calls.map(r=>[r.profile,r.connectionId,r.method]),[
-      ['desktop-alias','local','POST'],['desktop-alias','local','GET'],['desktop-alias','local','PUT']]);
-    assert.deepEqual(calls[0].body,{id:'example',name:'Example'});
-    assert.equal(calls[1].path,'/api/plugins/hermes-projects/projects/example/files/project.json');
-    assert.deepEqual(calls[2].body,{x:1});
+      ['desktop-alias','local','GET'],['desktop-alias','local','POST'],['desktop-alias','local','GET'],['desktop-alias','local','PUT']]);
+    assert.deepEqual(calls[1].body,{id:'example',name:'Example'});
+    assert.equal(calls[2].path,'/api/plugins/hermes-projects/projects/example/files/project.json');
+    assert.deepEqual(calls[3].body,{x:1});
     assert.equal(owner.profile,'scout');
     await assert.rejects(scoped.rest('/projects/example/files/project.json',{method:'PUT',owner}));
     await assert.rejects(scoped.rest('/%2e%2e/other'));
-    assert.equal(calls.length,3);
+    assert.equal(calls.length,4);
   }finally{mod.applySettings({});}
 });
 
@@ -949,4 +949,44 @@ test('délégation affichée une seule fois : carte compacte sur une ligne, mote
   assert.equal(card.querySelectorAll('[data-testid="thread-link"]').length,1);
   assert.equal(card.style.flexDirection||'row','row');
   cleanup();
+});
+
+test('gateway workspace is created and checked on the catalogue route before the project', async () => {
+  const {ctx,h}=galleryHost(), base='/srv/Dev/projects', path=base+'/atelier-ete';
+  for (const mode of ['new','explicit','exists','denied','redirect','changed','readonly','invalid']) {
+    const calls=[];
+    let created=false;
+    const scoped=mod.projectContext(ctx,h,()=>({api:async req=>{
+      assert.equal(req.profile,'default');
+      assert.equal(req.connectionId,'local');
+      calls.push(req.path);
+      if(req.path.endsWith('/settings')) return {valid:true,settings:{project_workspace_root:mode==='invalid'?'/srv/../tmp':base}};
+      if(req.path.endsWith('/workdir/check')){
+        if(req.body.path===base) return {path:base,writable:mode!=='readonly'};
+        assert.equal(req.body.path,path);
+        if(mode==='denied') throw Error('403 denied');
+        if(!created && mode!=='exists') throw Error('422: workdir.notFound');
+        return {path:mode==='redirect'?'/elsewhere':path,writable:true};
+      }
+      if(req.path==='/api/files/mkdir'){
+        assert.deepEqual(req.body,{path});
+        assert.equal(req.method,'POST');
+        created=true;
+        return {ok:true,path};
+      }
+      assert.equal(req.path,'/api/plugins/hermes-projects/projects');
+      assert.equal(req.body.workdir,mode==='explicit'?'/existing':path);
+      return {project:req.body.id};
+    }}));
+    const create=()=>mod.createProject(scoped,'Atelier Été',mode==='explicit'?'/existing':'','',mode==='changed'?'/old':base);
+    if(mode==='new'||mode==='explicit'){
+      await create();
+      assert.equal(created,mode==='new');
+      assert.equal(calls.length,created?6:1);
+    } else {
+      await assert.rejects(create);
+      assert.equal(created,mode==='redirect');
+      assert.ok(!calls.some(p=>p.endsWith('/projects')));
+    }
+  }
 });

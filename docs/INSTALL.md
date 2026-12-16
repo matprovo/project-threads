@@ -23,6 +23,17 @@ Projects live in `$HERMES_PROJECTS_HOME/projects/<project-id>/` (default `~/herm
 first use with `0700` permissions. Only `CONTEXT.md` and `project.json` are read or written there (plus `inbox.json` when the optional bot inbox is enabled).
 By default each project's threads run with that folder as their working directory.
 
+### Separate workspaces for new Desktop projects
+
+Set `project_workspace_root` in the plugin's `settings.json` to an existing,
+writable, canonical absolute directory on the Hermes host, e.g. `/home/alex/Dev/projects`.
+With the folder field empty, Desktop previews and creates a child named after
+the project ID, verifies it on that host and saves its absolute path as
+`workdir`. An existing child must be selected explicitly. If project creation
+fails after directory creation, the folder is preserved for explicit reuse.
+Leaving this setting unset keeps the managed default. This does not relocate
+existing projects, sessions or plugin metadata.
+
 ### Working in an existing folder (0.6.10+)
 
 A project can instead work in a folder you already have (e.g. a cloned repository): pick it when
