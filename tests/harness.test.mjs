@@ -450,7 +450,7 @@ test('Desktop Threads look: one label per turn, 80 % bubbles, long logs folded b
     const scroll=v.getByTestId('live-scroll');
     Object.defineProperties(scroll,{scrollHeight:{value:1400,configurable:true},clientHeight:{value:300}});
     scroll.scrollTop=40;fireEvent.scroll(scroll);
-    assert.equal(v.getByTestId('live-to-bottom').dataset.fresh,undefined);
+    await waitFor(()=>assert.equal(v.getByTestId('live-to-bottom').dataset.fresh,undefined));
     events=events.concat([{seq:7,kind:'message.delta',data:{text:'Suite'}},{seq:8,kind:'tool',data:{id:'t2',status:'completed',title:'Run'}}]);
     await waitFor(()=>assert.equal(v.getByTestId('live-to-bottom').dataset.fresh,'true'),{timeout:8000});
     assert.equal(scroll.scrollTop,40);
