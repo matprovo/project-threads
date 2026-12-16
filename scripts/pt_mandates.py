@@ -314,7 +314,7 @@ def check_sender(pfd: int, sender: str) -> None:
 
 # Cross-project requests are issued explicitly by Desktop. Never take a return
 # address, task, identity or target from the Bot Chat's free-form response.
-def handoff(root, source, thread, request):
+def handoff(root, source, thread, request, *, returning=False):
     if not re.fullmatch(r'thread-[a-zA-Z0-9-]{8,80}', thread) or not re.fullmatch(r'[a-f0-9-]{32,40}', request):
         raise ValueError('invalid handoff reference')
 
@@ -334,7 +334,7 @@ def handoff(root, source, thread, request):
     p = load(source)
     r = p.get('threads', {}).get(thread) or {}
     h = r.get('handoff') or {}
-    bot = (p.get('main') or {}).get('bot')
+    bot = h.get('via') if returning else (p.get('main') or {}).get('bot')
     if (h.get('id') != request or not SLUG.fullmatch(bot or '') or bot != h.get('via')
             or r.get('bot') != h.get('bot') or not SLUG.fullmatch(r.get('bot') or '')
             or not re.fullmatch('[A-Za-z0-9_-]{1,160}', r.get('session_id') or '')
@@ -345,6 +345,15 @@ def handoff(root, source, thread, request):
     if not isinstance(task, str) or not task.strip() or len(task) > 3000 or is_mandate_result(task):
         raise ValueError('invalid handoff task')
     target = h.get('target') or ''
+    if returning:
+        # After admission the immutable binding is authoritative. Reading a
+        # replacement coordinator could leak a different conversation.
+        parts = [source, thread, request, bot, r['bot'], r['session_id'], target,
+                 h['coordinator'], h['destination'], h['cwd'], task]
+        digest = hashlib.sha256(json.dumps(parts, separators=(',', ':')).encode()).hexdigest()
+        if h.get('delivery') != digest:
+            raise ValueError('changed handoff')
+        return h, digest
     dst = load(target)
     main = dst.get('main') or {}
     if not main.get('session_id') or main['session_id'] != h.get('destination') or main.get('bot') != h.get('coordinator'):

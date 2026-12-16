@@ -2407,9 +2407,10 @@ def dispatch_handoffs(pid, pj, proj):
             outcome, _, receipt = gateway_deliver(ld, h['via'], digest, message)
             if outcome in ('down', 'held', 'unknown'):
                 continue  # re-inspect the same delivery id, never a second lane
-            if outcome != 'admitted':
+            if outcome not in ('admitted', 'done_bad'):
                 raise ValueError('Bot Mode refused')
-            if receipt == 'settled':
+            # A failed Bot Chat turn may already have deposited the mandate.
+            if receipt == 'settled' or outcome == 'done_bad':
                 fd = M.open_dir(pj.parent.parent / h['target'])
                 try:
                     got = M.read_record(fd, 'm-' + digest[:12])
@@ -2431,7 +2432,7 @@ def thread_return(pid, pj, pfd, rec, status, summary, now):
     o, mid = rec['origin'], rec['id']
     src, key, request = o['project'], o['thread'], o['request']
     root = pj.parent.parent.parent
-    h, digest = M.handoff(root, src, key, request)
+    h, digest = M.handoff(root, src, key, request, returning=True)
     if (h.get('delivery') != digest or rec.get('key') != 'handoff:' + digest or mid != 'm-' + digest[:12]
             or pid != h['target'] or rec.get('from') != h['via'] or rec.get('text') != h['task']):
         raise ValueError('unmatched handoff result')
@@ -2483,7 +2484,18 @@ def mandate_returns(pid, pj, proj, conf, lang, now, dry, only=None):
                 continue
             src = rec.get('source') if isinstance(rec.get('source'), dict) else {}
             via = str(src.get('via') or rec.get('from') or '')
-            out = mandate_outcome(pid, pj, proj, rec, conf, now)
+            target = proj
+            if rec.get('origin'):
+                try:
+                    o = rec['origin']
+                    pinned, digest = M.handoff(pj.parent.parent.parent, o['project'], o['thread'], o['request'], returning=True)
+                    if (pinned['target'] != pid or rec.get('key') != 'handoff:' + digest
+                            or not BOT.fullmatch(pinned['coordinator'])):
+                        continue
+                    target = {**proj, 'main': {'bot': pinned['coordinator'], 'session_id': pinned['destination']}}
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+            out = mandate_outcome(pid, pj, target, rec, conf, now)
             if out is None:
                 continue
             status, summary = out

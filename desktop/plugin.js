@@ -3975,6 +3975,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         if (limited) { const tries = t.limit?.tries || 0; if (tries < LIMIT_TRIES) t.limit = {at: now(), tries, reason: String(p.error || '').slice(0, 200)}; else delete t.limit; }
         else if (!failed && !interrupted) delete t.limit;
         if (!interrupted && !(limited && t.limit)) delete t.report_pending; })
+        .then(emit) // The session refresh can finish before the waiting decision is persisted.
         .catch(e => { state.error = t('err.statusNotSaved', {reason: e.message || e}); emit(); });
       if (key === 'main' && boundMain()) {
         // Cover a synchronous unmount before the queued delegateOne() has run.

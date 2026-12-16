@@ -510,6 +510,9 @@ class CrossProject(unittest.TestCase):
         self.addCleanup(os.close, fd)
         mid = M.submit(fd, pid, item)['mandate_id']
         self.assertTrue(M.submit(fd, pid, item)['duplicate'])
+        r.gateway_deliver = lambda *args: ('done_bad', '', 'failed')
+        r.dispatch_handoffs('src', src, json.loads(src.read_text()))
+        self.assertEqual(json.loads(src.read_text())['threads'][key]['handoff']['state'], 'waiting')
         self.assertIsNone(M.claim(fd, 'desktop'))
         M.claim(fd, 'supervisor:9')
         M.ack(fd, [mid], 'supervisor:9')
@@ -517,7 +520,7 @@ class CrossProject(unittest.TestCase):
         dst.write_text(json.dumps(dict(target, workdir=str(dst.parent))))
         with self.assertRaises(ValueError):
             M.handoff(*ref)
-        dst.write_text(json.dumps(target))
+        self.assertEqual(M.handoff(*ref, returning=True)[1], sent[0][1])
         r.state_db = lambda bot: base / (bot+'.db')
         db = sqlite3.connect(r.state_db('worker'))
         self.addCleanup(db.close)

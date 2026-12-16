@@ -3587,3 +3587,23 @@ test('private permission returns to the requesting native thread and expires on 
   assert.equal(mod.splitPrompt(calls[0][2].text).body,'> '+question+'\n\nRefuser');
   p.dispose();
 });
+
+test('private permission repaints after a slow project write without reopening the thread',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const p=mod.createProjects(sdk.host,f.ctx);
+  await p.load();await p.openMain();
+  const key=await p.newThread('alice','Private','',[]);
+  const v=p.state.views[key], rest=f.ctx.rest;
+  let ready;
+  const gate=new Promise(resolve=>{ready=resolve;});
+  f.ctx.rest=async(path,o)=>{if(o?.method==='PUT')await gate;return rest(path,o);};
+  const text='Question\n```hermes-status\n{"state":"waiting","note":"Mathieu autorise-t-il le test ?"}\n```';
+  f.sessions[v.stored].messages=[{role:'assistant',content:text}];
+  let seen=false;
+  p.subscribe(()=>{if(mod.directPermission(p,key))seen=true;});
+  f.emit({type:'message.complete',session_id:v.runtime,profile:'alice',seq:1,payload:{text}});
+  await until(()=>p.state.views[key].messages.some(m=>m.content===text));
+  assert.equal(seen,false);
+  ready();await until(()=>seen);
+  p.dispose();
+});
