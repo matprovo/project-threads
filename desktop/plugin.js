@@ -405,6 +405,17 @@ export const MESSAGES = {
     'aside.quote': 'About: {snippet}',
     'err.aside': 'Side question not sent: {reason}',
     'composer.send': 'Send',
+    'busy.resume': 'Resume queued messages',
+    'busy.queue': 'Send after this reply',
+    'busy.queued': 'Message queued',
+    'busy.new': 'New thread',
+    'busy.parallel': 'Start a separate thread now with {name}',
+    'busy.stop': 'Stop {name}’s reply',
+    'busy.stopping': 'Stopping…',
+    'busy.warning': 'Stopping this reply also clears the messages queued in this chat. Other threads keep running.',
+    'busy.confirm': 'Confirm stop',
+    'busy.changed': 'The turn changed or Hermes did not confirm the stop. Check the chat.',
+    'busy.plain': 'Only plain text can be queued while a reply is in progress. Your draft is still here.',
     'composer.remove': 'Remove {path}',
     'composer.attach': 'Attach images or files (you can also paste or drop them here)',
     'slash.menu': 'Commands',
@@ -1547,6 +1558,17 @@ export const MESSAGES = {
     'aside.quote': 'À propos de : {snippet}',
     'err.aside': 'Question à côté non envoyée : {reason}',
     'composer.send': 'Envoyer',
+    'busy.resume': 'Reprendre les messages en attente',
+    'busy.queue': 'Envoyer après cette réponse',
+    'busy.queued': 'Message en attente',
+    'busy.new': 'Nouveau fil',
+    'busy.parallel': 'Lancer un fil indépendant maintenant avec {name}',
+    'busy.stop': 'Arrêter la réponse de {name}',
+    'busy.stopping': 'Arrêt demandé…',
+    'busy.warning': 'Arrêter cette réponse annule aussi les messages en attente dans ce chat. Les autres fils continuent.',
+    'busy.confirm': 'Confirmer l’arrêt',
+    'busy.changed': 'Le tour a changé ou Hermes n’a pas confirmé l’arrêt. Vérifie le chat.',
+    'busy.plain': 'Pendant la réponse, seul le texte simple peut être mis en attente. Ton brouillon est conservé.',
     'composer.remove': 'Retirer {path}',
     'composer.attach': 'Joindre des images ou des fichiers (tu peux aussi les coller ou les déposer ici)',
     'slash.menu': 'Commandes',
@@ -3288,6 +3310,9 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       provider: typeof snap.info?.provider === 'string' ? snap.info.provider : prior.provider,
       effort: typeof snap.info?.reasoning_effort === 'string' ? snap.info.reasoning_effort : prior.effort,
       effortWire: typeof snap.info?.reasoning_effort_wire === 'string' ? snap.info.reasoning_effort_wire : prior.effortWire,
+      freshStart: false, admission: snap.pending?.find(row => row.status === 'started')?.admission_id,
+      turnStart: snap.turn_started_at ?? null, canHold: typeof snap.queue_held === 'boolean', held: !!snap.queue_held,
+      hasQueue: !!snap.queued || !!snap.pending?.some(row => row.status === 'queued'),
       running: !!snap.running, title: snap.info?.title || prior.title || '',
       messages: snap.messages_omitted ? prior.messages || [] : keepLocalImages(prior.messages, visibleMessages(snap.messages)),
       loaded: prior.loaded || !snap.messages_omitted, live: snap.running ? prior.live || '' : '', deltas: prior.deltas || 0
@@ -3526,7 +3551,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     const v = await refresh(key, !!opts.decision || !!opts.directPermission), rec = record(key);
     if (opts.directPermission) checkDirectPermission(api, opts.directPermission);
     if (opts.decision) checkDecision(api, opts.decision);
-    if (supervisorTurn(rec) || v.running || h.state.busyBySession.get()[v.runtime]) throw Error(t('err.turnRunning'));
+    if (supervisorTurn(rec) || v.running || (v.held && opts.auto) || h.state.busyBySession.get()[v.runtime]) throw Error(t('err.turnRunning'));
     // Persist the origin only once we know this session is idle. A personal turn
     // on an existing chantier must stay private even if Desktop closes mid-turn.
     if (key !== 'main' && !opts?.auto) await update(p => {
@@ -3586,6 +3611,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       await update(p => { const r = key === 'main' ? p.main : p.threads[key]; r.status = 'uncertain_submission'; }).catch(() => {});
       throw Error(t('err.sendUnconfirmed', {reason: e.message || e}));
     }
+    if (Number.isInteger(v.receipt?.execution_generation)) v.generation = v.receipt.execution_generation;
     await update(p => { const r = key === 'main' ? p.main : p.threads[key]; const sent = r.context_sha !== sha || (key === 'main' && (r.ctx_turns || 0) >= CONTEXT_EVERY);
       r.status = 'active'; r.context_sha = sha; r.updated_at = now(); if (key !== 'main' && ['resolved', 'awaiting_input', 'blocked'].includes(r.review)) r.review = ''; if (key === 'main') r.ctx_turns = sent ? 0 : (r.ctx_turns || 0) + 1; });
     return v.receipt;
@@ -3957,7 +3983,13 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       emit();
       return;
     }
-    if (ev.type === 'message.start') { v.running = true; v.live = ''; v.error = ''; }
+    if (ev.type === 'message.start') {
+      v.turnStart = null; v.starts = (v.starts || 0) + 1;
+      v.stopping = false; v.running = true; v.live = ''; v.error = '';
+      // A queued admission has no generation until Hermes actually starts it.
+      if (Number.isInteger(ev.execution_generation)) v.generation = ev.execution_generation;
+      else if (key === 'main' && Number.isInteger(v.generation)) v.freshStart = true;
+    }
     else if (ev.type === 'message.delta') {
       if (typeof ev.payload?.text === 'string') { v.live += ev.payload.text; v.deltas = (v.deltas || 0) + 1; }
       else if (ev.payload?.text === null && v.live && !v.live.endsWith('\n\n')) v.live += '\n\n';
@@ -3965,6 +3997,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const p = ev.payload || {};
       const failed = p.status === 'error' || p.outcome === 'failed' || !!p.error;
       const interrupted = p.status === 'interrupted' || p.outcome === 'cancelled';
+      v.stopping = false;
       const finalText = typeof p.text === 'string' && p.text ? p.text : v.live;
       v.running = false;
       v.error = interrupted ? t('msg.interrupted') : failed ? t('msg.failed', {reason: String(p.error || t('msg.hermesError'))}) : '';
@@ -4015,7 +4048,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       }
       // Coordinator reply may carry hermes-delegate blocks → open/continue real threads.
       if (key === 'main' && !failed && !interrupted && finalText) { runDelegations(finalText); runThreadActions(finalText); }
-      if (!failed && finalText && (key === 'main' || rec?.report_pending)) {
+      if (!interrupted && !failed && finalText && (key === 'main' || rec?.report_pending)) {
         const ops = parseMemoryOps(finalText);
         if (ops.length) {
           if (key === 'main') { const mk = 'memRefs:' + projectId, refs = ctx.storage?.get?.(mk, null); if (Array.isArray(refs)) ctx.storage?.set?.(mk, [...refs, reportRef(finalText)].slice(-60)); }
@@ -4471,6 +4504,64 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       await kickOnce(kickRetries);
       return request;
     }),
+    // Explicit Desktop action. Never interpret the text as a delegation block or
+    // route it through the coordinator's active turn.
+    parallelThread: text => guard('parallel', async () => {
+      scope();
+      const project = state.project, main = project.main, task = text.trim();
+      if (!task || !main?.session_id || main.session_id !== state.views.main?.stored) throw Error(t('err.idChanged'));
+      if (project.paused) throw Error(t('err.paused'));
+      const engine = projectEngine(project)[0], title = summarize(task, 60);
+      if (engine === NATIVE_HARNESS) {
+        if (!project.default_bot) throw Error(t('err.threadBotNotAllowed'));
+        return api.newThread(project.default_bot, title, task, [], {fromCoordinator: true});
+      }
+      const key = 'thread-' + id();
+      if (!THREAD_KEY.test(key)) throw Error(t('err.badThreadId'));
+      const ref = delegationRef({chantier: key, task});
+      const binding = project.defaults?.claude_binding;
+      let owner;
+      if (engine === 'claude-code') {
+        if (!binding) throw Error(t('cc.binding'));
+        const data = await verifiedClaudeConnection(h, desktopBridge);
+        if (data.binding !== binding) throw Error(t('cc.mismatch'));
+        owner = data.scope;
+      }
+      scope();
+      await update(p => {
+        if (p.paused || !sameMain(main, p.main) || projectEngine(p)[0] !== engine ||
+            p.defaults?.claude_binding !== binding || p.workdir !== project.workdir ||
+            p.threads[key] || p.chantiers[key] || p.main.delegated_refs?.includes(ref) ||
+            Object.values(p.threads).some(r => r?.ref === ref)) throw Error(t('err.idChanged'));
+        if (Object.values(p.threads).filter(Boolean).length >= MAX_THREADS) throw Error(t('err.threadLimit', {n: MAX_THREADS}));
+        p.threads[key] = {session_id: null, bot: main.bot, harness: engine, status: 'creating', title,
+          created_at: now(), updated_at: now(), created_by: 'desktop', ref, chantier: key,
+          desktop_request: {task, session: main.session_id, binding: binding || '', workdir: p.workdir || ''}};
+      }, owner);
+      kickSupervisor();
+      return key;
+    }),
+    // Force Hermes FIFO even when the user's usual busy input mode is redirect.
+    // Do not reset the live stream or submit a second time on an ambiguous result.
+    queueMain: text => guard('main', async () => {
+      scope();
+      const current = state.views.main, rec = record('main');
+      if (!text.trim() || !current || current.uncertain || state.project.paused ||
+          current.stored !== rec?.session_id) throw Error(t('err.idChanged'));
+      const v = await refresh('main', false);
+      const route = await routeFor(rec.bot, rec.route);
+      const body = await compose('main', text, []);
+      if (!sameMain(rec, record('main')) || state.project.paused || current.runtime !== v.runtime) throw Error(t('err.idChanged'));
+      const receipt = await rpc(route, 'prompt.submit', {session_id: v.runtime, text: body.text, input_id: id(), queued: true});
+      if (!['queued', 'started', 'streaming', 'accepted'].includes(receipt?.status)) throw Error(t('err.sendUnconfirmed', {reason: receipt?.status || '?'}));
+      if (state.views.main === v && v.completions === current.completions) {
+        v.hasQueue = receipt.status === 'queued';
+        if (Number.isInteger(receipt.execution_generation) && !v.hasQueue) v.generation = receipt.execution_generation;
+        v.running = true;
+        v.messages = [...v.messages, {role:'user', content: body.text}];
+      }
+      return receipt;
+    }),
     newThread: (bot, title, text, attachments, opts) => guard('new', async () => {
       if (!state.project.bots.includes(bot)) throw Error(t('err.threadBotNotAllowed'));
       if (Object.values(state.project.threads).filter(Boolean).length >= MAX_THREADS) throw Error(t('err.threadLimit', {n: MAX_THREADS}));
@@ -4499,7 +4590,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const v = await refresh(key, false), rec = record(key);
       if (v.running || h.state.busyBySession.get()[v.runtime]) {
         const route = await routeFor(rec.bot, rec.route);
-        const receipt = await rpc(route, 'session.steer', {session_id: v.runtime, execution_generation: v.generation, text});
+        const receipt = await rpc(route, 'session.steer', {session_id: v.runtime,
+          ...(Number.isInteger(v.generation) ? {execution_generation: v.generation} : {}), text});
         v.steer = {kind: 'session.steer', status: receipt?.status || t('steer.unknown'), at: now()};
         if (!['queued', 'redirected'].includes(receipt?.status)) throw Error(t('err.steerRefused', {status: receipt?.status || t('steer.noReceipt')}));
         v.messages = [...v.messages, {role: 'user', content: text, steer: true}];
@@ -4515,11 +4607,42 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         throw Error(t('err.badReview'));
       await update(p => { const r = p.threads[key]; if (!r) throw Error(t('err.threadMissing')); r.review = review; if (review === 'resolved') delete r.limit; });
     }),
-    interrupt: key => guard(key, async () => {
+    resumeMainQueue: () => guard('main', async () => {
+      const prior = state.views.main;
+      const v = await refresh('main', false);
+      if (!v.held || v.running || v.stored !== prior.stored || state.project.paused) throw Error(t('busy.changed'));
+      await rpc(await routeFor(botOf('main'), record('main').route), 'prompt.resume_queue', {session_id: v.runtime});
+      await refresh('main');
+    }),
+    // Canonical Hermes locks Stop to the current generation. Legacy snapshots
+    // omit it, and the legacy control contract forbids that parameter.
+    interrupt: (key, expected, clearQueue = false) => guard(key, async () => {
       const v = await refresh(key, false);
       if (!v.running) return false;
       const route = await routeFor(botOf(key), record(key).route);
-      await rpc(route, 'session.interrupt', {session_id: v.runtime, execution_generation: v.generation});
+      if (expected && (v.stored !== expected.stored || v.runtime !== expected.runtime ||
+          v.starts !== expected.starts || v.completions !== expected.completions ||
+          (expected.turnStart != null && expected.turnStart !== v.turnStart) ||
+          state.views[key] !== v || !v.running)) throw Error(t('busy.changed'));
+      if (expected && v.generation !== expected.generation &&
+          !(expected.receipt?.admission_id && expected.receipt.admission_id === v.admission) &&
+          !(expected.freshStart && v.generation === expected.generation + 1)) throw Error(t('busy.changed'));
+      const canonical = Number.isInteger(v.generation);
+      if (expected && !canonical && v.hasQueue && !clearQueue) return 'confirm';
+      const out = await rpc(route, 'session.interrupt', {session_id: v.runtime,
+        ...(canonical ? {execution_generation: v.generation} : {}),
+        ...(canonical && expected && v.canHold ? {hold_queue: true} : {})});
+      if ((!['interrupted','ok'].includes(out?.status) && !(canonical && Number.isInteger(out?.execution_generation)))
+          || out?.interrupted === false) throw Error(t('busy.changed'));
+      if (expected && v.running && v.starts === expected.starts) {
+        v.stopping = true;
+        // A completion can be missed when the session is owned by another Desktop.
+        setTimeout(() => {
+          if (disposed || !sameScope() || state.views[key] !== v || !v.stopping) return;
+          v.stopping = false; emit();
+          if (!state.busy[key]) refresh(key).catch(() => {});
+        }, 2500);
+      }
       return true;
     }),
     verify: key => guard(key, async () => {
@@ -4606,13 +4729,13 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     async drainReports() {
       if (disposed || !state.project || state.project.paused) return 0;
       let main = state.views.main;
-      if (!state.project.main?.session_id || !main || main.running || state.busy.main) return 0;
+      if (!state.project.main?.session_id || !main || main.running || main.held || state.busy.main) return 0;
       // submit() displays an optimistic user message even if the RPC fails. Only
       // the resumed history can tell us whether the coordinator received it.
       if (main.uncertain && loadReports().length) {
         try { main = await api.verify('main'); }
         catch { return 0; }
-        if (disposed || state.project?.paused || main.running || state.busy.main) return 0;
+        if (disposed || state.project?.paused || main.running || main.held || state.busy.main) return 0;
       }
       if (takeReceipt(main)) {
         await api.send('main', t('report.clarify'), [], [], {auto: true});
@@ -4642,7 +4765,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       if (disposed || !state.project || state.project.paused || !state.backend?.inbox_enabled) return 0;
       if (await api.settleInbox()) return 0;
       const main = state.views.main;
-      if (!state.project.main?.session_id || !main || main.running || state.busy.main) return 0;
+      if (!state.project.main?.session_id || !main || main.running || main.held || state.busy.main) return 0;
       // Exactly once: with a backend that supports it, the mandate is CLAIMED (lease) before it is sent,
       // so another Desktop or the Desktop-closed task cannot send it too. Older backend: list + ack.
       const claimMode = state.backend?.inbox_claim === true;
@@ -5996,7 +6119,7 @@ function CompletionMenu({menu, onPick, onHover}) {
 }
 
 const isEditableEl = el => !!el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
-function Composer({threadKey, placeholder, disabled, onSend, attachments, onDrop, hint, controls, voice, uploadsBlocked, capturePaste, reply, onReplyMode, onCancelReply, slash, submitLabel = t('composer.send')}) {
+function Composer({threadKey, placeholder, disabled, onSend, parallel, stopControl, queueOnly, attachments, onDrop, hint, controls, voice, uploadsBlocked, capturePaste, reply, onReplyMode, onCancelReply, slash, submitLabel = t('composer.send')}) {
   const boxRef = useRef(null);
   const [text, setTextRaw] = useThreadDraft(threadKey);
   // Complétion « / » et « @ » (slash = {complete, path, run} fourni par la page ; absent = champ simple).
@@ -6049,8 +6172,13 @@ function Composer({threadKey, placeholder, disabled, onSend, attachments, onDrop
     });
     setUploadErr(errs.join(' '));
   };
-  const send = async () => {
-    if ((!text.trim() && !uploads.length) || disabled || sending) return;
+  const submitBusy = useRef(false);
+  const send = async (separate = false) => {
+    if ((!text.trim() && !uploads.length) || disabled || sending || submitBusy.current) return;
+    if (queueOnly && (uploads.length || attachments?.length || reply || SLASH_COMMAND_RE.test(text))) {
+      setUploadErr(t('busy.plain')); return;
+    }
+    if (separate === true && !parallel) return;
     seq.current++; setMenu(null);
     // « /commande » en tête du message : exécutée comme dans le chat natif, pas envoyée au modèle.
     if (slash?.run && SLASH_COMMAND_RE.test(text) && reply?.mode !== 'aside') {
@@ -6063,7 +6191,11 @@ function Composer({threadKey, placeholder, disabled, onSend, attachments, onDrop
     }
     if (uploads.length && uploadsBlocked) { setUploadErr(t('composer.noSteerUploads')); return; }
     setSending(true);
-    try { if (await onSend(text, uploads)) { setText(cur => cur === text ? '' : cur); setUploads([]); setUploadErr(''); } } finally { setSending(false); }
+    submitBusy.current = true;
+    try {
+      const ok = separate === true ? await parallel.run(text) : await onSend(text, uploads);
+      if (ok) { setText(cur => cur === text ? '' : cur); setUploads([]); setUploadErr(''); }
+    } finally { submitBusy.current = false; setSending(false); }
   };
   const onKeyDown = e => {
     if (e.nativeEvent?.isComposing) return;
@@ -6115,6 +6247,12 @@ function Composer({threadKey, placeholder, disabled, onSend, attachments, onDrop
   return jsx('div', {ref: boxRef, style: {padding: '8px 16px 14px', flexShrink: 0}, children: jsxs('div', {'data-slot': 'composer-surface', 'data-plugin-composer': '', 'data-drop-over': over ? '' : undefined, className: cn('relative', ring),
     onDragOver, onDragLeave, onDrop: onDropFiles,
     style: {...S.column, position: 'relative', borderRadius: 'var(--portal-radius-composer, 16px)', background: 'var(--composer-fill, var(--ui-bg-elevated))', padding: '8px 8px 6px 12px', boxShadow: 'var(--portal-shadow-composer, none)', ...(ring ? null : {border: '1px solid var(--ui-stroke-secondary)'}), ...(over ? {outline: '2px dashed var(--ui-accent, var(--ui-stroke-primary))', outlineOffset: -2} : null)}, children: [
+    stopControl ? jsxs('div', {style: {display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 4}, children: [
+      stopControl,
+      parallel ? jsx(Button, {variant: 'outline', size: 'xs', ...ND, style: {...NO_DRAG, marginLeft: 'auto'},
+        title: t('busy.parallel', {name: parallel.name}), disabled: disabled || sending || !text.trim() || !!uploads.length || !!attachments?.length,
+        onClick: () => send(true), children: t('busy.new') + ' · ' + parallel.name}) : null
+    ]}) : null,
     over ? jsx('div', {'aria-hidden': true, style: {position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', borderRadius: 'inherit', background: 'color-mix(in srgb, var(--ui-bg-elevated) 85%, transparent)', ...S.small, pointerEvents: 'none', zIndex: 1}, children: t('composer.dropHere')}) : null,
     reply ? jsxs('div', {'data-testid': 'composer-reply', style: {display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 6, paddingBottom: 6, borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
       jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 6, ...S.small, ...S.muted}, children: [jsx(Icon, {name: 'reply', size: 12}), jsx('span', {style: {flex: 1}, children: t('reply.to', {name: reply.name})}),
@@ -6144,8 +6282,8 @@ function Composer({threadKey, placeholder, disabled, onSend, attachments, onDrop
         'aria-label': voice.chatInPlace ? t('voice.chat') : t('voice.chatNative'), title: voice.chatInPlace ? t('voice.chat') : t('voice.chatNative'),
         disabled: !!voice.chatDisabled, style: {...NO_DRAG, width: 28, height: 28}, onClick: voice.chat, children: jsx(Icon, {name: 'unmute'})}) : null,
       sdk.PRIMARY_ICON_BTN
-        ? jsx(Button, {variant: 'ghost', size: 'icon', 'aria-label': submitLabel, title: submitLabel, className: sdk.PRIMARY_ICON_BTN, style: {width: 28, height: 28}, disabled: disabled || sending || !ready, onClick: send, children: jsx(Icon, {name: 'arrow-up'})})
-        : jsx(Button, {size: 'sm', disabled: disabled || sending || !ready, onClick: send, children: submitLabel})
+        ? jsx(Button, {variant: 'ghost', size: 'icon', 'aria-label': submitLabel, title: submitLabel, className: sdk.PRIMARY_ICON_BTN, style: {width: 28, height: 28}, disabled: disabled || sending || !ready, onClick: () => send(), children: jsx(Icon, {name: 'arrow-up'})})
+        : jsx(Button, {size: 'sm', disabled: disabled || sending || !ready, onClick: () => send(), children: submitLabel})
     ]})
   ]})});
 }
@@ -8507,6 +8645,33 @@ function DecisionPanel({items, onOpen, onReply, disabled}) {
       ]}, item.key))});
 }
 
+function StopReply({p, main, name, setNotice}) {
+  const [confirm, setConfirm] = useState(null);
+  const stop = async expected => {
+    const snapshot = expected || {stored: main.stored, runtime: main.runtime, starts: main.starts,
+      completions: main.completions, generation: main.generation, freshStart: main.freshStart,
+      turnStart: main.turnStart, receipt: main.receipt};
+    setConfirm(null);
+    try {
+      if (!expected && main.hasQueue && !Number.isInteger(main.generation)) return setConfirm(snapshot);
+      const result = await p.interrupt('main', snapshot, !!expected);
+      if (result === 'confirm') setConfirm(snapshot);
+    } catch (e) { setNotice(e.message || String(e)); }
+  };
+  return jsxs('div', {children: [
+    jsx(Ghost, {icon: 'debug-stop', disabled: !!p.state.busy.main || main.stopping, onClick: () => stop(),
+      children: main.stopping ? t('busy.stopping') : t('busy.stop', {name})}),
+    confirm ? jsx(Modal, {title: t('busy.stop', {name}), height: 'auto', width: 440, onClose: () => setConfirm(null),
+      children: jsxs('div', {style: {...S.col, gap: 12, padding: 16}, children: [
+        t('busy.warning'),
+        jsxs('div', {style: {...S.bar, gap: 8, justifyContent: 'flex-end'}, children: [
+          jsx(Button, {variant: 'outline', onClick: () => setConfirm(null), children: t('cancel')}),
+          jsx(Button, {variant: 'destructive', onClick: () => stop(confirm), children: t('busy.confirm')})
+        ]})
+      ]})}) : null
+  ]});
+}
+
 function ProjectView({ctx, p, onBack}) {
   const [, paint] = useState(0);
   const [panel, setPanel] = useState(() => appearance(ctx).panel);
@@ -8657,16 +8822,28 @@ function ProjectView({ctx, p, onBack}) {
             if (permissionQuestion(item)) return sendDecisionChoice(p,item,option).catch(e=>{setNotice(e.message);throw e;});
             if (!st.busy.main) sendDecisionChoice(p, item, option).catch(e => setNotice(e.message || String(e)));
           }}) : null,
+        main?.held && !main.running && main.hasQueue && !st.project?.paused ? jsx(Button, {size:'sm', disabled:!!st.busy.main,
+          onClick: () => p.resumeMainQueue().catch(e => setNotice(e.message)), children:t('busy.resume')}) : null,
         main && !st.project?.paused ? jsx(SuggestedThreads, {p, setNotice}) : null,
         jsx(DelegationNotices, {items: st.delegations, p, onOpen: openThread, onDismiss: i => p.dismissDelegation(i)}),
-        st.project?.paused ? jsx(PausedBanner, {p, setNotice}) : jsx(Composer, {placeholder: t('page.writeTo', {name: master}), disabled: !main || main.running || main.uncertain || !!st.busy.main, attachments: open ? [] : attachments, onDrop: drop,
-          hint: main?.running ? t('page.replying', {name: master}) : t('page.coordinatorHint', {name: master}),
+        st.project?.paused ? jsx(PausedBanner, {p, setNotice}) : jsx(Composer, {threadKey: 'main', placeholder: t('page.writeTo', {name: master}), disabled: !main || main.uncertain || !!st.busy.main, attachments: open ? [] : attachments, onDrop: drop,
+          queueOnly: main?.running, submitLabel: main?.running ? t('busy.queue') : t('composer.send'),
+          stopControl: main?.running ? jsx(StopReply, {p, main, name: master, setNotice}, mainSession + ':' + (main.starts || 0)) : null,
+          parallel: main?.running && !reply ? {
+            name: projectEngine(st.project)[0] === NATIVE_HARNESS ? botLabel(st.project.default_bot) : engineLabel(projectEngine(st.project)[0]),
+            run: async text => {
+              try { const key = await p.parallelThread(text); await openThread(key); return true; }
+              catch (e) { setNotice(e.message || String(e)); return false; }
+            }
+          } : null,
+          hint: main?.running ? (main.hasQueue ? t('busy.queued') : t('busy.queue')) : t('page.coordinatorHint', {name: master}),
           controls: main ? jsx(ComposerModelBar, {p, k: 'main', setNotice, ctx}) : null,
           voice: main ? composerVoice(p, 'main', setNotice) : null,
           slash: main ? composerSlash(p, 'main', setNotice) : null,
           capturePaste: !open, reply, onReplyMode: mode => setReply(r => r && {...r, mode}), onCancelReply: () => setReply(null),
           onSend: async (text, uploads) => {
             try {
+              if (main?.running) { await p.queueMain(text); return true; }
               if (reply?.mode === 'aside') { if (!text.trim()) return false; await p.askAside('main', text, reply); setReply(null); return true; }
               if (reply?.decision) checkDecision(p, reply.decision);
               const body = reply ? quoteBlock(reply.snippet) + '\n\n' + text : text;

@@ -1176,6 +1176,48 @@ def _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, session_id=
                     transport=rec.get('transport') or 'print', user_text=user_text, ref=ref)
 
 
+def desktop_directive(proj, key, rec):
+    """Only an explicit, still-bound new-thread request. Never parse the user's
+    text as directives or let it select another chantier, engine or account."""
+    request = rec.get('desktop_request') if isinstance(rec, dict) else None
+    if not isinstance(request, dict) or not re.fullmatch(r'thread-[a-z0-9-]{8,55}', key):
+        return None
+    main, defaults = proj.get('main') or {}, proj.get('defaults') or {}
+    task = request.get('task')
+    if (not isinstance(task, str) or not task.strip() or rec.get('session_id') or rec.get('run')
+            or rec.get('status') != 'creating' or rec.get('created_by') != 'desktop'
+            or rec.get('chantier') != key or key in (proj.get('chantiers') or {})
+            or not main.get('session_id') or request.get('session') != main['session_id']
+            or rec.get('bot') != main.get('bot') or proj.get('paused')
+            or thread_harness(rec) == NATIVE or thread_harness(rec) != HX.project_engine(proj)[0]
+            or request.get('workdir') != (proj.get('workdir') or '')
+            or request.get('binding') != (defaults.get('claude_binding') or '')):
+        return None
+    d = {'bot': '', 'chantier': key, 'task': task, 'title': summarize(task, 60)}
+    ref = delegation_ref(d)
+    if (rec.get('ref') != ref or _placeholder(proj, ref) != key or harness_route(proj, ref)
+            or ref in (main.get('delegated_refs') or [])):
+        return None
+    return d
+
+
+def external_directives(pj, proj, answers, dry):
+    for key, rec in (proj.get('threads') or {}).items():
+        if not isinstance(rec, dict) or 'desktop_request' not in rec or rec.get('status') != 'creating':
+            continue
+        d = desktop_directive(proj, key, rec)
+        if d:
+            yield [d]
+        elif not dry:
+            def stale(p, k=key, original=rec):
+                if (p.get('threads') or {}).get(k) == original:
+                    p['threads'][k].update(status='error', summary='Project settings changed. Start a new thread.')
+                    p['threads'][k].pop('desktop_request', None)
+            write_project(pj, stale)
+    for text, _ in answers:
+        yield parse_delegations(text)
+
+
 def external_threads(pid, pj, proj, conf, lang, now, dry):
     """One pass for external engines in this project: settle finished runs, then at most one new
     directive (new thread, follow-up in the same provider session, or refusal stated honestly).
@@ -1260,8 +1302,8 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
         return 0
     done = set(main['delegated_refs'])
     allowed = [b for b in (proj.get('bots') or []) if isinstance(b, str)]
-    for text, ts in answers:
-        for d in parse_delegations(text):
+    for directives in external_directives(pj, proj, answers, dry):
+        for d in directives:
             ref = delegation_ref(d)
             if ref in done or not wants_external(proj, conf, d):
                 continue
@@ -1449,6 +1491,9 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
             prompt += d['task']
 
             def add(p, k=key, r=rec):
+                if (proj.get('threads', {}).get(k) or {}).get('desktop_request'):
+                    if desktop_directive(p, k, (p.get('threads') or {}).get(k)) != d:
+                        raise ValueError('Desktop thread request changed before start')
                 p.setdefault('threads', {})[k] = r
                 tag_mandate(r, d.get('mandate'))
                 if slug:

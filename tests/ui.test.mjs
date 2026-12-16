@@ -3628,3 +3628,107 @@ test('two Desktop windows racing the same private permission submit one answer',
   assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,1);
   windows.forEach(p=>p.dispose());
 });
+
+test('active coordinator: type, queue without redirect, start an independent thread, stop only the coordinator',async()=>{
+  const f=fixture(); Object.assign(sdk.host,f.h);
+  const base=f.h.requestProfile;
+  sdk.host.requestProfile=async (r,m,params)=>{
+    if(m==='session.interrupt'){
+      assert.deepEqual(Object.keys(params).sort(),['execution_generation','profile','session_id']);
+      assert.equal(params.execution_generation,1);
+      f.calls.push([r.targetProfile,m,params]);
+      const s=Object.values(f.sessions).find(s=>s.rt===params.session_id);
+      s.running=false;
+      return {status:'interrupted'};
+    }
+    const out=await base(r,m,params);
+    if(m==='prompt.submit' && params.queued) return {status:'queued'};
+    return out;
+  };
+  let n=0; const p=mod.createProjects(sdk.host,f.ctx,()=> 'parallel-'+(++n));
+  const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx,controller:p}));
+  fireEvent.click(await v.findByRole('button',{name:'Ouvrir Projet d’origine'}));
+  await until(()=>p.state.views.main && !p.state.busy.main);
+  const s=f.sessions[p.record('main').session_id]; s.running=true;
+  f.emit({type:'message.start',session_id:s.rt,profile:'default',seq:1,payload:{}});
+  f.emit({type:'message.delta',session_id:s.rt,profile:'default',seq:2,payload:{text:'en direct'}});
+  const pane=within(v.getByRole('region',{name:'Agent principal'}));
+  await waitFor(()=>pane.getByText('en direct'));
+  const input=pane.getByRole('textbox');
+  assert.equal(input.disabled,false);
+  fireEvent.change(input,{target:{value:'suite pour le coordinateur'}});
+  fireEvent.keyDown(input,{key:'Enter'});
+  await waitFor(()=>assert.equal(input.value,''));
+  assert.equal(p.state.views.main.live,'en direct');
+  const submits=()=>f.calls.filter(c=>c[1]==='prompt.submit');
+  assert.equal(submits().length,1);
+  assert.equal(submits()[0][2].queued,true);
+  assert.equal(submits()[0][2].session_id,s.rt);
+  fireEvent.change(input,{target:{value:'mission parallèle'}});
+  fireEvent.click(pane.getByRole('button',{name:/Nouveau fil/}));
+  await waitFor(()=>assert.equal(submits().length,2));
+  assert.notEqual(submits()[1][2].session_id,s.rt);
+  assert.match(submits()[1][2].text,/mission parallèle/);
+  assert.ok(s.running);
+  await waitFor(()=>assert.equal(input.value,''));
+  fireEvent.change(input,{target:{value:'brouillon à garder'}});
+  fireEvent.click(pane.getByRole('button',{name:/Arrêter la réponse/}));
+
+  await waitFor(()=>assert.equal(s.running,false));
+  assert.deepEqual(f.calls.filter(c=>c[1]==='session.interrupt').map(c=>c[2].session_id),[s.rt]);
+  assert.equal(input.value,'brouillon à garder');
+  assert.equal(submits().length,2);
+  v.unmount();p.dispose();
+});
+
+test('canonical Stop holds queued messages for explicit resume and refuses a replacement turn', async () => {
+  const f=fixture(), base=f.h.requestProfile;
+  let generation=5, held=false, stopped=0, resumed=0;
+  f.h.requestProfile=async(r,m,params)=>{
+    if(m==='session.resume')return {...await base(r,m,params),execution_generation:generation,
+      queue_held:held,pending:resumed?[]:[{status:'queued',admission_id:'next'}]};
+    if(m==='session.interrupt'){
+      assert.equal(params.execution_generation,generation);
+      assert.equal(params.hold_queue,true);
+      stopped++;held=true;
+      return {execution_generation:generation,execution_state:'running'};
+    }
+    if(m==='prompt.resume_queue'){resumed++;held=false;return {};}
+    return base(r,m,params);
+  };
+  Object.assign(sdk.host,f.h);
+  const p=mod.createProjects(sdk.host,f.ctx);
+  await p.load();await p.openMain();
+  const s=f.sessions[p.record('main').session_id];s.running=true;
+  const first=await p.openMain();
+  generation++;
+  await assert.rejects(p.interrupt('main',first),/tour a changé/);
+  assert.equal(stopped,0);
+  await p.interrupt('main',p.state.views.main);
+  assert.equal(stopped,1);
+  s.running=false;
+  f.emit({type:'message.complete',session_id:s.rt,profile:'default',seq:12,payload:{status:'interrupted',outcome:'cancelled'}});
+  await until(()=>p.state.views.main.held);
+  assert.equal(await p.drainReports(),0);
+  await p.resumeMainQueue();
+  assert.equal(resumed,1);
+  assert.equal(p.state.views.main.held,false);
+  p.dispose();
+});
+
+test('parallel request: external engine never falls back to a native chat or unbound Claude',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const p=mod.createProjects(sdk.host,f.ctx,()=> 'parallel-123');
+  await p.load();await p.openMain();
+  p.state.project.defaults={harness:'claude-code'};
+  await assert.rejects(p.parallelThread('texte'),/Claude/);
+  assert.deepEqual(p.state.project.threads,{});
+  p.state.project.defaults={harness:'codex'};
+  const k=await p.parallelThread('texte');
+  assert.equal(p.record(k).harness,'codex');
+  assert.equal(p.record(k).desktop_request.session,p.record('main').session_id);
+  assert.equal(p.record(k).ref,mod.delegationRef({chantier:k,task:'texte'}));
+  assert.equal(f.calls.filter(c=>c[1]==='session.create').length,1);
+  assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,0);
+  p.dispose();
+});

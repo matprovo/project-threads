@@ -87,6 +87,36 @@ class External(TS.Supervisor):
             time.sleep(0.1)
         self.fail('run did not finish')
 
+    def desktop_request(self, session='main-1'):
+        key = 'thread-parallel-123'
+        task = 'Prépare une synthèse.'
+        h = 0x811c9dc5
+        for byte in (key + '\n' + task).encode():
+            h = ((h ^ byte) * 0x01000193) & 0xffffffff
+        doc = self.proj()
+        doc['threads'][key] = dict(chantier=key, bot='default', harness='claude-code', created_by='desktop',
+                                   ref='%08x' % h, status='creating', desktop_request=dict(
+                                       task=task, session=session, workdir='', binding=''))
+        (self.root / 'projects/demo/project.json').write_text(json.dumps(doc))
+        return key
+
+    def test_parallel_desktop_thread_without_coordinator_reply(self):
+        key = self.desktop_request()
+        self.assertEqual(self.run_script(), 0)
+        self.wait_run()
+        self.assertEqual(self.proj()['chantiers'], {key: key})
+        self.assertNotIn('desktop_request', self.proj()['threads'][key])
+        self.assertEqual(self.run_script(), 0)
+        self.assertEqual(len(self.runs()), 1)
+        self.assertEqual(self.creates(), [])
+        self.assertEqual(len([s for s in self.sent() if '[THREAD REPORT' in s['text']]), 1)
+
+    def test_parallel_desktop_thread_rejects_changed_coordinator(self):
+        key = self.desktop_request('other-session')
+        self.assertEqual(self.run_script(), 0)
+        self.assertEqual(self.proj()['threads'][key]['status'], 'error')
+        self.assertEqual(self.runs(), [])
+
     def test_directive_runs_on_claude_code_and_is_reported_once(self):
         self.directive()
         self.assertEqual(self.run_script(), 0)
