@@ -20,7 +20,7 @@ destination coordinator with a configured working folder. Results are quoted in 
 thread only. A changed identity, ambiguous send or unavailable session never redirects the
 answer to a generic chat. Check the history before retrying an unconfirmed delivery.
 
-**Allow once** and **Deny** answer the displayed conversational question via the coordinator.
+**Allow once** and **Deny** answer a shared question via the coordinator. A private question returns directly to the same thread.
 Native tool approval requests still use their own controls. Closing the dialog sends nothing.
 
 ## 1. Enable it (once, on the machine that hosts the Hermes data)

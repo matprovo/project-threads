@@ -3560,3 +3560,30 @@ test('permission popup sends one scoped reply and never a runner permission',asy
   assert.equal(box.value,'brouillon privé');
   v.unmount();p.dispose();
 });
+
+test('private permission returns to the requesting native thread and expires on a newer turn',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const p=mod.createProjects(sdk.host,f.ctx);
+  await p.load();await p.openMain();
+  const key=await p.newThread('alice','Private','',[]);
+  const rec=p.record(key), v=p.state.views[key];
+  const question='Mathieu autorise-t-il une lecture fictive ?';
+  const msg={role:'assistant',id:87,content:'Question\n```hermes-status\n'+JSON.stringify({state:'waiting',note:question})+'\n```'};
+  const doc=JSON.parse(f.files['project.json'].text);
+  for(const r of [rec,doc.threads[key]])Object.assign(r,{summary_private:true,review:'awaiting_input'});
+  f.files['project.json'].text=JSON.stringify(doc);
+  f.sessions[v.stored].messages=[msg];v.messages=[msg];
+  const item=mod.directPermission(p,key);
+  assert.equal(item?.question,question);
+  await assert.rejects(mod.sendDecisionChoice(p,{...item,session:'elsewhere'},'Autoriser une fois'));
+  f.sessions[v.stored].messages.push({role:'user',content:'different'});
+  await assert.rejects(mod.sendDecisionChoice(p,item,'Autoriser une fois'));
+  assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,0);
+  f.sessions[v.stored].messages=[msg]; p.state.views[key].messages=[msg];
+  await mod.sendDecisionChoice(p,item,'Refuser');
+  const calls=f.calls.filter(c=>c[1]==='prompt.submit');
+  assert.equal(calls.length,1);
+  assert.equal(calls[0][2].session_id,v.runtime);
+  assert.equal(mod.splitPrompt(calls[0][2].text).body,'> '+question+'\n\nRefuser');
+  p.dispose();
+});

@@ -857,6 +857,7 @@ export const MESSAGES = {
     'decision.grantOnce': 'Allow once',
     'decision.decline': 'Deny',
     'decision.context': 'Read the report',
+    'decision.private': 'Replies in this thread only. Native tool approvals are separate.',
     'decision.scope': 'Sends your answer to the coordinator for this request only. Native tool approvals are separate.',
     'decision.sent': 'Answer submitted',
     'thread.toMain': 'Back to {name}',
@@ -1993,6 +1994,7 @@ export const MESSAGES = {
     'decision.grantOnce': 'Autoriser une fois',
     'decision.decline': 'Refuser',
     'decision.context': 'Lire le rapport',
+    'decision.private': 'Ta réponse reste dans ce fil. Les permissions des outils restent distinctes.',
     'decision.scope': 'Ta réponse sera transmise au coordinateur pour cette demande seulement. Les permissions des outils restent distinctes.',
     'decision.sent': 'Réponse envoyée',
     'thread.toMain': 'Retour à {name}',
@@ -3521,7 +3523,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   const supervisorTurn = r => Number.isInteger(r?.relaunch_seq) || typeof r?.relaunched_at === 'number';
   async function submit(key, text, attachments, uploads = [], opts = {}) {
     if (state.project?.paused) throw Error(t('err.paused'));
-    const v = await refresh(key, !!opts.decision), rec = record(key);
+    const v = await refresh(key, !!opts.decision || !!opts.directPermission), rec = record(key);
+    if (opts.directPermission) checkDirectPermission(api, opts.directPermission);
     if (opts.decision) checkDecision(api, opts.decision);
     if (supervisorTurn(rec) || v.running || h.state.busyBySession.get()[v.runtime]) throw Error(t('err.turnRunning'));
     // Persist the origin only once we know this session is idle. A personal turn
@@ -7914,7 +7917,7 @@ function ThreadView({p, k, onBack, onMain, attachments, onDrop, setNotice}) {
   const rec = p.record(k), view = p.state.views[k];
   const running = !!view?.running;
   const uncertain = view?.uncertain || rec?.status === 'uncertain_submission';
-  const decision = pendingDecisions(p).find(item => item.key === k && permissionQuestion(item));
+  const decision = directPermission(p,k) || pendingDecisions(p).find(item => item.key === k && permissionQuestion(item));
   const resolved = !!rec && threadBucket(rec) === 'closed';
   return jsxs('div', {style: {...S.col, flex: 1}, children: [
     jsxs('div', {style: {...S.bar, padding: '6px 8px'}, children: [
@@ -7942,7 +7945,7 @@ function ThreadView({p, k, onBack, onMain, attachments, onDrop, setNotice}) {
     resolved && !running ? jsx('div', {style: {padding: '4px 16px', ...S.small, ...S.muted}, children: t('thread.resolvedNote')}) : null,
     rec?.limit && !running ? jsx('div', {role: 'status', 'data-testid': 'limit-note', style: {padding: '4px 16px', ...S.small, ...S.muted}, children: t('limit.waiting', {at: new Date(Date.parse(rec.limit.at) + limitDelay(rec.limit.tries)).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})})}) : null,
     decision && !p.state.project?.paused ? jsx(PermissionDialog,{item:decision,initial:true,
-      disabled:running || uncertain || !!p.state.busy.main || p.state.views.main?.running,
+      disabled:running || uncertain || !!p.state.busy[k] || (!decision.direct && (!!p.state.busy.main || p.state.views.main?.running)),
       onReply:(item,option)=>sendDecisionChoice(p,item,option).catch(e=>{setNotice(e.message);throw e;})}, k+':'+decision.id) : null,
     rec && !p.state.project?.paused ? jsx(Transfer,{p,k,rec,disabled:running || uncertain || resolved || !!p.state.busy[k],setNotice},k) : null,
     jsx(Transcript, {threadKey: k, view, name: botLabel(rec?.bot), compactPrompts: true, empty: t('thread.loading'), onReact: view ? (m, e) => p.react(k, m, e).catch(err => setNotice(err.message || String(err))) : null,
@@ -8338,6 +8341,11 @@ function checkDecision(p, item) {
 
 // Same quoted reply as Enter, but never submit or clear a draft, upload or selected project file.
 export async function sendDecisionChoice(p, item, option) {
+  if (item.direct) {
+    checkDirectPermission(p,item);
+    if (!decisionResponses(item).includes(option)) throw Error(t('decision.stale'));
+    return p.send(item.key,quoteBlock(item.question)+'\n\n'+option,[],[],{directPermission:item});
+  }
   checkDecision(p, item);
   if (!decisionResponses(item).includes(option)) throw Error(t('decision.stale'));
   await p.send('main', quoteBlock(decisionSnippet(item)) + '\n\n' + option, [], [], {decision: item});
@@ -8404,8 +8412,28 @@ export function pendingDecisions(p, answered) {
 
 // A conversational decision goes back through the coordinator. It is never a
 // permission.request response, a command, or a persistent permission change.
+// A private waiting turn has no public report. Keep its decision in that
+// exact session, even when the project also has a coordinator.
+export function directPermission(p,key) {
+  const rec=p.record(key), view=p.state.views[key];
+  if (!rec?.session_id || rec.transport || rec.report_pending || rec.pending_followups?.length ||
+      !rec.summary_private || threadBucket(rec)!=='waiting' || view?.running || view?.uncertain ||
+      view?.stored!==rec.session_id || p.state.project?.paused) return null;
+  const last=[...(view.messages || [])].reverse().find(m=>['user','assistant'].includes(m.role) && textOf(m).trim());
+  if (last?.role!=='assistant') return null;
+  const raw=textOf(last), status=parseThreadStatus(raw);
+  if (status?.state!=='waiting' || !status.note || status.note.length>=STATUS_NOTE_MAX) return null;
+  const item={key,title:rec.title,session:rec.session_id,bot:rec.bot,id:last.id || reportRef(raw),
+    question:status.note,details:stripDelegations(raw),direct:true};
+  return permissionQuestion(item) ? item : null;
+}
+function checkDirectPermission(p, item) {
+  const current=directPermission(p,item.key);
+  if (!current || !['id','session','bot','question','details'].every(k=>current[k]===item[k])) throw Error(t('decision.stale'));
+}
+
 export function permissionQuestion(item) {
-  return !!item?.target && !item.approval && !decisionChoices(item.question).length &&
+  return !!(item?.target || item?.direct) && !item.approval && !decisionChoices(item.question).length &&
     !/[.…]{2,}$|…$/.test(item.question) &&
     /\b(?:autoris(?:er|e|es|ation|ez)|accordes?|approuv(?:er|e|es|ez)|allow|approve|permission|authorize)\b/iu.test(item.question);
 }
@@ -8430,7 +8458,7 @@ function PermissionDialog({item, onReply, disabled, initial = false}) {
         jsx('strong',{children:item.title}),
         jsx('div',{style:{whiteSpace:'pre-wrap'},children:item.question}),
         item.details && item.details !== item.question ? jsxs('details',{children:[jsx('summary',{children:t('decision.context')}),jsx('div',{style:{whiteSpace:'pre-wrap'},children:item.details})]}) : null,
-        jsx('span',{style:{...S.small,...S.muted},children:t('decision.scope')}),
+        jsx('span',{style:{...S.small,...S.muted},children:t(item.direct?'decision.private':'decision.scope')}),
         jsxs('div',{style:{...S.bar,justifyContent:'flex-end',gap:8},children:[
           jsx(Button,{variant:'outline',disabled,onClick:()=>choose(t('decision.decline')),children:t('decision.decline')}),
           jsx(Button,{disabled,onClick:()=>choose(t('decision.grantOnce')),children:t('decision.grantOnce')})
