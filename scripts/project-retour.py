@@ -613,7 +613,7 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
             write_project(pj, lambda p: (p.get('main') or {}).setdefault('delegated_refs', list(dict.fromkeys(refs))[-60:]))
         log('%s: registre des consignes initialisé (%d)' % (pid, len(refs)))
         return 0
-    done, sent = set(main['delegated_refs']), 0
+    done, sent, relaunched = set(main['delegated_refs']), 0, set()
     for d, ts in items:
         ref = delegation_ref(d)
         if ref in done or (ts is not None and now - ts < settle):
@@ -628,6 +628,20 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
                 tstate, _ = latest_turn(tdb, rec['session_id'])
                 seq0 = turn_seq(tdb, rec['session_id'])
         except sqlite3.Error:
+            continue
+        if key in relaunched:
+            # Second delegation on a thread already relaunched in this pass (`rec` is the pass snapshot,
+            # still idle): it waits in pending_followups and goes once the thread has reported.
+            if not dry:
+                def wait(p, k=key, r=ref, task=d['task'], mid=d.get('mandate')):
+                    t = p['threads'][k]
+                    t['pending_followups'] = ((t.get('pending_followups') if isinstance(t.get('pending_followups'), list) else []) + [{'ref': r, 'task': task}])[-5:]
+                    m = p.setdefault('main', {})
+                    m['delegated_refs'] = list(dict.fromkeys((m.get('delegated_refs') or []) + [r]))[-60:]
+                    tag_mandate(t, mid)
+                write_project(pj, wait)
+            log('%s/%s: consigne mise en attente (fil déjà relancé dans cette passe, ref=%s)' % (pid, key, ref))
+            done.add(ref)
             continue
         if tstate == 'running' or rec.get('report_pending'):
             continue                                     # next pass, once the thread is idle
@@ -660,6 +674,7 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
         qfile = qdir / ('%s-%s.txt' % (key, ref))
         write_private(qfile, d['task'])
         write_project(pj, lambda p: mark(p, True))
+        relaunched.add(key)                              # marked active: never a second relaunch this pass
         cmd = hermes_cmd() + ['-p', d['bot'], 'chat', '--resume', rec['session_id'], '--query-file', str(qfile), '--oneshot', '-Q']
         try:
             # Detached: the thread works in the gateway; this pass does not wait for it.
@@ -1584,13 +1599,19 @@ def candidates(pid, proj, conf, lang, settle, now):
         try:
             with ro(path) as db:
                 state, ended = latest_turn(db, rec['session_id'])
+                seq0 = rec.get('relaunch_seq')
+                relaunch_seen = isinstance(seq0, int) and not isinstance(seq0, bool)
+                # A relaunched turn that was interrupted (gateway stop) never reports by itself: report it
+                # as a failure that was not run again, which frees the thread (settle_thread).
+                interrupted = state == 'stopped' and relaunch_seen and turn_seq(db, rec['session_id']) > seq0
+                if interrupted:
+                    state = 'error'
                 if state not in ('done', 'error') or (ended is not None and now - ended < settle):
                     continue
                 # Relaunch not finished yet (its admission is not newer than the one seen at relaunch):
                 # the last answer is the OLD one. Older installs wrote relaunched_at (a time): only
                 # trusted when the table really has a time column.
-                seq0 = rec.get('relaunch_seq')
-                if isinstance(seq0, int) and not isinstance(seq0, bool) and turn_seq(db, rec['session_id']) <= seq0:
+                if relaunch_seen and turn_seq(db, rec['session_id']) <= seq0:
                     continue
                 relaunched = rec.get('relaunched_at')
                 if seq0 is None and isinstance(relaunched, (int, float)) and ended is not None and ended < relaunched:
@@ -1603,7 +1624,11 @@ def candidates(pid, proj, conf, lang, settle, now):
             continue
         if state == 'done' and not text.strip():
             continue
-        if state == 'error':
+        if state == 'error' and interrupted:
+            text = ('Le tour relancé du fil a été interrompu et n’a pas été relancé automatiquement ; vérifier ses effets avant de le redemander'
+                    if lang == 'fr' else 'The relaunched thread turn was interrupted and was not run again; verify its effects before asking again') \
+                + ' (%s).' % time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(ended or now))
+        elif state == 'error':
             text = ('Le tour du fil a échoué' if lang == 'fr' else 'The thread turn failed') + ' (%s).' % time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(ended or now))
         turn = rec.get('report_turn')
         env = wrap_report(lang, key, bot, label(bot, conf), rec.get('title'), state, text,
