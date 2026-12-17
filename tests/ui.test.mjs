@@ -2294,6 +2294,28 @@ test('catch-up on open: a relaunch the coordinator wrote while Desktop was close
   p.dispose();
 });
 
+test('ledger rebuilt on a NEW coordinator conversation: a directive still on its way is never recorded as done',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const old='```hermes-delegate\n{"bot":"alice","chantier":"vieux","task":"Ancienne consigne."}\n```';
+  const fresh='```hermes-delegate\n{"bot":"alice","chantier":"neuf","task":"Consigne toute fraîche."}\n```';
+  const [dOld]=mod.parseDelegations(old),[dFresh]=mod.parseDelegations(fresh);
+  f.sessions['stored-main']={rt:'rt-main',profile:'default',messages:[{role:'user',content:'go'},{role:'assistant',content:old},{role:'user',content:'encore'},{role:'assistant',content:fresh}],title:'Coordinateur'};
+  // Desktop restarted: new coordinator conversation, no ledger yet; the fresh directive is already
+  // shown on the right as a thread not started (handed to an external engine).
+  const pj={id:'test',fixture_id:'c58082f6-b4b6',name:'Test Lot 0',bots:['alice','bob'],default_bot:'alice',
+    main:{session_id:'stored-main',bot:'default',route:{connectionId:'local',profile:'default',targetProfile:'default'},status:'idle',title:'Coordinateur',cwd:'/srv/hermes-projects/test'},
+    threads:{'thread-ph000001':{session_id:null,bot:'default',delegated_bot:'alice',harness:'claude-code',status:'creating',title:'Neuf',created_by:'desktop',ref:mod.delegationRef(dFresh),chantier:'neuf'}},
+    chantiers:{}};
+  f.files['project.json'].text=JSON.stringify(pj);
+  const p=mod.createProjects(sdk.host,f.ctx,()=>'c'+Math.random().toString(16).slice(2,10));
+  await p.load();await p.openMain();await p.catchUpDelegations();
+  await until(()=>Array.isArray(p.state.project.main.delegated_refs));
+  const refs=JSON.parse(f.files['project.json'].text).main.delegated_refs;
+  assert.ok(refs.includes(mod.delegationRef(dOld)),'old history is recorded');
+  assert.ok(!refs.includes(mod.delegationRef(dFresh)),'the directive whose thread is still « creating » is not done');
+  p.dispose();
+});
+
 // ---------------------------------------------------------------------------
 // Gallery redesign (0.7.0): header + « Nouveau projet », search, sort, pinned first, rich cards.
 function galleryFixture(rows) {

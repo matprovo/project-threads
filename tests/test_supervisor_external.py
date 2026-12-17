@@ -122,6 +122,48 @@ class External(TS.Supervisor):
         self.assertEqual(self.proj()['chantiers'], {'export-csv': 'thread-desk0001'})
         self.wait_run()
 
+    def _no_ledger(self):
+        """A NEW coordinator conversation (Desktop restarted): main has no delegated_refs yet."""
+        pj = self.root / 'projects' / 'demo' / 'project.json'
+        p = json.loads(pj.read_text())
+        p['main'].pop('delegated_refs', None)
+        pj.write_text(json.dumps(p))
+
+    def test_fresh_delegation_during_ledger_rebuild_still_starts(self):
+        # Restart case: the ledger is rebuilt in the same second the coordinator delegates. The fresh
+        # directive must not be recorded as done, else its thread stays « creating » forever.
+        self._no_ledger()
+        self.directive(age=1)
+        ref = self._ref()
+        self._placeholder(ref)
+        self.run_script()
+        p = self.proj()
+        self.assertEqual(p['main']['delegated_refs'], [], 'a fresh directive is not history')
+        self.assertIn('registre des consignes initialisé (0)', (self.root / 'retour.log').read_text())
+        self.assertEqual(p['threads']['thread-desk0001']['status'], 'creating')
+        self.run_script()                                   # next pass: the directive runs
+        rec = self.proj()['threads']['thread-desk0001']
+        self.assertEqual((rec['created_by'], rec['status']), ('supervisor', 'active'))
+        self.assertTrue(rec.get('run'))
+        self.assertIn(ref, self.proj()['main']['delegated_refs'])
+        self.wait_run()
+        self.assertEqual(len(self.runs()), 1)
+
+    def test_directive_shown_by_the_desktop_is_never_seeded_even_when_older(self):
+        # The pass came later than `settle`: the placeholder alone says the directive is not done.
+        self._no_ledger()
+        self.directive(age=600)
+        self.directive(age=900, text='Ancien.\n```hermes-delegate\n{"bot":"alice","chantier":"Vieux","title":"Vieux","task":"Déjà fait."}\n```')
+        ref = self._ref()
+        self._placeholder(ref)
+        self.run_script()
+        refs = self.proj()['main']['delegated_refs']
+        self.assertNotIn(ref, refs)
+        self.assertEqual(len(refs), 1, 'the old directive, with no thread waiting, is history')
+        self.run_script()
+        self.assertTrue(self.proj()['threads']['thread-desk0001'].get('run'))
+        self.wait_run()
+
     def test_logged_out_engine_is_stated_and_waits_for_the_person(self):
         self.fake({'auth': {'authMethod': 'none'}, 'auth_code': 1})
         self.directive()

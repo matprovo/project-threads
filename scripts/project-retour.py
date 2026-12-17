@@ -587,6 +587,19 @@ def coord_bot(proj, conf=None):
     return 'default'
 
 
+def seed_pending(proj):
+    """Directives that are not done although the coordinator wrote them: the Desktop shows their thread
+    (placeholder, not started) or holds a reservation on them. Never seeded into delegated_refs."""
+    out = set()
+    for r in (proj.get('threads') or {}).values():
+        if isinstance(r, dict) and r.get('ref') and r.get('status') == 'creating' and not r.get('run') and not r.get('session_id'):
+            out.add(r['ref'])
+    inf = (proj.get('main') or {}).get('delegations_inflight')
+    if isinstance(inf, dict):
+        out.update(k for k in inf if isinstance(k, str))
+    return out
+
+
 def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
     """Back-and-forth while Desktop is closed: the coordinator's answer relaunches a thread it already
     has (same « chantier ») → the instruction is sent to that thread, which reports back when done.
@@ -602,11 +615,18 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
         return 0
     items = [(d, ts) for text, ts in answers for d in parse_delegations(text)]
     if not isinstance(main.get('delegated_refs'), list):
-        refs = []
+        # First pass on this coordinator conversation (new project, or a NEW conversation after a
+        # Desktop restart): its directives so far are history, recorded and never replayed. Not a
+        # directive that is still on its way, though: an answer younger than `settle` (the passes
+        # below leave it alone too), or one the Desktop already shows as a thread not started yet,
+        # or one reserved by a Desktop. Recording those would leave their thread « creating » forever.
+        refs, pending = [], seed_pending(proj)
         try:
             with ro(state_db(mbot)) as cdb:
-                for text, _ in recent_answers(cdb, msid, 60):
-                    refs += [delegation_ref(d) for d in parse_delegations(text)]
+                for text, ts in recent_answers(cdb, msid, 60):
+                    if ts is not None and now - ts < settle:
+                        continue
+                    refs += [r for r in (delegation_ref(d) for d in parse_delegations(text)) if r not in pending]
         except sqlite3.Error:
             return 0
         if not dry:
