@@ -84,5 +84,11 @@ jobs:
           node --test --test-timeout=60000 tests/settings.test.mjs
           SDK_MOCK=min node --test --test-timeout=60000 tests/settings.test.mjs
 
+      - name: Runner (ACP, dépendances épinglées, sans l'adaptateur réel)
+        run: |
+          set -euo pipefail
+          npm ci --prefix runner --omit=optional --no-audit --no-fund
+          npm test --prefix runner
+
       - name: Backend et scripts (Python)
         run: python -m unittest discover -s tests -v

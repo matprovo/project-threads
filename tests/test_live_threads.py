@@ -1,0 +1,312 @@
+"""Live threads (transport "acp"): the real runner process (runner/pt-runner.mjs) with the fake ACP agent,
+driven from Python like the backend and the supervisor do (pt_harness.start, pt_threads.send/drain).
+Covers the direct chat, the queue drained by the runner at the end of a turn, "interrupt and send",
+the coordinator note, structured results, and the worktree service. Never a real engine, never the network."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+RUNNER = ROOT / 'runner' / 'pt-runner.mjs'
+FAKE_AGENT = ROOT / 'runner' / 'test' / 'fake-acp-agent.mjs'
+FAKE_CLAUDE = str(Path(__file__).parent / 'fake_claude.py')
+NODE = shutil.which('node')
+HAVE_RUNNER = bool(NODE) and (ROOT / 'runner' / 'node_modules' / '@agentclientprotocol' / 'sdk').is_dir()
+
+sys.path.insert(0, str(ROOT / 'scripts'))
+if 'pt_harness' not in sys.modules:
+    spec = importlib.util.spec_from_file_location('pt_harness', ROOT / 'scripts' / 'pt_harness.py')
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules['pt_harness'] = mod
+    spec.loader.exec_module(mod)
+H = sys.modules['pt_harness']
+H._load_engines()
+# The runner and the thread chat are engine-agnostic. Claude Code itself is refused everywhere until Hermes
+# offers a public way to hand it the chosen account (tests/test_claude_account.py): these tests drive the
+# same machinery with a test-only engine (the Claude Code adapter under another id, fake CLI, fake ACP agent).
+ENGINE = 'acp-test'
+
+
+class _AcpTest(sys.modules['pt_harness_claude'].ClaudeCode):
+    id, label = ENGINE, 'ACP test engine'
+
+
+H.register(_AcpTest)
+if ENGINE not in H.ACP_ENGINES:
+    H.ACP_ENGINES = H.ACP_ENGINES + (ENGINE,)
+# The backend re-imports pt_harness unless it is this install's unchanged file: mark it so (same signature).
+H._PT_SIG = tuple((str(f), f.stat().st_size, f.stat().st_mtime_ns) for f in sorted((ROOT / 'scripts').glob('pt_harness*.py')))
+import pt_threads as PT  # noqa: E402
+import pt_worktree as WT  # noqa: E402
+
+
+def wait(fn, timeout=15.0):
+    t0 = time.time()
+    while True:
+        v = fn()
+        if v:
+            return v
+        if time.time() - t0 > timeout:
+            raise AssertionError('timeout')
+        time.sleep(0.05)
+
+
+@unittest.skipUnless(HAVE_RUNNER, 'runner dependencies not installed (npm ci in runner/)')
+class LiveThreads(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.root = Path(tempfile.mkdtemp())
+        cls.old_env = dict(os.environ)
+        os.environ['HERMES_PROJECTS_HOME'] = str(cls.root)
+        os.environ.pop('PT_RUNNER_SOCK', None)
+        # The runner's drain hook runs pt_threads.py with PT_PYTHON: a wrapper that also registers the test engine.
+        py = cls.root / 'python-acp-test'
+        py.write_text('#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, Path(__file__).with_name('acp_test_python.py')))
+        py.chmod(0o755)
+        env = dict(os.environ, PT_PYTHON=str(py), PT_APPROVAL_TIMEOUT_S='5',
+                   PT_RUNNER_ADAPTERS=json.dumps({ENGINE: {'command': NODE, 'args': [str(FAKE_AGENT)],
+                                                                  'env': {'FAKE_ACP_STATE': str(cls.root / 'fake.json')}}}))
+        cls.proc = subprocess.Popen([NODE, str(RUNNER)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        wait(lambda: (cls.root / 'runner.sock').exists())
+        cls.conf = {'harnesses': {'enabled': ['hermes-native', ENGINE], 'engines': {ENGINE: {'binary': FAKE_CLAUDE}}}}
+        (cls.root / 'settings.json').write_text(json.dumps(cls.conf))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        try:
+            cls.proc.wait(5)
+        except subprocess.TimeoutExpired:
+            cls.proc.kill()
+        os.environ.clear()
+        os.environ.update(cls.old_env)
+
+    def setUp(self):
+        self.pid = 'p-' + os.urandom(3).hex()
+        self.pdir = self.root / 'projects' / self.pid
+        self.pdir.mkdir(parents=True)
+        self.work = Path(tempfile.mkdtemp())
+        self.key = 'thread-' + os.urandom(6).hex()
+        proj = {'id': self.pid, 'threads': {self.key: {'harness': ENGINE, 'transport': 'acp', 'bot': 'coord', 'cwd': str(self.work),
+                                                      'status': 'creating', 'title': 'T', 'permission': 'workspace-write'}}}
+        (self.pdir / 'project.json').write_text(json.dumps(proj))
+
+    def proj(self):
+        return json.loads((self.pdir / 'project.json').read_text())
+
+    def rec(self):
+        return self.proj()['threads'][self.key]
+
+    def run_of(self, rid):
+        return H.load_run(self.pdir, rid)
+
+    def done(self, rid, timeout=15.0):
+        return wait(lambda: (lambda r: r if r and r.get('state') in H.TERMINAL else None)(self.run_of(rid)), timeout)
+
+    def first_turn(self, text='hello'):
+        ad = H.adapter(ENGINE, self.conf)
+        run = H.start(self.pdir, ad, {}, thread=self.key, bot='coord', prompt='[context]\n' + text, cwd=str(self.work),
+                      permission='workspace-write', transport='acp', user_text=text, ref='ref-first')
+        p = self.proj()
+        p['threads'][self.key].update(run=run['id'], runs=[run['id']], status='active')
+        (self.pdir / 'project.json').write_text(json.dumps(p))
+        return self.done(run['id'])
+
+    def test_first_turn_then_direct_message_in_the_same_session(self):
+        r1 = self.first_turn('hello')
+        self.assertEqual(r1['state'], 'completed')
+        self.assertEqual(r1['transport'], 'acp')
+        self.assertTrue(r1['session_id'])
+        ev = [json.loads(l) for l in (H.runs_dir(self.pdir) / (r1['id'] + '.events.jsonl')).read_text().splitlines()]
+        self.assertEqual(ev[0]['kind'], 'user.message')
+        self.assertEqual(ev[0]['data']['text'], 'hello')           # the chat shows the task, not the context block
+        out = PT.send(self.pdir, self.key, 'history?', 'person')
+        self.assertFalse(out['queued'])
+        r2 = self.done(out['run'])
+        self.assertEqual(r2['session_id'], r1['session_id'])
+        self.assertEqual(r2['result']['result'], 'prompts in this session: 2')
+        rec = self.rec()
+        self.assertEqual(rec['harness_session']['session_id'], r1['session_id'])
+        self.assertFalse(rec['report_pending'], 'a private turn cannot be forwarded')
+        self.assertNotIn('person_notes', rec)
+        self.assertEqual(rec['report_turn'], r2['id'])
+        tv = PT.thread_events(self.pdir, rec)
+        self.assertEqual([x['run']['id'] for x in tv['runs']], [r1['id'], r2['id']])
+        since = {x['run']['id']: x['run']['last_event_seq'] for x in tv['runs']}
+        self.assertEqual(PT.thread_events(self.pdir, rec, since)['runs'], [])
+
+    def test_message_while_busy_is_queued_then_sent_by_the_runner_at_the_end_of_the_turn(self):
+        self.first_turn()
+        slow = PT.send(self.pdir, self.key, 'slow please', 'person')
+        wait(lambda: self.run_of(slow['run'])['state'] == 'running')
+        q = PT.send(self.pdir, self.key, 'hello again', 'person')
+        self.assertEqual((q['queued'], q['position']), (True, 1))
+        self.assertEqual(self.done(slow['run'])['state'], 'completed')
+        # The runner calls `pt_threads.py drain` itself: no 2-minute pass, no Desktop needed.
+        rid = wait(lambda: (lambda r: r['run'] if r.get('run') != slow['run'] else None)(self.rec()))
+        self.assertEqual(self.done(rid)['result']['result'], 'Echo: hello again')
+        self.assertNotIn('pending_followups', self.rec())
+
+    def test_interrupt_and_send(self):
+        self.first_turn()
+        slow = PT.send(self.pdir, self.key, 'slow please', 'person')
+        wait(lambda: self.run_of(slow['run'])['state'] == 'running')
+        out = PT.send(self.pdir, self.key, 'history?', 'person', interrupt=True)
+        self.assertTrue(out['interrupt'])
+        self.assertEqual(out['cancel'], 'requested')
+        rs = self.done(slow['run'])
+        self.assertEqual(rs['state'], 'canceled')
+        rid = wait(lambda: (lambda r: r['run'] if r.get('run') != slow['run'] else None)(self.rec()))
+        self.assertEqual(self.done(rid)['result']['result'], 'prompts in this session: 3')
+
+    def test_queue_is_bounded_and_needs_a_live_external_thread(self):
+        self.first_turn()
+        slow = PT.send(self.pdir, self.key, 'slow please', 'person')
+        wait(lambda: self.run_of(slow['run'])['state'] == 'running')
+        for i in range(PT.QUEUE_MAX):
+            PT.send(self.pdir, self.key, 'm%d' % i, 'person')
+        with self.assertRaises(PT.ThreadError) as e:
+            PT.send(self.pdir, self.key, 'one too many', 'person')
+        self.assertEqual(e.exception.code, 'queue.full')
+        H.cancel(self.pdir, slow['run'])
+        p = self.proj()
+        p['threads'][self.key]['transport'] = 'print'
+        p['threads'][self.key].pop('pending_followups', None)
+        (self.pdir / 'project.json').write_text(json.dumps(p))
+        with self.assertRaises(PT.ThreadError) as e:
+            PT.send(self.pdir, self.key, 'x', 'person')
+        self.assertEqual(e.exception.code, 'thread.notLive')
+
+    def test_question_and_structured_result_go_to_the_coordinator_report(self):
+        self.first_turn()
+        out = PT.send(self.pdir, self.key, 'ask: which database?', 'coordinator')
+        r = self.done(out['run'])
+        txt = H.result_text(r, 'en')
+        self.assertIn('```hermes-status', txt)
+        self.assertIn('"state": "waiting"', txt)
+        self.assertIn('which database?', txt)
+        out = PT.send(self.pdir, self.key, 'submit: ' + json.dumps({'summary': 'Done', 'files_changed': ['a.py'], 'tests_run': ['pytest -q']}), 'coordinator')
+        txt = H.result_text(self.done(out['run']), 'en')
+        self.assertTrue(txt.startswith('Done\nFiles changed: a.py\nTests run: pytest -q'))
+        self.assertNotIn('report_mode', self.rec())                # coordinator turns are reported in full
+
+    def test_backend_routes_chat_approval_interrupt(self):
+        try:
+            from fastapi import FastAPI
+            from fastapi.testclient import TestClient
+        except ImportError:
+            self.skipTest('fastapi not installed')
+        import dashboard.plugin_api as api
+        app = FastAPI()
+        app.include_router(api.make_router(self.root / 'projects'))
+        c = TestClient(app)
+        self.assertTrue(c.get('/status').json()['live_threads'])
+        self.assertTrue(c.get('/runner').json()['available'])
+        self.first_turn('hello')
+        base = '/projects/%s/threads/%s' % (self.pid, self.key)
+        r = c.post(base + '/messages', json={'text': 'permission please'})
+        self.assertEqual(r.status_code, 200, r.text)
+        rid = r.json()['run']
+
+        def pending():
+            out = c.post(base + '/events', json={'since': {}}).json()
+            run = [x for x in out['runs'] if x['run']['id'] == rid]
+            evs = run[0]['events'] if run else []
+            return [e for e in evs if e['kind'] == 'permission.request']
+        req = wait(pending)[0]['data']
+        self.assertIn('allow_always', req['choices'])
+        bad = c.post(base + '/approvals', json={'run': 'r-nope', 'request_id': 'x', 'decision': 'allow_once'})
+        self.assertEqual(bad.status_code, 404)
+        ok = c.post(base + '/approvals', json={'run': rid, 'request_id': req['request_id'], 'decision': 'allow_once'})
+        self.assertEqual(ok.status_code, 200, ok.text)
+        self.assertEqual(self.done(rid)['state'], 'completed')
+        out = c.post(base + '/events', json={'since': {}}).json()
+        kinds = [e['kind'] for x in out['runs'] for e in x['events']]
+        self.assertIn('permission.resolved', kinds)
+        self.assertEqual(out['thread']['transport'], 'acp')
+        # incremental: nothing new for finished runs already seen
+        seen = {x['run']['id']: x['run']['last_event_seq'] for x in out['runs']}
+        self.assertEqual(c.post(base + '/events', json={'since': seen}).json()['runs'], [])
+        # interrupt and send while a slow turn runs
+        r = c.post(base + '/messages', json={'text': 'slow'}).json()
+        wait(lambda: (self.run_of(r['run']) or {}).get('state') == 'running')
+        q = c.post(base + '/messages', json={'text': 'history?', 'interrupt': True}).json()
+        self.assertTrue(q['queued'] and q['interrupt'])
+        self.assertEqual(self.done(r['run'])['state'], 'canceled')
+        nxt = wait(lambda: (lambda rec: rec['run'] if rec.get('run') != r['run'] else None)(self.rec()))
+        self.assertEqual(self.done(nxt)['state'], 'completed')
+        self.assertEqual(c.post(base + '/messages', json={'text': ''}).status_code, 422)
+        self.assertEqual(c.post('/projects/%s/threads/nope/messages' % self.pid, json={'text': 'x'}).status_code, 404)
+
+    def test_transport_choice(self):
+        self.assertEqual(H.transport_for(ENGINE, self.conf, self.root), 'acp')
+        pinned = {'harnesses': {'engines': {ENGINE: {'transport': 'print'}}}}
+        self.assertEqual(H.transport_for(ENGINE, pinned, self.root), 'print')
+        self.assertEqual(H.transport_for('codex', self.conf, self.root), 'print')
+        # No runner there: still 'acp' (the turn then fails explicitly), never a silent switch to 'print'.
+        self.assertEqual(H.transport_for(ENGINE, self.conf, Path(tempfile.mkdtemp())), 'acp')
+        self.assertEqual(H.transport_for('claude-code', self.conf, Path(tempfile.mkdtemp())), 'acp')
+
+
+class RunnerDown(unittest.TestCase):
+    def test_acp_turn_without_runner_fails_honestly(self):
+        root = Path(tempfile.mkdtemp())
+        pdir = root / 'projects' / 'demo'
+        pdir.mkdir(parents=True)
+        old = os.environ.get('HERMES_PROJECTS_HOME')
+        os.environ['HERMES_PROJECTS_HOME'] = str(root)
+        try:
+            ad = H.adapter(ENGINE, {'harnesses': {'engines': {ENGINE: {'binary': FAKE_CLAUDE}}}})
+            run = H.start(pdir, ad, {}, thread='thread-abcdefgh', bot='b', prompt='x', cwd=str(pdir), permission='read-only', transport='acp')
+        finally:
+            if old is None:
+                os.environ.pop('HERMES_PROJECTS_HOME', None)
+            else:
+                os.environ['HERMES_PROJECTS_HOME'] = old
+        self.assertEqual(run['state'], 'harness_unavailable')
+        self.assertIn('runner', run['error']['message'])
+
+
+@unittest.skipUnless(shutil.which('git'), 'git missing')
+class Worktrees(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.repo = Path(tempfile.mkdtemp())
+        g = lambda *a: subprocess.run(['git', '-C', str(self.repo), *a], check=True, capture_output=True)
+        g('init', '-q', '-b', 'main')
+        g('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init')
+        (self.repo / 'app').mkdir()
+
+    def test_one_worktree_and_branch_per_thread(self):
+        a = WT.create(self.repo / 'app', self.root, 'demo', 'thread-aaaaaaaa', 'Fix the login page!')
+        b = WT.create(self.repo / 'app', self.root, 'demo', 'thread-bbbbbbbb', 'Other')
+        self.assertNotEqual(a['path'], b['path'])
+        self.assertEqual(a['branch'], 'threads/thread-aaaaaaaa-fix-the-login-page')
+        self.assertEqual(a['base_ref'], 'HEAD')                   # no remote here
+        self.assertEqual(len(a['base_sha']), 40)
+        self.assertTrue(a['cwd'].endswith('/app'))
+        out = subprocess.run(['git', '-C', a['path'], 'branch', '--show-current'], capture_output=True, text=True).stdout.strip()
+        self.assertEqual(out, a['branch'])
+        # Reconciliation: a worktree no thread owns is listed as an orphan, never removed on its own.
+        pdir = self.root / 'projects' / 'demo'
+        pdir.mkdir(parents=True)
+        (pdir / 'project.json').write_text(json.dumps({'id': 'demo', 'threads': {'thread-aaaaaaaa': {'worktree': a}}}))
+        lst = WT.listing(self.root)
+        self.assertEqual([o['path'] for o in lst['orphans']], [os.path.realpath(b['path'])])
+        WT.remove(a)
+        self.assertFalse(Path(a['path']).exists())
+        self.assertEqual(WT.listing(self.root)['missing'][0]['thread'], 'thread-aaaaaaaa')
+
+    def test_not_a_repository(self):
+        self.assertIsNone(WT.create(Path(tempfile.mkdtemp()), self.root, 'demo', 'thread-cccccccc'))
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -25,7 +25,7 @@ PLUGIN_DIR="${PLUGIN_DIR:-$HOME/.hermes/plugins/hermes-projects}"
 DESKTOP_PLUGIN_DIR="${DESKTOP_PLUGIN_DIR:-$HOME/.hermes/desktop-plugins/hermes-projects}"
 STATUS_URL="${HERMES_STATUS_URL:-http://127.0.0.1:9122/api/plugins/hermes-projects/status}"
 ASSETS="plugin_api.py plugin.js manifest.json plugin.yaml"
-OPTIONAL_ASSETS="project-inbox.py project-retour.py pt_mandates.py pt_harness.py pt_harness_claude.py pt_harness_codex.py pt_harness_antigravity.py SKILL.md"   # absents des Releases antérieures à 0.6.11 / 0.6.22
+OPTIONAL_ASSETS="project-inbox.py project-retour.py pt_mandates.py pt_harness.py pt_claude_account.py pt_harness_claude.py pt_harness_codex.py pt_harness_antigravity.py pt_runner_client.py pt_threads.py pt_worktree.py install-runner.sh pt-runner.tar.gz SKILL.md"   # absents des Releases antérieures à 0.6.11 / 0.6.22
 CHECK_ONLY=0
 [ "${1:-}" = "--check" ] && CHECK_ONLY=1
 
@@ -91,6 +91,13 @@ else
 fi
 for name in $ASSETS; do test -s "$tmp/$name" || { echo "Téléchargement incomplet : $name" >&2; exit 1; }; done
 
+# Les anciennes versions ne contiennent pas le contrôle du compte. Si le moteur en dépend,
+# interrompre une mise à jour incomplète avant toute écriture dans les dossiers du plugin.
+if [ -f "$tmp/pt_harness.py" ] && grep -Fq 'pt_claude_account.py' "$tmp/pt_harness.py" && [ ! -s "$tmp/pt_claude_account.py" ]; then
+  echo "Le module pt_claude_account.py manque au téléchargement. Installation inchangée." >&2
+  exit 1
+fi
+
 # --- mise en place avec sauvegarde ----------------------------------------------------------------
 stamp="$(date +%Y%m%d-%H%M%S)"
 # Sauvegarder HORS des dossiers scannés : une copie *.bak dans ~/.hermes/plugins (ou desktop-plugins)
@@ -113,6 +120,11 @@ if [ -f "$tmp/pt_harness.py" ]; then mkdir -p "$PLUGIN_DIR/scripts"; cp "$tmp/pt
 if [ -f "$tmp/pt_harness_claude.py" ]; then mkdir -p "$PLUGIN_DIR/scripts"; cp "$tmp/pt_harness_claude.py" "$PLUGIN_DIR/scripts/pt_harness_claude.py"; fi   # moteur Claude Code (0.8.2)
 if [ -f "$tmp/pt_harness_codex.py" ]; then mkdir -p "$PLUGIN_DIR/scripts"; cp "$tmp/pt_harness_codex.py" "$PLUGIN_DIR/scripts/pt_harness_codex.py"; fi   # moteur Codex CLI (0.8.4)
 if [ -f "$tmp/pt_harness_antigravity.py" ]; then mkdir -p "$PLUGIN_DIR/scripts"; cp "$tmp/pt_harness_antigravity.py" "$PLUGIN_DIR/scripts/pt_harness_antigravity.py"; fi   # moteur Antigravity CLI (0.8.4)
+for f in pt_claude_account.py pt_runner_client.py pt_threads.py pt_worktree.py install-runner.sh; do   # fils en direct (0.10.0)
+  if [ -f "$tmp/$f" ]; then mkdir -p "$PLUGIN_DIR/scripts"; cp "$tmp/$f" "$PLUGIN_DIR/scripts/$f"; fi; done
+[ -f "$PLUGIN_DIR/scripts/install-runner.sh" ] && chmod 755 "$PLUGIN_DIR/scripts/install-runner.sh"
+# Sources du runner (sans node_modules) ; ses dépendances épinglées s'installent par install-runner.sh.
+if [ -f "$tmp/pt-runner.tar.gz" ]; then tar -xzf "$tmp/pt-runner.tar.gz" -C "$PLUGIN_DIR"; RUNNER_UPDATED=1; fi
 if [ -f "$tmp/SKILL.md" ]; then mkdir -p "$PLUGIN_DIR/skills/project-threads-mandate"; cp "$tmp/SKILL.md" "$PLUGIN_DIR/skills/project-threads-mandate/SKILL.md"; fi   # compétence des bots (0.9.0)
 if [ -f "$tmp/project-inbox.py" ]; then mkdir -p "$PLUGIN_DIR/scripts"; cp "$tmp/project-inbox.py" "$PLUGIN_DIR/scripts/project-inbox.py"; chmod 755 "$PLUGIN_DIR/scripts/project-inbox.py"; fi
 # Retour des fils Desktop fermé : posé avec le plugin ; si la tâche planifiée l'utilise déjà
@@ -136,5 +148,8 @@ Ce script ne redémarre rien. Pour ACTIVER la nouvelle version, sans toucher au 
   2. Recharge le backend du plugin (hermes dashboard) dans une fenêtre autorisée.
   3. Vérifie : GET $STATUS_URL doit renvoyer "version":"$latest" (ajoute l'en-tête de session
      si /status est protégé — 401 sinon ; depuis Desktop, le panneau Projects l'appelle déjà).
-Retour arrière : restaure depuis $BACKUP_DIR/backend.$stamp et $BACKUP_DIR/desktop.$stamp.
+${RUNNER_UPDATED:+Runner (fils en direct) : pour l'installer ou l'activer, une fois :
+  bash $PLUGIN_DIR/scripts/install-runner.sh
+  (service utilisateur, socket Unix seulement ; le relancer interrompt les tours en cours.)
+}Retour arrière : restaure depuis $BACKUP_DIR/backend.$stamp et $BACKUP_DIR/desktop.$stamp.
 EOF

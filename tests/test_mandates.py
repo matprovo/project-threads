@@ -148,6 +148,36 @@ class Cli(unittest.TestCase):
         self.assertEqual(json.loads(out)['status'], 'queued')
         self.assertEqual(len(json.loads((self.root / 'projects' / 'demo-a' / 'inbox.json').read_text())['items']), 1)
 
+    def test_default_wake_is_local_direct_and_opt_out(self):
+        from unittest.mock import patch
+        import io
+        spec = importlib.util.spec_from_file_location('inbox_test', INBOX)
+        inbox = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(inbox)
+        self.assertIsNone(inbox.local_interpreter(self.root))
+        def drop(sender, *flags):
+            argv = ['inbox', '--from', sender, '--project', 'demo-a', '--json', *flags, 'Task ' + str(flags)]
+            with patch.object(sys, 'argv', argv), patch('sys.stdout', new_callable=io.StringIO) as out:
+                inbox.main()
+                return json.loads(out.getvalue())
+        with patch.dict(os.environ, self.env), patch.object(inbox, 'local_interpreter', return_value=Path('/test/python')), \
+                patch.object(inbox, 'wake_project', return_value=True) as wake:
+            r = drop('default')
+            self.assertTrue(r['wake_requested'])
+            self.assertFalse(drop('default')['wake_requested'])
+            drop('default', '--no-start')
+            drop('default', '--source', 'bravo')
+            drop('bravo')
+            wake.assert_called_once_with(self.root, 'demo-a', r['mandate_id'], Path('/test/python'))
+
+    def test_start_never_wakes_duplicates_or_remote_projects(self):
+        args = ('--project', 'demo-a', '--from', 'bravo', '-k', 'dlv-42', '--json', 'Task')
+        self.assertEqual(self.run_cli('--http', '--start', *args)[0], 2)
+        self.assertEqual(self.run_cli(*args)[0], 0)
+        code, out, _ = self.run_cli('--start', *args)
+        self.assertEqual(code, 0)
+        self.assertFalse(json.loads(out)['wake_requested'])
+
     def test_partial_or_unknown_project_is_refused_with_candidates(self):
         code, out, err = self.run_cli('--project', 'Électros', '--from', 'bravo', '--json', 'X')
         self.assertEqual(code, 2)
@@ -211,6 +241,29 @@ class SupervisorInbox(Base):
     def queue(self):
         p = self.root / 'projects' / 'demo' / 'inbox.json'
         return json.loads(p.read_text())['items'] if p.exists() else []
+
+    def test_immediate_wake_owns_only_its_fresh_local_mandate(self):
+        mid = self.drop(age=0)
+        args = ('--once-project', 'demo', '--wake-mandate')
+        self.assertEqual(self.run_script(*args, 'm-aaaaaaaaaaaa'), 0)
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(self.run_script(*args, mid), 0)
+        self.assertEqual(self.queue(), [])
+        self.assertEqual(self.run_script(*args, mid), 0)
+        self.assertEqual(len(self.sent()), 1)
+        self.assertIn(mid, self.sent()[0]['text'])
+
+    def test_immediate_wake_does_not_skip_backlog(self):
+        self.drop('Earlier', age=0)
+        mid = self.drop('New', age=0)
+        self.assertEqual(self.run_script('--once-project', 'demo', '--wake-mandate', mid), 0)
+        self.assertEqual(len(self.queue()), 2)
+        self.assertEqual(self.sent(), [])
+        head = self.queue()[0]['id']
+        self.assertEqual(self.run_script('--once-project', 'demo', '--wake-mandate', head), 0)
+        self.assertEqual([i['id'] for i in self.queue()], [mid])
+        self.assertEqual(len(self.sent()), 1)
+        self.assertIn(head, self.sent()[0]['text'])
 
     def test_delivered_once_with_the_mandate_envelope(self):
         mid = self.drop()
@@ -417,3 +470,75 @@ class AutonomieDuCoordinateur(unittest.TestCase):
                 doc['autonomy'] = value
                 r = c.put('/projects/demo/files/project.json', json={'text': json.dumps(doc), 'expected_sha256': cur['sha256']})
                 self.assertEqual(r.status_code, code, r.text)
+
+
+class CrossProject(unittest.TestCase):
+    def test_exact_session_once(self):
+        import sqlite3
+        module = importlib.util.spec_from_file_location('retour_cross', ROOT / 'scripts' / 'project-retour.py')
+        r = importlib.util.module_from_spec(module)
+        module.loader.exec_module(r)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        for name in ('src', 'dst'):
+            (base / 'projects' / name).mkdir(parents=True)
+        src, dst = (base / 'projects' / name / 'project.json' for name in ('src', 'dst'))
+        key, req = 'thread-12345678', 'a'*32
+        h = dict(id=req, state='queued', via='default', bot='worker', session='native-1', target='dst',
+                 destination='coord-2', coordinator='agent', task='private question', cwd=str(base))
+        doc = dict(id='src', main=dict(bot='default'), threads={key: dict(bot='worker', session_id=h['session'], handoff=h)})
+        src.write_text(json.dumps(doc))
+        target = dict(id='dst', workdir=str(base), main=dict(bot='agent', session_id='coord-2'))
+        ref = (base, 'src', key, req)
+        dst.write_text(json.dumps(dict(target, inbox_allowed_from=['other'])))
+        with self.assertRaises(M.SenderNotAllowed):
+            M.handoff(*ref)
+        dst.write_text(json.dumps(target))
+        r.core_live_delivery = lambda: True
+        sent = []
+        def deliver(_, bot, delivery, msg):
+            sent.append((bot, delivery, msg))
+            return 'admitted', '', 'queued'
+        r.gateway_deliver = deliver
+        r.dispatch_handoffs('src', src, doc)
+        self.assertEqual(sent[0][0], 'default')
+        self.assertNotIn('private question', sent[0][2])
+        pid, item = M.handoff_item(*ref)
+        self.assertEqual(pid, 'dst')
+        fd = M.open_dir(dst.parent)
+        self.addCleanup(os.close, fd)
+        mid = M.submit(fd, pid, item)['mandate_id']
+        self.assertTrue(M.submit(fd, pid, item)['duplicate'])
+        r.gateway_deliver = lambda *args: ('done_bad', '', 'failed')
+        r.dispatch_handoffs('src', src, json.loads(src.read_text()))
+        self.assertEqual(json.loads(src.read_text())['threads'][key]['handoff']['state'], 'waiting')
+        self.assertIsNone(M.claim(fd, 'desktop'))
+        M.claim(fd, 'supervisor:9')
+        M.ack(fd, [mid], 'supervisor:9')
+        rec = M.read_record(fd, mid)
+        dst.write_text(json.dumps(dict(target, workdir=str(dst.parent))))
+        with self.assertRaises(ValueError):
+            M.handoff(*ref)
+        self.assertEqual(M.handoff(*ref, returning=True)[1], sent[0][1])
+        r.state_db = lambda bot: base / (bot+'.db')
+        db = sqlite3.connect(r.state_db('worker'))
+        self.addCleanup(db.close)
+        db.executescript("CREATE TABLE sessions(id TEXT); INSERT INTO sessions VALUES('native-1');"
+                         "CREATE TABLE messages(session_id TEXT, role TEXT, content TEXT);")
+        def reply(bot, sid, text):
+            self.assertEqual((bot, sid), ('worker', 'native-1'))
+            db.execute("INSERT INTO messages VALUES(?, 'user', ?)", (sid, text))
+            db.commit()
+            return 0, ''
+        r.send_to_coordinator = reply
+        args = (pid, dst, fd, rec, 'done', 'result-42', time.time())
+        routed = src.read_text()
+        src.write_text(routed.replace('"session_id": "native-1"', '"session_id": "other"'))
+        with self.assertRaises(ValueError):
+            r.thread_return(*args)
+        src.write_text(routed)
+        self.assertEqual(r.thread_return(*args), 1)
+        self.assertEqual(r.thread_return(*args), 0)
+        self.assertEqual(M.read_record(fd, mid)['return']['transport'], 'thread')
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM messages WHERE content LIKE '%result-42%'").fetchone()[0], 1)
