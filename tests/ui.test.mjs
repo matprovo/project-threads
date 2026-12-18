@@ -3082,7 +3082,7 @@ test('chat du coordinateur : une délégation = une seule carte (pas de « ⌒ T
   v.unmount();
 });
 
-test('integration policy: actual coordinator sends, legacy identical, no transport change for off',async()=>{
+test('integration policy: legacy and explicit off/full prompts stay byte-identical',async()=>{
   const send=async settings=>{
     const f=fixture();Object.assign(sdk.host,f.h);
     const doc=JSON.parse(f.files['project.json'].text);
@@ -3099,11 +3099,63 @@ test('integration policy: actual coordinator sends, legacy identical, no transpo
   assert.equal(createHash('sha256').update(legacy).digest('hex'),'051198920574cae8c149e6c3e317750c7102067edcf885b3711050c1267e9de0');
   assert.equal(await send({kanban_integration:'off',bot_mode:'full'}),legacy);
   assert.equal(await send({kanban_integration:[],bot_mode:'invalid'}),legacy);
-  for(const [kanban_integration,bot_mode] of [['off','off'],['tracking','off'],['full','thin'],['full','full']]){
-    const settings={kanban_integration,bot_mode};const policy=mod.projectIntegrationPolicy({settings});
-    assert.ok(policy);
-    const sent=await send(settings);
-    assert.ok(sent.includes(policy));
-    assert.equal(sent.replace('\n'+policy,''),legacy);
+
+});
+
+
+test('R1 direct chat uses external queue, never a Hermes session, keeps history; thin is fail-closed',async()=>{
+  for(const kanban of ['off','tracking']){
+    const f=fixture();Object.assign(sdk.host,f.h);
+    const doc=JSON.parse(f.files['project.json'].text);
+    doc.settings={kanban_integration:kanban,bot_mode:'off'};
+    doc.defaults={harness:'codex'};doc.main={session_id:'historic-main',bot:'default',status:'idle'};
+    f.files['project.json'].text=JSON.stringify(doc);
+    let n=0;const p=mod.createProjects(sdk.host,f.ctx,()=>`direct000${++n}`);await p.load();await p.openMain();
+    await p.send('main','Premier mandat');await p.send('main','Suite');
+    const saved=JSON.parse(f.files['project.json'].text), rec=saved.threads[saved.direct_thread];
+    assert.equal(rec.harness,'codex');assert.equal(rec.session_id,null);assert.equal(rec.report_pending,false);
+    assert.deepEqual(rec.pending_followups.map(x=>x.task),['Premier mandat','Suite']);
+    assert.equal(saved.main.session_id,'historic-main');
+    assert.equal(f.calls.filter(c=>/^(session\.|prompt\.)/.test(c[1])).length,0);
+    await assert.rejects(p.send('main','image',[],[{kind:'image'}]),/texte seulement/);
+    await p.drainReports();await p.drainInbox();await p.catchUpDelegations();
+    assert.equal(f.calls.filter(c=>/^(session\.|prompt\.)/.test(c[1])).length,0);
+    await p.restartMain();await p.send('main','Nouvelle conversation');
+    const restarted=JSON.parse(f.files['project.json'].text);
+    assert.equal(Object.keys(restarted.threads).length,2);
+    assert.ok(restarted.threads[saved.direct_thread]);
+    assert.equal(restarted.main.session_id,'historic-main');
+    p.dispose();
   }
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const doc=JSON.parse(f.files['project.json'].text);doc.settings={kanban_integration:'full',bot_mode:'thin'};
+  f.files['project.json'].text=JSON.stringify(doc);
+  const p=mod.createProjects(sdk.host,f.ctx);await p.load();
+  await assert.rejects(p.openMain(),/mode mince est bloqué/);
+  await assert.rejects(p.send('main','code'),/mode mince est bloqué/);
+  assert.equal(f.calls.filter(c=>/^(session\.|prompt\.)/.test(c[1])).length,0);p.dispose();
+});
+
+test('R2 full/full: native coordinator send waits for backend Kanban authorization',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const doc=JSON.parse(f.files['project.json'].text);doc.settings={kanban_integration:'full',bot_mode:'full'};
+  f.files['project.json'].text=JSON.stringify(doc);
+  const rest=f.ctx.rest;let allowed=false,checks=0;
+  f.ctx.rest=async(path,o)=>{if(path.endsWith('/integration/main/prepare')){checks++;return {allowed,kanban:{id:'t_12345678'}};}return rest(path,o);};
+  const p=mod.createProjects(sdk.host,f.ctx);await p.load();await p.openMain();
+  await assert.rejects(p.send('main','mandat'),/t_12345678/);
+  assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,0);
+  allowed=true;await p.send('main','mandat');
+  assert.equal(checks,2);assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,1);p.dispose();
+});
+
+
+test('R1 direct chat without CLI engine refuses instead of falling back to Hermes',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const doc=JSON.parse(f.files['project.json'].text);doc.settings={bot_mode:'off'};
+  f.files['project.json'].text=JSON.stringify(doc);
+  const p=mod.createProjects(sdk.host,f.ctx);await p.load();await p.openMain();
+  await assert.rejects(p.send('main','task'),/exige un moteur externe/);
+  assert.equal(f.calls.filter(c=>/^(session\.|prompt\.)/.test(c[1])).length,0);
+  assert.equal(Object.keys(p.state.project.threads).length,0);p.dispose();
 });

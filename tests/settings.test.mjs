@@ -735,10 +735,10 @@ test('project integration: defaults, malformed settings and all requested combin
     assert.deepEqual(mod.projectSettings({settings}),settings);
     const policy=mod.projectIntegrationPolicy({settings});
     assert.ok(policy);
-    if(kanban_integration==='tracking')assert.match(policy,/visibility only, never for dispatch/);
-    if(kanban_integration==='full')assert.match(policy,/source of truth/);
+    if(kanban_integration==='tracking')assert.match(policy,/never dispatch work/);
+    if(kanban_integration==='full')assert.match(policy,/Kanban owns acceptance/);
     if(bot_mode==='thin')assert.match(policy,/never writes code itself/);
-    if(bot_mode==='off')assert.match(policy,/remains the existing Hermes session/);
+    if(bot_mode==='off')assert.match(policy,/without a Hermes coordinator session/);
   }
 });
 
@@ -750,7 +750,7 @@ test('project integration: selectors save through project CAS, preserve sessions
     const v=render(React.createElement(mod.SettingsEngines,{ctx:f.ctx,p,setNotice(){}}));
     fireEvent.change(v.getByLabelText('Kanban integration'),{target:{value:kanban}});
     fireEvent.change(v.getByLabelText('Coordinator role'),{target:{value:bot}});
-    if(bot==='off')assert.match(v.getByTestId('integration-off-note').textContent,/Hermes session/);
+    if(bot==='off')assert.match(v.getByTestId('integration-off-note').textContent,/external engine/);
     fireEvent.click(v.getByTestId('pe-save'));
     await waitFor(()=>assert.deepEqual(f.project().settings,{future:7,kanban_integration:kanban,bot_mode:bot}));
     assert.equal(JSON.stringify(f.project().threads),threads);

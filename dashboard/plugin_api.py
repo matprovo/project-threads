@@ -573,6 +573,10 @@ class WriteFile(BaseModel):
 WORKDIR_LIMIT = 1024
 
 
+class IntegrationPrepare(BaseModel):
+    text: str = Field(default='', max_length=8000)
+
+
 class NewProject(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     id: str = Field(min_length=1, max_length=63)
@@ -728,14 +732,10 @@ def _read(dir_fd: int, name: str) -> dict:
     return {'name': name, 'text': text, 'sha256': hashlib.sha256(data).hexdigest()}
 
 
-def project_settings(project: dict) -> dict:
-    """Effective per-project integration policy; absent/unknown values keep legacy behaviour."""
-    raw = project.get('settings')
-    raw = raw if isinstance(raw, dict) else {}
-    return {key: raw.get(key) if raw.get(key) in values else default
-            for key, values, default in (
-                ('kanban_integration', ('off', 'tracking', 'full'), 'off'),
-                ('bot_mode', ('off', 'thin', 'full'), 'full'))}
+_integration_spec = _ilu.spec_from_file_location('pt_integration', Path(__file__).resolve().parent.parent / 'scripts' / 'pt_integration.py')
+I = _ilu.module_from_spec(_integration_spec)
+_integration_spec.loader.exec_module(I)
+project_settings = I.project_settings
 
 
 def _validate(name: str, text: str, pid: str) -> None:
@@ -1696,7 +1696,8 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                     bots = [b for b in cfg['default_bots'] if b != coord and b not in cfg['hidden_bots']]
                     seed = {'id': pid, 'name': name, 'version': PLUGIN_VERSION,
                             'bots': bots, 'default_bot': bots[0] if bots else '',
-                            'coordinator_bot': coord, 'threads': {}, 'main': None}
+                            'coordinator_bot': coord, 'threads': {}, 'main': None,
+                            'settings': {'kanban_integration': 'off', 'bot_mode': 'off'}}
                     if workdir:
                         seed['workdir'] = workdir
                     # One engine per project: a new project starts on the install's default engine
@@ -1801,6 +1802,38 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                         doc['settings'] = {**raw, **project_settings(doc)}
                         text = json.dumps(doc, ensure_ascii=False, indent=2)
                     return _write(pfd, nm, text, body.expected_sha256)
+                finally:
+                    os.close(pfd)
+            finally:
+                os.close(fd)
+
+    @router.post('/projects/{project}/integration/{key}/prepare')
+    def integration_prepare(project: str, key: str, body: IntegrationPrepare):
+        pid = _pid(project)
+        if key != 'main' and not re.fullmatch(r'thread-[a-zA-Z0-9-]{8,80}', key):
+            raise HTTPException(422, 'integration.invalid_thread')
+        with lock:
+            fd = open_data()
+            try:
+                pfd = open_project(fd, pid)
+                try:
+                    current = _read(pfd, 'project.json')
+                    doc = json.loads(current['text'])
+                    rec = doc.get('main') if key == 'main' else (doc.get('threads') or {}).get(key)
+                    if not isinstance(rec, dict):
+                        raise HTTPException(409, 'integration.missing_session')
+                    rec['integration_task'] = body.text
+                    mode = project_settings(doc)['kanban_integration']
+                    if mode == 'off':
+                        return {'allowed': True}
+                    try:
+                        allowed = I.before_start(pid, str(base / pid), doc, key, rec)
+                        rec.pop('integration_error', None)
+                    except Exception as e:
+                        rec['integration_error'] = 'kanban: ' + str(e)[:200]
+                        allowed = mode == 'tracking'
+                    _write(pfd, 'project.json', json.dumps(doc, ensure_ascii=False, indent=2), current['sha256'])
+                    return {'allowed': allowed, 'kanban': rec.get('kanban'), 'error': rec.get('integration_error')}
                 finally:
                     os.close(pfd)
             finally:

@@ -20,6 +20,20 @@ class ProjectSettings(unittest.TestCase):
                              {'kanban_integration': 'off', 'bot_mode': 'full'})
         self.assertEqual(api.project_settings({}), {'kanban_integration': 'off', 'bot_mode': 'full'})
 
+    def test_new_projects_explicit_off_off_legacy_still_off_full(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = FastAPI()
+            app.include_router(api.make_router(Path(tmp) / 'projects', bootstrap_from=Path(tmp)))
+            c = TestClient(app)
+            r = c.post('/projects', json={'id': 'sample', 'name': 'Sample'})
+            self.assertEqual(r.status_code, 200)
+            doc = json.loads(r.json()['files']['project.json']['text'])
+            self.assertEqual(doc['settings'], {'kanban_integration': 'off', 'bot_mode': 'off'})
+            legacy = {'id': 'old', 'main': {'session_id': 'kept'}}
+            self.assertEqual(api.project_settings(legacy), {'kanban_integration': 'off', 'bot_mode': 'full'})
+            self.assertNotIn('settings', legacy)
+            self.assertEqual(legacy['main']['session_id'], 'kept')
+
     def test_write_normalizes_only_explicit_settings_and_keeps_cas(self):
         with tempfile.TemporaryDirectory() as tmp:
             app = FastAPI()

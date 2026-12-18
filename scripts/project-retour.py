@@ -91,6 +91,7 @@ if __name__ == '__main__':
     _run_installed_copy()
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pt_integration as I
 try:
     import pt_mandates as M   # shared with project-inbox.py and the plugin backend
 except ImportError:           # a stale copy in ~/.hermes/scripts without the plugin next to it
@@ -591,6 +592,10 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
     """Back-and-forth while Desktop is closed: the coordinator's answer relaunches a thread it already
     has (same « chantier ») → the instruction is sent to that thread, which reports back when done.
     New threads are left to Desktop (it runs them when the project is opened)."""
+    if I.project_settings(proj)['kanban_integration'] == 'full':
+        return 0
+    if I.project_settings(proj)['bot_mode'] != 'full':
+        return 0
     main = proj.get('main') or {}
     msid, mbot = main.get('session_id'), coord_bot(proj, conf)
     if not msid or not BOT.match(mbot):
@@ -1040,7 +1045,7 @@ def reconcile_creating(pid, pj, proj, now, dry=False):
     qdir = data_root() / '.retour-queue'
     _write = (lambda *_a, **_k: None) if dry else write_project   # --dry-run writes nothing
     for key, rec in list((proj.get('threads') or {}).items()):
-        if not isinstance(rec, dict) or rec.get('created_by') != 'supervisor' or rec.get('session_id'):
+        if not isinstance(rec, dict) or rec.get('integration_pending') or rec.get('direct_chat') or rec.get('created_by') != 'supervisor' or rec.get('session_id'):
             continue
         if rec.get('status') == 'uncertain_create':
             # Marked uncertain by an older pass: the session may exist after all (older CLIs' id line was not
@@ -1154,7 +1159,58 @@ def _ext_record(rec, run, res=None):
             rec['harness_skipped'] = res['skipped'][:6]
 
 
+def integration_observe(pid, pj, dry=False):
+    if dry or I.project_settings(json.loads(pj.read_text(encoding='utf-8')))['kanban_integration'] == 'off':
+        return
+    stops = []
+    def sync(p):
+        if I.project_settings(p)['kanban_integration'] == 'off':
+            return
+        records = dict(p.get('threads') or {})
+        if isinstance(p.get('main'), dict) and p['main'].get('kanban'):
+            records['main'] = p['main']
+        for key, rec in records.items():
+            if not isinstance(rec, dict):
+                continue
+            if not rec.get('kanban') and rec.get('status') not in ('creating', 'active') and not rec.get('pending_followups'):
+                continue
+            try:
+                stop = I.observe(pid, str(pj.parent), p, key, rec)
+                if stop and thread_harness(rec) != NATIVE and rec.get('run'):
+                    stops.append(rec['run'])
+                rec.pop('integration_error', None)
+            except Exception as e:
+                rec['integration_error'] = 'kanban: ' + str(e)[:200]
+    write_project(pj, sync)
+    for rid in stops:
+        HX.cancel(pj.parent, rid)
+
+
 def _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, session_id=None, mandate=None):
+    allowed = True
+    def gate(p):
+        nonlocal allowed
+        rec = p['threads'][key]
+        try:
+            allowed = I.before_start(pid, str(pj.parent), p, key, rec)
+            rec.pop('integration_error', None)
+        except Exception as e:
+            rec['integration_error'] = 'kanban: ' + str(e)[:200]
+            allowed = I.project_settings(p)['kanban_integration'] != 'full'
+        if not allowed:
+            # Keep only the task in project.json, never duplicate CONTEXT/MEMORY there.
+            task = prompt if session_id else rec.get('integration_task') or ((rec.get('pending_followups') or [{}])[0].get('task')) or prompt
+            rec['integration_pending'] = {'task': task, 'session_id': session_id}
+            rec['review'] = 'blocked'
+        else:
+            rec.pop('integration_pending', None)
+            if rec.get('review') == 'blocked':
+                rec.pop('review', None)
+    # Legacy/off: not even a project write or a native Kanban import.
+    if I.project_settings(proj)['kanban_integration'] != 'off':
+        write_project(pj, gate)
+        if not allowed:
+            return None
     ad = HX.adapter(harness, conf)
     st = HX.availability(conf, data_root()).get(harness) or {}
     workdir = proj.get('workdir') if isinstance(proj.get('workdir'), str) and proj.get('workdir') else str(pj.parent)
@@ -1191,6 +1247,10 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                 t = p['threads'][k]
                 t['status'] = EXT_RUN_STATUS.get(r['state'], 'error')
                 t['run_state'] = r['state']
+                if t.get('direct_chat') or I.project_settings(p)['kanban_integration'] != 'off':
+                    t['summary'] = HX.result_text(r, lang)
+                if t.get('direct_chat'):
+                    t['report_pending'] = False
                 t['harness_session'] = {'harness': r['harness'], 'session_id': r.get('session_id'), 'version': r.get('harness_version')}
                 if r.get('error'):
                     t['harness_block'] = {'state': r['state'], 'category': r['error'].get('category')}
@@ -1202,16 +1262,39 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
         elif run.get('session_id') and run['session_id'] != (rec.get('harness_session') or {}).get('session_id') and not dry:
             write_project(pj, lambda p, k=key, r=run: (p['threads'][k].setdefault('harness_session', {}).update(session_id=r['session_id'])))
     proj = json.loads(pj.read_text(encoding='utf-8'))
+    integration_observe(pid, pj, dry)
+    proj = json.loads(pj.read_text(encoding='utf-8'))
     # 2) queued follow-ups of idle external threads
     for key, rec in list((proj.get('threads') or {}).items()):
         q = rec.get('pending_followups') if isinstance(rec, dict) else None
-        if thread_harness(rec) == NATIVE or not isinstance(q, list) or not q or rec.get('status') == 'active' or rec.get('report_pending'):
+        held = rec.get('integration_pending') if isinstance(rec, dict) else None
+        if held and not q:
+            q = [held]
+        if I.project_settings(proj)['bot_mode'] != 'full' and not rec.get('direct_chat'):
+            continue
+        if rec.get('direct_chat') and I.project_settings(proj)['bot_mode'] != 'off':
+            continue
+        if thread_harness(rec) == NATIVE or not isinstance(q, list) or not q or rec.get('status') == 'active' or (rec.get('report_pending') and not held):
             continue
         sid = (rec.get('harness_session') or {}).get('session_id')
-        if not sid or dry or not isinstance(q[0], dict) or not isinstance(q[0].get('task'), str):
+        if (not sid and not rec.get('direct_chat') and not held) or dry or not isinstance(q[0], dict) or not isinstance(q[0].get('task'), str):
             continue
         try:
-            run = _ext_start(pid, pj, proj, conf, lang, key, thread_harness(rec), None, q[0]['task'], session_id=sid)
+            resolved = None
+            prompt = q[0]['task']
+            if rec.get('direct_chat') or held:
+                basis = dict(proj, defaults={**(proj.get('defaults') or {}), 'harness': thread_harness(rec)})
+                resolved = HX.resolve(conf, basis, rec.get('bot') or '', None, HX.availability(conf, data_root()))
+                if resolved['decision'] != 'run' or resolved['harness'] == NATIVE:
+                    write_project(pj, lambda p: p['threads'][key].update(integration_error='engine: ' + str(resolved['refused'])))
+                    continue
+                prompt = (context_block(pid, proj, pj.parent, lang) if not sid else '') + q[0]['task']
+                if not sid and not rec.get('direct_chat'):
+                    name = getattr(HX.adapter(thread_harness(rec), conf), 'label', '') or thread_harness(rec)
+                    prompt = T['identity'].format(bot=label(rec.get('bot') or '', conf), engine=name) + prompt
+            run = _ext_start(pid, pj, proj, conf, lang, key, thread_harness(rec), resolved, prompt, session_id=sid)
+            if run is None:
+                continue
         except HX.HarnessError as e:
             log('%s/%s: consigne en attente non envoyée (%s)' % (pid, key, e))
             continue
@@ -1223,11 +1306,15 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                 t.pop('pending_followups')
             t['auto_rounds'] = int(t.get('auto_rounds') or 0) + 1
             _ext_record(t, r)
-            if q[0].get('from') == 'person':
+            t.pop('integration_pending', None)
+            t.pop('integration_error', None)
+            if t.get('direct_chat') or q[0].get('from') == 'person':
                 t['report_pending'] = False
         write_project(pj, pop)
         log('%s/%s: consigne en attente envoyée (session %s conservée)' % (pid, key, sid))
         return 1
+    if I.project_settings(proj)['bot_mode'] != 'full':
+        return 0
     # 3) one new directive for an external engine
     main = proj.get('main') or {}
     msid, mbot = main.get('session_id'), coord_bot(proj, conf)
@@ -1295,6 +1382,8 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                     write_project(pj, lambda p, r=ref: _finish_delegation(p, r))
                     continue
 
+                if run is None:
+                    return 0
                 def relaunch(p, k=old_key, r=run):
                     t = p['threads'][k]
                     t['auto_rounds'] = int(t.get('auto_rounds') or 0) + 1
@@ -1337,6 +1426,8 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
             rec = {'session_id': None, 'bot': owner, 'delegated_bot': d['bot'] or owner, 'harness': harness, 'status': 'creating', 'title': title, 'summary': '',
                    'cwd': workdir, 'created_at': stamp, 'updated_at': stamp, 'created_by': 'supervisor', 'ref': ref,
                    'chantier': slug, 'report_pending': True, 'resolved_by': res['resolved_by'], 'permission': res['permission']}
+            if I.project_settings(proj)['kanban_integration'] != 'off':
+                rec['integration_task'] = d['task']
             if old_key:
                 rec['continues_from'] = old_key
             # Model and reasoning level of the project's engine, fixed for this thread's whole life: a later
@@ -1388,6 +1479,8 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                                                                                   harness_block={'state': 'harness_unavailable', 'category': 'invalid_request'}))
                 log('%s/%s: moteur %s non lancé (%s)' % (pid, key, harness, e))
                 return 0
+            if run is None:
+                return 0
             write_project(pj, lambda p, k=key, r=run, rs=res: _ext_record(p['threads'][k], r, rs))
             log('%s/%s: nouveau fil %s sur %s (session %s, ref=%s)' % (pid, key, d['bot'], harness, run.get('session_id'), ref))
             return 1
@@ -1411,7 +1504,11 @@ def new_threads(pid, pj, proj, conf, lang, settle, now, dry, wait=20.0):
     here, through the canonical gateway path `hermes -p <bot> chat -c <title> --create-if-missing`. At
     most one per project and pass. Directives younger than `settle` are left to an open Desktop; a
     directive Desktop (or another pass) reserved is skipped. Returns 1 when a thread was started."""
+    if I.project_settings(proj)['kanban_integration'] == 'full':
+        return 0  # full dispatch requires the external-run ownership gate
     import uuid
+    if I.project_settings(proj)['bot_mode'] != 'full':
+        return 0
     main = proj.get('main') or {}
     msid, mbot = main.get('session_id'), coord_bot(proj, conf)
     if not msid or not BOT.match(mbot) or not isinstance(main.get('delegated_refs'), list):
@@ -1564,6 +1661,8 @@ def label(bot, conf):
 
 def candidates(pid, proj, conf, lang, settle, now):
     """Reports ready to send for one project: keep the exact source alongside its envelope for settlement."""
+    if I.project_settings(proj)['bot_mode'] != 'full':
+        return []
     main = proj.get('main') or {}
     msid = main.get('session_id')
     mbot = coord_bot(proj, conf)
@@ -1763,6 +1862,8 @@ def inbox_task(pid, pj, proj, conf, lang, settle, now, dry):
     Exactly once: the mandate is CLAIMED (lease) under the shared lock before it is sent, acknowledged after
     the send, released after a failure. A re-claimed mandate (attempt > 1: an earlier claimer crashed) is
     first looked up in the coordinator conversation and only acknowledged if it is already there."""
+    if I.project_settings(proj)['bot_mode'] != 'full':
+        return 0
     main = proj.get('main') or {}
     msid, mbot = main.get('session_id'), coord_bot(proj, conf)
     if not msid or not BOT.match(mbot):
