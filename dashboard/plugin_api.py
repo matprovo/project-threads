@@ -728,6 +728,16 @@ def _read(dir_fd: int, name: str) -> dict:
     return {'name': name, 'text': text, 'sha256': hashlib.sha256(data).hexdigest()}
 
 
+def project_settings(project: dict) -> dict:
+    """Effective per-project integration policy; absent/unknown values keep legacy behaviour."""
+    raw = project.get('settings')
+    raw = raw if isinstance(raw, dict) else {}
+    return {key: raw.get(key) if raw.get(key) in values else default
+            for key, values, default in (
+                ('kanban_integration', ('off', 'tracking', 'full'), 'off'),
+                ('bot_mode', ('off', 'thin', 'full'), 'full'))}
+
+
 def _validate(name: str, text: str, pid: str) -> None:
     if len(text.encode('utf-8')) > LIMIT:
         raise HTTPException(413, 'File too large')
@@ -1784,7 +1794,13 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                         guard_workdir(pid, pfd, doc.get('workdir'))
                         if pid == 'test' and doc.get('archived'):
                             raise HTTPException(403, 'project.pilot')
-                    return _write(pfd, nm, body.text, body.expected_sha256)
+                    text = body.text
+                    if nm == 'project.json' and 'settings' in doc:
+                        # Keep unknown extension keys; never add settings to a legacy document.
+                        raw = doc['settings'] if isinstance(doc['settings'], dict) else {}
+                        doc['settings'] = {**raw, **project_settings(doc)}
+                        text = json.dumps(doc, ensure_ascii=False, indent=2)
+                    return _write(pfd, nm, text, body.expected_sha256)
                 finally:
                     os.close(pfd)
             finally:

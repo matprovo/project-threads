@@ -3081,3 +3081,29 @@ test('chat du coordinateur : une délégation = une seule carte (pas de « ⌒ T
   assert.equal(v.getByTestId('delegation-card').getAttribute('data-thread'),'thread-r1','found by its ref before the chantier is known');
   v.unmount();
 });
+
+test('integration policy: actual coordinator sends, legacy identical, no transport change for off',async()=>{
+  const send=async settings=>{
+    const f=fixture();Object.assign(sdk.host,f.h);
+    const doc=JSON.parse(f.files['project.json'].text);
+    if(settings!==undefined)doc.settings=settings;
+    f.files['project.json'].text=JSON.stringify(doc);
+    const p=mod.createProjects(sdk.host,f.ctx);await p.load();await p.openMain();await p.send('main','Salut');
+    const texts=f.calls.filter(c=>c[1]==='prompt.submit').map(c=>c[2].text);
+    assert.equal(texts.length,1);
+    p.dispose();return texts[0];
+  };
+  const legacy=await send();
+  // Captured from origin/main c79afeb before this feature: strict text compatibility.
+  const {createHash}=await import('node:crypto');
+  assert.equal(createHash('sha256').update(legacy).digest('hex'),'051198920574cae8c149e6c3e317750c7102067edcf885b3711050c1267e9de0');
+  assert.equal(await send({kanban_integration:'off',bot_mode:'full'}),legacy);
+  assert.equal(await send({kanban_integration:[],bot_mode:'invalid'}),legacy);
+  for(const [kanban_integration,bot_mode] of [['off','off'],['tracking','off'],['full','thin'],['full','full']]){
+    const settings={kanban_integration,bot_mode};const policy=mod.projectIntegrationPolicy({settings});
+    assert.ok(policy);
+    const sent=await send(settings);
+    assert.ok(sent.includes(policy));
+    assert.equal(sent.replace('\n'+policy,''),legacy);
+  }
+});

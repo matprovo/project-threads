@@ -126,6 +126,19 @@ export function previewHarness(project) {
   const enabled = SETTINGS.harnesses?.enabled || [NATIVE_HARNESS];
   return {harness: pref, level, allowed: pref === NATIVE_HARNESS || enabled.includes(pref)};
 }
+// Independent from install settings. Keep legacy contexts byte-for-byte for off/full.
+export function projectSettings(project) {
+  const raw = project?.settings;
+  const value = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  return {kanban_integration: ['off', 'tracking', 'full'].includes(value.kanban_integration) ? value.kanban_integration : 'off',
+    bot_mode: ['off', 'thin', 'full'].includes(value.bot_mode) ? value.bot_mode : 'full'};
+}
+export function projectIntegrationPolicy(project) {
+  const {kanban_integration: kanban, bot_mode: bot} = projectSettings(project);
+  if (kanban === 'off' && bot === 'full') return '';
+  return t('integration.policy', {kanban: t('integration.policy.kanban.' + kanban), bot: t('integration.policy.bot.' + bot)});
+}
+
 export const settings = () => SETTINGS;
 // Coordinator profile when a project names none: this install's settings.json default_coordinator_bot,
 // else Hermes' own root profile (`default`). No bot or model name is fixed in the plugin.
@@ -563,6 +576,22 @@ export const MESSAGES = {
     'view.delete': 'Delete view {name}',
     'view.deleteTitle': 'Delete view',
     // settings
+    "integration.kanban": "Kanban integration",
+    "integration.bot": "Coordinator role",
+    "integration.kanban.off": "Off (current lookup kept)",
+    "integration.kanban.tracking": "Tracking — visibility only",
+    "integration.kanban.full": "Full — source of truth",
+    "integration.bot.off": "Off — direct mode unavailable",
+    "integration.bot.thin": "Thin — intake and output only",
+    "integration.bot.full": "Full — current coordinator",
+    "integration.offNote": "Direct mode is not available: the coordinator remains a Hermes session. This setting does not bypass it or change the transport.",
+    "integration.policy": "Project integration policy — {kanban} {bot}",
+    "integration.policy.kanban.off": "Kanban: off; keep the existing read-only lookup of cited cards, with no added automation.",
+    "integration.policy.kanban.tracking": "Kanban: tracking; cards are for visibility only, never for dispatch or execution control. The plugin creates no cards.",
+    "integration.policy.kanban.full": "Kanban: full; the Kanban is the source of truth for work status and coordination. The plugin creates no cards.",
+    "integration.policy.bot.off": "Bot mode: off requested, but direct transport is unavailable; the coordinator remains the existing Hermes session.",
+    "integration.policy.bot.thin": "Bot mode: thin; the coordinator only handles intake and output, delegates execution to threads and never writes code itself.",
+    "integration.policy.bot.full": "Bot mode: full; the coordinator keeps its current role, including coding when appropriate.",
     'settings.title': 'Project settings',
     'settings.close': 'Close settings',
     'settings.sections': 'Settings sections',
@@ -1626,6 +1655,22 @@ export const MESSAGES = {
     'view.tab': 'Vue',
     'view.delete': 'Supprimer la vue {name}',
     'view.deleteTitle': 'Supprimer la vue',
+    "integration.kanban": "Intégration Kanban",
+    "integration.bot": "Rôle du coordinateur",
+    "integration.kanban.off": "Désactivée (lookup actuel conservé)",
+    "integration.kanban.tracking": "Suivi — visibilité seulement",
+    "integration.kanban.full": "Complète — source de vérité",
+    "integration.bot.off": "Désactivé — mode direct indisponible",
+    "integration.bot.thin": "Mince — intake et sortie seulement",
+    "integration.bot.full": "Complet — coordinateur actuel",
+    "integration.offNote": "Le mode direct est indisponible : le coordinateur reste une session Hermes. Ce réglage ne le contourne pas et ne change pas le transport.",
+    "integration.policy": "Politique d’intégration du projet — {kanban} {bot}",
+    "integration.policy.kanban.off": "Kanban : désactivé; conserver le lookup actuel en lecture seule des cartes citées, sans automatisation ajoutée.",
+    "integration.policy.kanban.tracking": "Kanban : suivi; les cartes servent à la visibilité seulement, sans dispatch ni pilotage de l’exécution. Le plugin ne crée aucune carte.",
+    "integration.policy.kanban.full": "Kanban : complet; le Kanban est la source de vérité pour l’état du travail et sa coordination. Le plugin ne crée aucune carte.",
+    "integration.policy.bot.off": "Bot mode : désactivation demandée, mais le transport direct est indisponible; le coordinateur reste la session Hermes existante.",
+    "integration.policy.bot.thin": "Bot mode : mince; le coordinateur fait seulement l’intake et la sortie, délègue l’exécution aux fils et n’écrit jamais de code lui-même.",
+    "integration.policy.bot.full": "Bot mode : complet; le coordinateur conserve son rôle actuel, y compris le code lorsque pertinent.",
     'settings.title': 'Réglages du projet',
     'settings.close': 'Fermer les réglages',
     'settings.sections': 'Sections des réglages',
@@ -3084,6 +3129,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         if (externalEngines().length) extra += '\n' + coordinatorEngines(state.project, state.availableBots?.length ? state.availableBots : (state.project?.bots || []), coordinatorBot());
       }
       extra += '\n' + t('prompt.threadActions');
+      const integration = projectIntegrationPolicy(state.project);
+      if (integration) extra += '\n' + integration;
     } else extra = '\n\n' + t('prompt.threadStatus');
     extra += '\n\n' + autonomyPolicy(state.project);
     const mem = memoryItems(state.files['MEMORY.md']?.text);
@@ -4384,6 +4431,10 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     async saveHarnessPolicy(policy) {
       const clean = cleanHarnessPolicy(policy);
       await update(p => {
+        if (policy && 'settings' in policy) {
+          const raw = p.settings && typeof p.settings === 'object' && !Array.isArray(p.settings) ? p.settings : {};
+          p.settings = {...raw, ...projectSettings({settings: policy.settings})};
+        }
         const access = {...(p.access && typeof p.access === 'object' ? p.access : {})};
         // One engine per project: the old allow-list is left as it is (rollback) unless a caller sets it.
         if (policy && 'allowed' in policy) { if (clean.allowed === null) delete access.harnesses; else access.harnesses = clean.allowed; }
@@ -6290,6 +6341,8 @@ export function SettingsEngines({ctx, p, setNotice}) {
   const enabled = SETTINGS.harnesses?.enabled || [NATIVE_HARNESS];
   const current = projectEngine(project)[0];
   const [def, setDef] = useState(current);
+  const [integration, setIntegration] = useState(() => projectSettings(project));
+  const [integrationDirty, setIntegrationDirty] = useState(false);
   const [sec, setSec] = useState(() => Object.fromEntries(Object.keys(PROJECT_SECURITY).filter(k => k !== 'on_unavailable').map(k => [k, project.security?.[k] || ''])));
   const [saved, setSaved] = useState(''), [error, setError] = useState('');
   const choices = [...new Set([NATIVE_HARNESS, ...enabled, current])];
@@ -6309,6 +6362,7 @@ export function SettingsEngines({ctx, p, setNotice}) {
     setError('');
     try {
       await p.saveHarnessPolicy({default: def === NATIVE_HARNESS ? '' : def, security: sec,
+        ...(integrationDirty ? {settings: integration} : {}),
         ...(def !== NATIVE_HARNESS ? {options: {harness: def, model: cur.model, effort: cur.effort}} : {})});
       setSaved(t('saved'));
     } catch (e) { setError(e.message || String(e)); }
@@ -6339,6 +6393,12 @@ export function SettingsEngines({ctx, p, setNotice}) {
     // Agents exist only for Hermes Native: with an external engine every thread runs in the
     // coordinator's name, so there is nothing to choose (the list is kept for a return to Native).
     jsx(SettingsAgents, {p, setNotice, embedded: true, engine: def}),
+    ...[['kanban_integration', 'kanban', ['off', 'tracking', 'full']], ['bot_mode', 'bot', ['off', 'thin', 'full']]].map(([key, label, values]) =>
+      jsxs('label', {style: S.field, children: [jsx('span', {children: t('integration.' + label)}),
+        jsx(Choice, {'aria-label': t('integration.' + label), value: integration[key], onChange: e => {
+          setSaved(''); setIntegrationDirty(true); setIntegration(x => ({...x, [key]: e.target.value}));
+        }, children: values.map(value => jsx('option', {value, children: t('integration.' + label + '.' + value)}, value))})]}, key)),
+    integration.bot_mode === 'off' ? jsx('p', {'data-testid': 'integration-off-note', style: {...S.small, ...S.muted, margin: 0}, children: t('integration.offNote')}) : null,
     jsxs('section', {'aria-label': t('pe.security'), style: {...S.col, gap: 8}, children: [
       jsx(SectionLabel, {style: {padding: '4px 0'}, children: t('pe.security')}),
       seg('permission', t('pe.permission')), seg('network', t('pe.network')), seg('data', t('pe.data')), seg('approvals', t('pe.approvals')),

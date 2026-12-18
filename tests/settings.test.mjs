@@ -723,3 +723,53 @@ test('délégation affichée une seule fois : carte compacte sur une ligne, mote
   assert.equal(card.style.flexDirection||'row','row');
   cleanup();
 });
+
+test('project integration: defaults, malformed settings and all requested combinations',()=>{
+  const defaults={kanban_integration:'off',bot_mode:'full'};
+  for(const settings of [undefined,null,[],false,'bad',{}, {kanban_integration:[],bot_mode:{}}, {kanban_integration:'FULL',bot_mode:'bad'}]){
+    assert.deepEqual(mod.projectSettings({settings}),defaults);
+    assert.equal(mod.projectIntegrationPolicy({settings}),'');
+  }
+  for(const [kanban_integration,bot_mode] of [['off','off'],['tracking','off'],['full','thin'],['full','full']]){
+    const settings={kanban_integration,bot_mode};
+    assert.deepEqual(mod.projectSettings({settings}),settings);
+    const policy=mod.projectIntegrationPolicy({settings});
+    assert.ok(policy);
+    if(kanban_integration==='tracking')assert.match(policy,/visibility only, never for dispatch/);
+    if(kanban_integration==='full')assert.match(policy,/source of truth/);
+    if(bot_mode==='thin')assert.match(policy,/never writes code itself/);
+    if(bot_mode==='off')assert.match(policy,/remains the existing Hermes session/);
+  }
+});
+
+test('project integration: selectors save through project CAS, preserve sessions and unknown keys, reopen',async()=>{
+  const f=projectFixture({settings:{future:7}});
+  const p=mod.createProjects(sdk.host,f.ctx);await p.load();
+  const threads=JSON.stringify(f.project().threads);
+  for(const [kanban,bot] of [['off','off'],['tracking','off'],['full','thin'],['full','full']]){
+    const v=render(React.createElement(mod.SettingsEngines,{ctx:f.ctx,p,setNotice(){}}));
+    fireEvent.change(v.getByLabelText('Kanban integration'),{target:{value:kanban}});
+    fireEvent.change(v.getByLabelText('Coordinator role'),{target:{value:bot}});
+    if(bot==='off')assert.match(v.getByTestId('integration-off-note').textContent,/Hermes session/);
+    fireEvent.click(v.getByTestId('pe-save'));
+    await waitFor(()=>assert.deepEqual(f.project().settings,{future:7,kanban_integration:kanban,bot_mode:bot}));
+    assert.equal(JSON.stringify(f.project().threads),threads);
+    v.unmount();
+  }
+  const v=render(React.createElement(mod.SettingsEngines,{ctx:f.ctx,p,setNotice(){}}));
+  assert.equal(v.getByLabelText('Kanban integration').value,'full');
+  assert.equal(v.getByLabelText('Coordinator role').value,'full');
+  v.unmount();p.dispose();
+});
+
+
+test('integration settings stay absent when saving an unchanged legacy project',async()=>{
+  const f=projectFixture();const p=mod.createProjects(sdk.host,f.ctx);await p.load();
+  const v=render(React.createElement(mod.SettingsEngines,{ctx:f.ctx,p,setNotice(){}}));
+  assert.equal(v.getByLabelText('Kanban integration').value,'off');
+  assert.equal(v.getByLabelText('Coordinator role').value,'full');
+  fireEvent.click(v.getByTestId('pe-save'));
+  await waitFor(()=>assert.ok(f.calls.some(c=>c[0]==='PUT')));
+  assert.equal('settings' in f.project(),false);
+  v.unmount();p.dispose();
+});
