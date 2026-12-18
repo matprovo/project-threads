@@ -1181,6 +1181,12 @@ def integration_observe(pid, pj, dry=False):
                 rec.pop('integration_error', None)
             except Exception as e:
                 rec['integration_error'] = 'kanban: ' + str(e)[:200]
+                # Full execution requires a verified claim; an unavailable Kanban
+                # must not let an external run continue without that verification.
+                if (I.project_settings(p)['kanban_integration'] == 'full'
+                        and rec.get('status') == 'active'
+                        and thread_harness(rec) != NATIVE and rec.get('run')):
+                    stops.append(rec['run'])
     write_project(pj, sync)
     for rid in stops:
         HX.cancel(pj.parent, rid)

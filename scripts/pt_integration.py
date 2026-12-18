@@ -62,6 +62,22 @@ def _comment(kb, conn, rec):
     link['sync'] = digest
 
 
+def _owns_claim(task, owner, expected):
+    return (task is not None and expected is not None and task.status == 'running'
+            and task.claim_lock == owner and task.current_run_id == expected)
+
+
+def _heartbeat(kb, conn, task, owner, expected):
+    # Native heartbeat has no expected_run_id and disallows an enclosing write_txn.
+    # Fence before the call, then re-read to stop if ownership changed during it.
+    # This cannot make the native heartbeat atomic with the generation check.
+    current = kb.get_task(conn, task.id)
+    if not _owns_claim(current, owner, expected):
+        return False
+    return (bool(kb.heartbeat_claim(conn, task.id, claimer=owner))
+            and _owns_claim(kb.get_task(conn, task.id), owner, expected))
+
+
 def before_start(pid, root, project, key, rec, *, kb=None):
     mode = project_settings(project)['kanban_integration']
     if mode == 'off':
@@ -74,15 +90,18 @@ def before_start(pid, root, project, key, rec, *, kb=None):
         if mode == 'tracking':
             return True
         owner = _owner(root, pid, key)
+        expected = rec['kanban'].get('claim')
+        # An active run must never acquire a replacement for the claim it lost.
+        if rec.get('status') == 'active' and not _owns_claim(task, owner, expected):
+            return False
         if task.status == 'ready':
             task = kb.claim_task(conn, task.id, claimer=owner)
             if task is None:
                 return False
-        if task.status != 'running' or task.claim_lock != owner:
-            rec['kanban']['status'] = task.status
-            return False
-        rec['kanban'].update(status=task.status, claim=task.current_run_id)
-        return bool(kb.heartbeat_claim(conn, task.id, claimer=owner))
+            expected = task.current_run_id
+            rec['kanban']['claim'] = expected
+        rec['kanban']['status'] = task.status
+        return _heartbeat(kb, conn, task, owner, expected)
 
 
 def observe(pid, root, project, key, rec, *, kb=None):
@@ -101,18 +120,19 @@ def observe(pid, root, project, key, rec, *, kb=None):
                 rec['review'] = 'ready_review'
             elif task.status in ('blocked', 'todo', 'triage', 'scheduled', 'archived'):
                 rec['review'] = 'blocked'
-            if task.status == 'running' and task.claim_lock == owner:
-                kb.heartbeat_claim(conn, task.id, claimer=owner)
+            expected = rec['kanban'].get('claim')
+            valid = _heartbeat(kb, conn, task, owner, expected)
+            if valid:
                 if rec.get('status') == 'active':
                     rec['kanban']['seen_active'] = True
-                expected = rec['kanban'].get('claim')
-                if expected and expected == task.current_run_id:
-                    summary = rec.get('delegated_summary', '') if rec.get('summary_private') else rec.get('summary', '')
-                    if rec.get('status') == 'error':
-                        kb.block_task(conn, task.id, reason=str(summary or 'Engine failed')[:4000], expected_run_id=expected)
-                    elif rec.get('status') == 'idle' and (rec.get('run_state') == 'completed' or (rec.get('session_id') and rec['kanban'].get('seen_active'))):
-                        kb.request_review(conn, task.id, summary=str(summary or 'Project Threads result ready')[:4000], expected_run_id=expected)
-            rec['kanban']['status'] = kb.get_task(conn, task.id).status
+                summary = rec.get('delegated_summary', '') if rec.get('summary_private') else rec.get('summary', '')
+                if rec.get('status') == 'error':
+                    kb.block_task(conn, task.id, reason=str(summary or 'Engine failed')[:4000], expected_run_id=expected)
+                elif rec.get('status') == 'idle' and (rec.get('run_state') == 'completed' or (rec.get('session_id') and rec['kanban'].get('seen_active'))):
+                    kb.request_review(conn, task.id, summary=str(summary or 'Project Threads result ready')[:4000], expected_run_id=expected)
+            current = kb.get_task(conn, task.id)
+            rec['kanban']['status'] = current.status if current else 'missing'
+            valid = valid and _owns_claim(current, owner, expected)
         _comment(kb, conn, rec)
         return (mode == 'full' and rec.get('status') == 'active'
-                and (task.status != 'running' or task.claim_lock != _owner(root, pid, key)))
+                and not valid)

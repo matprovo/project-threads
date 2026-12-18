@@ -25,11 +25,13 @@ class Kanban:
     def list_comments(self, conn, tid): return [SimpleNamespace(body=b) for t,b in self.comments if t==tid]
     def add_comment(self, conn, tid, author, body): self.comments.append((tid,body))
     def claim_task(self, conn, tid, **kw):
+        self.calls.append(('claim',kw))
         t=self.cards[tid]
         if t.status!='ready': return None
         t.status='running';t.claim_lock=kw['claimer'];t.current_run_id=7
         return t
-    def heartbeat_claim(self, conn, tid, **kw): return True
+    def heartbeat_claim(self, conn, tid, **kw):
+        self.calls.append(('heartbeat', kw)); return True
     def request_review(self, conn, tid, **kw):
         self.calls.append(('review',kw));self.cards[tid].status='review';return True
     def block_task(self, conn, tid, **kw):
@@ -96,6 +98,71 @@ class IntegrationRuntime(unittest.TestCase):
         self.assertTrue(I.observe('demo','/isolated',p,'thread-a',r,kb=kb))
 
 
+    def test_claim_generation_is_fenced_before_heartbeat_or_transition(self):
+        for status in ('active', 'idle', 'error'):
+            for change in ('same', 'replacement', 'other_owner', 'missing'):
+                with self.subTest(status=status, change=change):
+                    kb=Kanban();p={'settings':{'kanban_integration':'full'}}
+                    r={'status':'creating'}
+                    I.before_start('demo','/isolated',p,'thread-a',r,kb=kb)
+                    task=kb.cards[r['kanban']['id']];task.status='ready'
+                    self.assertTrue(I.before_start('demo','/isolated',p,'thread-a',r,kb=kb))
+                    r.update(status=status, run_state='completed')
+                    if change=='replacement': task.current_run_id=8
+                    if change=='other_owner': task.claim_lock='another-worker'
+                    if change=='missing': r['kanban'].pop('claim')
+                    kb.calls.clear()
+                    stop=I.observe('demo','/isolated',p,'thread-a',r,kb=kb)
+                    mutations=[name for name,kw in kb.calls if name in ('heartbeat','review','block')]
+                    if change!='same':
+                        self.assertEqual(stop, status=='active')
+                        self.assertEqual(mutations, [])
+                    else:
+                        self.assertFalse(stop)
+                        self.assertIn('heartbeat', mutations)
+                        for name, kw in kb.calls:
+                            if name in ('review','block'): self.assertEqual(kw['expected_run_id'],7)
+
+    def test_before_start_does_not_adopt_replaced_or_unknown_running_claim(self):
+        for saved in (7, None):
+            with self.subTest(saved=saved):
+                kb=Kanban();p={'settings':{'kanban_integration':'full'}};r={'status':'creating'}
+                I.before_start('demo','/isolated',p,'thread-a',r,kb=kb)
+                task=kb.cards[r['kanban']['id']]
+                task.status='running';task.claim_lock=I._owner('/isolated','demo','thread-a');task.current_run_id=8
+                r['kanban']['claim']=saved
+                kb.calls.clear()
+                self.assertFalse(I.before_start('demo','/isolated',p,'thread-a',r,kb=kb))
+                self.assertEqual(r['kanban']['claim'],saved)
+                self.assertFalse(any(name=='heartbeat' for name,kw in kb.calls))
+
+
+    def test_active_run_cannot_reclaim_a_ready_card(self):
+        kb=Kanban();p={'settings':{'kanban_integration':'full'}};r={'status':'creating'}
+        I.before_start('demo','/isolated',p,'thread-a',r,kb=kb)
+        task=kb.cards[r['kanban']['id']];task.status='ready'
+        r.update(status='active');r['kanban']['claim']=7
+        kb.calls.clear()
+        self.assertFalse(I.before_start('demo','/isolated',p,'thread-a',r,kb=kb))
+        self.assertFalse(any(name in ('claim','heartbeat') for name,kw in kb.calls))
+        self.assertEqual(r['kanban']['claim'],7)
+
+    def test_heartbeat_rejection_or_concurrent_replacement_stops_run(self):
+        from unittest.mock import patch
+        for replacement in (False, True):
+            with self.subTest(replacement=replacement):
+                kb=Kanban();p={'settings':{'kanban_integration':'full'}};r={'status':'creating'}
+                I.before_start('demo','/isolated',p,'thread-a',r,kb=kb)
+                task=kb.cards[r['kanban']['id']];task.status='ready'
+                self.assertTrue(I.before_start('demo','/isolated',p,'thread-a',r,kb=kb))
+                r['status']='active'
+                def heartbeat(*args, **kwargs):
+                    if replacement: task.current_run_id=8
+                    return replacement
+                with patch.object(kb,'heartbeat_claim',side_effect=heartbeat):
+                    self.assertTrue(I.observe('demo','/isolated',p,'thread-a',r,kb=kb))
+                self.assertEqual(r['kanban']['claim'],7)
+
     def test_forged_link_cannot_mutate_another_projects_card(self):
         kb=Kanban();p={'settings':{'kanban_integration':'full'}};r={'status':'creating'}
         I.before_start('owner','/isolated',p,'thread-a',r,kb=kb)
@@ -135,6 +202,29 @@ class BackendIntegration(unittest.TestCase):
                             kb.cards[saved['main']['kanban']['id']].status='ready'
                             self.assertTrue(client.post('/projects/sample/integration/main/prepare',json={'text':'Fix widget'}).json()['allowed'])
                             self.assertEqual(len(kb.cards),1)
+
+    def test_observation_failure_stops_only_active_full_external_runs(self):
+        import importlib.util, json, tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        spec=importlib.util.spec_from_file_location('failure_retour',Path(__file__).resolve().parents[1]/'scripts'/'project-retour.py')
+        r=importlib.util.module_from_spec(spec);spec.loader.exec_module(r)
+        for mode in ('off', 'tracking', 'full'):
+            for status in ('active', 'idle'):
+                with self.subTest(mode=mode,status=status), tempfile.TemporaryDirectory() as tmp:
+                    path=Path(tmp)/'project.json'
+                    doc={'settings':{'kanban_integration':mode}, 'threads':{
+                        'thread-external':{'harness':'codex','status':status,'run':'r-test','kanban':{'id':'t-test'}},
+                        'thread-native':{'harness':'hermes-native','status':status,'session_id':'historic','kanban':{'id':'t-native'}}}}
+                    path.write_text(json.dumps(doc))
+                    with patch.object(r.I,'observe',side_effect=RuntimeError('Kanban unavailable')) as observe, patch.object(r.HX,'cancel') as cancel:
+                        r.integration_observe('demo',path)
+                        if mode=='full' and status=='active': cancel.assert_called_once_with(path.parent,'r-test')
+                        else: cancel.assert_not_called()
+                        saved=json.loads(path.read_text())
+                        self.assertEqual(saved['threads']['thread-native']['session_id'],'historic')
+                        if mode=='off': observe.assert_not_called(); self.assertEqual(saved,doc)
+                        else: self.assertIn('Kanban unavailable',saved['threads']['thread-external']['integration_error'])
 
     def test_full_external_run_waits_for_card_then_uses_existing_harness(self):
         import importlib.util, json, tempfile, os
