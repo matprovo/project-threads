@@ -1217,6 +1217,7 @@ export const MESSAGES = {
     'pe.model.effortDefaultOf': 'Model default ({level})',
     'pe.model.loading': 'Reading the engine’s model list…',
     'pe.model.fromCli': 'List read from the engine itself ({command}): {n} model(s) your account can use.',
+    'pe.model.claudeSuggestions': 'Suggested Claude models. Availability depends on your account. Choose the engine default or enter another model ID if needed.',
     'pe.model.noCatalog': '{engine} gives no model list: keep its default or type an exact id. An id the engine refuses stops the thread with the reason; nothing switches model on its own.',
     'pe.model.orchestrator': 'Orchestrator model: it plans and hands work to its own sub-agents, and chooses their reasoning itself. No level to set here.',
     'pe.model.noEffort': '{engine} sets no separate reasoning level here: it is part of the chosen model when the engine offers variants.',
@@ -2276,6 +2277,7 @@ export const MESSAGES = {
     'pe.model.effortDefaultOf': 'Défaut du modèle ({level})',
     'pe.model.loading': 'Lecture de la liste des modèles du moteur…',
     'pe.model.fromCli': 'Liste lue auprès du moteur lui-même ({command}) : {n} modèle(s) disponibles pour ton compte.',
+    'pe.model.claudeSuggestions': 'Modèles Claude suggérés selon les versions connues. La disponibilité dépend de ton compte. Tu peux aussi garder le modèle par défaut ou saisir un autre identifiant.',
     'pe.model.noCatalog': '{engine} ne donne pas de liste de modèles : garde son défaut ou saisis un identifiant exact. Un identifiant refusé par le moteur arrête le fil avec la raison ; rien ne change de modèle tout seul.',
     'pe.model.orchestrator': 'Modèle Orchestrator : il planifie et confie le travail à ses propres sous-agents, et choisit lui-même leur raisonnement. Aucun niveau à régler ici.',
     'pe.model.noEffort': '{engine} n’a pas de niveau de raisonnement séparé ici : il fait partie du modèle choisi quand le moteur propose des variantes.',
@@ -6235,11 +6237,18 @@ function DeleteProjectDialog({ctx, p, name, onClose, onDeleted}) {
 // avec lesquels il est né), n'interrompt rien et ne bascule jamais en silence vers un autre moteur.
 // Modèle et niveau de raisonnement du moteur externe pour ce projet. Le catalogue vient du CLI lui-même
 // (GET /harnesses/<id>/models : `codex debug models`, `agy models`) ; sans catalogue (Claude Code), le
-// défaut du CLI ou un identifiant saisi et vérifié. Rien n'est codé en dur ; le modèle du profil Hermes
+// menu propose des versions connues en plus du défaut et de la saisie libre. Le modèle du profil Hermes
 // du coordinateur n'est ni lu ni modifié. S'applique aux nouveaux fils seulement.
 // Route inconnue (404 « Not Found » générique de FastAPI) = le backend qui répond est antérieur à 0.9.0 :
 // Desktop peut parler à une copie du backend chargée au démarrage du gateway.
 export const isOldBackend404 = e => (e?.status === 404 || /\b404\b/.test(String(e?.message || e))) && /Not Found/i.test(String(e?.message || e)) && !/harness/i.test(String(e?.message || e));
+// Suggestions only. Never infer account access or replace a catalog returned by the engine.
+const CLAUDE_SUGGESTIONS = [
+  {id: 'claude-opus-5-5', label: 'Claude Opus 5.5'},
+  {id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5'},
+  {id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5'},
+  {id: 'claude-fable-5-2', label: 'Claude Fable 5.2'}
+];
 export function EngineModel({ctx, harness, value, onChange}) {
   const [cat, setCat] = useState(null), [err, setErr] = useState('');
   const [custom, setCustom] = useState(false);
@@ -6250,7 +6259,9 @@ export function EngineModel({ctx, harness, value, onChange}) {
       .catch(e => { setCat({source: 'none', models: []}); setErr(isOldBackend404(e) ? 'old' : (e?.message || String(e))); });
   };
   useEffect(() => { setCat(null); setCustom(false); load(false); }, [harness]);
-  const models = Array.isArray(cat?.models) ? cat.models.filter(m => m && ENGINE_MODEL_RE.test(String(m.id))) : [];
+  const catalog = Array.isArray(cat?.models) ? cat.models.filter(m => m && ENGINE_MODEL_RE.test(String(m.id))) : [];
+  const suggestClaude = harness === 'claude-code' && cat?.source === 'none' && !catalog.length && !err && !cat.error;
+  const models = suggestClaude ? CLAUDE_SUGGESTIONS : catalog;
   const known = models.find(m => m.id === value.model);
   const typed = custom || (value.model && !known && cat);
   const efforts = (known && Array.isArray(known.efforts) ? known.efforts : Array.isArray(cat?.efforts) ? cat.efforts : []).filter(e => ENGINE_EFFORT_RE.test(e));
@@ -6277,7 +6288,7 @@ export function EngineModel({ctx, harness, value, onChange}) {
         jsx(Field, {'aria-label': t('pe.model.effort'), 'data-testid': 'pe-effort-typed', placeholder: t('pe.model.effortDefault'), value: value.effort || '', onChange: e => onChange({model: value.model, effort: e.target.value.trim()}), style: {maxWidth: 240}})]}) : null,
     jsx('p', {'data-testid': 'pe-model-source', style: {...S.small, ...S.muted, margin: 0}, children: !cat ? t('pe.model.loading')
       : cat.source === 'cli' ? t('pe.model.fromCli', {command: cat.command || '', n: models.length})
-      : t('pe.model.noCatalog', {engine: label})}),
+      : suggestClaude ? t('pe.model.claudeSuggestions') : t('pe.model.noCatalog', {engine: label})}),
     orchestrator ? jsx('p', {'data-testid': 'pe-orchestrator', style: {...S.small, margin: 0, color: 'var(--ui-text-secondary)'}, children: t('pe.model.orchestrator')}) : null,
     !efforts.length && !effortFree && cat && !err ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.model.noEffort', {engine: label})}) : null,
     err || cat?.error ? jsx('p', {'data-testid': 'pe-model-error', style: {...S.small, margin: 0, color: 'var(--ui-yellow)'}, children: err === 'old' ? t('pe.model.oldBackend') : t('pe.model.catalogError', {detail: err || cat.error})}) : null,

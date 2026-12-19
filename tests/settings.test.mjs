@@ -603,7 +603,15 @@ test('engine model and reasoning: catalog from the engine, typed id validated, s
   assert.equal(JSON.stringify(f.project().threads),before,'no existing thread changed');
   // Claude Code: no catalog, typed id checked, levels from its help
   fireEvent.click(v.getAllByRole('radio').find(r=>r.value==='claude-code'));
-  await waitFor(()=>assert.match(v.getByTestId('pe-model-source').textContent,/no model list/));
+  await waitFor(()=>assert.match(v.getByTestId('pe-model-source').textContent,/Suggested Claude/));
+  const claudeSelect = v.getByTestId('pe-model-select');
+  assert.deepEqual(optVals(claudeSelect), ['', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2', '__custom__']);
+  assert.equal(claudeSelect.value, '');
+  fireEvent.change(claudeSelect,{target:{value:'claude-opus-5-5'}});
+  fireEvent.change(v.getByTestId('pe-effort-select'),{target:{value:'beta'}});
+  fireEvent.click(v.getByTestId('pe-save'));
+  await waitFor(()=>assert.deepEqual(f.project().defaults.harness_options['claude-code'],{model:'claude-opus-5-5',effort:'beta'}));
+  assert.equal(JSON.stringify(f.project().threads),before);
   fireEvent.change(v.getByTestId('pe-model-select'),{target:{value:'__custom__'}});
   fireEvent.change(v.getByTestId('pe-model-typed'),{target:{value:'bad id!'}});
   assert.ok(v.getByText(/Model id not valid/));
