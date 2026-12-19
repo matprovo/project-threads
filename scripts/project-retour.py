@@ -673,7 +673,7 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
         if dry:
             log('%s/%s: [dry-run] relance du fil prête (ref=%s)' % (pid, key, ref))
             continue
-        if not _native_gate(pid, pj, key):
+        if not _native_gate(pid, pj, key, d['task']):
             continue
         qdir = queue_dir()
         qfile = qdir / ('%s-%s.txt' % (key, ref))
@@ -721,7 +721,7 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
                 r['report_turn'] = ref if ref != 'queued' else report_ref(task)
                 r.pop('relaunched_at', None)
                 r['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
-            if not _native_gate(pid, pj, key):
+            if not _native_gate(pid, pj, key, task):
                 continue
             qdir = queue_dir()
             qfile = qdir / ('%s-%s.txt' % (key, re.sub(r'[^0-9a-zA-Z]', '', ref) or 'q'))
@@ -1244,21 +1244,21 @@ def integration_observe(pid, pj, dry=False):
         HX.cancel(pj.parent, rid)
 
 
-def _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, session_id=None, mandate=None):
+def _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, session_id=None, mandate=None, task=None):
     allowed = True
     def gate(p):
         nonlocal allowed
         rec = p['threads'][key]
         try:
-            allowed = I.before_start(pid, str(pj.parent), p, key, rec)
+            allowed = I.before_start(pid, str(pj.parent), p, key, rec, task=task)
             rec.pop('integration_error', None)
         except Exception as e:
             rec['integration_error'] = 'kanban: ' + str(e)[:200]
             allowed = I.project_settings(p)['kanban_integration'] != 'full'
         if not allowed:
             # Keep only the task in project.json, never duplicate CONTEXT/MEMORY there.
-            task = prompt if session_id else rec.get('integration_task') or ((rec.get('pending_followups') or [{}])[0].get('task')) or prompt
-            rec['integration_pending'] = {'task': task, 'session_id': session_id}
+            held = prompt if session_id else rec.get('integration_task') or ((rec.get('pending_followups') or [{}])[0].get('task')) or prompt
+            rec['integration_pending'] = {'task': held, 'session_id': session_id}
             rec['review'] = 'blocked'
         else:
             rec.pop('integration_pending', None)
@@ -1351,7 +1351,7 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                 if not sid and not rec.get('direct_chat'):
                     name = getattr(HX.adapter(thread_harness(rec), conf), 'label', '') or thread_harness(rec)
                     prompt = T['identity'].format(bot=label(rec.get('bot') or '', conf), engine=name) + prompt
-            run = _ext_start(pid, pj, proj, conf, lang, key, thread_harness(rec), resolved, prompt, session_id=sid)
+            run = _ext_start(pid, pj, proj, conf, lang, key, thread_harness(rec), resolved, prompt, session_id=sid, task=q[0]['task'])
             if run is None:
                 continue
         except HX.HarnessError as e:
@@ -1435,7 +1435,7 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                 sid = (old.get('harness_session') or {}).get('session_id')
                 try:
                     run = _ext_start(pid, pj, proj, conf, lang, old_key, thread_harness(old), None, d['task'], session_id=sid,
-                                     mandate=d.get('mandate'))
+                                     mandate=d.get('mandate'), task=d['task'])
                 except HX.HarnessError as e:
                     log('%s/%s: suite non lancée (%s)' % (pid, old_key, e))
                     write_project(pj, lambda p, r=ref: _finish_delegation(p, r))
@@ -1532,7 +1532,7 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
             write_project(pj, add)                        # recorded BEFORE the process starts
             proj = json.loads(pj.read_text(encoding='utf-8'))
             try:
-                run = _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, mandate=d.get('mandate'))
+                run = _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, mandate=d.get('mandate'), task=d['task'])
             except HX.HarnessError as e:
                 write_project(pj, lambda p, k=key, m=str(e): p['threads'][k].update(status='error', summary=m[:300],
                                                                                   harness_block={'state': 'harness_unavailable', 'category': 'invalid_request'}))
@@ -1558,7 +1558,7 @@ def external_report(rec, pdir, lang):
     return ('done' if run['state'] in ('completed', 'canceled') else 'error'), HX.result_text(run, lang)
 
 
-def _native_gate(pid, pj, key):
+def _native_gate(pid, pj, key, task=None):
     # Same integration gate as the external harness; no new chat transport.
     allowed = True
     def gate(p):
@@ -1568,7 +1568,7 @@ def _native_gate(pid, pj, key):
         try:
             if rec.get('kanban', {}).get('claim') is not None:
                 I.observe(pid, str(pj.parent), p, key, rec)
-            allowed = I.before_start(pid, str(pj.parent), p, key, rec)
+            allowed = I.before_start(pid, str(pj.parent), p, key, rec, task=task)
             rec.pop('integration_error', None)
         except Exception as e:
             rec['integration_error'] = 'kanban: ' + str(e)[:200]
@@ -1584,7 +1584,7 @@ def _native_gate(pid, pj, key):
 def _native_pending(pid, pj, proj, lang, key, rec, wait):
     """Launch a queued native creation only after its card authorizes execution."""
     pending = rec.get('integration_pending')
-    if not isinstance(pending, dict) or not _native_gate(pid, pj, key):
+    if not isinstance(pending, dict) or not _native_gate(pid, pj, key, pending.get('task')):
         return 0
     title = rec.get('session_title') or _unique_title(rec['bot'], '%s · %s' % (proj.get('name') or pid, rec['title']))
     qdir = queue_dir()

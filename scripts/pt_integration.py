@@ -140,8 +140,10 @@ def stop_pending(rec):
     return (rec.get('integration_stop') or {}).get('state') == 'pending'
 
 
-def before_start(pid, root, project, key, rec, *, kb=None):
+def before_start(pid, root, project, key, rec, *, kb=None, task=None):
     mode = project_settings(project)['kanban_integration']
+    if task and mode != 'off':
+        rec['integration_task'] = task  # a new turn's card shows the instruction actually launched
     # A previously requested native stop survives integration setting changes.
     if stop_pending(rec):
         return False
