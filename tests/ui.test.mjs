@@ -3187,3 +3187,30 @@ test('R3 full/thin and full/full native delegations wait in the existing supervi
     p.dispose();
   }
 });
+
+test('R6 supervisor fence discards late native completion and queued report',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const pending=[];f.ctx.storage.get=(k,d)=>k==='reports:test'?pending:d;
+  const p=mod.createProjects(sdk.host,f.ctx,()=>'fenced00001');await p.load();await p.openMain();
+  const key=await p.newThread('alice','Work','Task',[],[],{fromCoordinator:true});
+  const old=p.record(key).session_id, rt=p.state.views[key].runtime;
+  const doc=JSON.parse(f.files['project.json'].text);
+  doc.settings={kanban_integration:'full',bot_mode:'thin'};
+  doc.threads[key].integration_stop={state:'pending',session_id:old};
+  doc.threads[key].status='blocked';doc.threads[key].review='blocked';
+  doc.threads[key].summary='previous';doc.threads[key].report_pending=false;
+  f.files['project.json'].text=JSON.stringify(doc);
+  // The event arrives before the Desktop's next polling pass.
+  p.state.project.settings=doc.settings;
+  f.emit({type:'message.complete',session_id:rt,profile:'alice',seq:999,payload:{text:'STALE RESULT'}});
+  await until(()=>p.record(key).integration_stop);
+  pending.push({key,bot:'alice',title:'Work',text:'STALE RESULT',status:'done',at:'queued'});
+  await p.drainReports();
+  assert.equal(p.state.reportsPending,0);
+  assert.equal(JSON.parse(f.files['project.json'].text).threads[key].summary,'previous');
+  assert.equal(p.record(key).status,'blocked');
+  assert.equal(p.state.views[key].running,false);
+  assert.equal(p.record(key).session_id,old);
+  assert.equal(f.calls.filter(c=>c[1]==='prompt.submit'&&c[2].text.includes('STALE RESULT')).length,0);
+  p.dispose();
+});

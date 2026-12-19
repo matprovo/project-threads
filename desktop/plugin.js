@@ -3349,6 +3349,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   };
   const saveReports = list => { reportsMem = list.slice(-10); ctx.storage?.set?.(reportsKey(), reportsMem); };
   function queueReport(entry) {
+    if (record(entry.key)?.integration_stop) return;
     saveReports([...loadReports().filter(r => !(r.key === entry.key && (entry.turn ? r.turn === entry.turn : !r.turn && r.text === entry.text))), {...entry, text: String(entry.text || '').slice(0, REPORT_MAX + 200), at: now()}]);
     state.reportsPending = loadReports().length;
   }
@@ -3356,7 +3357,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   // while this project was not on screen — Desktop closed, another page — gets its real final state
   // and, if the coordinator delegated that turn, its report. Read-only on the sessions.
   async function reconcileThreads() {
-    const keys = Object.entries(state.project?.threads || {}).filter(([, r]) => r && r.session_id && !supervisorTurn(r) && (r.report_pending || ['creating', 'active'].includes(r.status))).map(([k]) => k);
+    const keys = Object.entries(state.project?.threads || {}).filter(([, r]) => r && r.session_id && !r.integration_stop && !supervisorTurn(r) && (r.report_pending || ['creating', 'active'].includes(r.status))).map(([k]) => k);
     for (const key of keys) {
       if (disposed) return;
       let v;
@@ -3639,11 +3640,18 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     }).catch(() => {});
   }
 
-  const onEvent = ctx.onEvent('*', ev => {
+  const onEvent = ctx.onEvent('*', async ev => {
     if (disposed || ev?.replayed || !state.project) return;
     const key = Object.keys(state.views).find(k => state.views[k].runtime && state.views[k].runtime === ev.session_id);
     if (!key || (key === 'main' && projectSettings(state.project).bot_mode === 'off')) return;
+    if (ev.type === 'message.complete' && projectSettings(state.project).kanban_integration === 'full') {
+      try { await reloadProject(); } catch { return; }
+    }
     const rec = record(key);
+    if (rec?.integration_stop) { // The supervisor fenced this turn; discard its result, but settle the spinner.
+      if (ev.type === 'message.complete') { state.views[key].running = false; state.views[key].live = ''; emit(); }
+      return;
+    }
     const evRoute = liveRoute(rec?.route);
     if (evRoute && ev.profile && ![evRoute.profile, evRoute.targetProfile, rec.route.profile, rec.route.targetProfile].includes(ev.profile)) return;
     if (Number.isInteger(ev.seq)) {
@@ -3682,7 +3690,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const limited = failed && state.project?.auto_resume !== false && isLimitError(p.error || finalText);
       update(r => {
         const t = key === 'main' ? r.main : r.threads[key];
-        if (!t || supervisorTurn(t)) return;
+        if (!t || t.integration_stop || supervisorTurn(t)) return;
         t.status = status;
         t.updated_at = now();
         if (key !== 'main') t.unread = !v.focused;
@@ -4298,6 +4306,10 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       if (takeReceipt(main)) {
         await api.send('main', t('report.clarify'), [], [], {auto: true});
         return 1;
+      }
+      if (projectSettings(state.project).kanban_integration === 'full') {
+        await reloadProject();
+        saveReports(loadReports().filter(r => !record(r.key)?.integration_stop));
       }
       const list = loadReports();
       state.reportsPending = list.length;

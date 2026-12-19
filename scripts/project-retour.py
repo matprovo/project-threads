@@ -754,7 +754,7 @@ def tag_mandate(rec, mid):
 def settle_thread(proj, key, state, answer=''):
     """After its report is sent: the thread is no longer « active » nor waiting to report."""
     r = (proj.get('threads') or {}).get(key)
-    if not isinstance(r, dict):
+    if not isinstance(r, dict) or r.get('integration_stop'):
         return
     if state == 'done' and str(answer or '').strip():
         r.pop('summary_private', None)
@@ -1162,12 +1162,44 @@ def _ext_record(rec, run, res=None):
             rec['harness_skipped'] = res['skipped'][:6]
 
 
+def _native_interrupt(rec):
+    """Reuse the existing live-owner RPC door and Desktop's generation-scoped Stop.
+
+    No gateway startup, alternative transport, or permission escalation. A denied
+    or unavailable authority leaves the durable fence pending for the next pass.
+    """
+    stop = rec['integration_stop']
+    bot = rec.get('bot') or 'default'
+    if not BOT.fullmatch(bot) or not stop.get('session_id'):
+        raise ValueError('native stop requires an existing session and profile')
+    ld = core_live_delivery()
+    if ld is None or not callable(getattr(ld, '_authority_rpc', None)):
+        raise RuntimeError('native stop RPC unavailable')
+    home = profile_home(bot)
+    snap = ld._authority_rpc(home, 'session.resume', {'session_id': stop['session_id'], 'profile': bot})
+    if snap.get('stored_session_id') != stop['session_id']:
+        raise ValueError('native stop session mismatch')
+    generation = snap.get('execution_generation')
+    if not snap.get('running') or ('generation' in stop and stop['generation'] != generation):
+        stop['state'] = 'stopped'  # The fenced turn ended; never interrupt its successor.
+        return
+    if generation is None:
+        raise ValueError('native stop generation missing')
+    stop['generation'] = generation
+    ld._authority_rpc(home, 'session.interrupt', {'session_id': snap['session_id'],
+                      'execution_generation': generation, 'profile': bot, 'hold_queue': True})
+    # An interrupt receipt is a request, not proof that execution has settled.
+    # Keep admission fenced until a later snapshot confirms the turn ended.
+    stop['requested'] = True
+
+
 def integration_observe(pid, pj, dry=False):
     if dry or I.project_settings(json.loads(pj.read_text(encoding='utf-8')))['kanban_integration'] == 'off':
         return
     stops = []
     def sync(p):
-        if I.project_settings(p)['kanban_integration'] == 'off':
+        mode = I.project_settings(p)['kanban_integration']
+        if mode == 'off':
             return
         records = dict(p.get('threads') or {})
         if isinstance(p.get('main'), dict) and p['main'].get('kanban'):
@@ -1177,19 +1209,29 @@ def integration_observe(pid, pj, dry=False):
                 continue
             if not rec.get('kanban') and rec.get('status') not in ('creating', 'active') and not rec.get('pending_followups'):
                 continue
+            stop = False
             try:
                 stop = I.observe(pid, str(pj.parent), p, key, rec)
-                if stop and thread_harness(rec) != NATIVE and rec.get('run'):
-                    stops.append(rec['run'])
                 rec.pop('integration_error', None)
             except Exception as e:
                 rec['integration_error'] = 'kanban: ' + str(e)[:200]
-                # Full execution requires a verified claim; an unavailable Kanban
-                # must not let an external run continue without that verification.
-                if (I.project_settings(p)['kanban_integration'] == 'full'
-                        and rec.get('status') == 'active'
-                        and thread_harness(rec) != NATIVE and rec.get('run')):
+                stop = mode == 'full' and rec.get('status') == 'active'
+            if mode != 'full':
+                continue
+            if thread_harness(rec) != NATIVE:
+                if stop and rec.get('run'):
                     stops.append(rec['run'])
+                continue
+            if stop:
+                rec.setdefault('integration_stop', {'state': 'pending', 'session_id': rec.get('session_id'),
+                                                    'claim': (rec.get('kanban') or {}).get('claim')})
+                rec.update(status='blocked', review='blocked', report_pending=False)
+            if (rec.get('integration_stop') or {}).get('state') == 'pending':
+                # Serialize stop/retry with project writes; admission also checks the fence.
+                try:
+                    _native_interrupt(rec)
+                except Exception as e:
+                    rec['integration_error'] = 'native stop: ' + str(e)[:200]
     write_project(pj, sync)
     for rid in stops:
         HX.cancel(pj.parent, rid)
@@ -1751,6 +1793,8 @@ def candidates(pid, proj, conf, lang, settle, now):
     chantiers = set(v for v in (proj.get('chantiers') or {}).values() if isinstance(v, str))
     found = []
     for key, rec in (proj.get('threads') or {}).items():
+        if isinstance(rec, dict) and rec.get('integration_stop'):
+            continue
         if isinstance(rec, dict) and THREAD_KEY.match(key) and thread_harness(rec) != NATIVE:
             # External engine: the run's own result (or the honest refusal), once it is finished.
             if rec.get('report_pending') is not True or rec.get('status') in ('creating', 'active') or not BOT.match(rec.get('bot') or ''):

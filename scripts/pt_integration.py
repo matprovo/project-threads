@@ -36,20 +36,26 @@ def _card(kb, conn, pid, root, key, rec, mode, *, new_turn=False):
         # Native create_task calls its unblocked option 'running'; without
         # unfinished parents it actually creates a ready card for claim_task.
         tid = kb.create_task(conn, title=str(rec.get('title') or key)[:200],
-                             body=f'Project Threads: {pid} / {key}.\n' + str(rec.get('integration_task') or ((rec.get('pending_followups') or [{}])[0].get('task')) or ''),
+                             body=f'Project Threads: {pid} / {key}.\n' + (f"Previous card: {rec['kanban_history'][-1]['id']}\n" if rec.get('kanban_history') else '') + str(rec.get('integration_task') or ((rec.get('pending_followups') or [{}])[0].get('task')) or ''),
                              created_by='project-threads', assignee=_owner(root, pid, key), initial_status='running',
                              workspace_kind='dir', workspace_path=str(rec.get('cwd') or root),
                              project_id='', board=kb.DEFAULT_BOARD,
                              idempotency_key=identity)
+        if rec.get('kanban_history'):
+            previous = 'Continues Project Threads card ' + rec['kanban_history'][-1]['id']
+            if not any(c.body == previous for c in kb.list_comments(conn, tid)):
+                kb.add_comment(conn, tid, 'project-threads', previous)
         rec['kanban'] = {'id': tid, 'board': kb.DEFAULT_BOARD}
     task = kb.get_task(conn, rec['kanban']['id'])
     if task is None:
         raise ValueError('kanban.card_missing')
     if task.idempotency_key != identity:
         raise ValueError('kanban.foreign_card')
-    if mode == 'tracking' and task.status in ('done', 'archived') and (new_turn or rec.get('status') == 'active'):
+    if task.status in ('done', 'archived') and (
+            (mode == 'tracking' and (new_turn or rec.get('status') == 'active'))
+            or (mode == 'full' and new_turn and rec.get('status') != 'active')):
         # Native API has no done -> ready operation. Keep the closed card and
-        # its link; a new chat turn gets a new visibility card, not a blocked chat.
+        # its link; a new chat turn gets a new card through the normal claim gate.
         rec.setdefault('kanban_history', []).append(dict(rec['kanban']))
         rec.pop('kanban')
         rec['kanban_generation'] = generation + 1
@@ -134,6 +140,8 @@ def before_start(pid, root, project, key, rec, *, kb=None):
     mode = project_settings(project)['kanban_integration']
     if mode == 'off':
         return True
+    if mode == 'full' and (rec.get('integration_stop') or {}).get('state') == 'pending':
+        return False
     kb = kb or _module()
     board = (rec.get('kanban') or {}).get('board') or kb.DEFAULT_BOARD
     with kb.connect_closing(board=board) as conn:
@@ -155,6 +163,9 @@ def before_start(pid, root, project, key, rec, *, kb=None):
             rec['kanban'].pop('seen_active', None)
         rec['kanban']['status'] = task.status
         valid = _heartbeat(kb, conn, task, owner, expected)
+        if valid:
+            rec.pop('review', None)
+            rec.pop('integration_stop', None)
         if valid or (rec.get('status') != 'active' and expected is None):
             _comment(kb, conn, rec)
         return valid
@@ -164,6 +175,8 @@ def observe(pid, root, project, key, rec, *, kb=None):
     mode = project_settings(project)['kanban_integration']
     if mode == 'off':
         return
+    if mode == 'full' and rec.get('integration_stop'):
+        return False  # Never publish or settle the fenced native turn.
     kb = kb or _module()
     board = (rec.get('kanban') or {}).get('board') or kb.DEFAULT_BOARD
     with kb.connect_closing(board=board) as conn:

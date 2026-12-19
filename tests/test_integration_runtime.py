@@ -301,7 +301,7 @@ class BackendIntegration(unittest.TestCase):
                             self.assertTrue(client.post('/projects/sample/integration/main/prepare',json={'text':'Follow up'}).json()['allowed'])
                             self.assertNotIn('seen_active',json.loads(path.read_text())['main']['kanban'])
 
-    def test_observation_failure_stops_only_active_full_external_runs(self):
+    def test_observation_failure_stops_active_full_runs(self):
         import importlib.util, json, tempfile
         from pathlib import Path
         from unittest.mock import patch
@@ -315,10 +315,14 @@ class BackendIntegration(unittest.TestCase):
                         'thread-external':{'harness':'codex','status':status,'run':'r-test','kanban':{'id':'t-test'}},
                         'thread-native':{'harness':'hermes-native','status':status,'session_id':'historic','kanban':{'id':'t-native'}}}}
                     path.write_text(json.dumps(doc))
-                    with patch.object(r.I,'observe',side_effect=RuntimeError('Kanban unavailable')) as observe, patch.object(r.HX,'cancel') as cancel:
+                    with patch.object(r.I,'observe',side_effect=RuntimeError('Kanban unavailable')) as observe, patch.object(r.HX,'cancel') as cancel, patch.object(r,'_native_interrupt') as interrupt:
                         r.integration_observe('demo',path)
-                        if mode=='full' and status=='active': cancel.assert_called_once_with(path.parent,'r-test')
-                        else: cancel.assert_not_called()
+                        if mode=='full' and status=='active':
+                            cancel.assert_called_once_with(path.parent,'r-test')
+                            interrupt.assert_called_once()
+                        else:
+                            cancel.assert_not_called()
+                            interrupt.assert_not_called()
                         saved=json.loads(path.read_text())
                         self.assertEqual(saved['threads']['thread-native']['session_id'],'historic')
                         if mode=='off': observe.assert_not_called(); self.assertEqual(saved,doc)
