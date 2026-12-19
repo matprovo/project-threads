@@ -3050,6 +3050,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     if (method === 'prompt.submit' || method === 'session.steer') {
       // Read authority at the send boundary, including retries. Do not adopt this
       // snapshot into the write cache: its revision must stay paired with its data.
+      // shortcut: fenêtre de course résiduelle entre lecture et envoi, non fermée côté client ; upgrade = vérification atomique serveur, hors périmètre
       // This is not atomic with the gateway RPC; a writer can still race the send.
       try {
         const key = Object.keys(state.views).find(k => state.views[k].runtime === params.session_id);
