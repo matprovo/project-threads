@@ -1194,42 +1194,49 @@ def _native_interrupt(rec):
 
 
 def integration_observe(pid, pj, dry=False):
-    if dry or I.project_settings(json.loads(pj.read_text(encoding='utf-8')))['kanban_integration'] == 'off':
+    if dry:
+        return
+    project = json.loads(pj.read_text(encoding='utf-8'))
+    if (I.project_settings(project)['kanban_integration'] == 'off'
+            and not any(I.stop_pending(r) for r in [project.get('main') or {}, *(project.get('threads') or {}).values()]
+                        if isinstance(r, dict))):
         return
     stops = []
     def sync(p):
         mode = I.project_settings(p)['kanban_integration']
-        if mode == 'off':
-            return
         records = dict(p.get('threads') or {})
-        if isinstance(p.get('main'), dict) and p['main'].get('kanban'):
+        if isinstance(p.get('main'), dict) and (p['main'].get('kanban') or p['main'].get('integration_stop')):
             records['main'] = p['main']
         for key, rec in records.items():
             if not isinstance(rec, dict):
                 continue
-            if not rec.get('kanban') and rec.get('status') not in ('creating', 'active') and not rec.get('pending_followups'):
-                continue
-            stop = False
-            try:
-                stop = I.observe(pid, str(pj.parent), p, key, rec)
-                rec.pop('integration_error', None)
-            except Exception as e:
-                rec['integration_error'] = 'kanban: ' + str(e)[:200]
-                stop = mode == 'full' and rec.get('status') == 'active'
-            if mode != 'full':
-                continue
-            if thread_harness(rec) != NATIVE:
-                if stop and rec.get('run'):
-                    stops.append(rec['run'])
-                continue
-            if stop:
-                rec.setdefault('integration_stop', {'state': 'pending', 'session_id': rec.get('session_id'),
-                                                    'claim': (rec.get('kanban') or {}).get('claim')})
-                rec.update(status='blocked', review='blocked', report_pending=False)
-            if (rec.get('integration_stop') or {}).get('state') == 'pending':
+            if not I.stop_pending(rec):
+                if mode == 'off':
+                    continue
+                if not rec.get('kanban') and rec.get('status') not in ('creating', 'active') and not rec.get('pending_followups'):
+                    continue
+                stop = False
+                try:
+                    stop = I.observe(pid, str(pj.parent), p, key, rec)
+                    rec.pop('integration_error', None)
+                except Exception as e:
+                    rec['integration_error'] = 'kanban: ' + str(e)[:200]
+                    stop = mode == 'full' and rec.get('status') == 'active'
+                if mode != 'full':
+                    continue
+                if thread_harness(rec) != NATIVE:
+                    if stop and rec.get('run'):
+                        stops.append(rec['run'])
+                    continue
+                if stop:
+                    rec.setdefault('integration_stop', {'state': 'pending', 'session_id': rec.get('session_id'),
+                                                        'claim': (rec.get('kanban') or {}).get('claim')})
+                    rec.update(status='blocked', review='blocked', report_pending=False)
+            if thread_harness(rec) == NATIVE and I.stop_pending(rec):
                 # Serialize stop/retry with project writes; admission also checks the fence.
                 try:
                     _native_interrupt(rec)
+                    rec.pop('integration_error', None)
                 except Exception as e:
                     rec['integration_error'] = 'native stop: ' + str(e)[:200]
     write_project(pj, sync)
@@ -1258,7 +1265,8 @@ def _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, session_id=
             if rec.get('review') == 'blocked':
                 rec.pop('review', None)
     # Legacy/off: not even a project write or a native Kanban import.
-    if I.project_settings(proj)['kanban_integration'] != 'off':
+    if (I.project_settings(proj)['kanban_integration'] != 'off'
+            or ((proj.get('threads') or {}).get(key) or {}).get('integration_stop')):
         write_project(pj, gate)
         if not allowed:
             return None
@@ -1556,8 +1564,6 @@ def _native_gate(pid, pj, key):
     def gate(p):
         nonlocal allowed
         mode = I.project_settings(p)['kanban_integration']
-        if mode == 'off':
-            return
         rec = p['threads'][key]
         try:
             if rec.get('kanban', {}).get('claim') is not None:
@@ -1568,7 +1574,9 @@ def _native_gate(pid, pj, key):
             rec['integration_error'] = 'kanban: ' + str(e)[:200]
             allowed = mode == 'tracking'
     # Legacy must not acquire an extra write lock or rewrite project.json.
-    if I.project_settings(json.loads(pj.read_text()))['kanban_integration'] != 'off':
+    current = json.loads(pj.read_text())
+    if (I.project_settings(current)['kanban_integration'] != 'off'
+            or ((current.get('threads') or {}).get(key) or {}).get('integration_stop')):
         write_project(pj, gate)
     return allowed
 

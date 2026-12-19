@@ -3257,7 +3257,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   const supervisorTurn = r => Number.isInteger(r?.relaunch_seq) || typeof r?.relaunched_at === 'number';
   async function submit(key, text, attachments, uploads = [], opts = {}) {
     if (state.project?.paused) throw Error(t('err.paused'));
-    if (projectSettings(state.project).kanban_integration !== 'off') {
+    if (projectSettings(state.project).kanban_integration !== 'off' || record(key)?.integration_stop) {
       const prepared = await rest('/projects/' + projectId + '/integration/' + key + '/prepare', {method: 'POST', body: {text}});
       await reloadFiles(); state.project = normalize(parseProject()); emit();
       if (!prepared.allowed) throw Error(t('integration.waitCard', {id: prepared.kanban?.id || prepared.error || '?'}));
@@ -4183,6 +4183,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     instruct: (key, text) => guard(key, async () => {
       if (key === 'main') throw Error(t('err.instructThreadOnly'));
       if (!text.trim()) throw Error(t('err.emptyInstruction'));
+      if (record(key)?.integration_stop?.state === 'pending') throw Error(t('err.turnRunning'));
       const v = await refresh(key, false), rec = record(key);
       if (v.running || h.state.busyBySession.get()[v.runtime]) {
         const route = await routeFor(rec.bot, rec.route);

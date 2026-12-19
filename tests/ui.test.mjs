@@ -3214,3 +3214,37 @@ test('R6 supervisor fence discards late native completion and queued report',asy
   assert.equal(f.calls.filter(c=>c[1]==='prompt.submit'&&c[2].text.includes('STALE RESULT')).length,0);
   p.dispose();
 });
+
+test('R8 native pending stop gates sends even after switching integration off',async()=>{
+  for(const mode of ['off','tracking']){
+    const f=fixture();Object.assign(sdk.host,f.h);
+    const p=mod.createProjects(sdk.host,f.ctx,()=>'fenced00002');await p.load();await p.openMain();
+    const key=await p.newThread('alice','Work','Task');
+    const doc=JSON.parse(f.files['project.json'].text);doc.settings={kanban_integration:mode,bot_mode:'full'};
+    doc.threads[key].integration_stop={state:'pending',session_id:doc.threads[key].session_id};
+    doc.threads[key].status='blocked';f.files['project.json'].text=JSON.stringify(doc);
+    Object.assign(p.state.project,doc);
+    const rest=f.ctx.rest;let checks=0;
+    f.ctx.rest=async(path,o)=>{
+      if(path.endsWith(`/integration/${key}/prepare`)){
+        checks++;const current=JSON.parse(f.files['project.json'].text);
+        const allowed=current.threads[key].integration_stop.state==='stopped';
+        if(allowed){delete current.threads[key].integration_stop;f.files['project.json'].text=JSON.stringify(current);}
+        return {allowed};
+      }
+      return rest(path,o);
+    };
+    const count=f.calls.filter(c=>c[1]==='prompt.submit').length;
+    await assert.rejects(p.send(key,'next'));
+    assert.equal(checks,1);assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,count);
+    f.sessions[p.record(key).session_id].running=true;
+    await assert.rejects(p.instruct(key,'steer while stopping'));
+    assert.equal(f.calls.filter(c=>c[1]==='session.steer').length,0);
+    f.sessions[p.record(key).session_id].running=false;
+    const stopped=JSON.parse(f.files['project.json'].text);stopped.threads[key].integration_stop.state='stopped';
+    f.files['project.json'].text=JSON.stringify(stopped);f.files['project.json'].sha256='stop-confirmed';
+    await p.send(key,'next');
+    assert.equal(checks,2);assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,count+1);
+    assert.equal(p.record(key).integration_stop,undefined);p.dispose();
+  }
+});

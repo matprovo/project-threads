@@ -136,18 +136,25 @@ def _tracking(kb, conn, task, owner, rec, *, start=False):
     _comment(kb, conn, rec)
 
 
+def stop_pending(rec):
+    return (rec.get('integration_stop') or {}).get('state') == 'pending'
+
+
 def before_start(pid, root, project, key, rec, *, kb=None):
     mode = project_settings(project)['kanban_integration']
-    if mode == 'off':
-        return True
-    if mode == 'full' and (rec.get('integration_stop') or {}).get('state') == 'pending':
+    # A previously requested native stop survives integration setting changes.
+    if stop_pending(rec):
         return False
+    if mode == 'off':
+        rec.pop('integration_stop', None)
+        return True
     kb = kb or _module()
     board = (rec.get('kanban') or {}).get('board') or kb.DEFAULT_BOARD
     with kb.connect_closing(board=board) as conn:
         task = _card(kb, conn, pid, root, key, rec, mode, new_turn=True)
         if mode == 'tracking':
             _tracking(kb, conn, task, _owner(root, pid, key), rec, start=True)
+            rec.pop('integration_stop', None)
             return True
         owner = _owner(root, pid, key)
         expected = rec['kanban'].get('claim')
@@ -175,7 +182,7 @@ def observe(pid, root, project, key, rec, *, kb=None):
     mode = project_settings(project)['kanban_integration']
     if mode == 'off':
         return
-    if mode == 'full' and rec.get('integration_stop'):
+    if rec.get('integration_stop'):
         return False  # Never publish or settle the fenced native turn.
     kb = kb or _module()
     board = (rec.get('kanban') or {}).get('board') or kb.DEFAULT_BOARD

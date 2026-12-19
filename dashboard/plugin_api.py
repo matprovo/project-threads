@@ -1824,7 +1824,9 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                         raise HTTPException(409, 'integration.missing_session')
                     rec['integration_task'] = body.text
                     mode = project_settings(doc)['kanban_integration']
-                    if mode == 'off':
+                    if I.stop_pending(rec):
+                        return {'allowed': False, 'kanban': rec.get('kanban'), 'error': rec.get('integration_error')}
+                    if mode == 'off' and not rec.get('integration_stop'):
                         return {'allowed': True}
                     try:
                         if mode == 'full' and rec.get('status') == 'idle' and (rec.get('kanban') or {}).get('seen_active'):

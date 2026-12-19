@@ -199,3 +199,57 @@ class NativeIntegration(unittest.TestCase):
                     self.assertTrue(client.post(url,json={'text':'Two'}).json()['allowed'])
                     self.assertEqual(len(kb.cards),2);self.assertEqual(old.status,'done')
                     self.assertEqual(new.status,'running');self.assertIsNone(old.current_run_id)
+
+    def test_pending_stop_survives_mode_change_until_native_end_confirmed(self):
+        from unittest.mock import Mock
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from dashboard import plugin_api as api
+        for mode in ('off', 'tracking', 'legacy'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                spec=importlib.util.spec_from_file_location('r8_retour',ROOT/'scripts'/'project-retour.py')
+                r=importlib.util.module_from_spec(spec);spec.loader.exec_module(r)
+                root=Path(tmp);app=FastAPI();app.include_router(api.make_router(root/'projects',bootstrap_from=root))
+                client=TestClient(app);client.post('/projects',json={'id':'demo','name':'Demo'})
+                pj=root/'projects'/'demo'/'project.json';key='thread-example01';kb=Kanban()
+                rec={'bot':'alice','harness':'hermes-native','status':'idle','session_id':'history','summary':'previous'}
+                doc={'id':'demo','settings':{'kanban_integration':'full'},'threads':{key:rec}}
+                r.I.before_start('demo',str(pj.parent),doc,key,rec,kb=kb)
+                rec['status']='active';card=kb.cards[rec['kanban']['id']];card.status='blocked'
+                pj.write_text(json.dumps(doc))
+                ld=Mock();snap={'session_id':'history','stored_session_id':'history','running':True,'execution_generation':12}
+                ld._authority_rpc.side_effect=[snap,RuntimeError('RPC unavailable')]
+                with patch.object(r,'core_live_delivery',return_value=ld), patch.object(r.I,'_module',return_value=kb):
+                    r.integration_observe('demo',pj)
+                saved=json.loads(pj.read_text());self.assertEqual(saved['threads'][key]['integration_stop']['state'],'pending')
+                if mode=='legacy': saved.pop('settings')
+                else: saved['settings']['kanban_integration']=mode
+                pj.write_text(json.dumps(saved));url=f'/projects/demo/integration/{key}/prepare'
+                kb.calls.clear();comments=list(kb.comments)
+                with patch.object(r,'core_live_delivery',return_value=ld), patch.object(r.I,'_module',return_value=kb) as module, patch.object(api.I,'_module',return_value=kb) as api_module:
+                    for phase in ('failed', 'requested'):
+                        with self.subTest(phase=phase):
+                            current=json.loads(pj.read_text());thread=current['threads'][key]
+                            self.assertFalse(r.I.before_start('demo',str(pj.parent),current,key,thread))
+                            self.assertFalse(r._native_gate('demo',pj,key))
+                            with patch.object(r.HX,'adapter',side_effect=AssertionError('fenced engine launch')):
+                                self.assertIsNone(r._ext_start('demo',pj,current,{},'en',key,'codex',None,'next'))
+                            self.assertFalse(client.post(url,json={'text':'next'}).json()['allowed'])
+                            self.assertEqual(card.status,'blocked');module.assert_not_called();api_module.assert_not_called()
+                            if phase=='failed':
+                                ld._authority_rpc.reset_mock();ld._authority_rpc.side_effect=[snap,{}]
+                                r.integration_observe('demo',pj)
+                                self.assertEqual(ld._authority_rpc.call_count,2)
+                                self.assertEqual(ld._authority_rpc.call_args.args[1],'session.interrupt')
+                                self.assertEqual(json.loads(pj.read_text())['threads'][key]['integration_stop']['state'],'pending')
+                    ld._authority_rpc.reset_mock();ld._authority_rpc.side_effect=[dict(snap,running=False)]
+                    r.integration_observe('demo',pj)
+                    self.assertEqual(ld._authority_rpc.call_count,1);module.assert_not_called()
+                    self.assertEqual(json.loads(pj.read_text())['threads'][key]['integration_stop']['state'],'stopped')
+                    self.assertEqual(kb.comments,comments);self.assertEqual(card.status,'blocked')
+                    self.assertTrue(client.post(url,json={'text':'next'}).json()['allowed'])
+                    final=json.loads(pj.read_text());self.assertNotIn('integration_stop',final['threads'][key])
+                    self.assertEqual(final['threads'][key]['session_id'],'history')
+                    self.assertTrue(r._native_gate('demo',pj,key))
+                    if mode=='tracking': self.assertEqual(card.status,'running')
+                    else: module.assert_not_called();api_module.assert_not_called();self.assertEqual(kb.calls,[])
