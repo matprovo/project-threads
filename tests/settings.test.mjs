@@ -146,9 +146,9 @@ test('Claude diagnostics use only the current profile, never select a standby ro
     throw Error('unexpected endpoint');
   }};
   const check=()=>mod.readClaudeConnection(bridge,scope);
-  assert.deepEqual(await check(),{state:'noSelection',cli:true,runner:false,account:null});
+  assert.deepEqual(await check(),{state:'noSelection',cli:true,runner:false,why:'runner',account:null});
   accounts.push({id:'row-a',label:'Account A',state:'active',privateField:'hidden'});
-  assert.deepEqual(await check(),{state:'active',cli:true,runner:false,account:'Account A'});
+  assert.deepEqual(await check(),{state:'active',cli:true,runner:false,why:'runner',account:'Account A'});
   accounts.push({id:'row-b',state:'active'});
   assert.equal((await check()).state,'noSelection');
   accounts=[{id:'row-b',state:'signed_out'}];
@@ -161,7 +161,7 @@ test('Claude diagnostics use only the current profile, never select a standby ro
   for(const c of calls)assert.deepEqual([c.connectionId,c.profile,c.method,c.body],['conn-A','review','GET',undefined]);
 });
 
-test('a primary subscription requires explicit selection, the legacy provider and the same default profile',async()=>{
+test('one Claude Code sign-in on the host serves every bot profile; the runner identity decides',async()=>{
   const scope={profile:'default',connectionId:'local'};
   const identity={profile:'default',id:'primary',binding:'b'.repeat(64),primary:true};
   let status=400;
@@ -172,15 +172,55 @@ test('a primary subscription requires explicit selection, the legacy provider an
   }};
   const check=()=>mod.readClaudeConnection(bridge,scope);
   assert.equal((await check()).binding,identity.binding);
-  assert.match((await check()).account,/Claude Code .*default/);
-  status=503;
+  assert.equal((await check()).shared,true);
+  assert.match((await check()).account,/Claude Code \(subscription\) · bbbbbbbb/);
+  status=503;                                   // the bot profile's account list is not needed
+  assert.equal((await check()).binding,identity.binding);
+  for(const bot of ['julien','luc','sophie']){  // any bot: same host sign-in, same fingerprint
+    scope.profile=bot;
+    assert.equal((await check()).binding,identity.binding,bot);
+  }
+  delete scope.connectionId;                    // no connection = no host to trust
   assert.equal((await check()).binding,undefined);
-  status=400;
-  scope.profile='another';
+  scope.connectionId='local';
+  identity.profile='julien';                    // the runner must own the host's primary profile
   assert.equal((await check()).binding,undefined);
-  scope.profile='default';
+  identity.profile='default';
   identity.primary=false;
   assert.equal((await check()).binding,undefined);
+});
+
+test('a bot profile whose backend does not answer reads the same host through its primary profile, never another host',async()=>{
+  const calls=[];
+  const identity={profile:'default',id:'primary',binding:'c'.repeat(64),primary:true};
+  const bridge={api:async req=>{
+    calls.push([req.connectionId,req.profile,req.path.split('/').pop()]);
+    if(req.path.endsWith('/accounts'))throw Object.assign(new Error('nope'),{status:404});
+    if(req.profile!=='default')throw Object.assign(new Error('not mounted'),{status:404});
+    return {cli:true,runner:true,identity};
+  }};
+  const r=await mod.readClaudeConnection(bridge,{connectionId:'gx10',profile:'julien'});
+  assert.equal(r.binding,identity.binding);
+  assert.deepEqual(r.scope,{connectionId:'gx10',profile:'default'});
+  assert.ok(calls.every(c=>c[0]==='gx10'),'same connection only');
+  // Both backends silent: a real reason with the HTTP status, not "Unknown".
+  const dead={api:async()=>{throw Object.assign(new Error('x'),{status:404});}};
+  const d=await mod.readClaudeConnection(dead,{connectionId:'gx10',profile:'julien'});
+  assert.deepEqual([d.why,d.status,d.binding],['backend',404,undefined]);
+});
+
+test('runner refusing the host sign-in shows why instead of Unknown',async()=>{
+  const h={state:{profile:{get:()=> 'julien'},connectionId:{get:()=> 'gx10'}}};
+  const bridge=()=>({api:async ({path})=>{
+    if(path.endsWith('/accounts'))throw Object.assign(new Error('x'),{status:404});
+    return {cli:true,runner:true,identity:{error:'claude_account.unsupported'}};
+  }});
+  const v=render(React.createElement(mod.ClaudeConnection,{h,bridge}));
+  await waitFor(()=>assert.match(v.container.textContent,/does not use this host’s Claude Code sign-in/));
+  assert.match(v.container.textContent,/CLI detected · Yes/);
+  assert.match(v.container.textContent,/ACP runner ready · Yes/);
+  assert.match(v.container.textContent,/PT_CLAUDE_PRIMARY_PROFILE=default/);
+  assert.doesNotMatch(v.container.textContent,/Unknown/);
 });
 
 test('an empty Hermes profile has no original Claude account to compare',async()=>{
@@ -221,7 +261,7 @@ test('Claude binding requires the same profile and active row, diagnostics do no
                         {error:'claude_account.unavailable'}]){
     Object.assign(row,change);
     fireEvent.click(v.getByRole('button',{name:'Test connection'}));
-    await waitFor(()=>assert.match(v.container.textContent,/cannot verify the original account/));
+    await waitFor(()=>assert.match(v.container.textContent,change.error?/refused this host’s Claude Code sign-in/:/cannot verify the original account/));
     assert.equal(button(),null);
     assert.doesNotMatch(v.container.textContent,/Demo · Connected/);
   }
@@ -241,7 +281,7 @@ test('Claude account unavailable: no login or profile fallback, retry reads only
   await waitFor(()=>assert.match(v.container.textContent,/Account list unavailable/));
   assert.match(v.container.textContent,/CLI detected · Yes/);
   assert.match(v.container.textContent,/ACP runner ready · Yes/);
-  assert.match(v.container.textContent,/cannot bind/);
+  assert.match(v.container.textContent,/returned no Claude Code identity/);
   assert.doesNotMatch(v.container.textContent,/private error|claude auth login/);
   fireEvent.click(v.getByRole('button',{name:'Test connection'}));
   await waitFor(()=>assert.equal(calls.length,4));
@@ -278,7 +318,7 @@ test('unsupported provider and missing profile fail closed without a root-profil
   assert.equal((await mod.readClaudeConnection(bridge,{})).state,'unavailable');
   assert.equal(count,0);
   const verdict=await mod.readClaudeConnection(bridge,{profile:'default'});
-  assert.deepEqual(verdict,{state:'unsupported',account:null,cli:true,runner:false});
+  assert.deepEqual(verdict,{state:'unsupported',account:null,cli:true,runner:false,why:'runner'});
   assert.equal(count,2);
 });
 
@@ -297,7 +337,7 @@ test('Claude uses the focused session owner and never falls through to the windo
   owner={connectionId:'remote-B',profile:'default'};notify();
   await waitFor(()=>assert.match(v.container.textContent,/remote-B/));
   owner=null;notify();
-  await waitFor(()=>assert.match(v.container.textContent,/Account list unavailable/));
+  await waitFor(()=>assert.match(v.container.textContent,/No Hermes connection selected/));
   assert.doesNotMatch(v.container.textContent,/remote-A|remote-B/);
   assert.deepEqual(calls.map(c=>c.connectionId),['remote-A','remote-A','remote-B','remote-B']);
 });
@@ -503,9 +543,9 @@ test('project engine: ONE engine for new threads, chosen in the project, never r
   assert.match(v.getByTestId('pe-change-note').textContent,/Claude Code.*Launch is blocked/);
   const unsaved=JSON.stringify(f.project());
   const diagnostic=v.getByTestId('claude-connection');
-  await waitFor(()=>assert.match(diagnostic.textContent,/Account list unavailable/));
+  await waitFor(()=>assert.match(diagnostic.textContent,/No Hermes connection selected/));
   fireEvent.click(v.getByRole('button',{name:'Test connection'}));
-  await waitFor(()=>assert.match(diagnostic.textContent,/Account list unavailable/));
+  await waitFor(()=>assert.match(diagnostic.textContent,/No Hermes connection selected/));
   assert.equal(JSON.stringify(f.project()),unsaved,'checking a draft engine cannot save it or touch its threads');
   fireEvent.click(v.getByTestId('pe-save'));
   await waitFor(()=>assert.equal(f.project().defaults?.harness,'claude-code'));

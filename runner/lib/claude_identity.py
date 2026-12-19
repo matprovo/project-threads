@@ -19,7 +19,11 @@ def primary(profile, home, owner):
     blocked = {'error': 'claude_account.unavailable'}
     if owner != 'default' or home.resolve() != (Path.home() / '.hermes').resolve():
         return blocked
-    if account_rows(profile.name) or getattr(profile, 'login_dir_env_var', None):
+    # Provider 0.5.5 always declares login_dir_env_var (= it CAN add pooled accounts). That alone is not
+    # a pooled login: refuse only real pool rows, or the login-folder variable actually forced here.
+    # (Before: any 0.5.5 provider closed the single-login path for every bot of the host.)
+    forced = getattr(profile, 'login_dir_env_var', None)
+    if account_rows(profile.name) or (forced and os.environ.get(forced)):
         return blocked
     # The registered provider, with exactly the same profile selection as setup_status.
     # Legacy DirectSDK has no handoff contract. Refuse unknown or non-primary overrides.
