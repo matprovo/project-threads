@@ -126,6 +126,19 @@ export function previewHarness(project) {
   const enabled = SETTINGS.harnesses?.enabled || [NATIVE_HARNESS];
   return {harness: pref, level, allowed: pref === NATIVE_HARNESS || enabled.includes(pref)};
 }
+// Independent from install settings. Keep legacy contexts byte-for-byte for off/full.
+export function projectSettings(project) {
+  const raw = project?.settings;
+  const value = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  return {kanban_integration: ['off', 'tracking', 'full'].includes(value.kanban_integration) ? value.kanban_integration : 'off',
+    bot_mode: ['off', 'thin', 'full'].includes(value.bot_mode) ? value.bot_mode : 'full'};
+}
+export function projectIntegrationPolicy(project) {
+  const {kanban_integration: kanban, bot_mode: bot} = projectSettings(project);
+  if (kanban === 'off' && bot === 'full') return '';
+  return t('integration.policy', {kanban: t('integration.policy.kanban.' + kanban), bot: t('integration.policy.bot.' + bot)});
+}
+
 export const settings = () => SETTINGS;
 // Coordinator profile when a project names none: this install's settings.json default_coordinator_bot,
 // else Hermes' own root profile (`default`). No bot or model name is fixed in the plugin.
@@ -563,6 +576,32 @@ export const MESSAGES = {
     'view.delete': 'Delete view {name}',
     'view.deleteTitle': 'Delete view',
     // settings
+    "integration.kanban": "Kanban integration",
+    "integration.bot": "Coordinator role",
+    "integration.kanban.off": "Off (current lookup kept)",
+    "integration.kanban.tracking": "Tracking — visibility only",
+    "integration.kanban.full": "Full — source of truth",
+    "integration.bot.off": "Off — direct CLI chat",
+    "integration.bot.thin": "Thin — intake and output only",
+    "integration.bot.full": "Full — current coordinator",
+    "integration.kanbanReview": "Change review or completion on the linked Kanban card.",
+    "integration.offNote": "Messages go directly to the project’s external engine. Choose an enabled CLI engine; Hermes Native cannot provide this mode.",
+    "integration.policy": "Project integration policy — {kanban} {bot}",
+    "integration.policy.kanban.off": "Kanban: off; keep the existing read-only lookup of cited cards, with no added automation.",
+    "integration.policy.kanban.tracking": "Kanban: tracking; parked visibility cards receive status and result comments, never dispatch work.",
+    "integration.policy.kanban.full": "Kanban: full; promote the linked card in Kanban to authorize execution. Results return to review; Kanban owns acceptance.",
+    "integration.policy.bot.off": "Bot mode: off; the project chat runs directly on its external engine, without a Hermes coordinator session.",
+    "integration.policy.bot.thin": "Bot mode: thin; the coordinator only handles intake and output, delegates execution to threads and never writes code itself.",
+    "integration.policy.bot.full": "Bot mode: full; the coordinator keeps its current role, including coding when appropriate.",
+    "integration.stopPending": "This Native turn is stopping. Wait for confirmation before sending more work.",
+    "integration.nativeBlocked": "This project mode does not permit an unrestricted Hermes coordinator session.",
+    "integration.chooseEngine": "Direct chat requires an external project engine. Choose Claude Code, Codex or another enabled CLI engine in project settings.",
+    "integration.textOnly": "Direct chat currently accepts text only. Attachments were not sent.",
+    "integration.tooLong": "The message exceeds the direct engine limit of 8000 characters.",
+    "integration.queueFull": "Five messages are already queued. Wait before sending another.",
+    "integration.waitCard": "Kanban card: {id}. In full mode, promote it in Kanban before execution; acceptance stays in Kanban.",
+    "integration.newDirect": "New direct conversation (history kept)",
+    "integration.directHint": "Direct chat with the project engine. Existing Hermes conversations are preserved.",
     'settings.title': 'Project settings',
     'settings.close': 'Close settings',
     'settings.sections': 'Settings sections',
@@ -596,6 +635,7 @@ export const MESSAGES = {
     'import.shown': 'Imported session: {title} ({n} messages)',
     'import.prompt': 'The person brings the work of an existing Hermes session into this project: « {title} » ({n} messages, transcript below, most recent last). Pick up where it left off: sum up in 3 to 5 lines where it stands, then give setup recommendations — what to keep in the project instructions or memory (hermes-memory blocks) and the threads to start, as hermes-suggest blocks. Do not start a thread before the person agrees.',
     'import.withSession': 'Then bring in an existing Hermes session',
+    'gallery.noReadyCli': 'No enabled CLI engine is ready. Choose the thin or full coordinator role to use Hermes Native, or install/sign in to a CLI under Settings → Harnesses.',
     'gallery.engine': 'Engine',
     'pe.backendOld': 'The plugin server on the host is version {host}, this window is {app}: engines enabled on the host may not show here. Update the plugin on the host and restart its gateway.',
     'gallery.engineHint': 'Every thread of the project runs on this engine. You can change it later in the project settings (new threads only).',
@@ -1626,6 +1666,32 @@ export const MESSAGES = {
     'view.tab': 'Vue',
     'view.delete': 'Supprimer la vue {name}',
     'view.deleteTitle': 'Supprimer la vue',
+    "integration.kanban": "Intégration Kanban",
+    "integration.bot": "Rôle du coordinateur",
+    "integration.kanban.off": "Désactivée (lookup actuel conservé)",
+    "integration.kanban.tracking": "Suivi — visibilité seulement",
+    "integration.kanban.full": "Complète — source de vérité",
+    "integration.bot.off": "Désactivé — chat CLI direct",
+    "integration.bot.thin": "Mince — intake et sortie seulement",
+    "integration.bot.full": "Complet — coordinateur actuel",
+    "integration.kanbanReview": "Changez la revue ou la clôture sur la carte Kanban liée.",
+    "integration.offNote": "Les messages vont directement au moteur externe du projet. Choisissez un moteur CLI activé; Hermes Native ne permet pas ce mode.",
+    "integration.policy": "Politique d’intégration du projet — {kanban} {bot}",
+    "integration.policy.kanban.off": "Kanban : désactivé; conserver le lookup actuel en lecture seule des cartes citées, sans automatisation ajoutée.",
+    "integration.policy.kanban.tracking": "Kanban : suivi; des cartes de visibilité restent garées et reçoivent les états et résultats en commentaires, sans dispatch.",
+    "integration.policy.kanban.full": "Kanban : complet; promouvoir la carte liée dans le Kanban autorise l’exécution. Les résultats reviennent en revue; le Kanban décide de l’acceptation.",
+    "integration.policy.bot.off": "Bot mode : désactivé; le chat du projet passe directement au moteur externe, sans session coordinateur Hermes.",
+    "integration.policy.bot.thin": "Bot mode : mince; le coordinateur fait seulement l’intake et la sortie, délègue l’exécution aux fils et n’écrit jamais de code lui-même.",
+    "integration.policy.bot.full": "Bot mode : complet; le coordinateur conserve son rôle actuel, y compris le code lorsque pertinent.",
+    "integration.stopPending": "L’arrêt de ce tour Native est en attente. Attendez sa confirmation avant d’envoyer du travail.",
+    "integration.nativeBlocked": "Ce mode du projet ne permet pas de session coordinateur Hermes sans restriction.",
+    "integration.chooseEngine": "Le chat direct exige un moteur externe. Choisissez Claude Code, Codex ou un autre moteur CLI activé dans les réglages du projet.",
+    "integration.textOnly": "Le chat direct accepte actuellement le texte seulement. Les pièces jointes n’ont pas été envoyées.",
+    "integration.tooLong": "Le message dépasse la limite de 8000 caractères du moteur direct.",
+    "integration.queueFull": "Cinq messages attendent déjà. Attendez avant d’en envoyer un autre.",
+    "integration.waitCard": "Carte Kanban : {id}. En mode complet, la promouvoir dans le Kanban avant exécution; l’acceptation reste dans le Kanban.",
+    "integration.newDirect": "Nouvelle conversation directe (historique conservé)",
+    "integration.directHint": "Chat direct avec le moteur du projet. Les conversations Hermes existantes sont conservées.",
     'settings.title': 'Réglages du projet',
     'settings.close': 'Fermer les réglages',
     'settings.sections': 'Sections des réglages',
@@ -1659,6 +1725,7 @@ export const MESSAGES = {
     'import.shown': 'Session importée : {title} ({n} messages)',
     'import.prompt': 'La personne amène dans ce projet le travail d’une session Hermes existante : « {title} » ({n} messages, transcription ci-dessous, la plus récente en dernier). Reprends là où elle s’est arrêtée : résume en 3 à 5 lignes où elle en est, puis donne des recommandations de mise en place — ce qu’il faut garder dans les instructions ou la mémoire du projet (blocs hermes-memory) et les fils à lancer, en blocs hermes-suggest. Ne lance aucun fil avant l’accord de la personne.',
     'import.withSession': 'Puis y amener une session Hermes existante',
+    'gallery.noReadyCli': 'Aucun moteur CLI activé n’est prêt. Choisissez le rôle coordinateur thin (mince) ou full (complet) pour utiliser Hermes Native, ou installez/connectez un CLI dans Réglages → Moteurs.',
     'gallery.engine': 'Moteur',
     'pe.backendOld': 'Le serveur du plugin sur l’hôte est en {host}, cette fenêtre en {app} : les moteurs activés sur l’hôte peuvent ne pas apparaître ici. Mets à jour le plugin sur l’hôte et redémarre son gateway.',
     'gallery.engineHint': 'Chaque fil du projet tourne sur ce moteur. Tu pourras le changer plus tard dans les réglages du projet (nouveaux fils seulement).',
@@ -2982,6 +3049,25 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     const routes = await h.profileRoutes();
     live();
     if (routes.filter(r => sameRoute(r, route)).length !== 1) throw Error(t('err.routeMissing'));
+    if (method === 'prompt.submit' || method === 'session.steer') {
+      // Read authority at the send boundary, including retries. Do not adopt this
+      // snapshot into the write cache: its revision must stay paired with its data.
+      // shortcut: fenêtre de course résiduelle entre lecture et envoi, non fermée côté client ; upgrade = vérification atomique serveur, hors périmètre
+      // This is not atomic with the gateway RPC; a writer can still race the send.
+      try {
+        const key = Object.keys(state.views).find(k => state.views[k].runtime === params.session_id);
+        const inv = await rest('/projects/' + projectId);
+        live();
+        const project = JSON.parse(inv.files?.['project.json']?.text || 'null');
+        if (project?.id !== projectId) throw Error(t('err.unexpectedProjectJson'));
+        const rec = key === 'main' ? project.main : project.threads?.[key];
+        if (!rec || rec.session_id !== state.views[key]?.stored) throw Error(t('err.idChanged'));
+        if (rec.integration_stop?.state === 'pending') throw Error(t('integration.stopPending'));
+      } catch (e) {
+        e.code = 'nativeSendRefused'; // No request was emitted; do not mark an uncertain admission.
+        throw e;
+      }
+    }
     const out = await h.requestProfile(route, method, {...params, profile: route.targetProfile});
     live();
     return out;
@@ -3018,6 +3104,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     return state.views[key];
   }
   async function refresh(key, full = true) {
+    if (key === 'main' && projectSettings(state.project).bot_mode === 'off') throw Error(t('integration.nativeBlocked'));
     const rec = record(key);
     if (!rec?.session_id) throw Error(t('err.noDurable'));
     let route;
@@ -3084,6 +3171,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         if (externalEngines().length) extra += '\n' + coordinatorEngines(state.project, state.availableBots?.length ? state.availableBots : (state.project?.bots || []), coordinatorBot());
       }
       extra += '\n' + t('prompt.threadActions');
+      const integration = projectIntegrationPolicy(state.project);
+      if (integration) extra += '\n' + integration;
     } else extra = '\n\n' + t('prompt.threadStatus');
     extra += '\n\n' + autonomyPolicy(state.project);
     const mem = memoryItems(state.files['MEMORY.md']?.text);
@@ -3133,6 +3222,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   }
 
   async function createSession(key, bot, title) {
+    if (key === 'main' && projectSettings(state.project).bot_mode === 'off') throw Error(t('integration.nativeBlocked'));
     const route = await routeFor(bot);
     await retain(route);
     const request_id = id(), cwd = workRoot();
@@ -3190,6 +3280,11 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   const supervisorTurn = r => Number.isInteger(r?.relaunch_seq) || typeof r?.relaunched_at === 'number';
   async function submit(key, text, attachments, uploads = [], opts = {}) {
     if (state.project?.paused) throw Error(t('err.paused'));
+    if (projectSettings(state.project).kanban_integration !== 'off' || record(key)?.integration_stop) {
+      const prepared = await rest('/projects/' + projectId + '/integration/' + key + '/prepare', {method: 'POST', body: {text}});
+      await reloadFiles(); state.project = normalize(parseProject()); emit();
+      if (!prepared.allowed) throw Error(t('integration.waitCard', {id: prepared.kanban?.id || prepared.error || '?'}));
+    }
     const v = await refresh(key, false), rec = record(key);
     if (supervisorTurn(rec) || v.running || h.state.busyBySession.get()[v.runtime]) throw Error(t('err.turnRunning'));
     // Persist the origin only once we know this session is idle. A personal turn
@@ -3209,7 +3304,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     let full, sha;
     try { ({text: full, sha} = await compose(key, body, attachments)); } catch (e) { await undo(); throw e; }
     const images = uploads.filter(u => u.kind === 'image').map(u => ({name: u.name, src: u.dataUrl}));
-    v.messages = [...v.messages, {role: 'user', content: opts.display || full, ...(images.length ? {images} : null)}];
+    const optimistic = {role: 'user', content: opts.display || full, ...(images.length ? {images} : null)};
+    v.messages = [...v.messages, optimistic];
     v.running = true; v.live = ''; v.error = '';
     emit();
     try {
@@ -3228,13 +3324,19 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         }
       } else v.receipt = await rpc(route, 'prompt.submit', params);
     } catch (e) {
+      if (e.code === 'nativeSendRefused') {
+        v.running = false; v.uncertain = false; v.error = e.message;
+        v.messages = v.messages.filter(m => m !== optimistic);
+        await undo(); emit();
+        throw e;
+      }
       v.running = false; v.uncertain = true;
       await undo();
       await update(p => { const r = key === 'main' ? p.main : p.threads[key]; r.status = 'uncertain_submission'; }).catch(() => {});
       throw Error(t('err.sendUnconfirmed', {reason: e.message || e}));
     }
     await update(p => { const r = key === 'main' ? p.main : p.threads[key]; const sent = r.context_sha !== sha || (key === 'main' && (r.ctx_turns || 0) >= CONTEXT_EVERY);
-      r.status = 'active'; r.context_sha = sha; r.updated_at = now(); if (key !== 'main' && ['resolved', 'awaiting_input', 'blocked'].includes(r.review)) r.review = ''; if (key === 'main') r.ctx_turns = sent ? 0 : (r.ctx_turns || 0) + 1; });
+      r.status = 'active'; if (r.kanban?.claim) r.kanban.seen_active = true; r.context_sha = sha; r.updated_at = now(); if (key !== 'main' && ['resolved', 'awaiting_input', 'blocked'].includes(r.review)) r.review = ''; if (key === 'main') r.ctx_turns = sent ? 0 : (r.ctx_turns || 0) + 1; });
     return v.receipt;
   }
 
@@ -3277,6 +3379,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   };
   const saveReports = list => { reportsMem = list.slice(-10); ctx.storage?.set?.(reportsKey(), reportsMem); };
   function queueReport(entry) {
+    if (record(entry.key)?.integration_stop) return;
     saveReports([...loadReports().filter(r => !(r.key === entry.key && (entry.turn ? r.turn === entry.turn : !r.turn && r.text === entry.text))), {...entry, text: String(entry.text || '').slice(0, REPORT_MAX + 200), at: now()}]);
     state.reportsPending = loadReports().length;
   }
@@ -3284,7 +3387,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   // while this project was not on screen — Desktop closed, another page — gets its real final state
   // and, if the coordinator delegated that turn, its report. Read-only on the sessions.
   async function reconcileThreads() {
-    const keys = Object.entries(state.project?.threads || {}).filter(([, r]) => r && r.session_id && !supervisorTurn(r) && (r.report_pending || ['creating', 'active'].includes(r.status))).map(([k]) => k);
+    const keys = Object.entries(state.project?.threads || {}).filter(([, r]) => r && r.session_id && !r.integration_stop && !supervisorTurn(r) && (r.report_pending || ['creating', 'active'].includes(r.status))).map(([k]) => k);
     for (const key of keys) {
       if (disposed) return;
       let v;
@@ -3303,8 +3406,10 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         if (['creating', 'active'].includes(r.status)) r.status = 'idle';
         rememberSummary(r, finalText, delegated);
         r.deliverables = extractDeliverables(finalText);
-        const rv = reviewAfterTurn(r.review, finalText);
-        if (rv) r.review = rv; else delete r.review;
+        if (projectSettings(p).kanban_integration !== 'full') {
+          const rv = reviewAfterTurn(r.review, finalText);
+          if (rv) r.review = rv; else delete r.review;
+        }
         r.updated_at = now(); r.unread = !v.focused;
         delete r.report_pending;
         settled = true;
@@ -3398,7 +3503,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     });
   }
   async function delegateOne(d) {
-    if (disposed || !state.project) return;
+    if (disposed || !state.project || projectSettings(state.project).bot_mode === 'off') return;
     if (state.project.paused) throw Error(t('err.paused'));     // directive not marked done: it can run after resume
     const ref = delegationRef(d);
     if (doneRefs().includes(ref)) return;                     // already run (here, before a reload, or by the Desktop-closed job)
@@ -3565,11 +3670,18 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     }).catch(() => {});
   }
 
-  const onEvent = ctx.onEvent('*', ev => {
+  const onEvent = ctx.onEvent('*', async ev => {
     if (disposed || ev?.replayed || !state.project) return;
     const key = Object.keys(state.views).find(k => state.views[k].runtime && state.views[k].runtime === ev.session_id);
-    if (!key) return;
+    if (!key || (key === 'main' && projectSettings(state.project).bot_mode === 'off')) return;
+    if (ev.type === 'message.complete' && projectSettings(state.project).kanban_integration === 'full') {
+      try { await reloadProject(); } catch { return; }
+    }
     const rec = record(key);
+    if (rec?.integration_stop) { // The supervisor fenced this turn; discard its result, but settle the spinner.
+      if (ev.type === 'message.complete') { state.views[key].running = false; state.views[key].live = ''; emit(); }
+      return;
+    }
     const evRoute = liveRoute(rec?.route);
     if (evRoute && ev.profile && ![evRoute.profile, evRoute.targetProfile, rec.route.profile, rec.route.targetProfile].includes(ev.profile)) return;
     if (Number.isInteger(ev.seq)) {
@@ -3608,7 +3720,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const limited = failed && state.project?.auto_resume !== false && isLimitError(p.error || finalText);
       update(r => {
         const t = key === 'main' ? r.main : r.threads[key];
-        if (!t || supervisorTurn(t)) return;
+        if (!t || t.integration_stop || supervisorTurn(t)) return;
         t.status = status;
         t.updated_at = now();
         if (key !== 'main') t.unread = !v.focused;
@@ -3616,8 +3728,10 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         if (finalText && !failed && key !== 'main') {
           rememberSummary(t, finalText, rec?.report_pending === true);
           t.deliverables = extractDeliverables(finalText);
-          const rv = reviewAfterTurn(t.review, finalText);
-          if (rv) t.review = rv; else delete t.review;
+          if (projectSettings(r).kanban_integration !== 'full') {
+            const rv = reviewAfterTurn(t.review, finalText);
+            if (rv) t.review = rv; else delete t.review;
+          }
         }
         if (limited) { const tries = t.limit?.tries || 0; if (tries < LIMIT_TRIES) t.limit = {at: now(), tries, reason: String(p.error || '').slice(0, 200)}; else delete t.limit; }
         else if (!failed && !interrupted) delete t.limit;
@@ -3787,6 +3901,37 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     return handle(d);
   }
 
+  async function queueDirect(text, target) {
+    if (state.project?.paused) throw Error(t('err.paused'));
+    const task = String(text || '').trim();
+    if (!task) throw Error(t('err.emptyMessage'));
+    if (task.length > 8000) throw Error(t('integration.tooLong'));
+    const engine = target ? record(target)?.harness : projectEngine(state.project)[0];
+    if (!engine || engine === NATIVE_HARNESS) throw Error(t('integration.chooseEngine'));
+    const ref = 'person-' + id();
+    await update(p => {
+      let key = target || p.direct_thread;
+      let rec = p.threads?.[key];
+      // An engine change creates a new direct conversation, keeps all previous history.
+      if (!rec?.direct_chat || rec.harness !== engine) {
+        key = 'thread-' + id();
+        if (!THREAD_KEY.test(key)) throw Error(t('err.badThreadId'));
+        if (Object.keys(p.threads || {}).length >= MAX_THREADS) throw Error(t('err.threadLimit', {n: MAX_THREADS}));
+        const opts = p.defaults?.harness_options?.[engine] || {};
+        rec = {direct_chat: true, session_id: null, bot: coordinatorBot(), harness: engine,
+          harness_model: opts.model || '', harness_effort: opts.effort || '', status: 'creating',
+          title: summarize(task, 60), cwd: workRoot(), report_pending: false,
+          created_at: now(), updated_at: now()};
+        p.threads[key] = rec; p.direct_thread = key;
+      }
+      const q = rec.pending_followups || [];
+      if (q.length >= 5) throw Error(t('integration.queueFull'));
+      rec.pending_followups = [...q, {ref, task, from: 'person', at: now()}];
+      rec.report_pending = false;
+    });
+    kickSupervisor(); emit(); return ref;
+  }
+
   const api = {
     // Cartes du Kanban natif citées par un fil, par id exact, en LECTURE SEULE (route backend qui ouvre
     // les bases du Kanban en mode=ro). { available, tasks:[{id,title,status,assignee,branch_name,board}] }.
@@ -3804,7 +3949,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     // While the supervisor owns a relaunch or an external run: reread project.json only (never CONTEXT/MEMORY, which an
     // editor may hold), in the write queue, so the run, its state and its result show within seconds.
     pollExternal: () => {
-      const watched = r => supervisorTurn(r) || (isExternal(r) && (r.report_pending || ['creating','active'].includes(r.status) || r.pending_followups?.length));
+      const watched = r => supervisorTurn(r) || !!r.integration_pending || (!!r.kanban && ['creating','active'].includes(r.status)) || (isExternal(r) && (r.report_pending || ['creating','active'].includes(r.status) || r.pending_followups?.length));
       const keys = Object.keys(state.project?.threads || {}).filter(k => record(k) && watched(record(k)));
       if (disposed || !qualified || !keys.length) return Promise.resolve(false);
       const run = queue.then(async () => {
@@ -3839,6 +3984,10 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const task = String(text || '').trim().slice(0, 8000);
       if (!task) return false;
       const rec0 = record(key);
+      if (rec0?.direct_chat) {
+        if (projectSettings(state.project).bot_mode !== 'off') throw Error(t('integration.nativeBlocked'));
+        return queueDirect(text, key);
+      }
       if (!rec0 || !isExternal(rec0)) throw Error(t('ext.notExternal'));
       if (!rec0.harness_session?.session_id) throw Error(t('ext.noSessionYet'));
       const ref = 'person-' + id();
@@ -3967,6 +4116,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     // conversation that cannot be resumed from this connection is replaced by a new one (the old one
     // stays in Hermes, its id kept in previous_mains). The original project stays locked on its bot.
     openMain: () => guard('main', async () => {
+      if (projectSettings(state.project).bot_mode === 'off') { state.mainError = ''; return null; }
       state.mainError = ''; state.coordNotice = '';
       try {
         let want = coordinatorBot();
@@ -3996,6 +4146,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     // turn, then a NEW coordinator conversation; the old one is detached (kept in previous_mains and in
     // Hermes Chats), threads are untouched. Its first turn gets the context and the threads snapshot.
     async restartMain() {
+      if (projectSettings(state.project).bot_mode === 'off') { await update(p => { delete p.direct_thread; }); emit(); return ''; }
       if (state.project?.main?.session_id && state.views.main?.running) { try { await api.interrupt('main'); } catch { /* already ended */ } }
       for (let i = 0; state.busy.main && i < 30; i++) await new Promise(r => setTimeout(r, 100));
       await api.recreateMain();
@@ -4022,12 +4173,33 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const key = 'thread-' + id();
       if (!THREAD_KEY.test(key)) throw Error(t('err.badThreadId'));
       const name = (title || summarize(text, 60) || t('thread.newTitle')).trim();
+      if (projectSettings(state.project).kanban_integration === 'full') {
+        // The existing supervisor opens native sessions after claiming their card.
+        let task = '';
+        for (const a of attachments || []) {
+          const f = await ctx.files.readText(a.folder, a.path);
+          if (!f?.ok) throw Error(t('err.fileUnreadable', {path: a.path, reason: f?.message || f?.error}));
+          if (f.text.length > 200000) throw Error(t('err.fileTooLarge', {path: a.path}));
+          task += t('prompt.fileOpen') + a.path + ']\n' + f.text + '\n' + t('prompt.fileClose') + '\n\n';
+        }
+        task += text;
+        await update(p => { p.threads[key] = {session_id: null, bot, harness: NATIVE_HARNESS,
+          status: 'creating', title: name, summary: '', cwd: workRoot(), created_at: now(), updated_at: now(),
+          created_by: 'desktop', native_model: p.thread_model || '', native_provider: p.thread_provider || '', integration_task: text, integration_pending: {task}, report_pending: !!opts?.fromCoordinator}; });
+        await rest('/projects/' + projectId + '/integration/' + key + '/prepare', {method: 'POST', body: {text}});
+        await reloadFiles(); state.project = normalize(parseProject()); kickSupervisor(); emit();
+        return key;
+      }
       await createSession(key, bot, name);
       state.views[key].focused = true;
       if (text.trim()) await submit(key, text, attachments, [], opts);
       return key;
     }),
     send: (key, text, attachments, uploads, opts) => guard(key, async () => {
+      if (key === 'main' && projectSettings(state.project).bot_mode === 'off') {
+        if (uploads?.length || attachments?.length) throw Error(t('integration.textOnly'));
+        return queueDirect(text);
+      }
       const ups = Array.isArray(uploads) ? uploads : [];
       if (!text.trim() && !ups.length) throw Error(t('err.emptyMessage'));
       if (ups.length > UPLOAD_MAX_COUNT) throw Error(t('composer.tooMany', {n: UPLOAD_MAX_COUNT}));
@@ -4041,6 +4213,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     instruct: (key, text) => guard(key, async () => {
       if (key === 'main') throw Error(t('err.instructThreadOnly'));
       if (!text.trim()) throw Error(t('err.emptyInstruction'));
+      if (record(key)?.integration_stop?.state === 'pending') throw Error(t('integration.stopPending'));
       const v = await refresh(key, false), rec = record(key);
       if (v.running || h.state.busyBySession.get()[v.runtime]) {
         const route = await routeFor(rec.bot, rec.route);
@@ -4056,6 +4229,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       return v.steer;
     }),
     setReview: (key, review) => guard(key, async () => {
+      if (projectSettings(state.project).kanban_integration === 'full') throw Error(t('integration.kanbanReview'));
       if (key === 'main' || !['', 'awaiting_input', 'blocked', 'ready_review', 'resolved'].includes(review))
         throw Error(t('err.badReview'));
       await update(p => { const r = p.threads[key]; if (!r) throw Error(t('err.threadMissing')); r.review = review; if (review === 'resolved') delete r.limit; });
@@ -4147,8 +4321,9 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     // sent; on a failed send it stays queued and is retried on the next pass. Returns 1 when moved.
     // Thread reports: ONE pending update goes into the coordinator conversation when it is idle (the
     // next waits for the coordinator's turn to end). Removed once sent; kept on a failed send.
-    catchUpDelegations: () => catchUpDelegations().catch(() => {}),
+    catchUpDelegations: () => projectSettings(state.project).bot_mode !== 'off' ? catchUpDelegations().catch(() => {}) : Promise.resolve(),
     async drainReports() {
+      if (projectSettings(state.project).bot_mode === 'off') return 0;
       if (disposed || !state.project || state.project.paused) return 0;
       let main = state.views.main;
       if (!state.project.main?.session_id || !main || main.running || state.busy.main) return 0;
@@ -4162,6 +4337,10 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       if (takeReceipt(main)) {
         await api.send('main', t('report.clarify'), [], [], {auto: true});
         return 1;
+      }
+      if (projectSettings(state.project).kanban_integration === 'full') {
+        await reloadProject();
+        saveReports(loadReports().filter(r => !record(r.key)?.integration_stop));
       }
       const list = loadReports();
       state.reportsPending = list.length;
@@ -4184,6 +4363,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       return 1;
     },
     async drainInbox() {
+      if (projectSettings(state.project).bot_mode === 'off') return 0;
       if (disposed || !state.project || state.project.paused || !state.backend?.inbox_enabled) return 0;
       if (await api.settleInbox()) return 0;
       const main = state.views.main;
@@ -4384,6 +4564,10 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     async saveHarnessPolicy(policy) {
       const clean = cleanHarnessPolicy(policy);
       await update(p => {
+        if (policy && 'settings' in policy) {
+          const raw = p.settings && typeof p.settings === 'object' && !Array.isArray(p.settings) ? p.settings : {};
+          p.settings = {...raw, ...projectSettings({settings: policy.settings})};
+        }
         const access = {...(p.access && typeof p.access === 'object' ? p.access : {})};
         // One engine per project: the old allow-list is left as it is (rollback) unless a caller sets it.
         if (policy && 'allowed' in policy) { if (clean.allowed === null) delete access.harnesses; else access.harnesses = clean.allowed; }
@@ -6290,6 +6474,8 @@ export function SettingsEngines({ctx, p, setNotice}) {
   const enabled = SETTINGS.harnesses?.enabled || [NATIVE_HARNESS];
   const current = projectEngine(project)[0];
   const [def, setDef] = useState(current);
+  const [integration, setIntegration] = useState(() => projectSettings(project));
+  const [integrationDirty, setIntegrationDirty] = useState(false);
   const [sec, setSec] = useState(() => Object.fromEntries(Object.keys(PROJECT_SECURITY).filter(k => k !== 'on_unavailable').map(k => [k, project.security?.[k] || ''])));
   const [saved, setSaved] = useState(''), [error, setError] = useState('');
   const choices = [...new Set([NATIVE_HARNESS, ...enabled, current])];
@@ -6309,6 +6495,7 @@ export function SettingsEngines({ctx, p, setNotice}) {
     setError('');
     try {
       await p.saveHarnessPolicy({default: def === NATIVE_HARNESS ? '' : def, security: sec,
+        ...(integrationDirty ? {settings: integration} : {}),
         ...(def !== NATIVE_HARNESS ? {options: {harness: def, model: cur.model, effort: cur.effort}} : {})});
       setSaved(t('saved'));
     } catch (e) { setError(e.message || String(e)); }
@@ -6339,6 +6526,12 @@ export function SettingsEngines({ctx, p, setNotice}) {
     // Agents exist only for Hermes Native: with an external engine every thread runs in the
     // coordinator's name, so there is nothing to choose (the list is kept for a return to Native).
     jsx(SettingsAgents, {p, setNotice, embedded: true, engine: def}),
+    ...[['kanban_integration', 'kanban', ['off', 'tracking', 'full']], ['bot_mode', 'bot', ['off', 'thin', 'full']]].map(([key, label, values]) =>
+      jsxs('label', {style: S.field, children: [jsx('span', {children: t('integration.' + label)}),
+        jsx(Choice, {'aria-label': t('integration.' + label), value: integration[key], onChange: e => {
+          setSaved(''); setIntegrationDirty(true); setIntegration(x => ({...x, [key]: e.target.value}));
+        }, children: values.map(value => jsx('option', {value, children: t('integration.' + label + '.' + value)}, value))})]}, key)),
+    integration.bot_mode === 'off' ? jsx('p', {'data-testid': 'integration-off-note', style: {...S.small, ...S.muted, margin: 0}, children: t('integration.offNote')}) : null,
     jsxs('section', {'aria-label': t('pe.security'), style: {...S.col, gap: 8}, children: [
       jsx(SectionLabel, {style: {padding: '4px 0'}, children: t('pe.security')}),
       seg('permission', t('pe.permission')), seg('network', t('pe.network')), seg('data', t('pe.data')), seg('approvals', t('pe.approvals')),
@@ -6749,7 +6942,7 @@ export function CoordinatorBotPicker({p, setNotice}) {
 // supervisor keeps. Follow-ups go through the coordinator (same chantier → same provider session).
 const RUN_STATES = ['queued', 'starting', 'running', 'finishing', 'completed', 'failed', 'canceled', 'interrupted', 'blocked_auth', 'blocked_quota', 'harness_unavailable', 'unknown'];
 const DECLARED_TONE = {done: 'muted', waiting: 'warn', blocked: 'bad', review: 'good'};
-export function ExternalThreadView({p, k, onBack, setNotice}) {
+export function ExternalThreadView({p, k, onBack, setNotice, direct = false}) {
   const rec = p.record(k);
   const [run, setRun] = useState(null);
   const [tick, setTick] = useState(0);
@@ -6775,7 +6968,7 @@ export function ExternalThreadView({p, k, onBack, setNotice}) {
   const declared = parseThreadStatus(raw), shown = stripDelegations(raw);
   return jsxs('div', {'data-testid': 'external-thread', style: {...S.col, flex: 1, overflow: 'auto'}, children: [
     jsxs('div', {style: {...S.bar, padding: '6px 8px'}, children: [
-      jsx(Ghost, {icon: 'arrow-left', label: t('thread.back'), onClick: onBack}),
+      direct ? null : jsx(Ghost, {icon: 'arrow-left', label: t('thread.back'), onClick: onBack}),
       jsxs('div', {style: {...S.col, flex: 1}, children: [
         jsx('strong', {style: {fontSize: 13, fontWeight: 600}, children: rec?.title || t('row.thread')}),
         jsx('span', {style: {...S.small, ...S.muted}, children: [botLabel(rec?.bot), engineLabel(rec?.harness), run?.model, statusLabel(rec?.review || rec?.status)].filter(Boolean).join(' · ')})
@@ -6791,13 +6984,15 @@ export function ExternalThreadView({p, k, onBack, setNotice}) {
       declared ? jsxs('div', {'data-testid': 'run-declared', style: {display: 'flex', gap: 4, alignItems: 'flex-start'}, children: [
         jsx(Dot, {tone: DECLARED_TONE[declared.state], title: t('ext.decl.' + declared.state)}),
         jsx('span', {children: declared.note ? t('ext.declared', {state: t('ext.decl.' + declared.state), note: declared.note}) : t('ext.decl.' + declared.state)})]}) : null,
+      rec?.integration_error ? jsx('div', {role: 'alert', children: rec.integration_error}) : null,
+      rec?.kanban?.id ? jsx('div', {children: t('integration.waitCard', {id: rec.kanban.id})}) : null,
       shown ? jsx('div', {'data-testid': 'run-result', children: jsx(Markdown, {text: shown})}) : null,
       ...(rec?.pending_followups || []).filter(x => x && typeof x.task === 'string').map((x, i) =>
         jsxs('div', {'data-testid': 'ext-queued', style: {...S.muted, whiteSpace: 'pre-wrap', borderLeft: '2px solid var(--ui-stroke-secondary)', paddingLeft: 8}, children: [
           jsx('div', {style: S.caption, children: x.from === 'person' ? t('ext.queuedYou') : t('ext.queuedCoord')}), x.task]}, x.ref || i)),
       rec?.harness_session?.session_id || rec?.status === 'creating' ? null : jsx('div', {style: S.muted, children: t('ext.followUp')})
     ]}),
-    rec?.harness_session?.session_id ? jsx(ExternalInput, {p, k, engine: engineLabel(rec?.harness), busy: rec?.status === 'active', setNotice}) : null
+    !direct && rec?.harness_session?.session_id ? jsx(ExternalInput, {p, k, engine: engineLabel(rec?.harness), busy: rec?.status === 'active', setNotice}) : null
   ]});
 }
 // Saisie directe d'un fil externe : honnête sur le délai (la tâche de fond prend la consigne à son
@@ -6914,7 +7109,7 @@ export function threadWork(rec, view, project, extraKanban = []) {
   // que le coordinateur a mises dans le bloc qui délègue à ce fil. Une carte simplement mentionnée en
   // passant dans la conversation n'est PAS rattachée (sinon la session partagée en cite des dizaines).
   for (const m of String(asks[0] || '').matchAll(KANBAN_ID_RE)) if (!kanban.includes(m[0])) kanban.push(m[0]);
-  for (const id of extraKanban || []) if (/^t_[0-9a-f]{8}$/.test(id) && !kanban.includes(id)) kanban.push(id);
+  for (const id of [rec?.kanban?.id, ...(extraKanban || [])]) if (/^t_[0-9a-f]{8}$/.test(id) && !kanban.includes(id)) kanban.push(id);
   return {prs: prs.slice(0, WORK_MAX), branches: branches.slice(0, WORK_MAX), commits: commits.slice(0, WORK_MAX), kanban: kanban.slice(0, 12)};
 }
 // Cartes que le coordinateur cite et fil qui les porte : une carte citée dans le MÊME message qu'un bloc
@@ -7188,6 +7383,18 @@ function ContextPanel({ctx, p, attachments, onAttach, setNotice, onOpenThread}) 
   ]});
 }
 
+export function DirectProjectChat({p, setNotice}) {
+  const key = p.state.project?.direct_thread;
+  return jsxs('div', {style: {...S.col, flex: 1, minHeight: 0}, 'data-testid': 'direct-project-chat', children: [
+    key ? jsx(Button, {onClick: () => p.restartMain().catch(e => setNotice(e.message)), children: t('integration.newDirect')}) : null,
+    key ? jsx(ExternalThreadView, {p, k: key, setNotice, direct: true}) : null,
+    jsx('p', {style: S.small, children: t('integration.directHint')}),
+    jsx(Composer, {placeholder: t('ext.inputPlaceholder', {engine: engineLabel(projectEngine(p.state.project)[0])}),
+      disabled: p.state.project?.paused, attachments: [],
+      onSend: async (text, uploads) => { try { await p.send('main', text, [], uploads); return true; } catch(e) { setNotice(e.message); return false; } }})
+  ]});
+}
+
 function ProjectView({ctx, p, onBack}) {
   const [, paint] = useState(0);
   const [panel, setPanel] = useState(() => appearance(ctx).panel);
@@ -7267,12 +7474,14 @@ function ProjectView({ctx, p, onBack}) {
         onClick: () => { const r = setProjectPinned(ctx, host, {id: pid, name: pname, session: mainSession}, !on); setNotice(r === 'pending' ? t('pin.pending', {coord: p.coordinatorLabel}) : r === 'unsupported' ? t('pin.unsupported') : ''); }}); })() : null,
       jsx('span', {style: {flex: 1}}),
       main && !st.project?.paused ? jsx(Ghost, {icon: 'cloud-download', label: t('import.button'), onClick: () => setImporting(true), children: t('import.button')}) : null,
-      main || st.mainError ? jsx(CoordinatorBotPicker, {p, setNotice}) : null,
+      projectSettings(st.project).bot_mode !== 'off' && (main || st.mainError) ? jsx(CoordinatorBotPicker, {p, setNotice}) : null,
       panel ? null : jsx(Ghost, {icon: 'layout-sidebar-right', onClick: () => showPanel(true), children: [t('page.threadsContext'), waiting ? jsx(Tag, {variant: 'solid', children: waiting}) : null]})
     ]}),
     notice ? jsxs('div', {role: 'alert', style: {padding: '4px 8px 4px 14px', ...S.small, display: 'flex', gap: 8, alignItems: 'center', color: 'var(--ui-text-secondary)', background: 'color-mix(in srgb, var(--ui-yellow) 10%, transparent)', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [jsx(Icon, {name: 'warning', style: {color: 'var(--ui-yellow)'}}), jsx('span', {style: {flex: 1}, children: notice}), jsx(Ghost, {icon: 'close', label: t('close'), onClick: () => setNotice('')})]}) : null,
     jsxs('div', {style: {display: 'flex', flex: 1, minHeight: 0}, children: [
       jsxs('section', {ref: mainPane, tabIndex: -1, 'aria-label': master, style: {...S.col, flex: 1, minWidth: 0}, children: [
+        ...(projectSettings(st.project).bot_mode === 'off' ? [jsx(DirectProjectChat, {p, setNotice})] : [
+        st.project?.main?.kanban?.id ? jsx(ThreadKanban, {p, ids: [st.project.main.kanban.id], title: t('kb.coordTitle', {name: master})}) : null,
         Object.keys(st.project?.threads || {}).length ? jsx(ProjectOverview,{p,onOpen:openThread}) : null,
         main ? (() => { const w = coordinatorCardLinks(main, st.project); return w.cards.length ? jsx(ThreadKanban, {p, view: main, project: st.project, ids: w.cards.slice(-12), links: w.links, onOpenThread: openThread, title: t('kb.coordTitle', {name: master}), testid: 'coordinator-kanban'}) : null; })() : null,
         jsx(Transcript, {view: main, name: master, onOpenThread: openThread, project: st.project, empty: main ? t('page.mainEmpty') : st.mainError ? t('page.mainBlocked', {name: master}) : t('page.opening', {name: master}),
@@ -7299,6 +7508,8 @@ function ProjectView({ctx, p, onBack}) {
               const body = reply ? quoteBlock(reply.snippet) + '\n\n' + text : text;
               await p.send('main', body, open ? [] : attachments, uploads); if (!open) setAttachments([]); setReply(null); return true;
             } catch (e) { setNotice(e.message || String(e)); return false; } }})
+
+        ])
       ]}),
       panel ? jsxs('aside', {'aria-label': t('page.threadsContext'), style: {...S.col, position: 'relative', width, maxWidth: '60%', flexShrink: 0, borderLeft: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', background: 'var(--ui-sidebar-surface-background, transparent)'}, children: [
         jsx(ResizeHandle, {width, min: minW, max: maxW, onResize: applyWidth}),
@@ -7356,24 +7567,37 @@ export async function projectsCatalog(ctx) {
   return {canCreate: true, workdir: info.workdir === true, lifecycle: info.lifecycle === true, machine: typeof info.machine === 'string' ? info.machine : '', projects: (rows.projects || []).filter(row => SLUG.test(row.id))};
 }
 
-// Engine of a new project, chosen in the creation form: Hermes Native or an engine enabled in
-// Settings ▸ Harnesses. Empty value = the install default. Changed later in the project settings.
-export function NewProjectEngine({value, onChange, disabled}) {
-  const enabled = (SETTINGS.harnesses?.enabled || [NATIVE_HARNESS]).filter(h => HARNESS_ID.test(h));
-  const def = SETTINGS.harnesses?.default || NATIVE_HARNESS;
-  const choices = [...new Set([NATIVE_HARNESS, ...enabled])];
+// Creation uses the existing detection/auth snapshot, never an automatic Native fallback.
+export function newProjectEngines(registry, botMode = 'off') {
+  const enabled = SETTINGS.harnesses?.enabled || [NATIVE_HARNESS];
+  if (botMode !== 'off') return [...new Set([NATIVE_HARNESS, ...enabled])];
+  return enabled.filter(id => id !== NATIVE_HARNESS && registry?.engines?.some(e =>
+    e.id === id && e.implemented && e.installed === true && e.auth.state === 'ok' && !e.error));
+}
+export function NewProjectEngine({value, onChange, disabled, registry, botMode = 'off'}) {
+  const choices = newProjectEngines(registry, botMode);
+  const selected = value || choices[0] || '';
   return jsxs('div', {style: {...S.col, gap: 4}, children: [
     jsxs('label', {style: S.field, children: [t('gallery.engine'),
-      jsx(Choice, {'aria-label': t('gallery.engine'), 'data-testid': 'new-project-engine', value: value || def, disabled, onChange: e => onChange(e.target.value),
-        children: choices.map(h => jsx('option', {value: h, children: harnessLabel(h)}, h))})]}),
-    jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: choices.length > 1 ? t('gallery.engineHint') : t('gallery.engineOnlyNative')})]});
+      jsx(Choice, {'aria-label': t('gallery.engine'), 'data-testid': 'new-project-engine', value: selected, disabled: disabled || !choices.length, onChange: e => onChange(e.target.value),
+        children: choices.length ? choices.map(h => jsx('option', {value: h, children: harnessLabel(h)}, h)) : jsx('option', {value: '', children: t('gallery.noReadyCli')})})]}),
+    jsx('p', {role: !choices.length ? 'alert' : undefined, style: {...S.small, ...S.muted, margin: 0}, children: !choices.length ? t('gallery.noReadyCli') : t('gallery.engineHint')})]});
 }
-export async function createProject(ctx, name, workdir = '', engine = '') {
+export async function createProject(ctx, name, workdir = '', engine = '', botMode = 'off') {
   name = String(name).trim();
   const id = projectSlug(name);
   if (!id || id === PROJECT_ID || name.length > 120) throw Error(t('err.invalidName'));
   workdir = String(workdir || '').trim();
-  const body = {id, name};
+  if (!['off', 'thin', 'full'].includes(botMode)) throw Error('bot_mode.invalid');
+  if (botMode === 'off') {
+    const registry = normalizeRegistry(await ctx.rest('/harnesses').catch(() => null));
+    const ready = newProjectEngines(registry, botMode);
+    engine = engine || ready[0] || '';
+    if (!ready.includes(engine)) throw Error(t('gallery.noReadyCli'));
+  } else {
+    engine = engine || NATIVE_HARNESS;
+  }
+  const body = {id, name, bot_mode: botMode};
   if (workdir) body.workdir = workdir;
   if (engine && HARNESS_ID.test(engine)) body.engine = engine;
   const receipt = await ctx.rest('/projects', {method: 'POST', body});
@@ -7418,6 +7642,15 @@ function ProjectsPageBody({ctx, controller}) {
   const [newFolder, setFolder] = useState('');
   const [withSession, setWithSession] = useState(false);
   const [newEngine, setEngine] = useState('');
+  const [newBotMode, setBotMode] = useState('off');
+  const [creationRegistry, setCreationRegistry] = useState(null);
+  useEffect(() => {
+    if (!form) return;
+    let alive = true;
+    ctx.rest('/harnesses').then(raw => { if (alive) setCreationRegistry(normalizeRegistry(raw)); })
+      .catch(() => { if (alive) setCreationRegistry(normalizeRegistry(null)); });
+    return () => { alive = false; };
+  }, [ctx, form]);
   const [, repin] = useState(0), [pinNote, setPinNote] = useState('');
   const [wanted, setWanted] = useState(() => requestedProject());
   const [showArchived, setShowArchived] = useState(false), [reload, setReload] = useState(0);
@@ -7461,7 +7694,7 @@ function ProjectsPageBody({ctx, controller}) {
     e.preventDefault();
     if (busy.current) return;
     busy.current = true; setCreating(true); setError('');
-    try { const entry = await createProject(ctx, newName, rows?.workdir ? newFolder : '', newEngine); if (withSession) ctx.storage?.set?.('openImport:' + entry.id, true); setName(''); setFolder(''); setWithSession(false); setForm(false); setOpened(entry); }
+    try { const entry = await createProject(ctx, newName, rows?.workdir ? newFolder : '', newEngine || newProjectEngines(creationRegistry, newBotMode)[0] || '', newBotMode); if (withSession) ctx.storage?.set?.('openImport:' + entry.id, true); setName(''); setFolder(''); setWithSession(false); setForm(false); setOpened(entry); }
     catch (err) { setError((err?.status === 409 || /(^|\D)409\b/.test(String(err?.message || ''))) ? t('err.projectExists') : workdirError(err)); }
     finally { busy.current = false; setCreating(false); }
   };
@@ -7480,7 +7713,7 @@ function ProjectsPageBody({ctx, controller}) {
   const sorted = sortProjects(pool, sortBy);
   const pins = showArchived ? [] : order(sorted).filter(e => isProjectPinned(ctx, e.id));
   const rest = sorted.filter(e => !pins.includes(e));
-  const openForm = () => { setError(''); setForm(true); };
+  const openForm = () => { setError(''); setEngine(''); setBotMode('off'); setCreationRegistry(null); setForm(true); };
   const closeForm = () => { if (!creating) { setForm(false); setName(''); setFolder(''); } };
   const card = entry => showArchived
     ? jsx(ArchivedCard, {entry, onRestore: () => restore(entry)}, entry.id)
@@ -7528,12 +7761,13 @@ function ProjectsPageBody({ctx, controller}) {
         jsxs('label', {style: S.field, children: [t('gallery.projectName'), jsx(Field, {'aria-label': t('gallery.projectName'), autoFocus: true, required: true, maxLength: 120, value: newName, onChange: e => setName(e.target.value)})]}),
         rows.workdir ? jsxs('label', {style: S.field, children: [t('gallery.folder'), jsx(FolderField, {ctx, value: newFolder, onChange: setFolder, label: t('gallery.folderAria'), disabled: creating})]}) : null,
         rows.workdir ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('gallery.folderHint', {machine: rows.machine || t('wd.thisHost')})}) : null,
-        jsx(NewProjectEngine, {value: newEngine, onChange: setEngine, disabled: creating}),
+        jsxs('label', {style: S.field, children: [t('integration.bot'), jsx(Choice, {'aria-label': t('integration.bot'), 'data-testid': 'new-project-bot-mode', value: newBotMode, disabled: creating, onChange: e => { setBotMode(e.target.value); setEngine(''); }, children: ['off', 'thin', 'full'].map(mode => jsx('option', {value: mode, children: t('integration.bot.' + mode)}, mode))})]}),
+        jsx(NewProjectEngine, {value: newEngine, onChange: setEngine, disabled: creating, registry: creationRegistry, botMode: newBotMode}),
         jsxs('label', {style: {display: 'flex', alignItems: 'center', gap: 8, ...S.small}, children: [jsx(Check, {label: t('import.withSession'), checked: withSession, onChange: () => setWithSession(v => !v), disabled: creating}), t('import.withSession')]}),
         error ? jsx('p', {role: 'alert', style: {margin: 0, color: 'var(--ui-red)', ...S.small}, children: error}) : null,
         jsxs('div', {style: {display: 'flex', gap: 8, justifyContent: 'flex-end'}, children: [
           jsx(Ghost, {disabled: creating, onClick: closeForm, children: t('cancel')}),
-          jsx(Button, {type: 'submit', size: 'sm', ...ND, style: NO_DRAG, disabled: creating || !projectSlug(newName), children: creating ? t('gallery.creating') : t('gallery.create')})
+          jsx(Button, {type: 'submit', size: 'sm', ...ND, style: NO_DRAG, disabled: creating || !projectSlug(newName) || !newProjectEngines(creationRegistry, newBotMode).length, children: creating ? t('gallery.creating') : t('gallery.create')})
         ]})
       ]})}) : null
     ]})
