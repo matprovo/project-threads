@@ -699,7 +699,7 @@ test('Project settings: ticking « Can hand tasks to projects » adds the skill 
 test('création de projet : le moteur se choisit dans le formulaire (Native + moteurs activés), envoyé au serveur', async () => {
   mod.applySettings({harnesses: {enabled: ['hermes-native', 'claude-code'], default: 'hermes-native'}});
   let got = null;
-  const v = render(React.createElement(() => { const [val, setVal] = React.useState(''); got = val; return React.createElement(mod.NewProjectEngine, {value: val, onChange: setVal}); }));
+  const v = render(React.createElement(() => { const [val, setVal] = React.useState(''); got = val; return React.createElement(mod.NewProjectEngine, {value: val, onChange: setVal, botMode: 'full'}); }));
   const sel = v.getByTestId('new-project-engine');
   assert.deepEqual([...sel.options].map(o => o.value), ['hermes-native', 'claude-code']);
   assert.equal(sel.value, 'hermes-native');
@@ -708,10 +708,10 @@ test('création de projet : le moteur se choisit dans le formulaire (Native + mo
   v.unmount();
   const bodies = [];
   const ctx = {rest: async (path, o) => { bodies.push(o.body); return {project: o.body.id}; }};
-  await mod.createProject(ctx, 'CRM deux', '', 'claude-code');
+  await mod.createProject(ctx, 'CRM deux', '', 'claude-code', 'full');
   assert.equal(bodies[0].engine, 'claude-code');
-  await mod.createProject(ctx, 'Autre', '');
-  assert.equal('engine' in bodies[1], false, 'empty = install default');
+  await mod.createProject(ctx, 'Autre', '', '', 'full');
+  assert.equal(bodies[1].engine, 'hermes-native', 'explicit coordinator choice defaults to Native');
   mod.applySettings({});
 });
 

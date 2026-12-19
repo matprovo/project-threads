@@ -34,6 +34,28 @@ class ProjectSettings(unittest.TestCase):
             self.assertNotIn('settings', legacy)
             self.assertEqual(legacy['main']['session_id'], 'kept')
 
+    def test_creation_explicit_coordinator_role_and_engine(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = FastAPI()
+            app.include_router(api.make_router(Path(tmp) / 'projects', bootstrap_from=Path(tmp)))
+            c = TestClient(app)
+            for mode in ('thin', 'full'):
+                r = c.post('/projects', json={'id': mode, 'name': mode,
+                                             'engine': 'hermes-native', 'bot_mode': mode})
+                self.assertEqual(r.status_code, 200, r.text)
+                doc = json.loads(r.json()['files']['project.json']['text'])
+                self.assertEqual(doc['settings'], {'kanban_integration': 'off', 'bot_mode': mode})
+                self.assertNotIn('defaults', doc)
+            (Path(tmp) / 'settings.json').write_text(json.dumps({'harnesses': {'enabled': ['codex']}}))
+            r = c.post('/projects', json={'id': 'direct', 'name': 'Direct',
+                                         'engine': 'codex', 'bot_mode': 'off'})
+            self.assertEqual(r.status_code, 200, r.text)
+            doc = json.loads(r.json()['files']['project.json']['text'])
+            self.assertEqual(doc['defaults'], {'harness': 'codex'})
+            self.assertEqual(doc['settings'], {'kanban_integration': 'off', 'bot_mode': 'off'})
+            self.assertEqual(c.post('/projects', json={'id': 'bad', 'name': 'Bad',
+                                                      'bot_mode': 'invalid'}).status_code, 422)
+
     def test_write_normalizes_only_explicit_settings_and_keeps_cas(self):
         with tempfile.TemporaryDirectory() as tmp:
             app = FastAPI()

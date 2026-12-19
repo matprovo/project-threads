@@ -399,6 +399,7 @@ test('create a second project, isolate context, and reopen the same Coordinateur
   const view = render(React.createElement(mod.ProjectsPage,{ctx}));
   await waitFor(()=>view.getByRole('button',{name:'Nouveau projet'}));
   fireEvent.click(view.getByRole('button',{name:'Nouveau projet'}));
+  fireEvent.change(view.getByTestId('new-project-bot-mode'),{target:{value:'full'}});
   fireEvent.change(view.getByRole('textbox',{name:'Nom du projet'}),{target:{value:'Application Lapin'}});
   fireEvent.click(view.getByRole('button',{name:'Créer'}));
   await waitFor(()=>assert.equal(JSON.parse(projects['application-lapin']['project.json'].text).main?.session_id,'durable-1'));
@@ -419,7 +420,7 @@ test('create a second project, isolate context, and reopen the same Coordinateur
   assert.equal(resumed.state.files['CONTEXT.md'].text,'Contexte Lapin seulement');
   assert.equal(f.files['CONTEXT.md'].text,'# Fixture\n');
   assert.equal(next,2);
-  await assert.rejects(()=>mod.createProject(ctx,'Application Lapin'),{status:409});
+  await assert.rejects(()=>mod.createProject(ctx,'Application Lapin', '', '', 'full'),{status:409});
   resumed.dispose();
 });
 
@@ -469,7 +470,7 @@ test('per-project settings persist, survive reopen, and new threads use the proj
       return projects[id][file]={text:o.body.text,sha256:String(++stamp)};}};
   const seq = pfx => { let i=0; return ()=> pfx+String(++i).padStart(8,'0'); };
   // Project A: general + models, then a thread that must carry thread_model
-  await mod.createProject(ctx,'Application Lapin');
+  await mod.createProject(ctx,'Application Lapin', '', '', 'full');
   const A = mod.createProjects(h,ctx,seq('ka-'),{id:'application-lapin',name:'Application Lapin'});
   await A.load();
   await A.saveGeneral({name:'Lapin Pro',icon:'🐰',goal:'Livrer le proto'});
@@ -484,7 +485,7 @@ test('per-project settings persist, survive reopen, and new threads use the proj
   assert.equal(created.length, createsBefore, 'changer le défaut ne recrée aucun fil');
   A.dispose();
   // Project B: its own, different model
-  await mod.createProject(ctx,'Atelier Nord');
+  await mod.createProject(ctx,'Atelier Nord', '', '', 'full');
   const B = mod.createProjects(h,ctx,seq('kb-'),{id:'atelier-nord',name:'Atelier Nord'});
   await B.load();
   await B.saveModels({coordinator_model:'',thread_model:'thread-llama',thread_provider:'local-llm'});
@@ -1264,6 +1265,7 @@ test('a project is created in a chosen existing folder (native picker), a danger
   const view = render(React.createElement(mod.ProjectsPage, {ctx: w.ctx}));
   await waitFor(() => view.getByRole('button', {name: 'Nouveau projet'}));
   fireEvent.click(view.getByRole('button', {name: 'Nouveau projet'}));
+  fireEvent.change(view.getByTestId('new-project-bot-mode'),{target:{value:'full'}});
   fireEvent.change(view.getByRole('textbox', {name: 'Nom du projet'}), {target: {value: 'Mon Depot'}});
   const folder = view.getByRole('textbox', {name: 'Dossier de travail du nouveau projet'});
   assert.match(view.container.textContent, /vérifié sur hermes-box/);
@@ -1281,7 +1283,7 @@ test('a project is created in a chosen existing folder (native picker), a danger
   assert.equal(w.snapshots.get('durable-1').info.cwd, '/home/u/Dev/repo');   // coordinator starts in the chosen folder
   view.unmount();
   // a project created without a folder keeps the managed one
-  await mod.createProject(w.ctx, 'Sans Dossier');
+  await mod.createProject(w.ctx, 'Sans Dossier', '', '', 'full');
   assert.equal(JSON.parse(w.projects['sans-dossier']['project.json'].text).workdir, undefined);
   const p = mod.createProjects(w.h, w.ctx, () => 'k-1', {id: 'sans-dossier', name: 'Sans Dossier'});
   await p.load(); await p.openMain();
@@ -1292,7 +1294,7 @@ test('a project is created in a chosen existing folder (native picker), a danger
 
 test('changing the folder keeps every session and its history; new threads start in the new folder; back to managed', async () => {
   const w = workdirFixture(); Object.assign(sdk.host, w.h);
-  await mod.createProject(w.ctx, 'Chantier');
+  await mod.createProject(w.ctx, 'Chantier', '', '', 'full');
   let n = 0;
   const p = mod.createProjects(w.h, w.ctx, () => 'workdirkey-' + (++n), {id: 'chantier', name: 'Chantier'});
   await p.load(); await p.openMain();
@@ -1330,7 +1332,7 @@ test('changing the folder keeps every session and its history; new threads start
 
 test('Settings → Environment: check, explain, confirm, then change the folder; repository coherence; the original project stays locked', async () => {
   const w = workdirFixture(); Object.assign(sdk.host, w.h);
-  await mod.createProject(w.ctx, 'Atelier');
+  await mod.createProject(w.ctx, 'Atelier', '', '', 'full');
   const pj = JSON.parse(w.projects.atelier['project.json'].text); pj.repo_url = 'https://github.com/owner/autre'; w.projects.atelier['project.json'].text = JSON.stringify(pj);
   const v = render(React.createElement(mod.ProjectsPage, {ctx: w.ctx}));
   await waitFor(() => v.getByRole('button', {name: 'Ouvrir Atelier'}));
@@ -3320,4 +3322,64 @@ test('R9 attachment compatibility retry rereads the coordinator fence',async()=>
   assert.equal(p.state.views.main.uncertain,false);
   assert.equal(f.calls.filter(c=>c[1]==='image.detach').length,1);
   p.dispose();
+});
+
+test('R11 creation defaults select a ready CLI, reject blocked engines and never fall back to Native',async()=>{
+  const settings={harnesses:{enabled:['hermes-native','claude-code','codex'],default:'hermes-native'}};
+  const registry={implemented:['claude-code','codex'],engines:{'claude-code':{installed:true,auth:{state:'blocked',reason:'claude_account.unsupported'}},codex:{installed:true,auth:{state:'ok'}}}};
+  mod.applySettings(settings);
+  const v=render(React.createElement(mod.NewProjectEngine,{value:'',onChange(){},registry:mod.normalizeRegistry(registry),botMode:'off'}));
+  assert.equal(v.getByTestId('new-project-engine').value,'codex');
+  assert.ok(![...v.getByTestId('new-project-engine').options].some(o=>o.value==='hermes-native'));
+  v.unmount();
+  const f=fixture(settings);Object.assign(sdk.host,f.h);const rest=f.ctx.rest;let created;
+  f.ctx.rest=async(path,o)=>{
+    if(path==='/harnesses')return registry;
+    if(path==='/projects'&&o?.method==='POST'){created=o.body;const doc=JSON.parse(f.files['project.json'].text);doc.settings={kanban_integration:'off',bot_mode:o.body.bot_mode};doc.defaults={harness:o.body.engine};f.files['project.json'].text=JSON.stringify(doc);return {project:o.body.id};}
+    return rest(path,o);
+  };
+  await mod.createProject(f.ctx,'Ready CLI');assert.equal(created.engine,'codex');assert.equal(created.bot_mode,'off');
+  const p=mod.createProjects(sdk.host,f.ctx,()=> 'r11-direct');await p.load();await p.openMain();await p.send('main','First message');
+  const doc=JSON.parse(f.files['project.json'].text);assert.equal(doc.threads[doc.direct_thread].harness,'codex');assert.equal(doc.threads[doc.direct_thread].pending_followups[0].task,'First message');
+  assert.equal(f.calls.filter(c=>/^(session\.|prompt\.)/.test(c[1])).length,0);p.dispose();
+  await assert.rejects(mod.createProject(f.ctx,'Blocked','','claude-code'),/CLI/);
+  await assert.rejects(mod.createProject(f.ctx,'Native','','hermes-native'),/CLI/);
+});
+
+test('R11 no ready CLI: visible action, no creation or native send until an explicit thin/full choice',async()=>{
+  mod.applySettings({});
+  const v=render(React.createElement(mod.NewProjectEngine,{value:'',onChange(){},registry:mod.normalizeRegistry(null),botMode:'off'}));
+  assert.match(v.getByRole('alert').textContent,/thin.*full|mince.*complet/i);assert.match(v.getByRole('alert').textContent,/CLI/);v.unmount();
+  for(const mode of ['off','thin','full']){
+    const f=fixture();Object.assign(sdk.host,f.h);const rest=f.ctx.rest;let posts=0;
+    f.ctx.rest=async(path,o)=>{if(path==='/harnesses')return {engines:{}};if(path==='/projects'&&o?.method==='POST'){posts++;const doc=JSON.parse(f.files['project.json'].text);doc.settings={kanban_integration:'off',bot_mode:o.body.bot_mode};f.files['project.json'].text=JSON.stringify(doc);return {project:o.body.id};}return rest(path,o);};
+    if(mode==='off'){await assert.rejects(mod.createProject(f.ctx,'No CLI'),/CLI/);assert.equal(posts,0);assert.equal(f.calls.filter(c=>/^(session\.|prompt\.)/.test(c[1])).length,0);continue;}
+    await mod.createProject(f.ctx,'Native','','hermes-native',mode);const p=mod.createProjects(sdk.host,f.ctx);await p.load();await p.openMain();await p.send('main','Hello');assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,1);p.dispose();
+  }
+});
+
+test('R11 gallery form offers explicit coordinator role and submits the displayed engine',async()=>{
+  for(const ready of [true,false]){
+    const posts=[];const registry={implemented:['codex'],engines:{codex:{installed:ready,auth:{state:ready?'ok':'missing'}}}};
+    const ctx={storage:{get:(k,d)=>d,set(){}},rest:async(path,o)=>{
+      if(path==='/status')return {plugin:'hermes-projects',multiproject:true,settings:{harnesses:{enabled:['hermes-native','codex']}}};
+      if(path==='/harnesses')return registry;
+      if(path==='/projects'&&o?.method==='POST'){posts.push(o.body);throw Error('captured POST');}
+      if(path==='/projects')return {projects:[]};throw Error(path);
+    }};
+    const v=render(React.createElement(mod.ProjectsPage,{ctx}));
+    fireEvent.click(await waitFor(()=>v.getByRole('button',{name:'Nouveau projet'})));
+    fireEvent.change(v.getByRole('textbox',{name:'Nom du projet'}),{target:{value:'Proposed values'}});
+    if(ready){await waitFor(()=>assert.equal(v.getByTestId('new-project-engine').value,'codex'));}
+    else {
+      assert.equal(v.getByRole('button',{name:'Créer',exact:true}).disabled,true);
+      assert.match(v.getByRole('alert').textContent,/CLI/);
+      fireEvent.change(v.getByTestId('new-project-bot-mode'),{target:{value:'thin'}});
+      assert.equal(v.getByTestId('new-project-engine').value,'hermes-native');
+    }
+    fireEvent.click(v.getByRole('button',{name:'Créer',exact:true}));
+    await waitFor(()=>assert.equal(posts.length,1));
+    assert.equal(posts[0].engine,ready?'codex':'hermes-native');assert.equal(posts[0].bot_mode,ready?'off':'thin');
+    v.unmount();
+  }
 });

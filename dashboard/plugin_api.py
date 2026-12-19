@@ -587,6 +587,7 @@ class NewProject(BaseModel):
     # The project's ONE engine, chosen at creation (empty = the install default). Must be Hermes
     # Native or an engine enabled in Settings ▸ Harnesses; changed later in the project settings.
     engine: str = Field(default='', max_length=40)
+    bot_mode: str = Field(default='off', pattern=r'^(off|thin|full)$')
 
 
 class CheckFolder(BaseModel):
@@ -1697,7 +1698,7 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                     seed = {'id': pid, 'name': name, 'version': PLUGIN_VERSION,
                             'bots': bots, 'default_bot': bots[0] if bots else '',
                             'coordinator_bot': coord, 'threads': {}, 'main': None,
-                            'settings': {'kanban_integration': 'off', 'bot_mode': 'off'}}
+                            'settings': {'kanban_integration': 'off', 'bot_mode': body.bot_mode}}
                     if workdir:
                         seed['workdir'] = workdir
                     # One engine per project: a new project starts on the install's default engine
