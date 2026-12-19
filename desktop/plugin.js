@@ -593,6 +593,7 @@ export const MESSAGES = {
     "integration.policy.bot.off": "Bot mode: off; the project chat runs directly on its external engine, without a Hermes coordinator session.",
     "integration.policy.bot.thin": "Bot mode: thin; the coordinator only handles intake and output, delegates execution to threads and never writes code itself.",
     "integration.policy.bot.full": "Bot mode: full; the coordinator keeps its current role, including coding when appropriate.",
+    "integration.stopPending": "This Native turn is stopping. Wait for confirmation before sending more work.",
     "integration.nativeBlocked": "This project mode does not permit an unrestricted Hermes coordinator session.",
     "integration.chooseEngine": "Direct chat requires an external project engine. Choose Claude Code, Codex or another enabled CLI engine in project settings.",
     "integration.textOnly": "Direct chat currently accepts text only. Attachments were not sent.",
@@ -1681,6 +1682,7 @@ export const MESSAGES = {
     "integration.policy.bot.off": "Bot mode : désactivé; le chat du projet passe directement au moteur externe, sans session coordinateur Hermes.",
     "integration.policy.bot.thin": "Bot mode : mince; le coordinateur fait seulement l’intake et la sortie, délègue l’exécution aux fils et n’écrit jamais de code lui-même.",
     "integration.policy.bot.full": "Bot mode : complet; le coordinateur conserve son rôle actuel, y compris le code lorsque pertinent.",
+    "integration.stopPending": "L’arrêt de ce tour Native est en attente. Attendez sa confirmation avant d’envoyer du travail.",
     "integration.nativeBlocked": "Ce mode du projet ne permet pas de session coordinateur Hermes sans restriction.",
     "integration.chooseEngine": "Le chat direct exige un moteur externe. Choisissez Claude Code, Codex ou un autre moteur CLI activé dans les réglages du projet.",
     "integration.textOnly": "Le chat direct accepte actuellement le texte seulement. Les pièces jointes n’ont pas été envoyées.",
@@ -3045,6 +3047,24 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     const routes = await h.profileRoutes();
     live();
     if (routes.filter(r => sameRoute(r, route)).length !== 1) throw Error(t('err.routeMissing'));
+    if (method === 'prompt.submit' || method === 'session.steer') {
+      // Read authority at the send boundary, including retries. Do not adopt this
+      // snapshot into the write cache: its revision must stay paired with its data.
+      // This is not atomic with the gateway RPC; a writer can still race the send.
+      try {
+        const key = Object.keys(state.views).find(k => state.views[k].runtime === params.session_id);
+        const inv = await rest('/projects/' + projectId);
+        live();
+        const project = JSON.parse(inv.files?.['project.json']?.text || 'null');
+        if (project?.id !== projectId) throw Error(t('err.unexpectedProjectJson'));
+        const rec = key === 'main' ? project.main : project.threads?.[key];
+        if (!rec || rec.session_id !== state.views[key]?.stored) throw Error(t('err.idChanged'));
+        if (rec.integration_stop?.state === 'pending') throw Error(t('integration.stopPending'));
+      } catch (e) {
+        e.code = 'nativeSendRefused'; // No request was emitted; do not mark an uncertain admission.
+        throw e;
+      }
+    }
     const out = await h.requestProfile(route, method, {...params, profile: route.targetProfile});
     live();
     return out;
@@ -3281,7 +3301,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     let full, sha;
     try { ({text: full, sha} = await compose(key, body, attachments)); } catch (e) { await undo(); throw e; }
     const images = uploads.filter(u => u.kind === 'image').map(u => ({name: u.name, src: u.dataUrl}));
-    v.messages = [...v.messages, {role: 'user', content: opts.display || full, ...(images.length ? {images} : null)}];
+    const optimistic = {role: 'user', content: opts.display || full, ...(images.length ? {images} : null)};
+    v.messages = [...v.messages, optimistic];
     v.running = true; v.live = ''; v.error = '';
     emit();
     try {
@@ -3300,6 +3321,12 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         }
       } else v.receipt = await rpc(route, 'prompt.submit', params);
     } catch (e) {
+      if (e.code === 'nativeSendRefused') {
+        v.running = false; v.uncertain = false; v.error = e.message;
+        v.messages = v.messages.filter(m => m !== optimistic);
+        await undo(); emit();
+        throw e;
+      }
       v.running = false; v.uncertain = true;
       await undo();
       await update(p => { const r = key === 'main' ? p.main : p.threads[key]; r.status = 'uncertain_submission'; }).catch(() => {});
@@ -4183,7 +4210,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     instruct: (key, text) => guard(key, async () => {
       if (key === 'main') throw Error(t('err.instructThreadOnly'));
       if (!text.trim()) throw Error(t('err.emptyInstruction'));
-      if (record(key)?.integration_stop?.state === 'pending') throw Error(t('err.turnRunning'));
+      if (record(key)?.integration_stop?.state === 'pending') throw Error(t('integration.stopPending'));
       const v = await refresh(key, false), rec = record(key);
       if (v.running || h.state.busyBySession.get()[v.runtime]) {
         const route = await routeFor(rec.bot, rec.route);

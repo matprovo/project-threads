@@ -3248,3 +3248,76 @@ test('R8 native pending stop gates sends even after switching integration off',a
     assert.equal(p.record(key).integration_stop,undefined);p.dispose();
   }
 });
+
+test('R9 persistent fence wins over stale Native cache for steer and submit',async()=>{
+  for(const mode of ['off','tracking']) for(const kind of ['steer','submit']){
+    const f=fixture();Object.assign(sdk.host,f.h);
+    const p=mod.createProjects(sdk.host,f.ctx,()=>'r9thread0001');await p.load();await p.openMain();
+    const key=await p.newThread('alice','Work','');
+    const doc=JSON.parse(f.files['project.json'].text);doc.settings={kanban_integration:mode,bot_mode:'full'};
+    f.files['project.json'].text=JSON.stringify(doc);p.state.project.settings=doc.settings;
+    const sid=p.record(key).session_id;f.sessions[sid].running=kind==='steer';
+    const pending=()=>{
+      const disk=JSON.parse(f.files['project.json'].text);
+      disk.threads[key].integration_stop={state:'pending',session_id:sid};
+      disk.threads[key].status='blocked';disk.threads[key].review='blocked';
+      f.files['project.json']={...f.files['project.json'],text:JSON.stringify(disk),sha256:'r9-fence'};
+      assert.equal(p.record(key).integration_stop,undefined,'cache is deliberately stale');
+    };
+    const rest=f.ctx.rest;
+    f.ctx.rest=(path,o)=>path.endsWith('/prepare') ? Promise.resolve({allowed:true}) : rest(path,o);
+    if(kind==='steer') pending();
+    else {
+      // Publish after prepare/refresh/composition, during the last route lookup.
+      const routes=sdk.host.profileRoutes;let armed=true;
+      sdk.host.profileRoutes=async()=>{
+        const out=await routes();
+        if(armed&&p.state.views[key]?.running){armed=false;pending();}
+        return out;
+      };
+    }
+    const before=f.calls.filter(c=>['session.steer','prompt.submit'].includes(c[1])).length;
+    await assert.rejects(kind==='steer'?p.instruct(key,'do more'):p.send(key,'do more'),/arrêt|stop/i);
+    assert.equal(f.calls.filter(c=>['session.steer','prompt.submit'].includes(c[1])).length,before);
+    assert.equal(JSON.parse(f.files['project.json'].text).threads[key].status,'blocked');
+    p.dispose();
+  }
+});
+
+test('R9 Native steer without fence succeeds; cached pending is visibly refused',async()=>{
+  for(const fenced of [false,true]){
+    const f=fixture();Object.assign(sdk.host,f.h);
+    const p=mod.createProjects(sdk.host,f.ctx,()=>'r9thread0002');await p.load();await p.openMain();
+    const key=await p.newThread('alice','Work','');f.sessions[p.record(key).session_id].running=true;
+    if(fenced){
+      const rec={state:'pending'};p.record(key).integration_stop=rec;
+      const doc=JSON.parse(f.files['project.json'].text);doc.threads[key].integration_stop=rec;
+      f.files['project.json'].text=JSON.stringify(doc);
+      await assert.rejects(p.instruct(key,'do more'));
+    }else await p.instruct(key,'do more');
+    assert.equal(f.calls.filter(c=>c[1]==='session.steer').length,fenced?0:1);
+    p.dispose();
+  }
+});
+
+test('R9 attachment compatibility retry rereads the coordinator fence',async()=>{
+  const f=fixture(),up=uploadHost(f);let refused=0;
+  Object.assign(sdk.host,{...up,requestProfile:async(route,method,params)=>{
+    if(method==='prompt.submit'&&params.attachments){
+      refused++;
+      const disk=JSON.parse(f.files['project.json'].text);
+      disk.main.integration_stop={state:'pending'};disk.main.status='blocked';
+      f.files['project.json']={...f.files['project.json'],text:JSON.stringify(disk),sha256:'r9-retry-fence'};
+      throw Error('invalid params for prompt.submit: attachments: Extra inputs are not permitted');
+    }
+    return up.requestProfile(route,method,params);
+  }});
+  const p=mod.createProjects(sdk.host,f.ctx);await p.load();await p.openMain();
+  await assert.rejects(p.send('main','image',[],[{kind:'image',name:'a.png',dataUrl:'data:image/png;base64,AQ=='}]),/arrêt|stop/i);
+  assert.equal(refused,1);
+  assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,0,'no fallback submission after fence');
+  assert.equal(JSON.parse(f.files['project.json'].text).main.status,'blocked');
+  assert.equal(p.state.views.main.uncertain,false);
+  assert.equal(f.calls.filter(c=>c[1]==='image.detach').length,1);
+  p.dispose();
+});
