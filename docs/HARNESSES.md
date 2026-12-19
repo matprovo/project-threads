@@ -52,7 +52,9 @@ Le cœur fournit `start()`, `poll()`, `cancel()`, `result_text()` :
 (`--model`, puis `--effort` pour Claude Code, `--config model_reasoning_effort=` pour Codex ; pour
 Antigravity le niveau fait partie de l'identifiant du modèle). Catalogue lu auprès du moteur :
 `GET /harnesses/<moteur>/models` (`codex debug models`, `agy models`, choix de `--effort` dans
-`claude --help` ; Claude Code n'a pas de commande de liste : défaut du CLI ou identifiant saisi).
+`claude --help` ; Claude Code ne fournit pas de catalogue. Le menu propose alors des versions de
+Claude sans présumer de leur disponibilité sur le compte. Le défaut du CLI et la saisie libre
+restent disponibles).
 Les modèles Orchestrator d'Antigravity n'exposent pas de niveau de raisonnement côté CLI. Le modèle
 Hermes du coordinateur n'est jamais modifié.
 
