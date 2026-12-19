@@ -14,12 +14,14 @@ class Kanban:
     def connect_closing(self, **kw):
         self.calls.append(('connect', kw)); yield self
     def create_task(self, conn, **kw):
+        if kw['initial_status'] not in ('running', 'blocked'):
+            raise ValueError('Unsupported native initial_status')
         self.calls.append(('create', kw))
         key = kw['idempotency_key']
         if key not in self.keys:
             tid = 't_%08x' % (len(self.cards) + 1)
             self.keys[key] = tid
-            self.cards[tid] = SimpleNamespace(id=tid, status=kw['initial_status'], claim_lock=None, current_run_id=None, idempotency_key=key)
+            self.cards[tid] = SimpleNamespace(id=tid, status='blocked' if kw['initial_status']=='blocked' else 'ready', claim_lock=None, current_run_id=None, idempotency_key=key, assignee=kw['assignee'], title=kw['title'])
         return self.keys[key]
     def get_task(self, conn, tid): return self.cards.get(tid)
     def list_comments(self, conn, tid): return [SimpleNamespace(body=b) for t,b in self.comments if t==tid]
@@ -33,9 +35,18 @@ class Kanban:
     def heartbeat_claim(self, conn, tid, **kw):
         self.calls.append(('heartbeat', kw)); return True
     def request_review(self, conn, tid, **kw):
-        self.calls.append(('review',kw));self.cards[tid].status='review';return True
+        self.calls.append(('review',kw));self.cards[tid].status='review';self.cards[tid].current_run_id=None;self.cards[tid].claim_lock=None;return True
     def block_task(self, conn, tid, **kw):
-        self.calls.append(('block',kw));self.cards[tid].status='blocked';return True
+        self.calls.append(('block',kw));self.cards[tid].status='blocked';self.cards[tid].current_run_id=None;self.cards[tid].claim_lock=None;return True
+
+    def edit_task(self, conn, tid, **kw):
+        for k,v in kw.items(): setattr(self.cards[tid],k,v)
+        return True
+    def assign_task(self, conn, tid, profile): self.cards[tid].assignee=profile;return True
+    def promote_task(self, conn, tid, **kw): self.cards[tid].status='ready';return True,None
+    def reopen_review_task(self, conn, tid): self.cards[tid].status='ready';return True
+    def complete_task(self, conn, tid, **kw):
+        self.calls.append(('complete',kw));self.cards[tid].status='done';return True
 
 
 class IntegrationRuntime(unittest.TestCase):
@@ -51,7 +62,7 @@ class IntegrationRuntime(unittest.TestCase):
         r={'title':'Task','status':'creating'}
         self.assertTrue(I.before_start('demo','/isolated',p,'thread-a',r,kb=kb))
         card=kb.cards[r['kanban']['id']]
-        self.assertEqual(card.status,'blocked') # parked: native dispatcher must never execute tracking cards
+        self.assertEqual(card.status,'running') # tracking mirrors the started thread
         card.status='done'
         r.update(status='idle',run_state='completed',summary='PR #42 SHA abc1234')
         I.observe('demo','/isolated',p,'thread-a',r,kb=kb)
@@ -62,11 +73,67 @@ class IntegrationRuntime(unittest.TestCase):
         self.assertTrue(I.before_start('demo','/isolated',p,'thread-a',r,kb=kb))
         self.assertEqual(card.status,'done')
 
+    def test_tracking_mirrors_title_status_and_results_without_gating(self):
+        kb=Kanban();p={'settings':{'kanban_integration':'tracking','bot_mode':'off'}}
+        r={'status':'creating','title':'Initial'}
+        self.assertTrue(I.before_start('demo','/isolated',p,'thread-a',r,kb=kb))
+        task=kb.cards[r['kanban']['id']]
+        self.assertEqual(task.status,'running')
+        r.update(status='active', title='Renamed')
+        self.assertFalse(I.observe('demo','/isolated',p,'thread-a',r,kb=kb))
+        self.assertEqual(task.title,'Renamed')
+        r.update(status='idle',summary='PR #78 SHA abc123')
+        self.assertFalse(I.observe('demo','/isolated',p,'thread-a',r,kb=kb))
+        self.assertEqual(task.status,'review');self.assertIn('PR #78',str(kb.comments))
+        self.assertTrue(I.before_start('demo','/isolated',p,'thread-a',r,kb=kb))
+        self.assertEqual(task.status,'running')
+        r.update(status='error',summary='Failed')
+        I.observe('demo','/isolated',p,'thread-a',r,kb=kb)
+        self.assertEqual(task.status,'blocked')
+        self.assertTrue(I.before_start('demo','/isolated',p,'thread-a',r,kb=kb))
+        r.update(status='idle',review='resolved',summary_private=True,summary='SECRET',delegated_summary='PR #78')
+        I.observe('demo','/isolated',p,'thread-a',r,kb=kb)
+        self.assertEqual(task.status,'done')
+        self.assertNotIn('SECRET',str(kb.calls)+str(kb.comments))
+        old_id=task.id
+        r['review']=''
+        self.assertTrue(I.before_start('demo','/isolated',p,'thread-a',r,kb=kb))
+        self.assertNotEqual(r['kanban']['id'],old_id)
+        self.assertEqual(r['kanban_history'][0]['id'],old_id)
+        self.assertEqual(kb.cards[old_id].status,'done')
+        self.assertEqual(kb.cards[r['kanban']['id']].status,'running')
+
+    def test_native_dispatcher_skips_control_plane_assignee_in_both_lanes(self):
+        # Actual installed Hermes predicate/dispatch code, no connection or database.
+        try:
+            from hermes_cli import kanban_db_dispatch as dispatch
+            from hermes_cli.profiles import profile_exists
+        except ImportError:
+            self.skipTest('Native Hermes package is not installed')
+        from unittest.mock import Mock, patch
+        from hermes_cli import kanban_db as native
+        from hermes_cli.kanban_db_graph import initial_task_state
+        self.assertIn('running',native.VALID_INITIAL_STATUSES)
+        self.assertEqual(initial_task_state(object(),(), 'running',False,None)[0],'ready')
+        owner=I._owner('/isolated','demo','thread-a')
+        self.assertFalse(profile_exists(owner))
+        for lane in ('ready','review'):
+            result=SimpleNamespace(skipped_nonspawnable=[])
+            conn=Mock();conn.execute.return_value.fetchone.return_value=None
+            spawn=Mock(side_effect=AssertionError('No worker may spawn'))
+            with patch.object(dispatch._kb,'write_txn',side_effect=lambda c:contextlib.nullcontext()), patch.object(dispatch._kb,'_append_event'), patch.object(dispatch._kb,'claim_task') as claim:
+                self.assertFalse(dispatch._dispatch_lane_task(conn,{'id':'t-memory','assignee':owner},owner,result,
+                    lane=lane,dry_run=False,ttl_seconds=None,board='default',failure_limit=3,
+                    spawn_fn=spawn,per_profile_cap=None,per_profile_running={}))
+                claim.assert_not_called()
+            self.assertEqual(result.skipped_nonspawnable,['t-memory'])
+            spawn.assert_not_called()
+
     def test_full_claims_only_ready_and_returns_review_never_completes_itself(self):
         for bot in ['thin','full']:
             kb=Kanban();p={'settings':{'kanban_integration':'full','bot_mode':bot}}
             r={'title':'Task','status':'creating'}
-            self.assertFalse(I.before_start('demo','/isolated',p,'thread-a',r,kb=kb))
+            self.assertTrue(I.before_start('demo','/isolated',p,'thread-a',r,kb=kb))
             card=kb.cards[r['kanban']['id']];card.status='ready'
             self.assertTrue(I.before_start('demo','/isolated',p,'thread-a',r,kb=kb))
             self.assertEqual(card.status,'running')
@@ -97,6 +164,29 @@ class IntegrationRuntime(unittest.TestCase):
         task.status='blocked'
         self.assertTrue(I.observe('demo','/isolated',p,'thread-a',r,kb=kb))
 
+
+    def test_full_stale_active_claim_never_publishes_in_either_path(self):
+        for path in (I.before_start, I.observe):
+            for change in ('same', 'replacement', 'owner', 'missing', 'current_missing'):
+                with self.subTest(path=path.__name__,change=change):
+                    kb=Kanban();p={'settings':{'kanban_integration':'full'}};r={'status':'creating'}
+                    I.before_start('demo','/isolated',p,'thread-a',r,kb=kb)
+                    task=kb.cards[r['kanban']['id']];task.status='ready'
+                    I.before_start('demo','/isolated',p,'thread-a',r,kb=kb)
+                    r.update(status='active',summary='Old run result')
+                    if change=='replacement': task.current_run_id=8
+                    if change=='owner': task.claim_lock='another-worker'
+                    if change=='missing': r['kanban'].pop('claim')
+                    if change=='current_missing': task.current_run_id=None
+                    before=list(kb.comments);kb.calls.clear()
+                    result=path('demo','/isolated',p,'thread-a',r,kb=kb)
+                    if change=='same':
+                        self.assertGreater(len(kb.comments),len(before))
+                        self.assertTrue(any(n=='heartbeat' for n,_ in kb.calls))
+                    else:
+                        self.assertEqual(kb.comments,before)
+                        self.assertFalse(any(n=='heartbeat' for n,_ in kb.calls))
+                        self.assertEqual(result,path is I.observe)
 
     def test_claim_generation_is_fenced_before_heartbeat_or_transition(self):
         for status in ('active', 'idle', 'error'):
@@ -191,7 +281,7 @@ class BackendIntegration(unittest.TestCase):
                 with patch.object(api.I,'_module',return_value=kb) as get:
                     r=client.post('/projects/sample/integration/main/prepare',json={'text':'Fix widget'})
                     self.assertEqual(r.status_code,200)
-                    self.assertEqual(r.json()['allowed'],mode!='full')
+                    self.assertTrue(r.json()['allowed'])
                     saved=json.loads(path.read_text());self.assertEqual(saved['main']['session_id'],'historic')
                     if mode=='off':
                         get.assert_not_called();self.assertEqual(saved,doc)
@@ -202,6 +292,14 @@ class BackendIntegration(unittest.TestCase):
                             kb.cards[saved['main']['kanban']['id']].status='ready'
                             self.assertTrue(client.post('/projects/sample/integration/main/prepare',json={'text':'Fix widget'}).json()['allowed'])
                             self.assertEqual(len(kb.cards),1)
+                            saved=json.loads(path.read_text());saved['main'].update(status='idle',summary='PR #78')
+                            saved['main']['kanban']['seen_active']=True
+                            path.write_text(json.dumps(saved))
+                            self.assertFalse(client.post('/projects/sample/integration/main/prepare',json={'text':'Follow up'}).json()['allowed'])
+                            self.assertEqual(kb.cards[saved['main']['kanban']['id']].status,'review')
+                            kb.cards[saved['main']['kanban']['id']].status='ready'
+                            self.assertTrue(client.post('/projects/sample/integration/main/prepare',json={'text':'Follow up'}).json()['allowed'])
+                            self.assertNotIn('seen_active',json.loads(path.read_text())['main']['kanban'])
 
     def test_observation_failure_stops_only_active_full_external_runs(self):
         import importlib.util, json, tempfile
@@ -237,6 +335,10 @@ class BackendIntegration(unittest.TestCase):
             doc={'id':'sample','settings':{'kanban_integration':'full','bot_mode':'full'},'defaults':{'harness':'codex'},
                  'threads':{key:{'harness':'codex','status':'creating','report_pending':True,'bot':'default','title':'Work'}}}
             path.write_text(json.dumps(doc));kb=Kanban()
+            create=kb.create_task
+            def parked(conn, **kw):
+                return create(conn, **dict(kw, initial_status='blocked'))
+            kb.create_task=parked
             result={'id':'r-123456789012','harness':'codex','session_id':'provider-1','state':'starting'}
             with patch.object(r,'data_root',return_value=Path(tmp)), patch.object(r.I,'_module',return_value=kb), patch.object(r.HX,'adapter',return_value='adapter'), \
                  patch.object(r.HX,'availability',return_value={'codex':{'manifest':{}}}), \

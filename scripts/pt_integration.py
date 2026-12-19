@@ -1,9 +1,9 @@
-"""Per-project integration. Native Kanban API only; no SQL or CLI subprocess here.
+"""Per-project integration using native Kanban operations only.
 
-Tracking cards are deliberately parked (blocked): state/results live in comments,
-so a native dispatcher can never turn visibility into execution. Full cards start
-parked too; an operator promotes them in Kanban. The native atomic claim is the
-execution gate and native review/completion remains authoritative.
+Cards belong to a non-profile control-plane assignee: native dispatch skips it;
+Project Threads alone executes the linked thread. Full claims gate execution.
+Tracking mirrors its lifecycle without gating execution. The native heartbeat
+still has a non-atomic generation-check window.
 """
 import hashlib
 import json
@@ -27,21 +27,33 @@ def _owner(root, pid, key):
     return 'project-threads:' + hashlib.sha256(f'{root}/{pid}/{key}'.encode()).hexdigest()[:24]
 
 
-def _card(kb, conn, pid, root, key, rec):
+def _card(kb, conn, pid, root, key, rec, mode, *, new_turn=False):
+    owner = _owner(root, pid, key)
+    generation = rec.get('kanban_generation', 0)
+    identity = owner + (':' + str(generation) if generation else '')
     link = rec.get('kanban')
     if not isinstance(link, dict) or not link.get('id'):
+        # Native create_task calls its unblocked option 'running'; without
+        # unfinished parents it actually creates a ready card for claim_task.
         tid = kb.create_task(conn, title=str(rec.get('title') or key)[:200],
                              body=f'Project Threads: {pid} / {key}.\n' + str(rec.get('integration_task') or ((rec.get('pending_followups') or [{}])[0].get('task')) or ''),
-                             created_by='project-threads', assignee=None, initial_status='blocked',
+                             created_by='project-threads', assignee=_owner(root, pid, key), initial_status='running',
                              workspace_kind='dir', workspace_path=str(rec.get('cwd') or root),
                              project_id='', board=kb.DEFAULT_BOARD,
-                             idempotency_key=_owner(root, pid, key))
+                             idempotency_key=identity)
         rec['kanban'] = {'id': tid, 'board': kb.DEFAULT_BOARD}
     task = kb.get_task(conn, rec['kanban']['id'])
     if task is None:
         raise ValueError('kanban.card_missing')
-    if task.idempotency_key != _owner(root, pid, key):
+    if task.idempotency_key != identity:
         raise ValueError('kanban.foreign_card')
+    if mode == 'tracking' and task.status in ('done', 'archived') and (new_turn or rec.get('status') == 'active'):
+        # Native API has no done -> ready operation. Keep the closed card and
+        # its link; a new chat turn gets a new visibility card, not a blocked chat.
+        rec.setdefault('kanban_history', []).append(dict(rec['kanban']))
+        rec.pop('kanban')
+        rec['kanban_generation'] = generation + 1
+        return _card(kb, conn, pid, root, key, rec, mode)
     return task
 
 
@@ -78,6 +90,46 @@ def _heartbeat(kb, conn, task, owner, expected):
             and _owns_claim(kb.get_task(conn, task.id), owner, expected))
 
 
+def _tracking(kb, conn, task, owner, rec, *, start=False):
+    # A colon cannot name a Hermes profile. The native dispatcher's nonspawnable
+    # assignee guard excludes this control-plane lane, even with default_assignee.
+    summary = rec.get('delegated_summary', '') if rec.get('summary_private') else rec.get('summary', '')
+    if task.assignee != owner:
+        kb.assign_task(conn, task.id, owner)
+    title = str(rec.get('title') or task.title)[:200]
+    if title != task.title:
+        kb.edit_task(conn, task.id, title=title)
+    if start or rec.get('status') == 'active':
+        if task.status == 'review':
+            kb.reopen_review_task(conn, task.id)
+        elif task.status in ('blocked', 'todo'):
+            kb.promote_task(conn, task.id, actor='project-threads', reason='Chat resumes the thread')
+        task = kb.get_task(conn, task.id)
+        if task.status == 'ready':
+            task = kb.claim_task(conn, task.id, claimer=owner)
+            if task is not None:
+                rec['kanban']['claim'] = task.current_run_id
+    task = kb.get_task(conn, rec['kanban']['id'])
+    expected = rec['kanban'].get('claim')
+    if _owns_claim(task, owner, expected):
+        if not _heartbeat(kb, conn, task, owner, expected):
+            return
+        if rec.get('status') == 'active' or start:
+            rec['kanban']['seen_active'] = True
+        if not start:
+            summary = rec.get('delegated_summary', '') if rec.get('summary_private') else rec.get('summary', '')
+            if rec.get('status') == 'error':
+                kb.block_task(conn, task.id, reason=str(summary or 'Engine failed')[:4000], expected_run_id=expected)
+            elif rec.get('status') == 'idle' and rec['kanban'].get('seen_active'):
+                kb.request_review(conn, task.id, summary=str(summary or 'Thread result ready')[:4000], reviewer=owner, expected_run_id=expected)
+    task = kb.get_task(conn, rec['kanban']['id'])
+    if rec.get('review') == 'resolved' and task.status == 'review':
+        kb.complete_task(conn, task.id, summary=str(summary or '')[:4000])
+        task = kb.get_task(conn, task.id)
+    rec['kanban']['status'] = task.status
+    _comment(kb, conn, rec)
+
+
 def before_start(pid, root, project, key, rec, *, kb=None):
     mode = project_settings(project)['kanban_integration']
     if mode == 'off':
@@ -85,9 +137,9 @@ def before_start(pid, root, project, key, rec, *, kb=None):
     kb = kb or _module()
     board = (rec.get('kanban') or {}).get('board') or kb.DEFAULT_BOARD
     with kb.connect_closing(board=board) as conn:
-        task = _card(kb, conn, pid, root, key, rec)
-        _comment(kb, conn, rec)
+        task = _card(kb, conn, pid, root, key, rec, mode, new_turn=True)
         if mode == 'tracking':
+            _tracking(kb, conn, task, _owner(root, pid, key), rec, start=True)
             return True
         owner = _owner(root, pid, key)
         expected = rec['kanban'].get('claim')
@@ -100,8 +152,12 @@ def before_start(pid, root, project, key, rec, *, kb=None):
                 return False
             expected = task.current_run_id
             rec['kanban']['claim'] = expected
+            rec['kanban'].pop('seen_active', None)
         rec['kanban']['status'] = task.status
-        return _heartbeat(kb, conn, task, owner, expected)
+        valid = _heartbeat(kb, conn, task, owner, expected)
+        if valid or (rec.get('status') != 'active' and expected is None):
+            _comment(kb, conn, rec)
+        return valid
 
 
 def observe(pid, root, project, key, rec, *, kb=None):
@@ -111,7 +167,10 @@ def observe(pid, root, project, key, rec, *, kb=None):
     kb = kb or _module()
     board = (rec.get('kanban') or {}).get('board') or kb.DEFAULT_BOARD
     with kb.connect_closing(board=board) as conn:
-        task = _card(kb, conn, pid, root, key, rec)
+        task = _card(kb, conn, pid, root, key, rec, mode)
+        if mode == 'tracking':
+            _tracking(kb, conn, task, _owner(root, pid, key), rec)
+            return False
         if mode == 'full':
             owner = _owner(root, pid, key)
             if task.status == 'done':
@@ -123,6 +182,7 @@ def observe(pid, root, project, key, rec, *, kb=None):
             expected = rec['kanban'].get('claim')
             valid = _heartbeat(kb, conn, task, owner, expected)
             if valid:
+                _comment(kb, conn, rec)
                 if rec.get('status') == 'active':
                     rec['kanban']['seen_active'] = True
                 summary = rec.get('delegated_summary', '') if rec.get('summary_private') else rec.get('summary', '')
@@ -133,6 +193,10 @@ def observe(pid, root, project, key, rec, *, kb=None):
             current = kb.get_task(conn, task.id)
             rec['kanban']['status'] = current.status if current else 'missing'
             valid = valid and _owns_claim(current, owner, expected)
-        _comment(kb, conn, rec)
+            if current:
+                if current.status == 'done': rec['review'] = 'resolved'
+                elif current.status == 'review': rec['review'] = 'ready_review'
+                elif current.status in ('blocked', 'todo', 'triage', 'scheduled', 'archived'): rec['review'] = 'blocked'
+                else: rec.pop('review', None)
         return (mode == 'full' and rec.get('status') == 'active'
                 and not valid)

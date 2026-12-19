@@ -29,10 +29,12 @@ class DirectChat(TE.External):
         self.assertEqual(self.sent(),[])
         self.assertEqual(len(self.proj()['threads']['thread-direct0001']['runs']),2)
 
-    def test_thin_does_not_run_unrestricted_coordinator_or_old_direct_queue(self):
+    def test_thin_delegates_normally_but_does_not_run_old_direct_queue(self):
         self.queue(bot='thin');self.directive();self.run_script()
-        self.assertEqual(self.sent(),[]);self.assertEqual(self.runs(),[])
-        self.assertEqual(len(self.proj()['threads']),1)
+        self.wait_run()
+        self.assertEqual(len(self.runs()),1)
+        self.assertEqual(len(self.proj()['threads']),2)
+        self.assertEqual(self.proj()['threads']['thread-direct0001']['pending_followups'][0]['task'],'Direct task')
 
     def test_unavailable_cli_keeps_message_without_native_fallback(self):
         self.fake({'auth':{'loggedIn':False}})

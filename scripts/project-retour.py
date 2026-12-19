@@ -592,9 +592,7 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
     """Back-and-forth while Desktop is closed: the coordinator's answer relaunches a thread it already
     has (same « chantier ») → the instruction is sent to that thread, which reports back when done.
     New threads are left to Desktop (it runs them when the project is opened)."""
-    if I.project_settings(proj)['kanban_integration'] == 'full':
-        return 0
-    if I.project_settings(proj)['bot_mode'] != 'full':
+    if I.project_settings(proj)['bot_mode'] == 'off':
         return 0
     main = proj.get('main') or {}
     msid, mbot = main.get('session_id'), coord_bot(proj, conf)
@@ -675,6 +673,8 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
         if dry:
             log('%s/%s: [dry-run] relance du fil prête (ref=%s)' % (pid, key, ref))
             continue
+        if not _native_gate(pid, pj, key):
+            continue
         qdir = queue_dir()
         qfile = qdir / ('%s-%s.txt' % (key, ref))
         write_private(qfile, d['task'])
@@ -721,6 +721,8 @@ def follow_ups(pid, pj, proj, settle, now, dry, conf=None):
                 r['report_turn'] = ref if ref != 'queued' else report_ref(task)
                 r.pop('relaunched_at', None)
                 r['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+            if not _native_gate(pid, pj, key):
+                continue
             qdir = queue_dir()
             qfile = qdir / ('%s-%s.txt' % (key, re.sub(r'[^0-9a-zA-Z]', '', ref) or 'q'))
             write_private(qfile, task)
@@ -759,11 +761,12 @@ def settle_thread(proj, key, state, answer=''):
         r.pop('delegated_summary', None)
         r['summary'] = summarize(answer)
         r['deliverables'] = extract_deliverables(answer)
-        rv = review_after_turn(r.get('review'), answer)
-        if rv:
-            r['review'] = rv
-        else:
-            r.pop('review', None)
+        if I.project_settings(proj)['kanban_integration'] != 'full':
+            rv = review_after_turn(r.get('review'), answer)
+            if rv:
+                r['review'] = rv
+            else:
+                r.pop('review', None)
     r.pop('report_pending', None)
     r.pop('relaunched_at', None)
     r.pop('relaunch_seq', None)
@@ -1276,7 +1279,7 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
         held = rec.get('integration_pending') if isinstance(rec, dict) else None
         if held and not q:
             q = [held]
-        if I.project_settings(proj)['bot_mode'] != 'full' and not rec.get('direct_chat'):
+        if I.project_settings(proj)['bot_mode'] == 'off' and not rec.get('direct_chat'):
             continue
         if rec.get('direct_chat') and I.project_settings(proj)['bot_mode'] != 'off':
             continue
@@ -1319,7 +1322,7 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
         write_project(pj, pop)
         log('%s/%s: consigne en attente envoyée (session %s conservée)' % (pid, key, sid))
         return 1
-    if I.project_settings(proj)['bot_mode'] != 'full':
+    if I.project_settings(proj)['bot_mode'] == 'off':
         return 0
     # 3) one new directive for an external engine
     main = proj.get('main') or {}
@@ -1505,16 +1508,78 @@ def external_report(rec, pdir, lang):
     return ('done' if run['state'] in ('completed', 'canceled') else 'error'), HX.result_text(run, lang)
 
 
+def _native_gate(pid, pj, key):
+    # Same integration gate as the external harness; no new chat transport.
+    allowed = True
+    def gate(p):
+        nonlocal allowed
+        mode = I.project_settings(p)['kanban_integration']
+        if mode == 'off':
+            return
+        rec = p['threads'][key]
+        try:
+            if rec.get('kanban', {}).get('claim') is not None:
+                I.observe(pid, str(pj.parent), p, key, rec)
+            allowed = I.before_start(pid, str(pj.parent), p, key, rec)
+            rec.pop('integration_error', None)
+        except Exception as e:
+            rec['integration_error'] = 'kanban: ' + str(e)[:200]
+            allowed = mode == 'tracking'
+    # Legacy must not acquire an extra write lock or rewrite project.json.
+    if I.project_settings(json.loads(pj.read_text()))['kanban_integration'] != 'off':
+        write_project(pj, gate)
+    return allowed
+
+
+def _native_pending(pid, pj, proj, lang, key, rec, wait):
+    """Launch a queued native creation only after its card authorizes execution."""
+    pending = rec.get('integration_pending')
+    if not isinstance(pending, dict) or not _native_gate(pid, pj, key):
+        return 0
+    title = rec.get('session_title') or _unique_title(rec['bot'], '%s · %s' % (proj.get('name') or pid, rec['title']))
+    qdir = queue_dir()
+    qfile, err = qdir / ('%s.txt' % key), qdir / ('%s.err' % key)
+    write_private(qfile, context_block(pid, proj, pj.parent, lang) + pending['task'])
+    def admit(p):
+        t = p['threads'][key]
+        t.pop('integration_pending', None)
+        t.update(session_title=title, created_by='supervisor', status='creating')
+    write_project(pj, admit)  # unknown admission is recovered, never sent twice
+    cmd = hermes_cmd() + ([] if rec['bot'] == 'default' else ['-p', rec['bot']]) + [
+        'chat', '-c', title, '--create-if-missing', '--source', 'desktop', '--in', rec['cwd'], '--query-file', str(qfile), '-Q']
+    if rec.get('native_model') or proj.get('thread_model'):
+        cmd += ['--model', rec.get('native_model') or proj['thread_model']]
+    if rec.get('native_provider') or proj.get('thread_provider'):
+        cmd += ['--provider', rec.get('native_provider') or proj['thread_provider']]
+    try:
+        with os.fdopen(os.open(str(err), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), 'wb') as ef:
+            subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=ef, start_new_session=True)
+    except OSError as e:
+        write_project(pj, lambda p: p['threads'][key].update(status='error', integration_error=str(e)[:200]))
+        return 0
+    sid, t0 = None, time.time()
+    while time.time() - t0 < wait and not sid:
+        time.sleep(0.2)
+        sid = _session_from(err) or _session_by_title(rec['bot'], title)
+    if sid:
+        write_project(pj, lambda p: _finish_delegation(p, rec.get('ref') or '', key, rec.get('chantier') or '', sid, 'active'))
+    return 1
+
+
 def new_threads(pid, pj, proj, conf, lang, settle, now, dry, wait=20.0):
     """Desktop closed: a coordinator directive for a NEW thread (no thread yet on its chantier) is run
     here, through the canonical gateway path `hermes -p <bot> chat -c <title> --create-if-missing`. At
     most one per project and pass. Directives younger than `settle` are left to an open Desktop; a
     directive Desktop (or another pass) reserved is skipped. Returns 1 when a thread was started."""
-    if I.project_settings(proj)['kanban_integration'] == 'full':
-        return 0  # full dispatch requires the external-run ownership gate
     import uuid
-    if I.project_settings(proj)['bot_mode'] != 'full':
+    if I.project_settings(proj)['bot_mode'] == 'off':
         return 0
+    if not dry:
+        for key, rec in (proj.get('threads') or {}).items():
+            if (isinstance(rec, dict) and thread_harness(rec) == NATIVE and not rec.get('session_id')
+                    and rec.get('integration_pending') and rec.get('bot') in (proj.get('bots') or [])):
+                if _native_pending(pid, pj, proj, lang, key, rec, wait):
+                    return 1
     main = proj.get('main') or {}
     msid, mbot = main.get('session_id'), coord_bot(proj, conf)
     if not msid or not BOT.match(mbot) or not isinstance(main.get('delegated_refs'), list):
@@ -1576,6 +1641,15 @@ def new_threads(pid, pj, proj, conf, lang, settle, now, dry, wait=20.0):
                 tag_mandate(p['threads'][key], d.get('mandate'))
             session_title = _unique_title(d['bot'], '%s · %s' % (proj.get('name') or pid, title))
             write_project(pj, add)
+            if I.project_settings(proj)['kanban_integration'] != 'off':
+                def queue_native(p):
+                    r = p['threads'][key]
+                    r['integration_task'] = d['task']
+                    r['integration_pending'] = {'task': d['task']}
+                    _finish_delegation(p, ref)
+                write_project(pj, queue_native)
+                queued = json.loads(pj.read_text())
+                return _native_pending(pid, pj, queued, lang, key, queued['threads'][key], wait)
             qdir = queue_dir()
             qfile, err = qdir / ('%s.txt' % key), qdir / ('%s.err' % key)
             write_private(qfile, context_block(pid, proj, pj.parent, lang) + d['task'])
@@ -1667,7 +1741,7 @@ def label(bot, conf):
 
 def candidates(pid, proj, conf, lang, settle, now):
     """Reports ready to send for one project: keep the exact source alongside its envelope for settlement."""
-    if I.project_settings(proj)['bot_mode'] != 'full':
+    if I.project_settings(proj)['bot_mode'] == 'off':
         return []
     main = proj.get('main') or {}
     msid = main.get('session_id')
@@ -1868,7 +1942,7 @@ def inbox_task(pid, pj, proj, conf, lang, settle, now, dry):
     Exactly once: the mandate is CLAIMED (lease) under the shared lock before it is sent, acknowledged after
     the send, released after a failure. A re-claimed mandate (attempt > 1: an earlier claimer crashed) is
     first looked up in the coordinator conversation and only acknowledged if it is already there."""
-    if I.project_settings(proj)['bot_mode'] != 'full':
+    if I.project_settings(proj)['bot_mode'] == 'off':
         return 0
     main = proj.get('main') or {}
     msid, mbot = main.get('session_id'), coord_bot(proj, conf)

@@ -1827,6 +1827,8 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                     if mode == 'off':
                         return {'allowed': True}
                     try:
+                        if mode == 'full' and rec.get('status') == 'idle' and (rec.get('kanban') or {}).get('seen_active'):
+                            I.observe(pid, str(base / pid), doc, key, rec)
                         allowed = I.before_start(pid, str(base / pid), doc, key, rec)
                         rec.pop('integration_error', None)
                     except Exception as e:

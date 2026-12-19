@@ -3103,7 +3103,7 @@ test('integration policy: legacy and explicit off/full prompts stay byte-identic
 });
 
 
-test('R1 direct chat uses external queue, never a Hermes session, keeps history; thin is fail-closed',async()=>{
+test('R1 direct chat uses external queue, never a Hermes session, keeps history; thin uses the native coordinator',async()=>{
   for(const kanban of ['off','tracking']){
     const f=fixture();Object.assign(sdk.host,f.h);
     const doc=JSON.parse(f.files['project.json'].text);
@@ -3131,9 +3131,11 @@ test('R1 direct chat uses external queue, never a Hermes session, keeps history;
   const doc=JSON.parse(f.files['project.json'].text);doc.settings={kanban_integration:'full',bot_mode:'thin'};
   f.files['project.json'].text=JSON.stringify(doc);
   const p=mod.createProjects(sdk.host,f.ctx);await p.load();
-  await assert.rejects(p.openMain(),/mode mince est bloqué/);
-  await assert.rejects(p.send('main','code'),/mode mince est bloqué/);
-  assert.equal(f.calls.filter(c=>/^(session\.|prompt\.)/.test(c[1])).length,0);p.dispose();
+  const rest=f.ctx.rest;
+  f.ctx.rest=async(path,o)=>path.endsWith('/integration/main/prepare') ? {allowed:true,kanban:{id:'t_12345678'}} : rest(path,o);
+  await p.openMain();await p.send('main','intake');
+  assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,1);
+  assert.equal(p.state.mainError,'');p.dispose();
 });
 
 test('R2 full/full: native coordinator send waits for backend Kanban authorization',async()=>{
@@ -3158,4 +3160,30 @@ test('R1 direct chat without CLI engine refuses instead of falling back to Herme
   await assert.rejects(p.send('main','task'),/exige un moteur externe/);
   assert.equal(f.calls.filter(c=>/^(session\.|prompt\.)/.test(c[1])).length,0);
   assert.equal(Object.keys(p.state.project.threads).length,0);p.dispose();
+});
+
+test('R3 full/thin and full/full native delegations wait in the existing supervisor queue', async()=>{
+  for(const bot of ['thin','full']){
+    const f=fixture();Object.assign(sdk.host,f.h);
+    const doc=JSON.parse(f.files['project.json'].text);doc.thread_model='chosen-model';doc.thread_provider='chosen-provider';doc.settings={kanban_integration:'full',bot_mode:bot};
+    f.files['project.json'].text=JSON.stringify(doc);
+    const rest=f.ctx.rest;let checks=0;
+    f.ctx.rest=async(path,o)=>{
+      if(/\/integration\/thread-[^/]+\/prepare$/.test(path)){
+        checks++;return {allowed:false,kanban:{id:'t_12345678'}};
+      }
+      return rest(path,o);
+    };
+    const p=mod.createProjects(sdk.host,f.ctx,()=> 'native00001');await p.load();
+    const key=await p.newThread(p.state.project.bots[0],'Task','Implement',[{folder:'project',path:'CONTEXT.md'}],{fromCoordinator:true});
+    const saved=JSON.parse(f.files['project.json'].text).threads[key];
+    assert.equal(saved.session_id,null);assert.ok(saved.integration_pending.task.endsWith('Implement'));
+    assert.ok(saved.integration_pending.task.includes('CONTEXT.md'));
+    assert.equal(saved.native_model,'chosen-model');assert.equal(saved.native_provider,'chosen-provider');
+    assert.equal(saved.harness,'hermes-native');assert.equal(checks,1);
+    assert.equal(f.calls.filter(c=>/^(session\.create|prompt\.submit)$/.test(c[1])).length,0);
+    await assert.rejects(p.setReview(key,'resolved'),/carte Kanban/);
+    assert.notEqual(p.state.project.threads[key].review,'resolved');
+    p.dispose();
+  }
 });
