@@ -33,6 +33,22 @@ session creation or resume and before each prompt. A missing identity, API billi
 account change blocks the turn. No email is sent to Desktop. To stop using this mode,
 omit the flag on the next runner start. Existing threads retain their original binding.
 
+### One sign-in for every bot (2026-12-19)
+
+Claude Code is signed in **once per host**. The runner is one service per machine and resolves the
+login in its own Hermes home, so every bot (Hermes profile) of the host uses the same subscription
+and the same binding fingerprint. `scripts/install-runner.sh` now writes
+`PT_CLAUDE_PRIMARY_PROFILE=default` in the unit (opt out: `PT_CLAUDE_SINGLE_LOGIN=0`).
+
+- Provider 0.5.5 always declares `login_dir_env_var` (it *can* add pooled accounts). That alone no
+  longer closes the single-login path; only real pooled rows, or a login folder actually forced in
+  the runner's environment, still block. API billing, another owner and an environment change still block.
+- Desktop reads the runner identity on the **same connection**, whatever the active profile. When
+  the active bot's backend does not mount the plugin, it asks the host's `default` profile on that
+  same connection, never another host. The bot profile's account list is not required.
+- Settings shows the real reason instead of "Unknown": backend not answering (with HTTP status),
+  `claude` not found, runner not answering, single sign-in off, or sign-in refused.
+
 ### Proposed provider extension for isolated tests
 
 On our stable 1.0.4 host the installed provider 0.5.3 returns HTTP 400 for the accounts route.

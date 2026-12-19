@@ -1286,6 +1286,22 @@ export const MESSAGES = {
     'cc.noSelection': 'No unique active account',
     'cc.binding': 'Hermes cannot bind this profile’s Claude Code account to the Project Threads runner. New turns and resumes are blocked. Existing sessions are preserved.',
     'cc.coordinator': 'Do not issue a delegation or announce a thread launch. Explain the block if asked to delegate.',
+    'cc.shared': 'one sign-in shared by every bot on this host',
+    'cc.noBackend': 'No answer from Project Threads on this host ({status})',
+    'cc.blocked': 'New Claude Code threads stay blocked until this is fixed. Existing sessions are preserved.',
+    'cc.short.backend': 'Not checked: Project Threads does not answer on this host',
+    'cc.short.cli': 'Not checked: claude command not found',
+    'cc.short.runner': 'Not checked: runner not answering',
+    'cc.short.singleLogin': 'The runner does not use this host’s Claude Code sign-in',
+    'cc.short.signedOut': 'The runner refused this host’s Claude Code sign-in',
+    'cc.short.noScope': 'No Hermes connection selected',
+    'cc.why.backend': 'The Project Threads backend does not answer on this connection ({status}), neither for this bot nor for the host’s primary profile. Check that the plugin is loaded in this host’s Hermes dashboard.',
+    'cc.why.cli': 'Project Threads does not find the claude command on this host. Install Claude Code or set its path in Settings → Plugins → Project Threads.',
+    'cc.why.runner': 'The Project Threads runner does not answer on this host (runner.sock). Start it with scripts/install-runner.sh.',
+    'cc.why.identity': 'The runner returned no Claude Code identity.',
+    'cc.why.singleLogin': 'The runner is not set to use this host’s single Claude Code sign-in. Start it with PT_CLAUDE_PRIMARY_PROFILE=default (scripts/install-runner.sh does it), or add an account in Settings → Providers.',
+    'cc.why.signedOut': 'The runner refused this host’s Claude Code sign-in: `claude auth status` must show a claude.ai subscription (no API key, no other login folder forced).',
+    'cc.why.noScope': 'Select a Hermes connection, then test again.',
     'cc.attach': 'Use this account for new threads',
     'cc.bound': 'This account is linked to new threads. Existing threads keep their original account.',
     'cc.ready': 'Hermes and the runner report the same account.',
@@ -2432,6 +2448,22 @@ export const MESSAGES = {
     'cc.noSelection': 'Aucun compte actif unique',
     'cc.binding': 'Hermes ne peut pas transmettre le compte Claude Code de ce profil au runner Project Threads. Lancement et reprise bloqués. Les sessions existantes sont conservées.',
     'cc.coordinator': 'Ne délègue pas et n’annonce aucun lancement de fil. Explique le blocage si une délégation est demandée.',
+    'cc.shared': 'une seule connexion partagée par tous les bots de cette machine',
+    'cc.noBackend': 'Project Threads ne répond pas sur cette machine ({status})',
+    'cc.blocked': 'Les nouveaux fils Claude Code restent bloqués tant que ce n’est pas réglé. Les sessions existantes sont conservées.',
+    'cc.short.backend': 'Non vérifié : Project Threads ne répond pas sur cette machine',
+    'cc.short.cli': 'Non vérifié : commande claude introuvable',
+    'cc.short.runner': 'Non vérifié : le runner ne répond pas',
+    'cc.short.singleLogin': 'Le runner n’utilise pas la connexion Claude Code de cette machine',
+    'cc.short.signedOut': 'Le runner refuse la connexion Claude Code de cette machine',
+    'cc.short.noScope': 'Aucune connexion Hermes choisie',
+    'cc.why.backend': 'Le backend Project Threads ne répond pas sur cette connexion ({status}), ni pour ce bot ni pour le profil principal de la machine. Vérifie que le plugin est chargé dans le dashboard Hermes de cette machine.',
+    'cc.why.cli': 'Project Threads ne trouve pas la commande claude sur cette machine. Installe Claude Code ou indique son chemin dans Réglages → Plugins → Project Threads.',
+    'cc.why.runner': 'Le runner Project Threads ne répond pas sur cette machine (runner.sock). Lance-le avec scripts/install-runner.sh.',
+    'cc.why.identity': 'Le runner n’a renvoyé aucune identité Claude Code.',
+    'cc.why.singleLogin': 'Le runner n’est pas réglé pour utiliser la connexion Claude Code unique de cette machine. Lance-le avec PT_CLAUDE_PRIMARY_PROFILE=default (scripts/install-runner.sh le fait), ou ajoute un compte dans Réglages → Providers.',
+    'cc.why.signedOut': 'Le runner refuse la connexion Claude Code de cette machine : `claude auth status` doit montrer un abonnement claude.ai (pas de clé API, pas d’autre dossier de connexion imposé).',
+    'cc.why.noScope': 'Choisis une connexion Hermes, puis teste à nouveau.',
     'cc.attach': 'Utiliser ce compte pour les nouveaux fils',
     'cc.bound': 'Ce compte est lié aux nouveaux fils. Les fils existants gardent leur compte d’origine.',
     'cc.ready': 'Hermes et le runner indiquent le même compte.',
@@ -4971,8 +5003,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       if (!binding || data.binding !== binding) throw Error(t('cc.mismatch'));
       await update(p => {
         const current = claudeScope(h);
-        if (projectEngine(p)[0] !== 'claude-code' || current.connectionId !== data.scope.connectionId ||
-            current.profile !== data.scope.profile) throw Error(t('cc.mismatch'));
+        if (projectEngine(p)[0] !== 'claude-code' || current.connectionId !== data.viewer.connectionId ||
+            current.profile !== data.viewer.profile) throw Error(t('cc.mismatch'));
         p.defaults.claude_binding = binding;
       }, data.scope);
     },
@@ -7076,19 +7108,38 @@ export function EngineModel({ctx, harness, value, onChange}) {
     jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.model.scope')})
   ]});
 }
-// Only the current Desktop connection and profile may answer an identity question.
-// Provider diagnostics follow the selected account, independently of the project catalogue.
+// Claude Code is signed in ONCE per host (Mathieu, 2026-12-19): the runner is a single service per
+// machine and resolves the login itself, whatever Hermes profile (bot) the Desktop shows. So the
+// runner's own identity is the source of truth. Desktop only reads it on the SAME connection (same
+// host); when the active profile's backend does not answer, it asks the host's primary profile.
+// Per-profile managed accounts (provider rows) still work as before when a provider exposes them.
 // This is the subscription provider from hermes-official-plugins PR 845.
 // The unrelated legacy 'claude-code' card does not own these accounts.
 const CLAUDE_PROVIDER = 'claude-subscription-directsdk-experimental';
+const HOST_PROFILE = 'default';
+const HEX64 = /^[a-f0-9]{64}$/;
+// Why a diagnostic is not "Yes": the HTTP status or "network", never a server message.
+function failure(reason) {
+  const status = Number(reason?.status || reason?.statusCode || 0);
+  return status >= 100 && status < 600 ? status : 'network';
+}
 export async function readClaudeConnection(bridge, scope) {
-  if (!scope?.profile || typeof bridge?.api !== 'function') return {state: 'unavailable', account: null};
-  const get = path => bridge.api({...scope, path, method: 'GET', priority: 'foreground'});
+  if (!scope?.profile || typeof bridge?.api !== 'function') return {state: 'unavailable', account: null, why: 'noScope'};
+  const get = (path, profile = scope.profile) => bridge.api({...scope, profile, path, method: 'GET', priority: 'foreground'});
   const [local, accounts] = await Promise.allSettled([
     Promise.resolve().then(() => get('/api/plugins/hermes-projects/claude-connection')),
     Promise.resolve().then(() => get('/api/providers/oauth/' + CLAUDE_PROVIDER + '/accounts')),
   ]);
-  const info = local.value;
+  let info = local.status === 'fulfilled' && local.value && typeof local.value === 'object' ? local.value : null;
+  let answered = scope;
+  const backendError = info ? null : failure(local.reason);
+  // Same connection = same host = same runner. Only the connection's primary profile, never another host.
+  if (!info && scope.connectionId && scope.profile !== HOST_PROFILE) {
+    try {
+      const v = await get('/api/plugins/hermes-projects/claude-connection', HOST_PROFILE);
+      if (v && typeof v === 'object') { info = v; answered = {...scope, profile: HOST_PROFILE}; }
+    } catch {}
+  }
   const rows = accounts.value?.provider === CLAUDE_PROVIDER ? accounts.value.accounts : null;
   const active = Array.isArray(rows) ? rows.filter(r => r?.state === 'active' && typeof r.id === 'string' && r.id.trim()) : [];
   const row = active.length === 1 ? active[0] : null;
@@ -7098,21 +7149,24 @@ export async function readClaudeConnection(bridge, scope) {
     : !rows.length ? 'empty' : rows.every(r => r?.state === 'signed_out') ? 'signedOut'
     : rows.every(r => r?.state === 'rate_limited') ? 'limited' : 'noSelection';
   const identity = info?.identity;
-  // The legacy single-login provider cannot list rows. Require an explicit runner
-  // selection for this profile. A failed catalog request alone never enables it.
+  const diag = {cli: info ? info.cli : undefined, runner: info ? info.runner : undefined,
+    ...(answered !== scope ? {scope: answered} : {}),
+    ...(!info ? {why: 'backend', status: backendError} : info.cli !== true ? {why: 'cli'} : info.runner !== true ? {why: 'runner'}
+      : !identity ? {why: 'identity'} : identity.error ? {why: identity.error === 'claude_account.unavailable' ? 'signedOut' : 'singleLogin'} : {})};
+  // One login for the whole host: the runner resolved it in its own Hermes home (primary profile).
+  // It is the same account for every bot, so the Desktop's active profile does not matter here.
   if (identity?.primary === true) {
-    const selected = unsupported && scope.connectionId && scope.profile === 'default' && identity.profile === scope.profile &&
-      identity.id === 'primary' && info.cli === true && info.runner === true &&
-      typeof identity.binding === 'string' && /^[a-f0-9]{64}$/.test(identity.binding);
-    return {cli: info.cli, runner: info.runner, state: selected ? 'active' : state,
+    const selected = !!scope.connectionId && identity.profile === HOST_PROFILE && identity.id === 'primary' &&
+      info.cli === true && info.runner === true && typeof identity.binding === 'string' && HEX64.test(identity.binding);
+    return {...diag, state: selected ? 'active' : state, shared: true,
       ...(selected ? {binding: identity.binding} : {mismatch: true}),
-      account: selected ? 'Claude Code (subscription) · default · ' + identity.binding.slice(0, 8) : null};
+      account: selected ? 'Claude Code (subscription) · ' + identity.binding.slice(0, 8) : null};
   }
   const matches = scope.connectionId && info?.cli === true && info.runner === true && row && identity?.id === row.id &&
-    identity.profile === scope.profile && typeof identity.binding === 'string' && /^[a-f0-9]{64}$/.test(identity.binding);
-  return {cli: info?.cli, runner: info?.runner, state,
+    identity.profile === scope.profile && typeof identity.binding === 'string' && HEX64.test(identity.binding);
+  return {...diag, state,
     ...(identity?.error === 'claude_account.unavailable' ? {loginUnavailable: true} : {}),
-    ...(matches ? {binding: identity.binding} : identity ? {mismatch: true} : {}),
+    ...(matches ? {binding: identity.binding} : identity && !identity.error ? {mismatch: true} : {}),
     account: row ? (typeof row.label === 'string' && row.label.trim() || row.id) : null};
 }
 
@@ -7133,7 +7187,8 @@ async function verifiedClaudeConnection(h, bridge) {
   const current = claudeScope(h);
   if (!data.binding || !scope.connectionId || scope.connectionId !== current.connectionId || scope.profile !== current.profile)
     throw Error(t('cc.mismatch'));
-  return {...data, scope};
+  // data.scope: the same host's primary profile when this bot's backend did not answer (one runner per host).
+  return {...data, scope: data.scope || scope, viewer: scope};
 }
 
 export function ClaudeConnection({h = host, bridge = desktopBridge, project, onBind}) {
@@ -7172,18 +7227,24 @@ export function ClaudeConnection({h = host, bridge = desktopBridge, project, onB
     return () => { ++sequence.current; for (const stop of stops) stop?.(); };
   }, [h, bridge]);
   const needsLogin = result?.state === 'empty' && result.loginUnavailable && !project?.defaults?.claude_binding;
-  const signal = v => t(!result ? 'cc.checking' : v === true ? 'cc.yes' : v === false ? 'cc.no' : 'cc.unknown');
+  const signal = v => !result ? t('cc.checking') : v === true ? t('cc.yes') : v === false ? t('cc.no')
+    : result.why === 'backend' ? t('cc.noBackend', {status: String(result.status || 'network')}) : t('cc.unknown');
+  // A real reason instead of a generic block: what failed, and on which side (Desktop, backend, runner, login).
+  const why = result?.why ? t('cc.why.' + result.why, {status: String(result.status || 'network')}) : '';
   return jsxs('section', {'data-testid': 'claude-connection', 'aria-label': 'Claude Code', style: {...S.col, gap: 6}, children: [
     jsx(SectionLabel, {children: 'Claude Code'}),
     jsxs('div', {role: 'status', style: {...S.col, gap: 3}, children: [
       jsx('div', {children: t('cc.cli') + ' · ' + signal(result?.cli)}),
       jsx('div', {children: t('cc.account') + ' · ' + (result?.account
         ? result.account + ' · ' + t(result.binding ? 'cc.verified' : result.loginUnavailable ? 'cc.loginUnavailable' : 'cc.unverified')
-        : t('cc.' + (result?.state || 'checking')))}),
+          + (result.shared && result.binding ? ' · ' + t('cc.shared') : '')
+        : result?.why && result.why !== 'identity' && ['unavailable', 'unsupported'].includes(result.state)
+          ? t('cc.short.' + result.why) : t('cc.' + (result?.state || 'checking')))}),
       jsx('div', {children: t('cc.runner') + ' · ' + signal(result?.runner)}),
     ]}),
     result?.binding && !failed ? jsx(Note, {children: t(project?.defaults?.claude_binding === result.binding ? 'cc.bound' : 'cc.ready')})
-      : result ? jsx(Note, {tone: 'warn', children: t(needsLogin ? 'cc.connect' : result.mismatch || failed ? 'cc.mismatch' : 'cc.binding')}) : null,
+      : result ? jsx(Note, {tone: 'warn', children: needsLogin ? t('cc.connect') : failed ? t('cc.mismatch')
+        : why ? why + ' ' + t('cc.blocked') : t(result.mismatch ? 'cc.mismatch' : 'cc.binding')}) : null,
     onBind && result?.binding && project?.defaults?.claude_binding !== result.binding
       ? jsx(Button, {size: 'sm', ...ND, disabled: saving, onClick: attach, children: t('cc.attach')}) : null,
     jsxs('div', {style: {display: 'flex', flexWrap: 'wrap', gap: 6}, children: [

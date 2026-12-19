@@ -34,6 +34,7 @@ case "$mode" in
       [ -f "$f" ] && echo "$p $(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$f" | head -1)" || echo "$p: not installed"
     done
     [ -f "$UNIT" ] && echo "unit       : $UNIT" || echo "unit       : not installed"
+    grep -q 'PT_CLAUDE_PRIMARY_PROFILE=default' "$UNIT" 2>/dev/null && echo "claude     : one sign-in for every bot (PT_CLAUDE_PRIMARY_PROFILE=default)" || echo "claude     : single sign-in off (PT_CLAUDE_PRIMARY_PROFILE unset)"
     systemctl --user is-active project-threads-runner.service 2>/dev/null || true
     [ -S "$DATA_ROOT/runner.sock" ] && echo "socket     : $DATA_ROOT/runner.sock" || echo "socket     : absent"
     exit 0 ;;
@@ -54,6 +55,10 @@ node_ok || { echo "Node >= 22.13 is required (found: ${node_bin:-none})." >&2; e
 npm ci --prefix "$RUNNER_DIR" --omit=dev --no-audit --no-fund
 
 mkdir -p "$UNIT_DIR" "$DATA_ROOT"
+# One Claude Code sign-in for the whole host (every bot): the runner uses the default profile's own
+# Claude Code (subscription) login. Opt out with PT_CLAUDE_SINGLE_LOGIN=0 (pooled accounts per profile).
+single_login=""
+[ "${PT_CLAUDE_SINGLE_LOGIN:-1}" = "0" ] || single_login="Environment=PT_CLAUDE_PRIMARY_PROFILE=default"
 # PATH as seen now: the runner must find the same `claude` the person signed in with.
 cat > "$UNIT" <<EOF
 [Unit]
@@ -65,6 +70,7 @@ ExecStart=$node_bin $RUNNER_DIR/pt-runner.mjs
 Environment=PATH=$PATH
 Environment=HERMES_PROJECTS_HOME=$DATA_ROOT
 Environment=PT_PYTHON=$(command -v python3)
+$single_login
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes
