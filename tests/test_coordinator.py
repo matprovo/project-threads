@@ -26,6 +26,24 @@ class Coordinateur(unittest.TestCase):
     def setUpClass(cls):
         cls.m = load()
 
+    def test_only_new_uninterrupted_diagnostic_decision_counts(self):
+        import sqlite3
+        db = sqlite3.connect(':memory:')
+        db.executescript("""
+            CREATE TABLE session_admissions (seq INTEGER, target_session_id TEXT, status TEXT, outcome TEXT);
+            CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, finish_reason TEXT);
+            INSERT INTO session_admissions VALUES (2,'main','terminal','completed');
+            INSERT INTO messages VALUES (2,'main','user','question',NULL),(3,'main','assistant','ALLOW ONCE ref','stop');
+        """)
+        def check(seq=1, expected='ALLOW ONCE ref'):
+            return self.m.diagnostic_reply(db, 'main', seq, 1, 'question', expected)
+        self.assertTrue(check())
+        self.assertFalse(check(2))
+        self.assertFalse(check(expected='ALLOW ONCE other'))
+        db.execute("INSERT INTO messages VALUES(4,'main','user','another turn',NULL)")
+        self.assertFalse(check())
+        db.close()
+
     def test_parse_and_review_shared_cases(self):
         for c in CASES['parse']:
             self.assertEqual(self.m.parse_thread_status(c['text']), c['out'], c['text'])
@@ -81,9 +99,23 @@ class Coordinateur(unittest.TestCase):
         proj = {'threads': {'thread-aaaa1111': {'status': 'active', 'report_pending': True}}}
         self.m.settle_thread(proj, 'thread-aaaa1111', 'done', 'Une question.\n```hermes-status\n{"state":"waiting","note":"q"}\n```')
         self.assertEqual(proj['threads']['thread-aaaa1111']['review'], 'awaiting_input')
+        self.assertEqual(proj['threads']['thread-aaaa1111']['summary'], 'q')
         self.assertEqual(self.m.thread_bucket(proj['threads']['thread-aaaa1111']), 'waiting')
         self.m.settle_thread(proj, 'thread-aaaa1111', 'done', 'Fini.\n```hermes-status\n{"state":"done"}\n```')
         self.assertNotIn('review', proj['threads']['thread-aaaa1111'])
+
+    def test_question_goes_only_to_the_matching_chantier(self):
+        key = 'thread-aaaa1111'
+        proj = {'chantiers': {'view-1': key, 'view-2': 'thread-bbbb2222'}}
+        target = self.m.thread_target(proj, key)
+        text = 'Question\n```hermes-status\n{"state":"waiting","note":"A ou B ?"}\n```'
+        for lang in ('fr', 'en'):
+            report = self.m.wrap_report(lang, key, 'alice', 'Alice', 'Titre', 'done', text, chantier=target)
+            self.assertIn('chantier=view-1', report)
+            self.assertNotIn('view-2', report)
+            self.assertNotIn('chantier=', self.m.wrap_report(lang, key, 'alice', 'Alice', 'Titre', 'done', 'Fin', chantier=target))
+        proj['chantiers']['other'] = key
+        self.assertFalse(self.m.thread_target(proj, key))
 
     def test_thread_context_teaches_status(self):
         import os

@@ -170,6 +170,18 @@ class Command(ClaudeBase):
 
 
 class Runs(ClaudeBase):
+    # The Claude Code adapter's own run mechanics (argv, stream parsing, quota, cancel). Starting a REAL Claude
+    # Code turn is refused until Hermes can hand over the chosen account (tests/test_claude_account.py): only
+    # here, the account rule is lifted for the adapter under test.
+    def setUp(self):
+        super().setUp()
+        CA = H.account_module()
+        self._engines, CA.ENGINES = CA.ENGINES, ()
+
+    def tearDown(self):
+        H.account_module().ENGINES = self._engines
+        super().tearDown()
+
     def run_once(self, scenario, **kw):
         self.cfg({'scenario': scenario})
         ad = self.ad()

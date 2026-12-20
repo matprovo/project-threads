@@ -3,6 +3,9 @@ the service side, the thread keeps its provider session for follow-ups, the resu
 coordinator once, and an unavailable engine is stated, never replaced in silence. Synthetic data only."""
 import json
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 import time
 import unittest
 
@@ -15,16 +18,43 @@ DIRECTIVE = 'Je confie ça.\n```hermes-delegate\n{"bot":"alice","chantier":"Expo
 FOLLOW = 'Suite.\n```hermes-delegate\n{"bot":"alice","chantier":"Export CSV","title":"Export","task":"Ajoute un test."}\n```'
 
 
+def plugin_copy_without_account_rule(dest: Path) -> Path:
+    """A copy of the plugin's scripts whose account rule (scripts/pt_claude_account.py) lets Claude Code run.
+    The supervisor's own behaviour with an external engine is tested on it; the rule itself (every Claude Code
+    turn refused while Hermes cannot hand over the chosen account) is tested on the real scripts in
+    tests/test_claude_account.py."""
+    root = Path(__file__).resolve().parent.parent
+    shutil.copytree(root / 'scripts', dest / 'scripts', ignore=shutil.ignore_patterns('__pycache__'))
+    shutil.copy(root / 'plugin.yaml', dest / 'plugin.yaml')
+    ca = dest / 'scripts' / 'pt_claude_account.py'
+    text = ca.read_text(encoding='utf-8')
+    assert "ENGINES = ('claude-code',)" in text
+    ca.write_text(text.replace("ENGINES = ('claude-code',)", "ENGINES = ()"), encoding='utf-8')
+    return dest / 'scripts' / 'project-retour.py'
+
+
 class External(TS.Supervisor):
     locals().update({n: None for n in dir(TS.Supervisor) if n.startswith('test')})   # only this file's tests run here
     def setUp(self):
         super().setUp()
+        self.script = plugin_copy_without_account_rule(self.tmp / 'plugin')
         self.env['HOME'] = str(self.tmp)
         self.settings({'harnesses': {'enabled': ['claude-code'], 'default': 'claude-code',
                                      'engines': {'claude-code': {'binary': FAKE_CLAUDE}}}})
         self.fake({})
 
+    def run_script(self, *args, code=0):
+        r = subprocess.run([sys.executable, '-I', str(self.script), *args], env={**self.env, 'FAKE_CODE': str(code)},
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.stdout, '', 'a no-agent cron job delivers stdout: it must stay empty')
+        return r.returncode
+
     def settings(self, extra):
+        # These tests drive the one-process-per-turn path, chosen explicitly: with no explicit choice a Claude
+        # Code thread is live (runner) and never falls back to this path when the runner is absent.
+        eng = ((extra.get('harnesses') or {}).get('engines') or {}).get('claude-code')
+        if isinstance(eng, dict):
+            eng.setdefault('transport', 'print')
         (self.root / 'settings.json').write_text(json.dumps({'labels': {'alice': 'Alice', 'default': 'Coordo'}, 'language': 'fr', **extra}))
         # One engine per project: these tests choose it in the project's settings (the install default
         # only seeds new projects). Changing it here = the person changing the project's engine.
@@ -56,6 +86,36 @@ class External(TS.Supervisor):
                 return
             time.sleep(0.1)
         self.fail('run did not finish')
+
+    def desktop_request(self, session='main-1'):
+        key = 'thread-parallel-123'
+        task = 'Prépare une synthèse.'
+        h = 0x811c9dc5
+        for byte in (key + '\n' + task).encode():
+            h = ((h ^ byte) * 0x01000193) & 0xffffffff
+        doc = self.proj()
+        doc['threads'][key] = dict(chantier=key, bot='default', harness='claude-code', created_by='desktop',
+                                   ref='%08x' % h, status='creating', desktop_request=dict(
+                                       task=task, session=session, workdir='', binding=''))
+        (self.root / 'projects/demo/project.json').write_text(json.dumps(doc))
+        return key
+
+    def test_parallel_desktop_thread_without_coordinator_reply(self):
+        key = self.desktop_request()
+        self.assertEqual(self.run_script(), 0)
+        self.wait_run()
+        self.assertEqual(self.proj()['chantiers'], {key: key})
+        self.assertNotIn('desktop_request', self.proj()['threads'][key])
+        self.assertEqual(self.run_script(), 0)
+        self.assertEqual(len(self.runs()), 1)
+        self.assertEqual(self.creates(), [])
+        self.assertEqual(len([s for s in self.sent() if '[THREAD REPORT' in s['text']]), 1)
+
+    def test_parallel_desktop_thread_rejects_changed_coordinator(self):
+        key = self.desktop_request('other-session')
+        self.assertEqual(self.run_script(), 0)
+        self.assertEqual(self.proj()['threads'][key]['status'], 'error')
+        self.assertEqual(self.runs(), [])
 
     def test_directive_runs_on_claude_code_and_is_reported_once(self):
         self.directive()
@@ -89,12 +149,18 @@ class External(TS.Supervisor):
         self.run_script()
         self.assertEqual(len([s for s in self.sent() if '[THREAD REPORT' in s['text']]), 1, 'reported once')
         self.assertEqual(len(self.runs()), 1, 'never launched twice')
-        # follow-up on the same chantier: same provider session resumed
+        # Changing the default must not relocate an existing provider session.
+        other = self.tmp / 'new-workspace'
+        other.mkdir()
+        pj = self.root / 'projects' / 'demo' / 'project.json'
+        pj.write_text(json.dumps({**self.proj(), 'workdir': str(other)}))
+        self.assertEqual(self.runs()[0]['cwd'], rec['cwd'])
         self.directive(text=FOLLOW)
         self.run_script()
         self.wait_run(2)
         argv = self.runs()[-1]['argv']
         self.assertEqual(argv[argv.index('--resume') + 1], sid)
+        self.assertEqual(self.runs()[-1]['cwd'], rec['cwd'])
         self.assertEqual(len(self.proj()['threads']), 1)
 
     def _ref(self):

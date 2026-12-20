@@ -207,6 +207,7 @@ test('panel: the 5 Claude Projects states, a blocked thread sits under « Attend
   const sections=[...v.container.querySelectorAll('section[data-bucket]')].map(x=>x.getAttribute('data-bucket'));
   assert.deepEqual(sections,['waiting','review','running','done','closed']);
   assert.deepEqual(mod.LIST_GROUPS,['waiting','review','running','done','closed']);
+  assert.match(v.getByTestId('project-digest').textContent,/Besoin de toi 3.*En cours 1.*Terminé 1/);
   const waiting=v.getByRole('region',{name:'Attend ta réponse'});
   assert.ok(within(waiting).getByText('Fil bloqué'));assert.ok(within(waiting).getByText('Fil attente'));
   assert.equal(v.queryByText('Fil résolu'),null,'resolved folded by default');
@@ -1252,6 +1253,120 @@ function workdirFixture() {
   return {f, h, ctx, projects, snapshots, calls, root, legacyRoot};
 }
 
+test('native Chats: one main per project, worker history separate, explicit filing wins', async () => {
+  const w = workdirFixture(); Object.assign(sdk.host, w.h);
+  await mod.createProject(w.ctx, 'Chantier');
+  const folders = [{name:'Chantier', id:'personal'}], writes = [], creates = [];
+  const gateway = w.h.requestProfile;
+  w.h.requestProfile = async (route, method, params) => {
+    if (method === 'projects.list') return {projects:folders};
+    if (method === 'projects.create') {
+      const project = {...params, id:'folder-' + folders.length};
+      folders.push(project);
+      return {project};
+    }
+    if (method === 'session.create') creates.push(params);
+    return gateway(route, method, params);
+  };
+  let membership = null, n = 0;
+  const desktop = {api: async o => {
+    const sid = o.path.split('/')[3];
+    if (o.method === 'GET') return {session_id:sid, exists:true, runtime_revision:23, runtime_generation:9, project_id:membership};
+    writes.push(o);
+    membership = o.body.project_membership.project_id;
+    return {project_id:membership};
+  }};
+  const make = () => mod.createProjects(w.h,w.ctx,()=> 'native-xyz-' + (++n),{id:'chantier', desktop});
+  const p = make(); await p.load(); await p.openMain();
+  assert.equal(creates[0].project_id, 'folder-1');
+  assert.equal(folders[1].use, false);
+  assert.deepEqual(folders[1].folders, []);
+  assert.equal(folders[1].profile, 'default');
+  const sid = p.record('main').session_id;
+  await p.openMain(); await p.openMain();
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].body.expected_revision,23);
+  assert.equal(writes[0].body.expected_generation,9);
+  assert.equal(writes[0].body.project_membership.project_id,'folder-1');
+  assert.equal(writes[0].path,'/api/sessions/'+sid);
+  for (const manual of ['', 'personal']) {
+    membership = manual;
+    await p.openMain();
+    assert.equal(writes.length,1);
+  }
+  await p.newThread('alice','Worker','',[]);
+  assert.equal(creates[1].project_id,'folder-2');
+  assert.equal(folders[2].profile, 'alice');
+  p.dispose();
+  const q=make(); await q.load(); await q.openMain();
+  assert.equal(q.record('main').session_id,sid);
+  assert.equal(creates.length,2);
+  assert.equal(folders.length,3);
+  q.dispose();
+});
+
+test('two Desktops filing at once use the winning native folder, never archive the winner', async () => {
+  const w=workdirFixture(); Object.assign(sdk.host,w.h);
+  await mod.createProject(w.ctx,'Chantier');
+  const gateway=w.h.requestProfile, folders=[], archived=[];
+  w.h.requestProfile=async (route,method,params)=>{
+    if (method==='projects.list') return {projects:folders};
+    if (method==='projects.create') {
+      folders.push({...params,id:'peer'}, {...params,id:'mine',slug:params.slug+'-2'});
+      return {project:folders[1]};
+    }
+    if (method==='projects.project_sessions') return {project:{id:params.project_id,sessionCount:0}};
+    if (method==='projects.archive') {archived.push(params.id); return {};}
+    return gateway(route,method,params);
+  };
+  const p=mod.createProjects(w.h,w.ctx,()=> 'desktop-1',{id:'chantier',desktop:{api: async()=>{}}});
+  await p.load(); await p.openMain();
+  assert.deepEqual(archived,['mine']);
+  assert.equal(w.calls.find(c=>c[0]==='session.create')[1].project_id,'peer');
+  p.dispose();
+});
+
+test('a final write conflict never exposes a discarded coordinator runtime', async () => {
+  const w=workdirFixture(); Object.assign(sdk.host,w.h);
+  await mod.createProject(w.ctx,'Chantier');
+  const rest=w.ctx.rest;
+  let lost=false;
+  w.ctx.rest=async(path,o)=>{
+    if (!lost && path.endsWith('project.json') && o?.method==='PUT' && JSON.parse(o.body.text).main?.session_id) {
+      lost=true;
+      const file=w.projects.chantier['project.json'], doc=JSON.parse(file.text);
+      doc.main.session_id='peer'; doc.main.request_id='peer-request';
+      file.text=JSON.stringify(doc); file.sha256='peer-revision';
+      throw Object.assign(Error('Revision conflict'),{status:409});
+    }
+    return rest(path,o);
+  };
+  const p=mod.createProjects(w.h,w.ctx,()=> 'desktop-1',{id:'chantier'});
+  await p.load();
+  await assert.rejects(()=>p.openMain(),/identifiant durable/);
+  assert.equal(p.record('main').session_id,'peer');
+  assert.equal(p.state.views.main?.runtime,undefined);
+  p.dispose();
+});
+
+test('a stale Desktop cannot replace a coordinator on a project.json revision conflict', async () => {
+  const w = workdirFixture(); Object.assign(sdk.host, w.h);
+  await mod.createProject(w.ctx, 'Chantier');
+  const rest = w.ctx.rest;
+  w.ctx.rest = async (path,o) => {
+    if (o?.method === 'PUT' && path.endsWith('project.json') && o.body.expected_sha256 !== w.projects.chantier['project.json'].sha256)
+      throw Object.assign(Error('Revision conflict'), {status:409});
+    return rest(path,o);
+  };
+  const make = key => mod.createProjects(w.h,w.ctx,()=>key,{id:'chantier'});
+  const a = make('desktop-1'), b = make('desktop-2');
+  await a.load(); await b.load(); await a.openMain();
+  await b.openMain();
+  assert.equal(a.record('main').session_id,b.record('main').session_id);
+  assert.equal(w.calls.filter(c=>c[0]==='session.create').length,1);
+  a.dispose(); b.dispose();
+});
+
 test('workdirError translates backend codes; repoKey compares https and scp forms', () => {
   assert.equal(mod.workdirError(Object.assign(Error('HTTP 422: {"detail":"workdir.dangerous"}'), {status: 422})), 'Refusé : les dossiers protégés ne peuvent pas servir de dossier de travail. Choisis un sous-dossier de projet.');
   assert.equal(mod.workdirError(Error('autre')), 'autre');
@@ -1576,7 +1691,7 @@ test('lifecycleError translates backend codes, leaves other errors as they are',
   assert.equal(mod.lifecycleError(Error('project.json id must match')), 'project.json id must match');
 });
 
-test('a coordinator conversation created from another Desktop connection resumes here, or is replaced; never stuck', async () => {
+test('a coordinator conversation created from another Desktop connection resumes here or reports the failure without replacing the chat', async () => {
   // Bug multi-postes : le projet a été ouvert la 1re fois sur le Desktop de la machine des bots (route « host-local »). Depuis
   // le portable (connexion « local » ici, pont HTTPS en vrai) la route diffère : avant, « aucune
   // reprise de remplacement » et chargement infini.
@@ -1622,15 +1737,14 @@ test('a coordinator conversation created from another Desktop connection resumes
   assert.ok(calls.some(c => c[0] === 'local' && c[1] === 'prompt.submit'));
   p.dispose();
 
-  // 2) La session n’est pas joignable d’ici : nouvelle conversation coordinateur, l’ancienne gardée (jamais supprimée).
-  ({p, projects, id} = mk({sessionExists: false}));
+  // 2) Temporary route failure must never fork an existing main.
+  ({p, projects, id, calls} = mk({sessionExists: false}));
   await p.load();
-  await p.openMain();
-  assert.notEqual(p.record('main').session_id, 'dur-old');
-  assert.equal(p.record('main').route.connectionId, 'local');
-  assert.match(p.state.coordNotice, /ancienne/i);
-  const saved = JSON.parse(projects[id]['project.json'].text);
-  assert.deepEqual(saved.previous_mains.map(m => m.session_id), ['dur-old']);
+  const original = projects[id]['project.json'].text;
+  await assert.rejects(() => p.openMain(), /joignable/);
+  assert.equal(p.record('main').session_id, 'dur-old');
+  assert.equal(projects[id]['project.json'].text, original);
+  assert.ok(!calls.some(c => c[1] === 'session.create'));
   p.dispose();
 
   // 3) Projet d’origine : jamais recréé automatiquement ; erreur lisible au lieu d’un chargement infini.
@@ -2094,6 +2208,47 @@ test('supervisor relaunch: reopening before admission never reports the previous
   assert.equal(reopened.state.views.main.messages.at(-1).content,'Calcul terminé, 42.');
   assert.equal(main.messages.length,1,'supervisor already delivered');
   reopened.dispose();
+});
+
+test('ACP: fold a delivered report only after a matching final reply, keep the source accessible', () => {
+  const key='thread-bbbb2222', title='Vérification du panneau', answer='Le calcul donne **6 926**.\n\nVérification faite.';
+  const record={title,harness:'claude-code',transport:'acp',status:'idle'};
+  const envelope=(status='done',text=answer)=>({role:'user',content:mod.wrapThreadReport({key,bot:'default',title,status,text})});
+  const response={role:'assistant',content:title+' — résultat de Claude Code : 6 926.'};
+  const draw=(messages,rec=record)=>React.createElement(mod.Transcript,{view:{messages},project:{threads:{[key]:rec}},name:'Jarvis'});
+  const v=render(draw([envelope()]));
+  assert.ok(v.getByTestId('report-answer'));
+  const delivered=()=>draw([envelope(),response]);
+  v.rerender(delivered());
+  assert.equal(v.queryByTestId('report-answer'),null);
+  assert.equal(v.container.textContent.split('6 926').length,2,'one visible result');
+  assert.ok(v.getByTestId('thread-link'));
+  fireEvent.click(v.getByRole('button',{name:'Voir tout le retour'}));
+  v.rerender(delivered());
+  assert.match(v.getByTestId('report-answer').textContent,/Vérification faite/);
+  fireEvent.click(v.getByRole('button',{name:'Réduire'}));
+  assert.equal(v.queryByTestId('report-answer'),null);
+  for(const status of ['error','waiting','blocked','review']){
+    v.rerender(draw([envelope(status),response]));
+    assert.ok(v.getByTestId('report-answer'),status);
+  }
+  for(const content of [title+' reçu.',title+' : 6 9260.', 'Autre fil : 6 926.', '']){
+    v.rerender(draw([envelope(),{role:'assistant',content}]));
+    assert.ok(v.getByTestId('report-answer'),content);
+  }
+  v.rerender(draw([envelope(),{role:'user',content:'Message suivant'},response]));
+  assert.ok(v.getByTestId('report-answer'));
+  v.rerender(draw([response,envelope()]));
+  assert.ok(v.getByTestId('report-answer'),'a reply before a report is not its answer');
+  v.rerender(draw([envelope('done','Premier résultat'),envelope(),response]));
+  assert.equal(v.getAllByTestId('report-answer').length,1);
+  assert.equal(v.getByTestId('report-answer').textContent,'Premier résultat');
+  v.rerender(delivered());
+  v.rerender(draw([envelope(),response],{...record,status:'active'}));
+  assert.equal(v.queryByTestId('report-answer')?.textContent,undefined,'a private follow-up must not reopen a delivered report');
+  v.rerender(draw([envelope('done','4055'),{role:'assistant',content:title+' : 4055.'}]));
+  assert.equal(v.queryByTestId('report-answer'),null);
+  v.unmount();
 });
 
 test('thread report row: the coordinator chat shows « Retour du fil » with a button that opens the thread on the right',async()=>{
@@ -3080,4 +3235,500 @@ test('chat du coordinateur : une délégation = une seule carte (pas de « ⌒ T
   assert.equal(v.getAllByTestId('thread-link').length,1,'the card\'s own link only');
   assert.equal(v.getByTestId('delegation-card').getAttribute('data-thread'),'thread-r1','found by its ref before the chantier is known');
   v.unmount();
+});
+
+test('ACP thread: expand without losing the draft, reopen the project and forget the selection on Back', async () => {
+  const f=fixture(); Object.assign(sdk.host,f.h);
+  const store=new Map();
+  f.ctx.storage={get:(k,d)=>store.has(k)?store.get(k):d,set:(k,v)=>store.set(k,v)};
+  const project=JSON.parse(f.files['project.json'].text);
+  const key='thread-0123456789ab';
+  project.threads={[key]:{harness:'codex',transport:'acp',bot:'default',title:'Fil du soir',status:'idle',updated_at:new Date().toISOString()}};
+  f.files['project.json'].text=JSON.stringify(project);
+  const rest=f.ctx.rest;
+  f.ctx.rest=async(path,opts)=>path.endsWith('/threads/'+key+'/events')?{runs:[],queue:[]}:rest(path,opts);
+  const {v,field}=await openPilot(f);
+  fireEvent.change(field,{target:{value:'Message principal'}});
+  fireEvent.click((await v.findAllByText('Fil du soir'))[0]);
+  const input=within(await v.findByTestId('live-input')).getByRole('textbox');
+  fireEvent.change(input,{target:{value:'Réponse privée'}});
+  fireEvent.click(v.getByRole('button',{name:'Agrandir le fil'}));
+  assert.equal(input.closest('aside').style.width,'100%');
+  assert.equal(field.closest('section[aria-label]').style.display,'none');
+  fireEvent.click(v.getByRole('button',{name:'Afficher le chat du projet'}));
+  assert.equal(field.value,'Message principal');
+  assert.equal(within(v.getByTestId('live-input')).getByRole('textbox').value,'Réponse privée');
+  await waitFor(()=>assert.ok([...store.values()].includes(key)));
+  assert.ok(!JSON.stringify([...store]).includes('Réponse privée'));
+  v.unmount();
+  const next=await openPilot(f);
+  assert.ok(await next.v.findByTestId('live-thread'));
+  fireEvent.click(next.v.getByRole('button',{name:'Retour aux fils'}));
+  assert.equal(next.v.queryByTestId('live-thread'),null);
+  assert.ok(![...store.values()].includes(key));
+  assert.ok(!f.calls.some(call=>call[1]==='prompt.submit'));
+  cleanup();
+});
+
+// Délégation immédiate : quitter la vue du projet (galerie, autre page, autre projet) juste après la
+// réponse de Jarvis ne doit pas annuler le réveil du superviseur, sinon la consigne attend le cron.
+test('quitter la vue juste après une consigne Claude : le réveil du superviseur part quand même, une seule fois, borné', async () => {
+  const binding='b'.repeat(64);
+  const f=fixture({labels:{},default_bots:['alice'],harnesses:{enabled:['hermes-native','claude-code'],default:'claude-code',agents:{}}});
+  Object.assign(sdk.host,f.h);
+  const pj=JSON.parse(f.files['project.json'].text);
+  Object.assign(pj,{bots:['alice'],defaults:{harness:'claude-code',claude_binding:binding}});
+  f.files['project.json']={name:'project.json',text:JSON.stringify(pj),sha256:'cc'};
+  const rest=f.ctx.rest;const kicks=[];
+  f.ctx.rest=async(path,o)=>{if(path==='/projects/test/supervisor/kick'){kicks.push(Date.now());return {started:true};}return rest(path,o);};
+  const p=mod.createProjects(sdk.host,f.ctx);
+  await p.load();await p.openMain();await p.send('main','Lance le fil');
+  const d={chantier:'export',title:'Export',task:'Corrige.'};
+  f.emit({type:'message.complete',session_id:p.state.views.main.runtime,profile:'default',seq:9,
+    payload:{text:'```hermes-delegate\n'+JSON.stringify(d)+'\n```'}});
+  await until(()=>p.state.delegations?.some(x=>x.verifying));
+  assert.equal(kicks.length,0,'debounced: not sent yet');
+  p.dispose();                                   // the person leaves the project view right away
+  await until(()=>kicks.length===1,2500);
+  await new Promise(z=>setTimeout(z,300));
+  assert.equal(kicks.length,1,'one wake-up, not a loop');
+  assert.equal(f.calls.filter(c=>c[1]==='prompt.submit'||c[1]==='session.create').length,2,'nothing sent to a session after leaving');
+});
+
+test('quitter la vue après un changement de profil : aucun réveil envoyé avec le mauvais profil', async () => {
+  const binding='b'.repeat(64);
+  const f=fixture({labels:{},default_bots:['alice'],harnesses:{enabled:['hermes-native','claude-code'],default:'claude-code',agents:{}}});
+  Object.assign(sdk.host,f.h);
+  const pj=JSON.parse(f.files['project.json'].text);
+  Object.assign(pj,{bots:['alice'],defaults:{harness:'claude-code',claude_binding:binding}});
+  f.files['project.json']={name:'project.json',text:JSON.stringify(pj),sha256:'cc'};
+  const rest=f.ctx.rest;const kicks=[];
+  f.ctx.rest=async(path,o)=>{if(path==='/projects/test/supervisor/kick'){kicks.push(Date.now());return {started:true};}return rest(path,o);};
+  const p=mod.createProjects(sdk.host,f.ctx);
+  await p.load();await p.openMain();await p.send('main','Lance le fil');
+  f.emit({type:'message.complete',session_id:p.state.views.main.runtime,profile:'default',seq:9,
+    payload:{text:'```hermes-delegate\n{"chantier":"export","title":"Export","task":"Corrige."}\n```'}});
+  await until(()=>p.state.delegations?.some(x=>x.verifying));
+  sdk.host.state.profile.set('alice');           // the new controller of the new profile catches up by itself
+  try{
+    p.dispose();
+    await new Promise(z=>setTimeout(z,1400));
+    assert.equal(kicks.length,0);
+  }finally{sdk.host.state.profile.set('default');}
+});
+
+test('le départ avant la réponse du coordinateur garde seulement le tour lié, puis libère ses ressources', async () => {
+  for (const outcome of ['success','synchronous','failed','cancelled','no-directive','connection']) {
+    const f=fixture({labels:{},default_bots:['alice'],harnesses:{enabled:['hermes-native','claude-code'],default:'claude-code',agents:{}}});
+    let releases=0, unsubscribed=0, kicks=0;
+    Object.assign(sdk.host,f.h,{retainProfile:async()=>()=>{releases++;}});
+    const pj=JSON.parse(f.files['project.json'].text);
+    Object.assign(pj,{bots:['alice'],defaults:{harness:'claude-code',claude_binding:'b'.repeat(64)}});
+    f.files['project.json']={name:'project.json',text:JSON.stringify(pj),sha256:'cc'};
+    const {rest,onEvent}=f.ctx;
+    f.ctx.onEvent=(t,fn)=>{const off=onEvent(t,fn);return()=>{unsubscribed++;off();};};
+    f.ctx.rest=(path,o)=>{if(path.endsWith('/supervisor/kick')){kicks++;return Promise.resolve({started:true});}return rest(path,o);};
+    const p=mod.createProjects(sdk.host,f.ctx);
+    await p.load();await p.openMain();await p.send('main','Lance le fil');
+    const runtime=p.state.views.main.runtime;
+    const text=outcome==='no-directive'?'Merci.':'```hermes-delegate\n{"chantier":"export","title":"Export","task":"Corrige."}\n```';
+    const event={type:'message.complete',session_id:runtime,profile:'default',payload:{text,outcome}};
+    const connection=sdk.host.state.connectionId;
+    const old=connection.get();
+    try {
+      if(outcome==='synchronous')f.emit(event);
+      p.dispose();p.dispose();
+      f.emit({...event,replayed:true});f.emit({...event,session_id:'different'});f.emit({...event,profile:'bob'});
+      assert.equal(kicks,0);assert.equal(unsubscribed,0);
+      if(outcome==='connection')connection.set('other');
+      f.emit(event);f.emit(event);
+      await until(()=>unsubscribed===1);
+      const delegated=['success','synchronous'].includes(outcome);
+      assert.equal(kicks,delegated?1:0,outcome);
+      assert.equal(releases,1);
+      assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,1);
+      if(delegated)assert.equal(JSON.parse(f.files['project.json'].text).main.status,'idle');
+    } finally {if(connection.get()!==old)connection.set(old);}
+  }
+});
+
+test('décision du fil : la question partagée prime sur la salutation, un clic envoie seulement le choix au coordinateur',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const key='thread-aaaa1111', question='Quel nom préfères-tu : Noroît ou Alizé ?';
+  const entry={key,bot:'alice',title:'Choix de recette',chantier:'choix-a',status:'done',
+    text:'Bonjour.\n```hermes-status\n'+JSON.stringify({state:'waiting',note:question})+'\n```'};
+  const raw=mod.wrapThreadReport(entry);
+  assert.equal(mod.decisionQuestion(raw),question);
+  assert.deepEqual(mod.decisionChoices(question),['Noroît','Alizé']);
+  assert.deepEqual(mod.decisionChoices('Choix : /deploy ou /reset ?'),[]);
+  const pj=JSON.parse(f.files['project.json'].text);
+  pj.threads={[key]:{title:entry.title,bot:'alice',transport:'acp',harness:'claude-code',run:'r-one',
+    status:'idle',review:'awaiting_input',summary:'Bonjour.',updated_at:new Date().toISOString()}};
+  pj.chantiers={'choix-a':key};
+  f.files['project.json'].text=JSON.stringify(pj);
+  const p=mod.createProjects(sdk.host,f.ctx);
+  const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx,controller:p}));
+  fireEvent.click(await waitFor(()=>v.getByRole('button',{name:'Ouvrir Projet d’origine'})));
+  await waitFor(()=>assert.ok(p.state.views.main?.loaded));
+  const main=p.state.views.main;
+  main.messages.push({id:23,role:'user',content:raw},{role:'assistant',content:question});
+  const r=p.state.project.threads[key];
+  assert.equal(mod.pendingDecisions(p).length,1);
+  for(const skip of [{summary_private:true},{report_pending:true},{review:'resolved'},{status:'active'}]){
+    const save={...r};Object.assign(r,skip);assert.deepEqual(mod.pendingDecisions(p),[]);
+    for(const k of Object.keys(skip))r[k]=save[k];
+  }
+  v.rerender(React.createElement(mod.ProjectsPage,{ctx:f.ctx,controller:p}));
+  const card=await waitFor(()=>v.getByTestId('decision-card'));
+  assert.ok(within(card).getByText(question));
+  assert.match(v.getByTestId('project-digest').textContent,/Besoin de toi 1.*En cours 0.*Terminé 0/);
+  const waiting=v.getByRole('region',{name:'Attend ta réponse'});
+  assert.ok(within(waiting).getByText(question));
+  const item=mod.pendingDecisions(p)[0];
+  const box=v.getByRole('textbox',{name:'Écrire à Agent principal…'});
+  fireEvent.change(box,{target:{value:'brouillon privé'}});
+  const session=f.sessions[main.stored];
+  session.messages=[...main.messages];
+  const submissions=()=>f.calls.filter(c=>c[1]==='prompt.submit');
+  await assert.rejects(mod.sendDecisionChoice(p,item,'Autre'));
+  await assert.rejects(mod.sendDecisionChoice(p,{...item,run:'previous'},'Alizé'));
+  await assert.rejects(mod.sendDecisionChoice(p,{...item,approval:true},'Alizé'));
+  assert.equal(submissions().length,0);
+  fireEvent.click(within(card).getByRole('button',{name:'Répondre'}));
+  assert.equal(box.value,'brouillon privé');
+  assert.equal(submissions().length,0);
+  fireEvent.click(v.getByRole('button',{name:'Annuler la réponse'}));
+  const pick=within(v.getByTestId('decision-card')).getByRole('button',{name:'Alizé'});
+  fireEvent.click(pick);fireEvent.click(pick);
+  await waitFor(()=>assert.equal(submissions().length,1));
+  await waitFor(()=>assert.ok(!p.state.busy.main));
+  const [[profile,,params]]=submissions();
+  assert.equal(profile,'default');
+  assert.equal(params.session_id,main.runtime);
+  assert.equal(mod.splitPrompt(params.text).body,'> Choix de recette (chantier=choix-a) — '+question+'\n\nAlizé');
+  assert.ok(!params.text.includes('brouillon privé'));
+  assert.equal(params.attachments,undefined);
+  assert.equal(box.value,'brouillon privé');
+  assert.equal(v.queryByTestId('decision-card'),null);
+  const replay={state:{project:p.state.project,views:{main:{messages:session.messages}}}};
+  assert.deepEqual(mod.pendingDecisions(replay),[]);
+  assert.equal(mod.liveBucket(replay,key,r),'running');
+  assert.match(mod.liveReason({...replay,coordinatorLabel:'Julien'},key),/Attend Julien/);
+  replay.state.project.main.status='active';
+  const replyTo=chantier=>({role:'assistant',content:'```hermes-delegate\n'+JSON.stringify({chantier,task:'Suite'})+'\n```'});
+  session.messages.push(replyTo('ailleurs'));
+  assert.equal(mod.liveBucket(replay,key,r),'waiting','another handoff cannot hide the unanswered question');
+  assert.equal(mod.pendingDecisions(replay)[0]?.key,key);
+  session.messages.pop();
+  session.messages.push(replyTo('choix-a'));
+  assert.equal(mod.liveBucket(replay,key,r),'running');
+  assert.deepEqual(mod.pendingDecisions(replay),[]);
+  session.messages.push({role:'user',content:'Autre tâche'},{role:'assistant',content:'Merci'});
+  assert.deepEqual(mod.pendingDecisions(replay),[],'an unrelated later turn cannot revive a routed choice');
+  session.messages.splice(-3);
+  replay.state.project.threads[key].title='Renommé';
+  assert.deepEqual(mod.pendingDecisions(replay),[],'renaming cannot revive a submitted choice');
+  session.messages.push({id:25,role:'user',content:raw});
+  assert.equal(mod.pendingDecisions(replay)[0].id,25,'a new report can repeat a question');
+  replay.state.project.chantiers={'another':key};
+  assert.deepEqual(mod.pendingDecisions(replay),[],'a stale route must not get a choice');
+  assert.equal(submissions().length,1);
+  v.unmount();p.dispose();
+});
+
+test('permission ACP en cours : remonte sans rapport et sans accorder de droit ni partager le contenu privé',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const key='thread-aaaa1111', pj=JSON.parse(f.files['project.json'].text);
+  pj.threads={[key]:{title:'Étape',bot:'alice',transport:'acp',harness:'claude-code',run:'r-one',status:'active',report_pending:true}};
+  f.files['project.json'].text=JSON.stringify(pj);
+  const rest=f.ctx.rest;let pending=true, approvals=0;
+  f.ctx.rest=async(path,o)=>{
+    if(path.endsWith('/runs/r-one'))return {thread:key,id:'r-one',state:pending?'waiting_approval':'running',events:[{input:'PRIVATE_INPUT'}]};
+    if(path.endsWith('/approvals'))approvals++;
+    return rest(path,o);
+  };
+  const p=mod.createProjects(sdk.host,f.ctx);await p.load();
+  await p.pollExternal();const r=p.state.project.threads[key];
+  await until(()=>mod.liveBucket(p,key,r)==='waiting');
+  assert.deepEqual(mod.pendingDecisions(p),[{key,title:'Étape',approval:true}]);
+  r.report_pending=false;assert.deepEqual(mod.pendingDecisions(p),[]);
+  r.run='r-two';assert.equal(mod.liveBucket(p,key,r),'running');
+  r.run='r-one';pending=false;await p.pollExternal();
+  await until(()=>mod.liveBucket(p,key,r)==='running');
+  assert.equal(approvals,0);assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,0);
+  p.dispose();
+});
+
+test('bilan : les échanges techniques restent consultables, une vraie réponse reste visible',()=>{
+  const prompt='Claude Code demande date pour le mandat en cours. Le projet te délègue la décision. AUTORISER UNE FOIS p-0123456789ab';
+  const ack='AUTORISER UNE FOIS p-0123456789ab';
+  const messages=[{role:'user',content:prompt},{role:'assistant',content:ack},
+    {role:'user',content:'Ma décision'},{role:'assistant',content:ack}];
+  const v=render(React.createElement(mod.Transcript,{view:{messages},name:'Jarvis'}));
+  const details=v.getByText('Décision de diagnostic local').closest('details');
+  assert.equal(details.open,false);
+  assert.equal(within(details).getByText(ack).textContent,ack);
+  assert.equal(v.getAllByText(ack).length,2);
+  v.unmount();
+});
+
+test('transfer to an exact project session, reject stale routing and double clicks', async () => {
+  const w = workdirFixture(); Object.assign(sdk.host,w.h);
+  const rest=w.ctx.rest;
+  w.ctx.rest=async(path,o)=>{
+    if (path==='/status') return {...await rest(path,o),inbox_enabled:true};
+    if (path.endsWith('/supervisor/kick')) return {started:true};
+    return rest(path,o);
+  };
+  const make=async id=>{
+    await mod.createProject(w.ctx,id);
+    const p=mod.createProjects(w.h,w.ctx,()=>crypto.randomUUID(),{id});
+    await p.load(); await p.openMain();
+    return p;
+  };
+  const p=await make('source'), dest=await make('target');
+  const key=await p.newThread('alice','test','',[]);
+  const dst=w.projects.target['project.json'], doc=JSON.parse(dst.text);
+  doc.workdir='/home/u/Dev/repo'; dst.text=JSON.stringify(doc);
+  const plan=await p.transferDestination('target');
+  await assert.rejects(p.transferDestination('source'));
+  await assert.rejects(p.transferThread(key,{...plan,destination:'elsewhere'},'task'));
+  const request=w.h.requestProfile;
+  w.h.requestProfile=async(route,method,params)=>{
+    if(method==='session.cwd.set'){
+      const snap=w.snapshots.get(dest.record('main').session_id);
+      assert.equal(params.session_id,snap.session_id);
+      snap.info.cwd=params.cwd;return snap.info;
+    }
+    return request(route,method,params);
+  };
+  const id=await p.transferThread(key,plan,'task');
+  assert.equal(p.record(key).handoff.id,id);
+  assert.equal(p.record(key).handoff.session,p.record(key).session_id);
+  assert.equal(p.record(key).handoff.destination,dest.record('main').session_id);
+  await assert.rejects(p.transferThread(key,plan,'task'));
+  assert.equal(p.record('main').handoff,undefined);
+  p.dispose();dest.dispose();
+});
+
+test('permission popup sends one scoped reply and never a runner permission',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const key='thread-aaaa1111', question='Mathieu autorise-t-il une lecture fictive ?';
+  const entry={key,bot:'alice',title:'Choix de recette',chantier:'choix-a',status:'done',
+    text:'Bonjour.\n```hermes-status\n'+JSON.stringify({state:'waiting',note:question})+'\n```'};
+  const raw=mod.wrapThreadReport(entry);
+  assert.equal(mod.decisionQuestion(raw),question);
+  const pj=JSON.parse(f.files['project.json'].text);
+  pj.threads={[key]:{title:entry.title,bot:'alice',transport:'acp',harness:'claude-code',run:'r-one',
+    status:'idle',review:'awaiting_input',summary:'Bonjour.',updated_at:new Date().toISOString()}};
+  pj.chantiers={'choix-a':key};
+  f.files['project.json'].text=JSON.stringify(pj);
+  const p=mod.createProjects(sdk.host,f.ctx);
+  const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx,controller:p}));
+  fireEvent.click(await waitFor(()=>v.getByRole('button',{name:'Ouvrir Projet d’origine'})));
+  await waitFor(()=>assert.ok(p.state.views.main?.loaded));
+  const main=p.state.views.main;
+  main.messages.push({id:23,role:'user',content:raw},{role:'assistant',content:question});
+  const r=p.state.project.threads[key];
+  assert.equal(mod.pendingDecisions(p).length,1);
+  for(const skip of [{summary_private:true},{report_pending:true},{review:'resolved'},{status:'active'}]){
+    const save={...r};Object.assign(r,skip);assert.deepEqual(mod.pendingDecisions(p),[]);
+    for(const k of Object.keys(skip))r[k]=save[k];
+  }
+  v.rerender(React.createElement(mod.ProjectsPage,{ctx:f.ctx,controller:p}));
+  const card=await waitFor(()=>v.getByTestId('decision-card'));
+  assert.ok(within(card).getByText(question));
+  assert.match(v.getByTestId('project-digest').textContent,/Besoin de toi 1.*En cours 0.*Terminé 0/);
+  const waiting=v.getByRole('region',{name:'Attend ta réponse'});
+  assert.ok(within(waiting).getByText(question));
+  const item=mod.pendingDecisions(p)[0];
+  const box=v.getByRole('textbox',{name:'Écrire à Agent principal…'});
+  fireEvent.change(box,{target:{value:'brouillon privé'}});
+  const session=f.sessions[main.stored];
+  session.messages=[...main.messages];
+  const submissions=()=>f.calls.filter(c=>c[1]==='prompt.submit');
+  assert.ok(mod.permissionQuestion(item));
+  assert.equal(mod.permissionQuestion({...item,approval:true}),false);
+  fireEvent.click(within(card).getByRole('button',{name:'Demande d’autorisation'}));
+  const dialog=await waitFor(()=>v.getByRole('dialog',{name:'Demande d’autorisation'}));
+  assert.ok(within(dialog).getByText(question));
+  assert.equal(submissions().length,0);
+  const allow=within(dialog).getByRole('button',{name:'Autoriser une fois'});
+  fireEvent.click(allow);fireEvent.click(allow);
+  await waitFor(()=>assert.equal(submissions().length,1));
+  assert.equal(mod.splitPrompt(submissions()[0][2].text).body,'> Choix de recette (chantier=choix-a) — '+question+'\n\nAutoriser une fois');
+  assert.equal(box.value,'brouillon privé');
+  v.unmount();p.dispose();
+});
+
+test('private permission returns to the requesting native thread and expires on a newer turn',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const p=mod.createProjects(sdk.host,f.ctx);
+  await p.load();await p.openMain();
+  const key=await p.newThread('alice','Private','',[]);
+  const rec=p.record(key), v=p.state.views[key];
+  const question='Mathieu autorise-t-il une lecture fictive ?';
+  const msg={role:'assistant',id:87,content:'Question\n```hermes-status\n'+JSON.stringify({state:'waiting',note:question})+'\n```'};
+  const doc=JSON.parse(f.files['project.json'].text);
+  for(const r of [rec,doc.threads[key]])Object.assign(r,{summary_private:true,review:'awaiting_input'});
+  f.files['project.json'].text=JSON.stringify(doc);
+  f.sessions[v.stored].messages=[msg];v.messages=[msg];
+  const item=mod.directPermission(p,key);
+  assert.equal(item?.question,question);
+  await assert.rejects(mod.sendDecisionChoice(p,{...item,session:'elsewhere'},'Autoriser une fois'));
+  f.sessions[v.stored].messages.push({role:'user',content:'different'});
+  await assert.rejects(mod.sendDecisionChoice(p,item,'Autoriser une fois'));
+  assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,0);
+  f.sessions[v.stored].messages=[msg]; p.state.views[key].messages=[msg];
+  await mod.sendDecisionChoice(p,item,'Refuser');
+  const calls=f.calls.filter(c=>c[1]==='prompt.submit');
+  assert.equal(calls.length,1);
+  assert.equal(calls[0][2].session_id,v.runtime);
+  assert.equal(mod.splitPrompt(calls[0][2].text).body,'> '+question+'\n\nRefuser');
+  p.dispose();
+});
+
+test('private permission repaints after a slow project write without reopening the thread',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const p=mod.createProjects(sdk.host,f.ctx);
+  await p.load();await p.openMain();
+  const key=await p.newThread('alice','Private','',[]);
+  const v=p.state.views[key], rest=f.ctx.rest;
+  let ready;
+  const gate=new Promise(resolve=>{ready=resolve;});
+  f.ctx.rest=async(path,o)=>{if(o?.method==='PUT')await gate;return rest(path,o);};
+  const text='Question\n```hermes-status\n{"state":"waiting","note":"Mathieu autorise-t-il le test ?"}\n```';
+  f.sessions[v.stored].messages=[{role:'assistant',content:text}];
+  let seen=false;
+  p.subscribe(()=>{if(mod.directPermission(p,key))seen=true;});
+  f.emit({type:'message.complete',session_id:v.runtime,profile:'alice',seq:1,payload:{text}});
+  await until(()=>p.state.views[key].messages.some(m=>m.content===text));
+  assert.equal(seen,false);
+  ready();await until(()=>seen);
+  p.dispose();
+});
+
+test('two Desktop windows racing the same private permission submit one answer',async()=>{
+  const f=fixture(); Object.assign(sdk.host,f.h);
+  const a=mod.createProjects(sdk.host,f.ctx);
+  await a.load();await a.openMain();
+  const key=await a.newThread('alice','Review','',[]), sid=a.record(key).session_id;
+  const doc=JSON.parse(f.files['project.json'].text);
+  Object.assign(doc.threads[key],{review:'awaiting_input',summary_private:true});
+  f.files['project.json'].text=JSON.stringify(doc);
+  f.sessions[sid].messages=[{id:87,role:'assistant',content:'```hermes-status\n{"state":"waiting","note":"Mathieu autorise-t-il le test ?"}\n```'}];
+  a.dispose();
+  const windows=await Promise.all([1,2].map(async()=>{
+    const p=mod.createProjects(sdk.host,f.ctx);await p.load();await p.openThread(key,{restore:true});return p;
+  }));
+  const decisions=windows.map(p=>mod.directPermission(p,key));
+  assert.ok(decisions.every(Boolean));
+  const results=await Promise.allSettled(windows.map((p,i)=>mod.sendDecisionChoice(p,decisions[i],i?'Autoriser une fois':'Refuser')));
+  assert.equal(results.filter(x=>x.status==='fulfilled').length,1);
+  assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,1);
+  windows.forEach(p=>p.dispose());
+});
+
+test('active coordinator: type, queue without redirect, start an independent thread, stop only the coordinator',async()=>{
+  const f=fixture(); Object.assign(sdk.host,f.h);
+  const base=f.h.requestProfile;
+  sdk.host.requestProfile=async (r,m,params)=>{
+    if(m==='session.interrupt'){
+      assert.deepEqual(Object.keys(params).sort(),['execution_generation','profile','session_id']);
+      assert.equal(params.execution_generation,1);
+      f.calls.push([r.targetProfile,m,params]);
+      const s=Object.values(f.sessions).find(s=>s.rt===params.session_id);
+      s.running=false;
+      return {status:'interrupted'};
+    }
+    const out=await base(r,m,params);
+    if(m==='prompt.submit' && params.queued) return {status:'queued'};
+    return out;
+  };
+  let n=0; const p=mod.createProjects(sdk.host,f.ctx,()=> 'parallel-'+(++n));
+  const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx,controller:p}));
+  fireEvent.click(await v.findByRole('button',{name:'Ouvrir Projet d’origine'}));
+  await until(()=>p.state.views.main && !p.state.busy.main);
+  const s=f.sessions[p.record('main').session_id]; s.running=true;
+  f.emit({type:'message.start',session_id:s.rt,profile:'default',seq:1,payload:{}});
+  f.emit({type:'message.delta',session_id:s.rt,profile:'default',seq:2,payload:{text:'en direct'}});
+  const pane=within(v.getByRole('region',{name:'Agent principal'}));
+  await waitFor(()=>pane.getByText('en direct'));
+  const input=pane.getByRole('textbox');
+  assert.equal(input.disabled,false);
+  fireEvent.change(input,{target:{value:'suite pour le coordinateur'}});
+  fireEvent.keyDown(input,{key:'Enter'});
+  await waitFor(()=>assert.equal(input.value,''));
+  assert.equal(p.state.views.main.live,'en direct');
+  const submits=()=>f.calls.filter(c=>c[1]==='prompt.submit');
+  assert.equal(submits().length,1);
+  assert.equal(submits()[0][2].queued,true);
+  assert.equal(submits()[0][2].session_id,s.rt);
+  fireEvent.change(input,{target:{value:'mission parallèle'}});
+  fireEvent.click(pane.getByRole('button',{name:/Nouveau fil/}));
+  await waitFor(()=>assert.equal(submits().length,2));
+  assert.notEqual(submits()[1][2].session_id,s.rt);
+  assert.match(submits()[1][2].text,/mission parallèle/);
+  assert.ok(s.running);
+  await waitFor(()=>assert.equal(input.value,''));
+  fireEvent.change(input,{target:{value:'brouillon à garder'}});
+  fireEvent.click(pane.getByRole('button',{name:/Arrêter la réponse/}));
+
+  await waitFor(()=>assert.equal(s.running,false));
+  assert.deepEqual(f.calls.filter(c=>c[1]==='session.interrupt').map(c=>c[2].session_id),[s.rt]);
+  assert.equal(input.value,'brouillon à garder');
+  assert.equal(submits().length,2);
+  v.unmount();p.dispose();
+});
+
+test('canonical Stop holds queued messages for explicit resume and refuses a replacement turn', async () => {
+  const f=fixture(), base=f.h.requestProfile;
+  let generation=5, held=false, stopped=0, resumed=0;
+  f.h.requestProfile=async(r,m,params)=>{
+    if(m==='session.resume')return {...await base(r,m,params),execution_generation:generation,
+      queue_held:held,pending:resumed?[]:[{status:'queued',admission_id:'next'}]};
+    if(m==='session.interrupt'){
+      assert.equal(params.execution_generation,generation);
+      assert.equal(params.hold_queue,true);
+      stopped++;held=true;
+      return {execution_generation:generation,execution_state:'running'};
+    }
+    if(m==='prompt.resume_queue'){resumed++;held=false;return {};}
+    return base(r,m,params);
+  };
+  Object.assign(sdk.host,f.h);
+  const p=mod.createProjects(sdk.host,f.ctx);
+  await p.load();await p.openMain();
+  const s=f.sessions[p.record('main').session_id];s.running=true;
+  const first=await p.openMain();
+  generation++;
+  await assert.rejects(p.interrupt('main',first),/tour a changé/);
+  assert.equal(stopped,0);
+  await p.interrupt('main',p.state.views.main);
+  assert.equal(stopped,1);
+  s.running=false;
+  f.emit({type:'message.complete',session_id:s.rt,profile:'default',seq:12,payload:{status:'interrupted',outcome:'cancelled'}});
+  await until(()=>p.state.views.main.held);
+  assert.equal(await p.drainReports(),0);
+  await p.resumeMainQueue();
+  assert.equal(resumed,1);
+  assert.equal(p.state.views.main.held,false);
+  p.dispose();
+});
+
+test('parallel request: external engine never falls back to a native chat or unbound Claude',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const p=mod.createProjects(sdk.host,f.ctx,()=> 'parallel-123');
+  await p.load();await p.openMain();
+  p.state.project.defaults={harness:'claude-code'};
+  await assert.rejects(p.parallelThread('texte'),/Claude/);
+  assert.deepEqual(p.state.project.threads,{});
+  p.state.project.defaults={harness:'codex'};
+  const k=await p.parallelThread('texte');
+  assert.equal(p.record(k).harness,'codex');
+  assert.equal(p.record(k).desktop_request.session,p.record('main').session_id);
+  assert.equal(p.record(k).ref,mod.delegationRef({chantier:k,task:'texte'}));
+  assert.equal(f.calls.filter(c=>c[1]==='session.create').length,1);
+  assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,0);
+  p.dispose();
 });

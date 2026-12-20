@@ -92,7 +92,8 @@ test('Harnesses: real registry, native always on, default engine only among enab
   await waitFor(()=>v.getByTestId('ps-engine-claude-code'));
   assert.equal(v.queryByTestId('ps-no-contract'),null);
   assert.match(v.getByTestId('ps-engine-claude-code').textContent,/installed · 2\.1\.0/);
-  assert.match(v.getByTestId('ps-engine-claude-code').textContent,/signed in · claude\.ai/);
+  assert.doesNotMatch(v.getByTestId('ps-engine-claude-code').textContent,/signed in · claude\.ai/);
+  assert.ok(v.getByTestId('claude-connection'));
   assert.match(v.getByTestId('ps-engine-claude-code').textContent,/turn\.cancel: signal/);
   assert.doesNotMatch(v.getByTestId('ps-engine-claude-code').textContent,/network\.restrict/,'unknown capability not shown as supported');
   assert.match(v.getByTestId('ps-engine-codex').textContent,/not installed/);
@@ -134,36 +135,252 @@ test('Harnesses: engines installed but not enabled are offered in one click, def
   await waitFor(()=>assert.equal(v.queryByTestId('detected-engines'),null));
 });
 
-test('another agent active: a "Plugin not found" 404 is retried on Hermes root profile through the native bridge',async()=>{
+test('Claude diagnostics use only the current profile, never select a standby row or pass through credentials',async()=>{
+  const scope={connectionId:'conn-A',profile:'review'};
   const calls=[];
-  const ctx={rest:async(path)=>{if(path==='/boom')throw Error('500: kaput');throw Error('Error invoking remote method \'hermes:api\': Error: 404: {"detail":"Plugin not found"}');}};
-  const h={state:{connectionId:{get:()=>'local'}}};
-  const bridge=()=>({api:async req=>{calls.push(req);return {plugin:'hermes-projects',version:'9.9.9'};}});
-  mod.withRootProfileFallback(ctx,h,bridge);
-  const out=await ctx.rest('/settings',{method:'PUT',body:{x:1}});
-  assert.equal(out.version,'9.9.9');
-  assert.deepEqual(calls[0],{connectionId:'local',profile:'default',priority:'foreground',path:'/api/plugins/hermes-projects/settings',method:'PUT',body:{x:1}});
-  await assert.rejects(()=>ctx.rest('/boom'),/500/,'other errors are not retried');
-  assert.equal(calls.length,1);
-  assert.equal(mod.withRootProfileFallback(ctx,h,bridge),ctx,'wrapped once');
+  let accounts=[{state:'ready',id:'standby',label:'Other account'}];
+  const bridge={api:async req=>{
+    calls.push(req);
+    if(req.path==='/api/plugins/hermes-projects/claude-connection')return {cli:true,runner:false};
+    if(req.path==='/api/providers/oauth/claude-subscription-directsdk-experimental/accounts')return {provider:'claude-subscription-directsdk-experimental',accounts};
+    throw Error('unexpected endpoint');
+  }};
+  const check=()=>mod.readClaudeConnection(bridge,scope);
+  assert.deepEqual(await check(),{state:'noSelection',cli:true,runner:false,account:null});
+  accounts.push({id:'row-a',label:'Account A',state:'active',privateField:'hidden'});
+  assert.deepEqual(await check(),{state:'active',cli:true,runner:false,account:'Account A'});
+  accounts.push({id:'row-b',state:'active'});
+  assert.equal((await check()).state,'noSelection');
+  accounts=[{id:'row-b',state:'signed_out'}];
+  assert.equal((await check()).state,'signedOut');
+  accounts=[{id:'row-b',state:'rate_limited'}];
+  assert.equal((await check()).state,'limited');
+  accounts=[];
+  assert.equal((await check()).state,'empty');
+  assert.equal(calls.length,12);
+  for(const c of calls)assert.deepEqual([c.connectionId,c.profile,c.method,c.body],['conn-A','review','GET',undefined]);
 });
 
-test('Plugin not found: the configured coordinator profile is tried before the root profile, nothing hard-coded',async()=>{
-  const nf=()=>Error('404: {"detail":"Plugin not found"}');
+test('a primary subscription requires explicit selection, the legacy provider and the same default profile',async()=>{
+  const scope={profile:'default',connectionId:'local'};
+  const identity={profile:'default',id:'primary',binding:'b'.repeat(64),primary:true};
+  let status=400;
+  const bridge={api:async ({path,method})=>{
+    assert.equal(method,'GET');
+    if(path.endsWith('/accounts'))throw Object.assign(new Error('accounts'),{status});
+    return {cli:true,runner:true,identity};
+  }};
+  const check=()=>mod.readClaudeConnection(bridge,scope);
+  assert.equal((await check()).binding,identity.binding);
+  assert.match((await check()).account,/Claude Code .*default/);
+  status=503;
+  assert.equal((await check()).binding,undefined);
+  status=400;
+  scope.profile='another';
+  assert.equal((await check()).binding,undefined);
+  scope.profile='default';
+  identity.primary=false;
+  assert.equal((await check()).binding,undefined);
+});
+
+test('an empty Hermes profile has no original Claude account to compare',async()=>{
+  const h={state:{profile:{get:()=> 'default'},connectionId:{get:()=> 'local'}}};
+  const bridge=()=>({api:async ({path,method})=>{
+    assert.equal(method,'GET');
+    return path.endsWith('/accounts')
+      ? {provider:'claude-subscription-directsdk-experimental',accounts:[]}
+      : {cli:true,runner:true,identity:{error:'claude_account.unavailable'}};
+  }});
+  const v=render(React.createElement(mod.ClaudeConnection,{h,bridge,project:{defaults:{harness:'claude-code'}}}));
+  await waitFor(()=>assert.match(v.container.textContent,/No account/));
+  assert.doesNotMatch(v.container.textContent,/original account/);
+  assert.match(v.container.textContent,/Connect Claude Code in Settings → Providers/);
+  assert.equal(v.queryByRole('button',{name:'Use this account for new threads'}),null);
+});
+
+test('Claude binding requires the same profile and active row, diagnostics do not save it',async()=>{
+  const h={state:{profile:{get:()=> 'review'},connectionId:{get:()=> 'host-A'}}};
+  const binding='a'.repeat(64);
+  const row={id:'row-a',profile:'review',binding};
+  const saved=[];
+  const bridge=()=>({api:async req=>{
+    assert.equal(req.method,'GET');
+    assert.equal(req.connectionId,'host-A');
+    return req.path.endsWith('/accounts') ?
+      {provider:'claude-subscription-directsdk-experimental',accounts:[{id:'row-a',state:'active',label:'Demo'}]} :
+      {cli:true,runner:true,identity:row};
+  }});
+  const v=render(React.createElement(mod.ClaudeConnection,{h,bridge,project:{defaults:{}},onBind:x=>saved.push(x)}));
+  const button=()=>v.queryByRole('button',{name:'Use this account for new threads'});
+  await waitFor(()=>assert.ok(button()));
+  assert.deepEqual(saved,[]);
+  fireEvent.click(button());
+  await waitFor(()=>assert.deepEqual(saved,[binding]));
+  assert.match(v.container.textContent,/Demo · Connected/);
+  for(const change of [{profile:'other'},{profile:'review',id:'row-b'},{id:'row-a',binding:'short'},
+                        {error:'claude_account.unavailable'}]){
+    Object.assign(row,change);
+    fireEvent.click(v.getByRole('button',{name:'Test connection'}));
+    await waitFor(()=>assert.match(v.container.textContent,/cannot verify the original account/));
+    assert.equal(button(),null);
+    assert.doesNotMatch(v.container.textContent,/Demo · Connected/);
+  }
+  assert.match(v.container.textContent,/Demo · Login unavailable/);
+  assert.deepEqual(saved,[binding]);
+});
+
+test('Claude account unavailable: no login or profile fallback, retry reads only and links to Providers',async()=>{
+  const calls=[],routes=[];
+  const h={state:{profile:{get:()=> 'review'},connectionId:{get:()=> 'remote'}},navigate:x=>routes.push(x)};
+  const api=async req=>{
+    calls.push(req);
+    if(req.path.endsWith('/accounts'))throw Error('400 private error');
+    return {cli:true,runner:true};
+  };
+  const v=render(React.createElement(mod.ClaudeConnection,{h,bridge:()=>({api})}));
+  await waitFor(()=>assert.match(v.container.textContent,/Account list unavailable/));
+  assert.match(v.container.textContent,/CLI detected · Yes/);
+  assert.match(v.container.textContent,/ACP runner ready · Yes/);
+  assert.match(v.container.textContent,/cannot bind/);
+  assert.doesNotMatch(v.container.textContent,/private error|claude auth login/);
+  fireEvent.click(v.getByRole('button',{name:'Test connection'}));
+  await waitFor(()=>assert.equal(calls.length,4));
+  assert.ok(calls.every(c=>c.method==='GET'&&c.profile==='review'&&c.connectionId==='remote'));
+  fireEvent.click(v.getByRole('button',{name:'Settings → Providers'}));
+  assert.deepEqual(routes,['/settings?tab=providers']);
+});
+
+test('profile switch invalidates a late account list from the previous profile',async()=>{
+  let notify,release,current='one';
+  const h={state:{profile:{get:()=>current,listen:fn=>{notify=fn;return ()=>{};}}}};
+  const bridge=()=>({api:async ({path,profile})=>{
+    if(!path.endsWith('/accounts'))return {cli:true,runner:false};
+    if(profile==='one')await new Promise(r=>{release=r;});
+    return {provider:'claude-subscription-directsdk-experimental',accounts:[{state:'active',id:'row-'+profile}]};
+  }});
+  const v=render(React.createElement(mod.ClaudeConnection,{h,bridge}));
+  await waitFor(()=>assert.ok(release));
+  current='two';notify();
+  await waitFor(()=>assert.match(v.container.textContent,/row-two/));
+  release();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.doesNotMatch(v.container.textContent,/row-one/);
+  assert.match(v.container.textContent,/row-two/);
+});
+
+test('unsupported provider and missing profile fail closed without a root-profile request',async()=>{
+  let count=0;
+  const bridge={api:async ({path})=>{
+    count++;
+    if(path.endsWith('/accounts'))throw Object.assign(new Error('no login'),{status:400});
+    return {cli:true,runner:false};
+  }};
+  assert.equal((await mod.readClaudeConnection(bridge,{})).state,'unavailable');
+  assert.equal(count,0);
+  const verdict=await mod.readClaudeConnection(bridge,{profile:'default'});
+  assert.deepEqual(verdict,{state:'unsupported',account:null,cli:true,runner:false});
+  assert.equal(count,2);
+});
+
+test('Claude uses the focused session owner and never falls through to the window on ambiguous owners',async()=>{
+  let owner={connectionId:'remote-A',profile:'default'},notify;
   const calls=[];
-  const ctx={rest:async()=>{throw nf();}};
-  const h={state:{connectionId:{get:()=>'c1'}}};
-  mod.applySettings({default_coordinator_bot:'coord-x'});
+  const h={state:{connectionId:{get:()=> 'local'},profile:{get:()=>'default'},
+    focusedSessionOwner:{get:()=>owner,listen:fn=>{notify=fn;return ()=>{};}}}};
+  const api=async req=>{
+    calls.push(req);
+    return req.path.endsWith('/accounts')?{provider:'claude-subscription-directsdk-experimental',
+      accounts:[{state:'active',id:req.connectionId}]}:{cli:true,runner:false};
+  };
+  const v=render(React.createElement(mod.ClaudeConnection,{h,bridge:()=>({api})}));
+  await waitFor(()=>assert.match(v.container.textContent,/remote-A/));
+  owner={connectionId:'remote-B',profile:'default'};notify();
+  await waitFor(()=>assert.match(v.container.textContent,/remote-B/));
+  owner=null;notify();
+  await waitFor(()=>assert.match(v.container.textContent,/Account list unavailable/));
+  assert.doesNotMatch(v.container.textContent,/remote-A|remote-B/);
+  assert.deepEqual(calls.map(c=>c.connectionId),['remote-A','remote-A','remote-B','remote-B']);
+});
+
+function galleryHost() {
+  const owner={connectionId:'local',profile:'ops'};
+  const root={connectionId:'local',profile:'default',targetProfile:'default'};
+  const h={state:{connectionId:{get:()=>owner.connectionId},profile:{get:()=>owner.profile},
+    focusedSessionOwner:{get:()=>owner}},profileRoutes:async()=>[root,{...root,connectionId:'elsewhere'}]};
+  const ctx={rest:async()=>({plugin:'hermes-projects',multiproject:false}),storage:{get:(k,d)=>d,set(){}}};
+  return {owner,root,h,ctx};
+}
+
+test('the registered Projects page always shows the root catalogue and creation, even over a successful legacy profile',async()=>{
+  const {ctx,h,owner}=galleryHost();
+  const old={state:sdk.host.state,profileRoutes:sdk.host.profileRoutes}, prev=window.hermesDesktop;
+  const calls=[], registrations=[];
+  let changed;
+  h.state.connectionId.listen=fn=>{changed=fn;return ()=>{};};
+  h.profileRoutes=async connectionId=>[{connectionId,profile:'default',targetProfile:'default'}];
+  window.hermesDesktop={api:async req=>{
+    calls.push(req);
+    if(req.path.endsWith('/status'))return {plugin:'hermes-projects',multiproject:true};
+    return {projects:[{id:'root-one',name:'Project on '+req.connectionId,coordinator:'ops'},{id:'root-two',name:'Second project',coordinator:'default'}]};
+  }};
   try {
-    mod.withRootProfileFallback(ctx,h,()=>({api:async req=>{calls.push(req.profile);if(req.profile==='coord-x')throw nf();return {ok:req.profile};}}));
-    assert.deepEqual(await ctx.rest('/status'),{ok:'default'});
-    assert.deepEqual(calls,['coord-x','default']);
-    calls.length=0;
-    const ctx2={rest:async()=>{throw nf();}};
-    mod.withRootProfileFallback(ctx2,h,()=>({api:async req=>{calls.push(req.profile);return {ok:req.profile};}}));
-    assert.deepEqual(await ctx2.rest('/status'),{ok:'coord-x'});
-    assert.deepEqual(calls,['coord-x']);
-  } finally { mod.applySettings({}); }
+    Object.assign(sdk.host,h);
+    mod.default.register({...ctx,register:r=>registrations.push(r)});
+    const page=registrations.find(r=>r.id==='projects-page');
+    const v=render(page.render());
+    await waitFor(()=>v.getByText('Project on local'));
+    assert.equal(v.getAllByTestId('project-card').length,2);
+    assert.ok(v.getByText('New project'));
+    assert.equal(v.queryByText('Original project'),null);
+    owner.profile='default';
+    owner.connectionId='remote';
+    await React.act(async()=>changed());
+    await waitFor(()=>v.getByText('Project on remote'));
+    assert.equal(v.queryByText('Project on local'),null);
+    assert.deepEqual(calls.map(r=>r.connectionId),['local','local','remote','remote']);
+    assert.ok(calls.every(r=>r.profile==='default'&&r.method==='GET'));
+  } finally {cleanup();Object.assign(sdk.host,old);window.hermesDesktop=prev;}
+});
+
+test('project data, settings and creation use one explicit route, independently of chat and coordinator',async()=>{
+  const {ctx,h,owner,root}=galleryHost();
+  root.profile='desktop-alias';
+  const calls=[];
+  const scoped=mod.projectContext(ctx,h,()=>({api:async req=>{calls.push(req);return req.path.endsWith("/settings") ? {valid:true,settings:{}} : {project:req.body?.id};}}));
+  mod.applySettings({default_coordinator_bot:'coord-x'});
+  try{
+    await mod.createProject(scoped,'Example');
+    owner.profile='scout';
+    await scoped.rest('/projects/example/files/project.json');
+    await scoped.rest('/settings',{method:'PUT',body:{x:1}});
+    assert.deepEqual(calls.map(r=>[r.profile,r.connectionId,r.method]),[
+      ['desktop-alias','local','GET'],['desktop-alias','local','POST'],['desktop-alias','local','GET'],['desktop-alias','local','PUT']]);
+    assert.deepEqual(calls[1].body,{id:'example',name:'Example'});
+    assert.equal(calls[2].path,'/api/plugins/hermes-projects/projects/example/files/project.json');
+    assert.deepEqual(calls[3].body,{x:1});
+    assert.equal(owner.profile,'scout');
+    await assert.rejects(scoped.rest('/projects/example/files/project.json',{method:'PUT',owner}));
+    await assert.rejects(scoped.rest('/%2e%2e/other'));
+    assert.equal(calls.length,4);
+  }finally{mod.applySettings({});}
+});
+
+test('no replay on an inaccessible root, ambiguous route, missing bridge or changed connection',async()=>{
+  const {ctx,h,owner,root}=galleryHost();
+  let attempts=0;
+  ctx.rest=async()=>assert.fail('ambient profile must never receive project requests');
+  const scoped=mod.projectContext(ctx,h,()=>({api:async()=>{attempts++;throw Error('403 denied');}}));
+  const write=()=>scoped.rest('/projects',{method:'POST',body:{id:'one'}});
+  await assert.rejects(write(),/403/);
+  await assert.rejects(mod.projectContext(ctx,h,()=>null).rest('/status'));
+  h.profileRoutes=async()=>[];
+  await assert.rejects(write());
+  h.profileRoutes=async()=>[root,root];
+  await assert.rejects(write());
+  h.profileRoutes=async()=>{owner.connectionId='other';return [root];};
+  await assert.rejects(write());
+  await assert.rejects(write());
+  assert.equal(attempts,1);
 });
 
 test('Harnesses: a backend without the contract shows only Hermes Native, with the reason, never invented states',async()=>{
@@ -283,7 +500,13 @@ test('project engine: ONE engine for new threads, chosen in the project, never r
   assert.deepEqual(radios.filter(r=>r.checked).map(r=>r.value),['codex'],'exactly one engine');
   assert.equal(v.queryByLabelText(/Engine for Scout/),null,'no per-agent engine');
   fireEvent.click(radios[1]);
-  assert.match(v.getByTestId('pe-change-note').textContent,/new threads run on Claude Code/);
+  assert.match(v.getByTestId('pe-change-note').textContent,/Claude Code.*Launch is blocked/);
+  const unsaved=JSON.stringify(f.project());
+  const diagnostic=v.getByTestId('claude-connection');
+  await waitFor(()=>assert.match(diagnostic.textContent,/Account list unavailable/));
+  fireEvent.click(v.getByRole('button',{name:'Test connection'}));
+  await waitFor(()=>assert.match(diagnostic.textContent,/Account list unavailable/));
+  assert.equal(JSON.stringify(f.project()),unsaved,'checking a draft engine cannot save it or touch its threads');
   fireEvent.click(v.getByTestId('pe-save'));
   await waitFor(()=>assert.equal(f.project().defaults?.harness,'claude-code'));
   assert.equal(JSON.stringify(f.project().threads),before);
@@ -420,7 +643,8 @@ test('Harnesses: a missing engine says where it looked, gives the official insta
   const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'harnesses'}));
   const claude=await waitFor(()=>v.getByTestId('ps-engine-claude-code'));
   assert.match(claude.textContent,/Found at \/home\/u\/\.local\/bin\/claude/);
-  assert.match(claude.querySelector('[data-testid="ps-engine-login"]').textContent,/claude auth login/);
+  assert.equal(claude.querySelector('[data-testid="ps-engine-login"]'),null);
+  assert.match(claude.textContent,/Settings → Providers/);
   const codex=v.getByTestId('ps-engine-codex');
   const miss=codex.querySelector('[data-testid="ps-engine-missing"]');
   assert.match(miss.textContent,/Codex was not found/);
@@ -713,6 +937,9 @@ test('création de projet : le moteur se choisit dans le formulaire (Native + mo
   assert.equal(sel.value, 'hermes-native');
   fireEvent.change(sel, {target: {value: 'claude-code'}});
   await waitFor(() => assert.equal(got, 'claude-code'));
+  assert.match(v.container.textContent,/cannot bind/);
+  fireEvent.change(sel, {target: {value: 'hermes-native'}});
+  assert.doesNotMatch(v.container.textContent,/cannot bind/);
   v.unmount();
   const bodies = [];
   const ctx = {rest: async (path, o) => { bodies.push(o.body); return {project: o.body.id}; }};
@@ -730,4 +957,44 @@ test('délégation affichée une seule fois : carte compacte sur une ligne, mote
   assert.equal(card.querySelectorAll('[data-testid="thread-link"]').length,1);
   assert.equal(card.style.flexDirection||'row','row');
   cleanup();
+});
+
+test('gateway workspace is created and checked on the catalogue route before the project', async () => {
+  const {ctx,h}=galleryHost(), base='/srv/Dev/projects', path=base+'/atelier-ete';
+  for (const mode of ['new','explicit','exists','denied','redirect','changed','readonly','invalid']) {
+    const calls=[];
+    let created=false;
+    const scoped=mod.projectContext(ctx,h,()=>({api:async req=>{
+      assert.equal(req.profile,'default');
+      assert.equal(req.connectionId,'local');
+      calls.push(req.path);
+      if(req.path.endsWith('/settings')) return {valid:true,settings:{project_workspace_root:mode==='invalid'?'/srv/../tmp':base}};
+      if(req.path.endsWith('/workdir/check')){
+        if(req.body.path===base) return {path:base,writable:mode!=='readonly'};
+        assert.equal(req.body.path,path);
+        if(mode==='denied') throw Error('403 denied');
+        if(!created && mode!=='exists') throw Error('422: workdir.notFound');
+        return {path:mode==='redirect'?'/elsewhere':path,writable:true};
+      }
+      if(req.path==='/api/files/mkdir'){
+        assert.deepEqual(req.body,{path});
+        assert.equal(req.method,'POST');
+        created=true;
+        return {ok:true,path};
+      }
+      assert.equal(req.path,'/api/plugins/hermes-projects/projects');
+      assert.equal(req.body.workdir,mode==='explicit'?'/existing':path);
+      return {project:req.body.id};
+    }}));
+    const create=()=>mod.createProject(scoped,'Atelier Été',mode==='explicit'?'/existing':'','',mode==='changed'?'/old':base);
+    if(mode==='new'||mode==='explicit'){
+      await create();
+      assert.equal(created,mode==='new');
+      assert.equal(calls.length,created?6:1);
+    } else {
+      await assert.rejects(create);
+      assert.equal(created,mode==='redirect');
+      assert.ok(!calls.some(p=>p.endsWith('/projects')));
+    }
+  }
 });

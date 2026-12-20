@@ -87,6 +87,9 @@ SECRET_PATTERNS = [re.compile(p) for p in (
     r'AIza[0-9A-Za-z_-]{20,}', r'xox[abposr]-[A-Za-z0-9-]{10,}', r'(?i)bearer\s+[A-Za-z0-9._~+/=-]{16,}',
     r'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}')]
 
+TRANSPORTS = ('print', 'acp')     # print: one headless process per turn ; acp: the runner's live session
+ACP_ENGINES = ('claude-code',)    # engines the runner serves (Phase 1)
+
 STATUS_FILE = 'harnesses.status.json'
 STATUS_MAX_AGE = 600.0
 RUNS_DIR = 'runs'
@@ -158,6 +161,8 @@ def engine_options(hid, opts) -> dict:
         o['mcp_servers'] = opts['mcp_servers']          # passed explicitly; the folder's own .mcp.json never loads
     if isinstance(opts.get('disable_skills'), bool):
         o['disable_skills'] = opts['disable_skills']
+    if opts.get('transport') in TRANSPORTS:            # 'print' pins the one-process-per-turn path
+        o['transport'] = opts['transport']
     if isinstance(opts.get('env_pass'), list):          # names only (e.g. a proxy variable), never values
         o['env_pass'] = [n for n in opts['env_pass'][:16] if isinstance(n, str) and re.fullmatch(r'[A-Z][A-Z0-9_]{0,63}', n)]
     return o
@@ -175,7 +180,7 @@ def project_harness(project) -> dict:
         'permission': _level(security.get('permission')),
         'network': security.get('network') if security.get('network') in ('none', 'any') else 'any',
         'data': security.get('data') if security.get('data') in ('local-only', 'any') else 'any',
-        'approvals': security.get('approvals') if security.get('approvals') in ('human', 'policy') else 'policy',
+        'approvals': security.get('approvals') if security.get('approvals') in ('human', 'policy', 'coordinator') else 'policy',
         'on_unavailable': security.get('on_unavailable') if security.get('on_unavailable') in ON_UNAVAILABLE else '',
         'agent_prefs': {b: v['harness'] for b, v in prefs.items()
                         if BOT.match(str(b)) and isinstance(v, dict) and isinstance(v.get('harness'), str) and HARNESS_ID.match(v['harness'])},
@@ -261,7 +266,7 @@ def security_gaps(project, manifest) -> list[str]:
         gaps.append('network')
     if p['data'] == 'local-only' and caps.get('model.local') is not True:
         gaps.append('data')
-    if p['approvals'] == 'human' and caps.get('approvals.delegated') is not True:
+    if p['approvals'] in ('human', 'coordinator') and caps.get('approvals.delegated') is not True:
         gaps.append('approvals')
     return gaps
 
@@ -312,6 +317,11 @@ def resolve(conf, project, bot, requested=None, availability=None) -> dict:
             return 'permission_level'
         return None
 
+    # Terminal authentication is never evidence of a Hermes-bound identity.
+    reason = ((availability.get(want) or {}).get('auth') or {}).get('reason')
+    if reason == 'claude_account.unsupported' and want == 'claude-code':
+        return {'harness': None, 'resolved_by': by, 'permission': perm, 'skipped': [],
+                'refused': {'harness': want, 'reason': reason}, 'decision': 'fail'}
     why = unavailable(want)
     if why is None:
         return {'harness': want, 'resolved_by': by, 'permission': engine_permission(want), 'skipped': [], 'refused': None, 'decision': 'run'}
@@ -658,6 +668,24 @@ def availability(conf, root: Path, max_age=STATUS_MAX_AGE, force=False, env=None
         opts = g['engines'].get(hid) or {}
         sig = json.dumps(opts, sort_keys=True)
         c = cached.get(hid)
+        # Check before probing, including on re-detect. A legacy cache can still claim
+        # that the terminal is signed in, even with auth_mode=api. Only stat the CLI.
+        try:
+            check_account(hid)
+        except AccountRefused as exc:
+            ad = adapter(hid, conf, env)
+            binary = ad.binary()
+            detected = {'installed': True, 'binary': binary, 'version': None} if binary else ad.not_found()
+            detected.pop('login', None)
+            auth = {'state': 'blocked', 'reason': exc.code, 'method': None}
+            if (not force and c and c.get('detect') == detected and c.get('auth') == auth
+                    and c.get('options_sig') == sig):
+                out[hid] = c
+                continue
+            out[hid] = {'detect': detected, 'auth': auth, 'manifest': ad.manifest(detected, auth, {}),
+                        'probed_at': now_iso(), 'options_sig': sig}
+            changed = True
+            continue
         try:
             fresh = c and c.get('options_sig') == sig and time.time() - _epoch(c.get('probed_at')) < max_age
         except (TypeError, ValueError):
@@ -690,6 +718,9 @@ def public_status(root: Path) -> dict:
         if not isinstance(e, dict):
             continue
         a = e.get('auth') or {}
+        # Never present a cached terminal login as the connected Hermes account.
+        if hid == 'claude-code' and a.get('reason') != 'claude_account.unsupported':
+            continue
         m = e.get('manifest') or {}
         d = e.get('detect') or {}
         engines[hid] = {'installed': bool(d.get('installed')), 'version': d.get('version'),
@@ -751,19 +782,186 @@ def _append_events(pdir: Path, run: dict, events) -> None:
         pass
 
 
+def runner_client():
+    """scripts/pt_runner_client.py, loaded once (the runner's Unix-socket client)."""
+    mod = sys.modules.get('pt_runner_client')
+    if mod is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('pt_runner_client', Path(__file__).with_name('pt_runner_client.py'))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sys.modules['pt_runner_client'] = mod
+    return mod
+
+
+def account_module():
+    """scripts/pt_claude_account.py, loaded once (which Claude account a thread may run on)."""
+    mod = sys.modules.get('pt_claude_account')
+    if mod is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('pt_claude_account', Path(__file__).with_name('pt_claude_account.py'))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sys.modules['pt_claude_account'] = mod
+    return mod
+
+
+class AccountRefused(HarnessError):
+    """A turn refused before anything is written: no Hermes-chosen account can be given to the engine."""
+
+    def __init__(self, err):
+        super().__init__('auth', err.message)
+        self.code = err.code
+
+
+def runner_identity(root):
+    """Return only non-secret metadata from the runner for this installation."""
+    rc = runner_client()
+    try:
+        if rc.serves('claude-code', root):
+            row = rc.request('GET', '/claude-account', root=root, timeout=11)
+            if isinstance(row, dict):
+                if row.get('error') == 'claude_account.unavailable':
+                    return {'error': row['error']}
+                if (all(isinstance(row.get(k), str) and 0 < len(row[k]) <= 128 for k in ('profile', 'id'))
+                        and re.fullmatch('[0-9a-f]{64}', str(row.get('binding') or ''))):
+                    identity = {k: row[k] for k in ('profile', 'id', 'binding')}
+                    if row.get('primary') is True and row['profile'] == 'default' and row['id'] == 'primary':
+                        identity['primary'] = True
+                    return identity
+    except rc.RunnerError:
+        pass
+    return None
+
+
+def check_account(harness: str, pdir=None, thread=None):
+    """A new thread uses project defaults. An existing thread NEVER inherits a new default."""
+    CA = account_module()
+    if not CA.needs_account(harness):
+        return None
+    expected = None
+    if pdir is not None:
+        try:
+            project = json.loads((Path(pdir) / 'project.json').read_text(encoding='utf-8'))
+            if thread is None:
+                expected = (project.get('defaults') or {}).get('claude_binding')
+            else:
+                rec = (project.get('threads') or {}).get(thread) or {}
+                if rec.get('harness') == harness and rec.get('transport') == 'acp':
+                    expected = rec.get('claude_binding')
+        except (OSError, ValueError, AttributeError):
+            pass
+    try:
+        return CA.check(harness, expected, runner_identity(Path(pdir).resolve().parent.parent) if expected else None)
+    except CA.AccountError as e:
+        raise AccountRefused(e) from None
+
+
+def resolve_project(conf, project, bot, pdir):
+    # A machine-level cache cannot grant an account. Recheck per project at delegation time.
+    av = availability(conf, Path(pdir).resolve().parent.parent)
+    engine = project_engine(project)[0]
+    if not account_module().needs_account(engine):
+        return resolve(conf, project, bot, None, av)
+    opts = harness_settings(conf)['engines'].get(engine) or {}
+    try:
+        binding = check_account(engine, pdir)
+        if opts.get('auth_mode') == 'api' or transport_for(engine, conf) != 'acp':
+            raise AccountRefused(account_module().AccountError('claude_account.unsupported'))
+    except AccountRefused as exc:
+        return dict(resolve(conf, project, bot, None, av), decision='fail', harness=None,
+                    refused={'harness': engine, 'reason': exc.code})
+    status = av.get(engine) or {}
+    caps = {'permission.levels': list(PERMISSION_LEVELS), 'approvals.delegated': True,
+            'network.restrict': 'partial', 'model.local': False}
+    av[engine] = dict(status, auth={'state': 'ok'}, manifest={'capabilities': caps})
+    return dict(resolve(conf, project, bot, None, av), claude_binding=binding)
+
+
+def transport_for(harness: str, conf=None, root: Path | None = None) -> str:
+    """Transport of a NEW thread on this engine: 'acp' for the engines the runner serves, unless the
+    settings pin `harnesses.engines.<id>.transport: print` (an explicit choice). Fixed for the thread's
+    whole life. Whether the runner is up never changes it: a down runner is an explicit failure of the
+    turn, never a silent switch to the one-process-per-turn path."""
+    if harness not in ACP_ENGINES:
+        return 'print'
+    eng = ((harness_settings(conf).get('engines') or {}).get(harness) or {}) if conf is not None else {}
+    if eng.get('transport') == 'print':
+        return 'print'
+    return 'acp'
+
+
+def _start_acp(pdir: Path, ad: Adapter, manifest: dict, run: dict, prompt: str, *, user_text=None, sender=None, ref=None) -> dict:
+    """Hands the turn to the runner (live ACP session). The record exists before; the runner owns it from
+    then on. A runner that is not running = the turn fails honestly, it is never retried in another way."""
+    rc = runner_client()
+    run.update(transport='acp', argv=None)
+    save_run(pdir, run)
+    body = {'run_path': str(run_path(pdir, run['id'])), 'project_dir': str(Path(pdir).resolve()), 'thread': run['thread'],
+            'harness': ad.id, 'cwd': run['cwd'], 'session_id': run.get('session_id') if run.get('resumed') else None,
+            'prompt': prompt, 'permission': run['permission'], 'model': run.get('model'),
+            'env': None if run.get('claude_binding') else ad.env(),
+            'engine_binary': ad.binary() if hasattr(ad, 'binary') else None, 'ref': ref, 'from': sender or 'coordinator'}
+    if run.get('claude_binding'):
+        body.pop('env')
+        body.pop('engine_binary')
+    if user_text:
+        body['user_text'] = user_text
+    try:
+        out = rc.request('POST', '/turns', body, root=Path(pdir).resolve().parent.parent)
+    except rc.RunnerError as e:
+        if e.status == 409 and e.error == 'thread_busy':
+            run.update(state='canceled', ended_at=now_iso(), error={'category': 'invalid_request', 'message': 'thread busy'})
+            save_run(pdir, run)
+            raise HarnessError('busy', 'this thread already has a turn in progress') from None
+        if str(e.error).startswith('claude_account.'):
+            CA = account_module()
+            run.update(state='blocked_auth', ended_at=now_iso(), error=CA.blocked_error(CA.AccountError(e.error)))
+            save_run(pdir, run)
+            return run
+        run.update(state='harness_unavailable', ended_at=now_iso(),
+                   error={'category': 'harness_unavailable', 'message': 'runner: %s' % e.error})
+        save_run(pdir, run)
+        return run
+    if out.get('duplicate'):
+        run.update(state='canceled', ended_at=now_iso(), error={'category': 'invalid_request', 'message': 'duplicate of ' + str(out.get('run_id'))})
+        save_run(pdir, run)
+        return load_run(pdir, out['run_id']) or run
+    return load_run(pdir, run['id']) or run
+
+
 def start(pdir: Path, ad: Adapter, manifest: dict, *, thread: str, bot: str, prompt: str, cwd: str, permission: str,
           session_id: str | None = None, model: str | None = None, mandate: str | None = None, wrapper=None,
-          effort: str | None = None, git: str = 'none', on_exit=None) -> dict:
+          effort: str | None = None, git: str = 'none', transport: str = 'print', user_text: str | None = None,
+          sender: str | None = None, ref: str | None = None, on_exit=None) -> dict:
     """Start one turn, detached. The run record (state 'starting', session id when the tool lets us
     choose it) is written BEFORE the process exists: a crash between the two is reconciled as
-    'unknown' by poll() and never relaunched. Returns the run record."""
+    'unknown' by poll() and never relaunched. Returns the run record.
+    transport 'acp': the turn goes to the runner's live session for this thread (scripts/pt_runner_client.py)."""
     if ad.kind != 'external':
         raise HarnessError('invalid_request', 'Hermes Native runs through its own native path')
     if permission not in PERMISSION_LEVELS:
         raise HarnessError('invalid_request', 'invalid permission level')
     if not cwd or not Path(cwd).is_dir():
         raise HarnessError('invalid_request', 'working folder missing')
+    # Before anything is written (no run record, no process, no session): an engine that may run only on
+    # the account chosen in Hermes is refused when that account cannot be given to it. Print or acp, new or
+    # resumed: the same rule.
+    binding = check_account(ad.id, pdir, thread)
+    if binding and (transport != 'acp' or ad.options.get('auth_mode') == 'api'):
+        raise AccountRefused(account_module().AccountError('claude_account.unsupported'))
     resume = bool(session_id)
+    if transport == 'acp':
+        rid = 'r-' + uuid.uuid4().hex[:12]
+        run = {'id': rid, 'contract': CONTRACT, 'thread': thread, 'bot': bot, 'harness': ad.id, 'transport': 'acp',
+               'harness_version': ((manifest or {}).get('detected') or {}).get('version'),
+               'session_id': session_id if resume else None, 'resumed': resume, 'cwd': str(cwd), 'permission': permission,
+               'mandate': mandate, 'git': git, 'model': model if model and MODEL_RE.match(model) else None, 'effort': None,
+               'state': 'starting', 'started_at': now_iso(), 'pid': None, 'last_event_seq': 0, 'result': None, 'error': None}
+        if binding:
+            run['claude_binding'] = binding
+        save_run(pdir, run)
+        return _start_acp(pdir, ad, manifest, run, prompt, user_text=user_text, sender=sender, ref=ref)
     sid = session_id or str(uuid.uuid4())
     kw = {'effort': effort} if effort and EFFORT_RE.match(effort) else {}
     if git == 'local' and getattr(ad, 'GIT_AWARE', False):
@@ -879,6 +1077,8 @@ def poll(pdir: Path, rid: str, ad: Adapter) -> dict | None:
     if not run or run.get('state') in TERMINAL:
         return run
     d = runs_dir(pdir)
+    if run.get('transport') == 'acp':
+        return _poll_acp(pdir, run)
     if (d / ('%s.cancel' % rid)).exists() and not run.get('cancel_requested'):
         cancel(pdir, rid)                                 # asked from the Desktop (backend wrote the marker)
         run = load_run(pdir, rid) or run
@@ -966,13 +1166,39 @@ def poll(pdir: Path, rid: str, ad: Adapter) -> dict | None:
     return run
 
 
+ACP_STALE_S = 120.0
+
+
+def _poll_acp(pdir: Path, run: dict) -> dict:
+    """Read-only: the runner writes this record. If the runner is gone and the record has not moved for
+    ACP_STALE_S, the turn is settled 'unknown' (never relaunched); a restarted runner does the same."""
+    d = runs_dir(pdir)
+    if (d / ('%s.cancel' % run['id'])).exists() and not run.get('cancel_requested'):
+        cancel(pdir, run['id'])
+        run = load_run(pdir, run['id']) or run
+    if time.time() - _epoch(run.get('updated_at')) > ACP_STALE_S and runner_client().health(Path(pdir).resolve().parent.parent) is None:
+        run.update(state='unknown', ended_at=now_iso(),
+                   error={'category': 'harness_crash', 'message': 'the runner stopped during this turn (not relaunched)'})
+        save_run(pdir, run)
+    return run
+
+
 def cancel(pdir: Path, rid: str) -> str:
-    """SIGINT (Claude Code ends the turn cleanly). 'requested' until the process is gone."""
+    """SIGINT (Claude Code ends the turn cleanly). 'requested' until the process is gone.
+    An ACP turn is cancelled by the runner (session/cancel), which keeps the session."""
     run = load_run(pdir, rid)
     if not run:
         return 'unknown_run'
     if run.get('state') in TERMINAL:
         return 'already_ended'
+    if run.get('transport') == 'acp':
+        rc = runner_client()
+        try:
+            rc.request('POST', '/cancel', {'project_dir': str(Path(pdir).resolve()), 'run_id': rid},
+                       root=Path(pdir).resolve().parent.parent)
+            return 'requested'
+        except rc.RunnerError as e:
+            return 'not_running' if e.status == 404 else 'runner_unavailable'
     run['cancel_requested'] = now_iso()
     save_run(pdir, run)
     for pid in (run.get('pid'), run.get('wrapper_pid')):
@@ -988,12 +1214,13 @@ def cancel(pdir: Path, rid: str) -> str:
 def public_run(run: dict, events: list | None = None) -> dict:
     """What the Desktop may show of a run: state, provider session id, result or error, usage. Never argv/env."""
     keys = ('id', 'thread', 'bot', 'harness', 'harness_version', 'session_id', 'resumed', 'permission', 'state', 'model',
-            'started_at', 'ended_at', 'updated_at', 'usage', 'denials', 'denied_tools', 'error', 'cancel_requested', 'exit_code')
+            'started_at', 'ended_at', 'updated_at', 'usage', 'denials', 'denied_tools', 'error', 'cancel_requested', 'exit_code',
+            'transport', 'mode', 'progress', 'question', 'submitted', 'last_event_seq')
     out = {k: run.get(k) for k in keys if run.get(k) is not None}
     res = run.get('result') or {}
     if res.get('result'):
         out['result'] = redact(res['result'], TEXT_MAX)
-    out['cancelable'] = run.get('state') in ('starting', 'running') and not run.get('cancel_requested')
+    out['cancelable'] = run.get('state') in ('queued', 'starting', 'running', 'waiting_approval') and not run.get('cancel_requested')
     if events is not None:
         out['events'] = events[-40:]
     return out
@@ -1022,6 +1249,19 @@ def result_text(run: dict, lang='fr') -> str:
     fr = lang == 'fr'
     st = run.get('state')
     res = (run.get('result') or {}).get('result') or ''
+    sub = run.get('submitted') if isinstance(run.get('submitted'), dict) else None
+    if sub and sub.get('summary'):
+        # Structured deliverable handed in through the project-threads MCP tool submit_result.
+        lines = [sub['summary']]
+        for key, fr_l, en_l in (('files_changed', 'Fichiers modifiés', 'Files changed'), ('tests_run', 'Tests lancés', 'Tests run'),
+                                ('risks', 'Risques', 'Risks'), ('open_questions', 'Questions ouvertes', 'Open questions')):
+            items = [x for x in (sub.get(key) or []) if isinstance(x, str)]
+            if items:
+                lines.append('%s : %s' % (fr_l, ', '.join(items[:30])) if fr else '%s: %s' % (en_l, ', '.join(items[:30])))
+        res = '\n'.join(lines)
+    if st == 'completed' and run.get('question') and '```hermes-status' not in res:
+        # ask_coordinator: the thread waits for the coordinator's answer (it arrives as its next message).
+        res = (res + '\n\n' if res else '') + '```hermes-status\n' + json.dumps({'state': 'waiting', 'note': run['question']}, ensure_ascii=False) + '\n```'
     if st == 'completed':
         tail = ''
         if run.get('denials'):
