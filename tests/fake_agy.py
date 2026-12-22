@@ -55,21 +55,6 @@ if sc in ('ok', 'denied'):
     if sc == 'denied':
         print('Permission required for command(git push): soft-denied in headless mode. To allow it, add "command(git push)" to permissions.allow', file=sys.stderr)
     result('SUCCESS', 'Export corrigé (antigravity). ' + content.strip()[-20:])
-elif sc == 'denied16':
-    # agy 1.6.2 headless, as captured on a real host (2026-12-22): the command step ends in ERROR, the
-    # model stops with an empty response, result.denied_actions names the refused permission.
-    cmd = 'pwd && ls -la && git status -sb 2>&1'
-    out({'event': 'step_update', 'step_update': {'conversation_id': cid, 'step_index': 3, 'state': 'ACTIVE', 'step_type': 'tool', 'tool_name': 'run_command'}})
-    out({'event': 'step_update', 'step_update': {'conversation_id': cid, 'step_index': 3, 'state': 'ERROR', 'step_type': 'tool', 'tool_name': 'run_command',
-         'tool_info': {'name': 'run_command', 'parameters': {'CommandLine': cmd}, 'error': {'type': 'TOOL_ERROR',
-         'message': 'permission check failed for unsandboxed "%s": user denied permission to run command:\n%s\nDo not attempt to circumvent this denial.' % (cmd, cmd)}}}})
-    out({'event': 'step_update', 'step_update': {'conversation_id': cid, 'step_index': 4, 'state': 'DONE', 'step_type': 'agent_response'}})
-    print('jetski: no output produced \u2014 a tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied. '
-          'Add an allow-rule under permissions.allow in settings.json (e.g. command(<target>)). Alternatively, re-run with --dangerously-skip-permissions to auto-approve all tools.', file=sys.stderr)
-    r = {'conversation_id': cid, 'status': 'SUCCESS', 'response': '', 'duration_seconds': 14.4, 'num_turns': 1,
-         'usage': {'input_tokens': 30014, 'output_tokens': 1500, 'total_tokens': 31514},
-         'denied_actions': [{'action': 'command', 'display_name': 'Bash'}]}
-    out({'event': 'result', 'result': r}); sys.exit(0)
 elif sc == 'limit':
     result('ERROR', error={'message': 'Quota exceeded for the Gemini pool. Resets in 4h.'}, code=1)
 elif sc == 'unknown_model':

@@ -180,12 +180,7 @@ il n'apparaît jamais sur la ligne de commande.
   Le réseau n'est pas restreint de façon prouvée : un projet « sans réseau » ne choisit jamais Antigravity.
 - **Refus silencieux** : en mode sans interface, agy refuse ce qu'il ne peut pas demander mais finit en
   succès (code 0) avec une notice sur stderr. L'adaptateur compte ces notices (`denials` du run) pour qu'un
-  tour « réussi » ne cache pas un travail non fait. Depuis agy 1.6 (vu en 1.6.2) : chaque commande de terminal
-  non autorisée est refusée (« permission check failed for unsandboxed », étape outil en `ERROR`), le
-  `result` porte `denied_actions` et souvent une `response` vide. L'adaptateur compte ces refus, nomme la
-  commande refusée, et un tour sans texte à cause d'un refus est rapporté **bloqué** (pas « terminé »).
-  Pour qu'agy puisse lancer des commandes, il faut des règles `permissions.allow` (option `--settings`),
-  pas encore posées par le plugin.
+  tour « réussi » ne cache pas un travail non fait.
 - **Session** : `conversation_id` lu dans le premier événement ; suite du même chantier = `--conversation <id>`.
   Les conversations de l'app/IDE Antigravity ne sont pas reprenables depuis le CLI.
 - **Annulation** : marqueur puis SIGINT (`INTERRUPTED`, affiché comme annulé quand c'est la personne qui arrête).

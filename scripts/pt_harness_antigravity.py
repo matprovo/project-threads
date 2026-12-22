@@ -63,9 +63,7 @@ class Antigravity(H.Adapter):
     AUTH_TEXT = re.compile(r'authentication required|not (?:signed|logged) in|unauthori[sz]ed|\b401\b|'
                            r'please (?:sign|log) ?in|credentials? (?:have )?expired|-32000', re.I)
     DENIAL_TEXT = re.compile(r'soft[- ]?denied|permission denied|requires? (?:approval|permission)|was denied|'
-                             r'not (?:allowed|approved)|to allow (?:it|this)|auto-denied|permission check failed', re.I)
-    # agy >= 1.6: a refused tool step ends in state ERROR with this text (never a prompt in headless mode).
-    STEP_DENIAL = re.compile(r'permission check failed|user denied permission|auto-denied', re.I)
+                             r'not (?:allowed|approved)|to allow (?:it|this)', re.I)
     STRIP = ('GEMINI_API_KEY', 'GOOGLE_API_KEY', 'AGY_ADC_AUTH', 'GOOGLE_APPLICATION_CREDENTIALS',
              'GOOGLE_CLOUD_PROJECT', 'GOOGLE_GENAI_USE_VERTEXAI')
 
@@ -215,16 +213,8 @@ class Antigravity(H.Adapter):
                 sid = '%s' % st.get('step_index')
                 if st.get('state') == 'ACTIVE':
                     out.append(('tool.started', {'tool': str(st.get('tool_name') or 'tool')[:80], 'id': sid[:80]}))
-                elif st.get('state') in ('DONE', 'ERROR'):
-                    info = st.get('tool_info') if isinstance(st.get('tool_info'), dict) else {}
-                    err = info.get('error') if isinstance(info.get('error'), dict) else {}
-                    out.append(('tool.completed', {'id': sid[:80], 'error': bool(info.get('error')) or st.get('state') == 'ERROR'}))
-                    if Antigravity.STEP_DENIAL.search(str(err.get('message') or '')):
-                        # Which action was refused (git, curl...): the report names it and the setting.
-                        params = info.get('parameters') if isinstance(info.get('parameters'), dict) else {}
-                        cmd = params.get('CommandLine') if isinstance(params.get('CommandLine'), str) else ''
-                        name = str(st.get('tool_name') or info.get('name') or 'tool')[:40]
-                        out.append(('approval.denied', {'tool': (name + ('(' + H.redact(' '.join(cmd.split())[:80], 80) + ')' if cmd else ''))[:120]}))
+                elif st.get('state') == 'DONE':
+                    out.append(('tool.completed', {'id': sid[:80], 'error': bool((st.get('tool_info') or {}).get('error'))}))
         elif ev == 'result':
             r = line.get('result') or {}
             u = r.get('usage') or {}
@@ -235,10 +225,7 @@ class Antigravity(H.Adapter):
                 out.append(('usage', {'input_tokens': u.get('input_tokens'), 'output_tokens': u.get('output_tokens')}))
             if err:
                 out.append(('error', {'message': H.redact(str(err), 600)}))
-            denied = [d for d in (r.get('denied_actions') or []) if isinstance(d, dict)][:20]
             out.append(('turn.completed', {'subtype': status.lower() or 'unknown', 'is_error': status != 'SUCCESS',
-                                           'denials': len(denied),
-                                           'denied': [str(d.get('display_name') or d.get('action') or '?')[:40] for d in denied][:10],
                                            'status': status, 'session_id': r.get('conversation_id') or line.get('conversation_id'),
                                            'result': H.redact(str(r.get('response') or err or ''), H.TEXT_MAX)}))
         return out
@@ -249,12 +236,8 @@ class Antigravity(H.Adapter):
         status = done.get('status')
         tail = run.get('stderr_tail') or ''
         denials = sum(1 for l in tail.splitlines() if self.DENIAL_TEXT.search(l))
-        # agy reports the refused actions in result.denied_actions (1.6+) and on stderr; steps may name them.
-        denials = max(denials, int(done.get('denials') or 0))
         if denials:
             run['denials'] = max(int(run.get('denials') or 0), denials)
-            if not run.get('denied_tools') and done.get('denied'):
-                run['denied_tools'] = list(done['denied'])[:10]
         if status == 'CANCELED' or (run.get('cancel_requested') and (status == 'INTERRUPTED' or code in (130, 143, -2, -15))):
             return 'canceled', None
         if status == 'SUCCESS' and code in (0, None):
