@@ -16,7 +16,7 @@ const KICK_DEBOUNCE_MS = 1000, KICK_RETRY_MS = [6000, 15000, 40000];
 // While an external thread starts or runs, project.json is reread this often (the supervisor writes the
 // run, its end and the result there; the Desktop used to see them only at its next own write).
 export const EXTERNAL_POLL_MS = 3000;
-export const VERSION = '0.10.0';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.10.1';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -192,6 +192,8 @@ export const MESSAGES = {
     'err.idChanged': 'The durable session id changed: no silent substitution.',
     'err.notOwner': 'This session does not belong to {bot}.',
     'err.wrongCwd': 'This session is not working in the project folder.',
+    'err.wrongCwdAt': 'The conversation of {bot} works in {cwd}, not in the project folder ({expected}). Its working folder was changed outside the project (for example from Chats). Bring it back to the project folder to reopen it.',
+    'page.relocate': 'Bring {name} back to the project folder',
     'err.noDurable': 'No durable session for this thread.',
     'err.busy': 'Action already in progress.',
     'err.fileUnreadable': 'Shared file unreadable: {path} ({reason})',
@@ -1365,6 +1367,8 @@ export const MESSAGES = {
     'err.idChanged': 'L’identifiant durable a changé : aucune substitution silencieuse.',
     'err.notOwner': 'Cette session n’appartient pas à {bot}.',
     'err.wrongCwd': 'Cette session ne travaille pas dans le dossier du projet.',
+    'err.wrongCwdAt': 'La conversation de {bot} travaille dans {cwd}, pas dans le dossier du projet ({expected}). Son dossier de travail a été changé hors du projet (par exemple depuis Chats). Ramène-la dans le dossier du projet pour la rouvrir.',
+    'page.relocate': 'Ramener {name} dans le dossier du projet',
     'err.noDurable': 'Aucune session durable pour ce fil.',
     'err.busy': 'Action déjà en cours.',
     'err.fileUnreadable': 'Fichier partagé illisible : {path} ({reason})',
@@ -3329,8 +3333,15 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     // recorded for this session, else the managed folder (sessions created before 0.6.10) or the
     // current working folder. Anything else is not this project's session.
     const rec0 = record(key), okCwd = new Set([rec0?.cwd, root, workRoot()].filter(Boolean));
-    if (snap.info?.cwd && !okCwd.has(snap.info.cwd)) throw Error(t('err.wrongCwd'));
+    if (snap.info?.cwd && !okCwd.has(snap.info.cwd)) {
+      const expected = expectedCwd(key);
+      const e = Error(t('err.wrongCwdAt', {bot: botLabel(botOf(key)), cwd: snap.info.cwd, expected}));
+      e.code = 'wrongCwd'; e.cwd = snap.info.cwd; e.expected = expected;
+      throw e;
+    }
   }
+  // The folder a project's session belongs in: the one recorded for it, else the working folder.
+  const expectedCwd = key => record(key)?.cwd || workRoot();
   function adopt(key, snap, expectedId) {
     validateSession(key, snap, expectedId);
     const prior = state.views[key] || {};
@@ -3368,6 +3379,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         await retain(route);
         adopt(key, await rpc(route, 'session.resume', {session_id: rec.session_id, omit_messages: true}), rec.session_id);
       } catch (err) {
+        if (err?.code === 'wrongCwd') { err.route = route; throw err; }
         const lost = Error(t('err.routeLost', {bot: botLabel(botOf(key)), reason: err?.message || String(err)}));
         lost.code = 'routeLost';
         throw lost;
@@ -4440,7 +4452,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     },
     // A connection change or a temporary outage must never replace a coordinator.
     openMain: () => guard('main', async () => {
-      state.mainError = ''; state.coordNotice = '';
+      state.mainError = ''; state.coordNotice = ''; state.mainCwd = null;
       try {
         let want = coordinatorBot();
         const choices = state.coordinatorChoices || [];
@@ -4459,7 +4471,33 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         const view = await refresh('main');
         await fileChat(rec, false);
         return view;
-      } catch (e) { state.mainError = e?.message || String(e); throw e; }
+      } catch (e) {
+        state.mainError = e?.message || String(e);
+        state.mainCwd = e?.code === 'wrongCwd' ? {cwd: e.cwd, expected: e.expected} : null;
+        throw e;
+      }
+    }),
+    // A project's own session (same durable id, same owner bot) whose working folder was changed
+    // outside the project: move THAT session back to the folder recorded for it, by the native
+    // session.cwd.set, then check it like any resume. Never another session, never another folder.
+    relocateSession: key => guard(key, async () => {
+      const rec = record(key);
+      if (!rec?.session_id || !rec.bot || rec.transport) throw Error(t('err.noDurable'));
+      const expected = expectedCwd(key);
+      let route;
+      try { route = await routeFor(botOf(key), rec.route); }
+      catch (e) { if (e?.code !== 'routeChanged') throw e; route = e.route; }
+      await retain(route);
+      const resume = () => rpc(route, 'session.resume', {session_id: rec.session_id, omit_messages: true});
+      const snap = await resume();
+      if (!snap?.session_id || snap.stored_session_id !== rec.session_id) throw Error(t('err.idChanged'));
+      if (snap.info?.profile_name && snap.info.profile_name !== botOf(key)) throw Error(t('err.notOwner', {bot: botLabel(botOf(key))}));
+      if (snap.running) throw Error(t('err.busy'));
+      if (snap.info?.cwd !== expected) await rpc(route, 'session.cwd.set', {session_id: snap.session_id, cwd: expected});
+      adopt(key, await resume(), rec.session_id);
+      if (key === 'main') { state.mainError = ''; state.mainCwd = null; }
+      emit();
+      return expected;
     }),
     recreateMain: () => guard('main', async () => createSession('main', coordinatorBot(), coordinatorLabel(), true)),
     // Restart (Claude Projects → Project settings → Advanced → Restart Claude): stop the coordinator's
@@ -8874,6 +8912,8 @@ function ProjectView({ctx, p, onBack}) {
           onReply: main ? m => setReply({key: Date.now(), snippet: snippetOf(m), name: m.role === 'user' ? t('reply.you') : master, mode: 'quote'}) : null}),
         !main && st.mainError ? jsxs('div', {role: 'alert', 'data-testid': 'main-blocked', style: {padding: '8px 16px', ...S.small, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap'}, children: [
           jsx('span', {style: {flex: 1, minWidth: 200}, children: st.mainError}),
+          st.mainCwd ? jsx(Button, {variant: 'outline', size: 'xs', disabled: !!st.busy.main, 'data-testid': 'main-relocate',
+            onClick: () => p.relocateSession('main').then(openMain, e => setNotice(e.message || String(e))), children: t('page.relocate', {name: master})}) : null,
           jsx(Button, {variant: 'outline', size: 'xs', disabled: !!st.busy.main, onClick: openMain, children: t('page.retry')}),
           p.isPilot ? null : jsx(Button, {variant: 'link', size: 'xs', onClick: () => setSettingsOpen(true), children: t('page.pickCoordinator')})]}) : null,
         mainStatus === 'uncertain' ? jsxs('div', {role: 'alert', style: {padding: '8px 16px', ...S.small}, children: [t('page.mainUnconfirmed'), jsx(Button, {variant: 'link', size: 'xs', onClick: () => p.recreateMain().catch(e => setNotice(e.message)), children: t('page.newConversation')})]}) : null,

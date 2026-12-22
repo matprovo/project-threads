@@ -3511,6 +3511,43 @@ test('transfer to an exact project session, reject stale routing and double clic
   p.dispose();dest.dispose();
 });
 
+test('coordinator moved to another folder outside the project: actionable error, brought back on the SAME session', async () => {
+  const w = workdirFixture(); Object.assign(sdk.host,w.h);
+  await mod.createProject(w.ctx,'moved');
+  const doc=JSON.parse(w.projects.moved['project.json'].text); doc.workdir='/home/u/Dev/repo';
+  w.projects.moved['project.json'].text=JSON.stringify(doc);
+  const p=mod.createProjects(w.h,w.ctx,()=>crypto.randomUUID(),{id:'moved'});
+  await p.load(); await p.openMain();
+  const id=p.record('main').session_id, snap=w.snapshots.get(id);
+  assert.equal(snap.info.cwd,'/home/u/Dev/repo');
+  p.dispose();
+  // Changed from Chats (GX10, 2026-12-21): the coordinator now works in an unrelated folder.
+  snap.info.cwd='/home/u/Dev/other';
+  const q=mod.createProjects(w.h,w.ctx,()=>crypto.randomUUID(),{id:'moved'});
+  await q.load();
+  const err=await q.openMain().then(()=>null,e=>e);
+  assert.equal(err?.code,'wrongCwd');
+  assert.match(q.state.mainError,/\/home\/u\/Dev\/other/);
+  assert.match(q.state.mainError,/\/home\/u\/Dev\/repo/);
+  assert.deepEqual(q.state.mainCwd,{cwd:'/home/u/Dev/other',expected:'/home/u/Dev/repo'});
+  const request=w.h.requestProfile, moves=[];
+  w.h.requestProfile=async(route,method,params)=>{
+    if(method==='session.cwd.set'){moves.push(params);const s=[...w.snapshots.values()].find(x=>x.session_id===params.session_id);s.info.cwd=params.cwd;return s.info;}
+    return request(route,method,params);
+  };
+  assert.equal(await q.relocateSession('main'),'/home/u/Dev/repo');
+  assert.deepEqual(moves,[{session_id:snap.session_id,cwd:'/home/u/Dev/repo',profile:moves[0].profile}]);
+  assert.equal(q.state.mainError,''); assert.equal(q.state.mainCwd,null);
+  await q.openMain();
+  assert.equal(q.record('main').session_id,id);
+  assert.equal(w.calls.filter(c=>c[0]==='session.create').length,1);
+  // Never another session: a changed durable id is refused, nothing is moved.
+  snap.info.cwd='/home/u/Dev/other'; const real=snap.stored_session_id; snap.stored_session_id='durable-other';
+  await assert.rejects(q.relocateSession('main'));
+  assert.equal(moves.length,1); snap.stored_session_id=real;
+  q.dispose();
+});
+
 test('permission popup sends one scoped reply and never a runner permission',async()=>{
   const f=fixture();Object.assign(sdk.host,f.h);
   const key='thread-aaaa1111', question='Mathieu autorise-t-il une lecture fictive ?';

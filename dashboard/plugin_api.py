@@ -703,18 +703,60 @@ def _name(name: str) -> str:
     return name
 
 
-def _open_base(base: Path) -> int:
+def _unsafe_dir(what: str, path: Path, err: OSError, parent_fd: int | None = None) -> HTTPException:
+    """403 that names the path and the rule it broke, so the person can fix it without reading code.
+    The rule itself is unchanged: no symlink anywhere on the way, a real directory, readable."""
+    import errno
+    code = err.errno
+    if code in (errno.ELOOP, errno.ENOTDIR) and parent_fd is not None:
+        try:
+            target = os.readlink(path.name, dir_fd=parent_fd)
+        except OSError:
+            target = None
+        if target is not None:
+            why = (f'{path} is a symbolic link (-> {target}); symbolic links are refused for safety. '
+                   f'Put the real directory back at {path}, or set HERMES_PROJECTS_HOME to the real '
+                   f'(non-link) path and restart the Desktop backend')
+        else:
+            why = f'{path} is not a directory'
+    elif code == errno.ELOOP:
+        why = f'{path} is a symbolic link; symbolic links are refused for safety'
+    elif code == errno.ENOTDIR:
+        why = f'{path} is not a directory'
+    elif code == errno.ENOENT:
+        why = f'{path} does not exist'
+    elif code in (errno.EACCES, errno.EPERM):
+        why = f'{path} is not accessible to user {_whoami()} (permission denied)'
+    elif code == errno.EROFS:
+        why = f'{path} is on a read-only file system'
+    else:
+        why = f'{path}: {os.strerror(code) if code else err}'
+    return HTTPException(403, f'{what} is unavailable or unsafe: {why}')
+
+
+def _whoami() -> str:
+    try:
+        import pwd
+        return pwd.getpwuid(os.geteuid()).pw_name
+    except (ImportError, KeyError, AttributeError):
+        return str(getattr(os, 'geteuid', lambda: '?')())
+
+
+def _open_base(base: Path, what: str = 'Projects base directory') -> int:
     """Open the base dir component by component, refusing any symlink on the way (as plugin_api.py)."""
     fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    cur = Path('/')
     try:
         for part in base.parts[1:]:
+            cur = cur / part
             nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = nxt
         return fd
-    except OSError:
+    except OSError as e:
+        exc = _unsafe_dir(what, cur, e, fd)
         os.close(fd)
-        raise HTTPException(403, 'Projects base directory absent or unsafe') from None
+        raise exc from None
 
 
 def _open_project(base_fd: int, pid: str) -> int:
@@ -1443,9 +1485,11 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
         if bootstrap_from is None:
             return _open_base(base)
         parts = base.relative_to(bootstrap_from).parts
-        fd = _open_base(bootstrap_from)
+        fd = _open_base(bootstrap_from, 'Projects data directory')
+        cur = bootstrap_from
         try:
             for part in parts:
+                cur = cur / part
                 try:
                     os.mkdir(part, 0o700, dir_fd=fd)
                 except FileExistsError:
@@ -1453,9 +1497,10 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                 nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
                 os.close(fd)
                 fd = nxt
-        except OSError:
+        except OSError as e:
+            exc = _unsafe_dir('Projects data directory', cur, e, fd)
             os.close(fd)
-            raise HTTPException(403, 'Projects data directory is unavailable or unsafe') from None
+            raise exc from None
         return fd
 
     def has_pilot():
