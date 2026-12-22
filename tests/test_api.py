@@ -91,6 +91,55 @@ class ProjectsHTTP(unittest.TestCase):
             self.assertEqual(c.post('/projects', json={'id': 'lapin', 'name': 'Lapin'}).status_code, 403)
             self.assertFalse((home / 'lapin').exists())
 
+    def test_moved_data_dir_left_as_symlink_is_refused_with_an_actionable_message(self):
+        # GX10, 2026-12-20: ~/hermes-projects moved elsewhere and a symlink left in its place.
+        # Still refused (no symlink anywhere on the way), but the 403 now names the path, the
+        # rule and the way out, instead of a bare "unavailable or unsafe".
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            real = home / 'Dev' / 'hermes-projects'
+            (real / 'projects' / 'keep').mkdir(parents=True)
+            (home / 'hermes-projects').symlink_to(real)
+            app = FastAPI()
+            app.include_router(make_router(home / 'hermes-projects' / 'projects', bootstrap_from=home))
+            c = TestClient(app)
+            r = c.get('/status')
+            self.assertEqual(r.status_code, 403)
+            detail = r.json()['detail']
+            self.assertIn('Projects data directory is unavailable or unsafe', detail)
+            self.assertIn(str(home / 'hermes-projects'), detail)
+            self.assertIn('symbolic link', detail)
+            self.assertIn(str(real), detail)
+            self.assertIn('HERMES_PROJECTS_HOME', detail)
+            self.assertEqual(c.post('/projects', json={'id': 'lapin', 'name': 'Lapin'}).status_code, 403)
+            self.assertFalse((real / 'projects' / 'lapin').exists())
+            # The documented way out: point HERMES_PROJECTS_HOME at the real path -> works, data intact.
+            ok = FastAPI()
+            ok.include_router(make_router(real / 'projects', bootstrap_from=real.parent))
+            r = TestClient(ok).get('/status')
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json()['projects'], ['keep'])
+
+    def test_data_dir_that_is_a_file_or_unreadable_says_which_path_and_why(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            (home / 'hermes-projects').write_text('oops')
+            app = FastAPI()
+            app.include_router(make_router(home / 'hermes-projects' / 'projects', bootstrap_from=home))
+            r = TestClient(app).get('/status')
+            self.assertEqual(r.status_code, 403)
+            self.assertIn(f'{home / "hermes-projects"} is not a directory', r.json()['detail'])
+            if os.geteuid() != 0:
+                (home / 'hermes-projects').unlink()
+                (home / 'hermes-projects').mkdir(mode=0o000)
+                try:
+                    r = TestClient(app).get('/status')
+                    self.assertEqual(r.status_code, 403)
+                    self.assertIn('permission denied', r.json()['detail'])
+                finally:
+                    (home / 'hermes-projects').chmod(0o700)
+
 
 class GenericInstall(unittest.TestCase):
     def test_seed_is_neutral_without_settings_and_follows_settings_json(self):
