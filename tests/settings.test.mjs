@@ -209,6 +209,26 @@ test('a bot profile whose backend does not answer reads the same host through it
   assert.deepEqual([d.why,d.status,d.binding],['backend',404,undefined]);
 });
 
+test('Julien shown, runner on the host account: matched on the host profile of the same connection',async()=>{
+  const identity={profile:'default',id:'acc-1',binding:'d'.repeat(64),primary:null,error:null};
+  const calls=[];
+  const bridge={api:async req=>{
+    calls.push([req.connectionId,req.profile,req.path.split('/').pop()]);
+    if(req.path.endsWith('/accounts'))return {provider:'claude-subscription-directsdk-experimental',
+      accounts:req.profile==='default'?[{state:'active',id:'acc-1',label:'Claude Max GX10'}]:[]};
+    return {cli:true,runner:true,identity};
+  }};
+  const r=await mod.readClaudeConnection(bridge,{connectionId:'gx10',profile:'julien'});
+  assert.equal(r.binding,identity.binding);
+  assert.equal(r.account,'Claude Max GX10');
+  assert.deepEqual(r.scope,{connectionId:'gx10',profile:'default'});
+  assert.ok(calls.every(c=>c[0]==='gx10'));
+  // Host account differs from the runner's: no binding.
+  const other={api:async req=>req.path.endsWith('/accounts')?{provider:'claude-subscription-directsdk-experimental',
+    accounts:[{state:'active',id:'acc-2'}]}:{cli:true,runner:true,identity}};
+  assert.equal((await mod.readClaudeConnection(other,{connectionId:'gx10',profile:'julien'})).binding,undefined);
+});
+
 test('runner refusing the host sign-in shows why instead of Unknown',async()=>{
   const h={state:{profile:{get:()=> 'julien'},connectionId:{get:()=> 'gx10'}}};
   const bridge=()=>({api:async ({path})=>{

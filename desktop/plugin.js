@@ -7200,6 +7200,22 @@ export async function readClaudeConnection(bridge, scope) {
       ...(selected ? {binding: identity.binding} : {mismatch: true}),
       account: selected ? 'Claude Code (subscription) · ' + identity.binding.slice(0, 8) : null};
   }
+  // One sign-in per host (runner started with PT_CLAUDE_PRIMARY_PROFILE=default): the runner names the
+  // host profile's managed account even when the Desktop shows another bot. Match it against the
+  // accounts of that same host profile, on the same connection, never against the bot's own list.
+  if (scope.connectionId && scope.profile !== HOST_PROFILE && identity?.profile === HOST_PROFILE && !identity.error &&
+      info?.cli === true && info.runner === true && typeof identity.binding === 'string' && HEX64.test(identity.binding)) {
+    let hostRows = null;
+    try {
+      const v = await get('/api/providers/oauth/' + CLAUDE_PROVIDER + '/accounts', HOST_PROFILE);
+      hostRows = v?.provider === CLAUDE_PROVIDER && Array.isArray(v.accounts) ? v.accounts : null;
+    } catch {}
+    const hostActive = (hostRows || []).filter(r => r?.state === 'active' && typeof r.id === 'string' && r.id.trim());
+    const hostRow = hostActive.length === 1 ? hostActive[0] : null;
+    if (hostRow && hostRow.id === identity.id)
+      return {...diag, scope: {...scope, profile: HOST_PROFILE}, state: 'active', shared: true, binding: identity.binding,
+        account: typeof hostRow.label === 'string' && hostRow.label.trim() || hostRow.id};
+  }
   const matches = scope.connectionId && info?.cli === true && info.runner === true && row && identity?.id === row.id &&
     identity.profile === scope.profile && typeof identity.binding === 'string' && HEX64.test(identity.binding);
   return {...diag, state,
