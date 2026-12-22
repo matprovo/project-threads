@@ -342,6 +342,30 @@ test('Claude uses the focused session owner and never falls through to the windo
   assert.deepEqual(calls.map(c=>c.connectionId),['remote-A','remote-A','remote-B','remote-B']);
 });
 
+test('project settings with no focused session read the project host, never the ambient window',async()=>{
+  const calls=[];
+  const h={state:{connectionId:{get:()=> 'ambient'},profile:{get:()=>'julien'},
+    focusedSessionOwner:{get:()=>null,listen:()=>()=>{}}}};
+  assert.deepEqual(mod.claudeScope(h,'gx10'),{connectionId:'gx10',profile:'default'});
+  assert.deepEqual(mod.claudeScope(h),{});
+  const api=async req=>{
+    calls.push(req);
+    return req.path.endsWith('/accounts')?{provider:'claude-subscription-directsdk-experimental',accounts:[{state:'active',id:'a1'}]}:{cli:true,runner:false};
+  };
+  const v=render(React.createElement(mod.ClaudeConnection,{h,bridge:()=>({api}),connection:'gx10',project:{defaults:{harness:'claude-code'}}}));
+  await waitFor(()=>assert.match(v.container.textContent,/ACP runner ready · No/));
+  assert.match(v.container.textContent,/CLI detected · Yes/);
+  assert.match(v.container.textContent,/install-runner\.sh/);
+  assert.ok(calls.length>=2 && calls.every(c=>c.connectionId==='gx10' && c.profile==='default'));
+});
+
+test('no scope at all says so instead of Unknown',async()=>{
+  const h={state:{focusedSessionOwner:{get:()=>null,listen:()=>()=>{}}}};
+  const v=render(React.createElement(mod.ClaudeConnection,{h,bridge:()=>({api:async()=>{throw Error('never');}})}));
+  await waitFor(()=>assert.match(v.container.textContent,/CLI detected · No Hermes connection selected/));
+  assert.doesNotMatch(v.container.textContent,/Unknown/);
+});
+
 function galleryHost() {
   const owner={connectionId:'local',profile:'ops'};
   const root={connectionId:'local',profile:'default',targetProfile:'default'};

@@ -1234,6 +1234,11 @@ def permission_note(run: dict, fr=True) -> str:
     if remote:
         return ('permission : push/PR/fusion refusés au moteur ; à faire par toi ou le coordinateur après accord'
                 if fr else 'permission: push/PR/merge are refused to the engine; done by you or the coordinator after approval')
+    if run.get('harness') == 'antigravity':
+        return ('permission : Antigravity sans interface refuse toute commande de terminal non autorisée (%s) ; '
+                'il faut des règles permissions.allow pour ce projet, ou un autre moteur'
+                if fr else 'permission: headless Antigravity refuses every terminal command that is not allowed (%s); '
+                'the project needs permissions.allow rules, or another engine') % (tools or '?')
     if git and run.get('permission') == 'read-only':
         return ('permission : le projet est en lecture seule ; passer « Permission » à « workspace-write » dans les réglages du projet'
                 if fr else 'permission: the project is read-only; set Permission to workspace-write in the project settings')
@@ -1270,10 +1275,11 @@ def result_text(run: dict, lang='fr') -> str:
                 run['denials'], (' : ' + tools) if (tools and fr) else (': ' + tools) if tools else '')
             note = permission_note(run, fr)
             vcs = any(re.search(r'\b(git|gh)\b', x) for x in (run.get('denied_tools') or []))
-            if vcs and '```hermes-status' not in res:
+            # A turn that stops with no text because it was refused did not do the work: blocked, never "done".
+            if (vcs or not res.strip()) and '```hermes-status' not in res:
                 # Never a silent refusal: a refused git/PR action is reported as blocked, with the setting.
                 tail += '\n\n```hermes-status\n' + json.dumps({'state': 'blocked', 'note': note}, ensure_ascii=False) + '\n```'
-            elif not vcs:
+            else:
                 tail += '\n' + note
         return (res or ('Terminé sans texte de résultat.' if fr else 'Finished without a result text.')) + tail
     err = run.get('error') or {}

@@ -149,6 +149,30 @@ class Runs(AgyBase):
         self.assertEqual(end['state'], 'completed')
         self.assertEqual(end.get('denials'), 1, 'a soft-denied action never hides behind exit 0')
 
+    def test_headless_denial_with_empty_response_is_blocked_not_done(self):
+        # agy 1.6.2 (FreeFall, 2026-12-22): SUCCESS, exit 0, response "" because every command was auto-denied.
+        _, end = self.run_once('denied16')
+        self.assertEqual(end.get('denials'), 1, 'one refused command, counted once (step + denied_actions)')
+        self.assertTrue(any('run_command(pwd && ls -la && git status' in t for t in end.get('denied_tools') or []))
+        text = H.result_text(end)
+        self.assertNotEqual(text.strip(), 'Terminé sans texte de résultat.')
+        self.assertIn('```hermes-status', text)
+        status = json.loads(text.split('```hermes-status\n', 1)[1].split('\n```', 1)[0])
+        self.assertEqual(status['state'], 'blocked')
+        self.assertIn('permissions.allow', status['note'])
+        self.assertNotIn('dangerously', text)
+
+    def test_denied_actions_alone_are_counted(self):
+        ad = self.ad()
+        ev = dict(ad.normalize({'event': 'result', 'result': {'status': 'SUCCESS', 'response': '',
+                                'denied_actions': [{'action': 'command', 'display_name': 'Bash'}]}}))
+        self.assertEqual((ev['turn.completed']['denials'], ev['turn.completed']['denied']), (1, ['Bash']))
+        run = {'result': ev['turn.completed'], 'exit_code': 0, 'stderr_tail': '', 'harness': 'antigravity'}
+        self.assertEqual(ad.final_state(run), ('completed', None))
+        self.assertEqual((run['denials'], run['denied_tools']), (1, ['Bash']))
+        run['state'] = 'completed'
+        self.assertIn('"state": "blocked"', H.result_text(run))
+
     def test_limit_auth_model_crash(self):
         _, end = self.run_once('limit')
         self.assertEqual((end['state'], end['error']['category']), ('blocked_quota', 'quota'))

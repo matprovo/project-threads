@@ -16,7 +16,7 @@ const KICK_DEBOUNCE_MS = 1000, KICK_RETRY_MS = [6000, 15000, 40000];
 // While an external thread starts or runs, project.json is reread this often (the supervisor writes the
 // run, its end and the result there; the Desktop used to see them only at its next own write).
 export const EXTERNAL_POLL_MS = 3000;
-export const VERSION = '0.10.1';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.10.2';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -4330,7 +4330,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const body = {text: msg, interrupt: !!interrupt, ref: 'person-' + id()};
       if (rec?.harness === 'claude-code') {
         if (!rec.claude_binding || rec.transport !== 'acp') throw Error(t('cc.binding'));
-        const data = await verifiedClaudeConnection(h, desktopBridge);
+        const data = await verifiedClaudeConnection(h, desktopBridge, ctx.projectConnection);
         if (rec.claude_binding !== data.binding) throw Error(t('cc.mismatch'));
         scope();
         if (ctx.projectConnection) return rest(path, {method: 'POST', body, owner: data.scope});
@@ -4593,7 +4593,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       let owner;
       if (engine === 'claude-code') {
         if (!binding) throw Error(t('cc.binding'));
-        const data = await verifiedClaudeConnection(h, desktopBridge);
+        const data = await verifiedClaudeConnection(h, desktopBridge, ctx.projectConnection);
         if (data.binding !== binding) throw Error(t('cc.mismatch'));
         owner = data.scope;
       }
@@ -5037,10 +5037,10 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     // Moteurs du projet (contrat d'adaptateurs) : moteurs autorisés, défaut du projet, préférence par
     // agent, exigences de sécurité. Ne touche aucun fil existant : son moteur est figé à sa création.
     async bindClaudeAccount(binding) {
-      const data = await verifiedClaudeConnection(h, desktopBridge);
+      const data = await verifiedClaudeConnection(h, desktopBridge, ctx.projectConnection);
       if (!binding || data.binding !== binding) throw Error(t('cc.mismatch'));
       await update(p => {
-        const current = claudeScope(h);
+        const current = claudeScope(h, ctx.projectConnection);
         if (projectEngine(p)[0] !== 'claude-code' || current.connectionId !== data.viewer.connectionId ||
             current.profile !== data.viewer.profile) throw Error(t('cc.mismatch'));
         p.defaults.claude_binding = binding;
@@ -7208,28 +7208,32 @@ export async function readClaudeConnection(bridge, scope) {
     account: row ? (typeof row.label === 'string' && row.label.trim() || row.id) : null};
 }
 
-function claudeScope(h) {
+// `connection`: the connection the open project lives on (ctx.projectConnection). In project settings
+// no session is focused, so the owner is null; the project's own host is then the scope, read through
+// that host's primary profile (one runner and one Claude Code sign-in per host). Never the ambient window.
+export function claudeScope(h, connection) {
   const state = h?.state;
   // A tile can belong to a different connection with the same profile name.
   // On a host that exposes owners, null means ambiguous. Never use the ambient profile then.
   if (state?.focusedSessionOwner) {
     const owner = state.focusedSessionOwner.get?.();
-    return owner?.connectionId && owner?.profile ? {connectionId: owner.connectionId, profile: owner.profile} : {};
+    if (owner?.connectionId && owner?.profile) return {connectionId: owner.connectionId, profile: owner.profile};
+    return typeof connection === 'string' && connection ? {connectionId: connection, profile: HOST_PROFILE} : {};
   }
   return {connectionId: state?.connectionId?.get?.() || undefined, profile: state?.profile?.get?.()};
 }
 
-async function verifiedClaudeConnection(h, bridge) {
-  const scope = claudeScope(h);
+async function verifiedClaudeConnection(h, bridge, connection) {
+  const scope = claudeScope(h, connection);
   const data = await readClaudeConnection(bridge(), scope);
-  const current = claudeScope(h);
+  const current = claudeScope(h, connection);
   if (!data.binding || !scope.connectionId || scope.connectionId !== current.connectionId || scope.profile !== current.profile)
     throw Error(t('cc.mismatch'));
   // data.scope: the same host's primary profile when this bot's backend did not answer (one runner per host).
   return {...data, scope: data.scope || scope, viewer: scope};
 }
 
-export function ClaudeConnection({h = host, bridge = desktopBridge, project, onBind}) {
+export function ClaudeConnection({h = host, bridge = desktopBridge, project, onBind, connection}) {
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
   const attach = async () => {
@@ -7242,11 +7246,11 @@ export function ClaudeConnection({h = host, bridge = desktopBridge, project, onB
   const sequence = useRef(0);
   const check = async () => {
     const id = ++sequence.current;
-    const scope = claudeScope(h);
+    const scope = claudeScope(h, connection);
     setFailed(false);
     setResult(null);
     const data = await readClaudeConnection(bridge(), scope);
-    const current = claudeScope(h);
+    const current = claudeScope(h, connection);
     if (id === sequence.current && scope.connectionId === current.connectionId &&
         scope.profile === current.profile) setResult(data);
   };
@@ -7255,7 +7259,7 @@ export function ClaudeConnection({h = host, bridge = desktopBridge, project, onB
     const sources = owner ? [owner] : [h?.state?.profile, h?.state?.connectionId];
     let previous;
     const refresh = () => {
-      const scope = claudeScope(h);
+      const scope = claudeScope(h, connection);
       if (previous && previous.connectionId === scope.connectionId && previous.profile === scope.profile) return;
       previous = scope;
       check();
@@ -7263,10 +7267,11 @@ export function ClaudeConnection({h = host, bridge = desktopBridge, project, onB
     const stops = sources.map(atom => atom?.listen?.(refresh));
     refresh();
     return () => { ++sequence.current; for (const stop of stops) stop?.(); };
-  }, [h, bridge]);
+  }, [h, bridge, connection]);
   const needsLogin = result?.state === 'empty' && result.loginUnavailable && !project?.defaults?.claude_binding;
   const signal = v => !result ? t('cc.checking') : v === true ? t('cc.yes') : v === false ? t('cc.no')
-    : result.why === 'backend' ? t('cc.noBackend', {status: String(result.status || 'network')}) : t('cc.unknown');
+    : result.why === 'backend' ? t('cc.noBackend', {status: String(result.status || 'network')})
+    : result.why === 'noScope' ? t('cc.short.noScope') : t('cc.unknown');
   // A real reason instead of a generic block: what failed, and on which side (Desktop, backend, runner, login).
   const why = result?.why ? t('cc.why.' + result.why, {status: String(result.status || 'network')}) : '';
   return jsxs('section', {'data-testid': 'claude-connection', 'aria-label': 'Claude Code', style: {...S.col, gap: 6}, children: [
@@ -7344,7 +7349,7 @@ export function SettingsEngines({ctx, p, setNotice}) {
       enabled.length <= 1 ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.onlyNative')}) : null,
       changed ? jsx('p', {'data-testid': 'pe-change-note', role: 'note', style: {...S.small, margin: 0, color: 'var(--ui-text-secondary)'}, children:
         def === 'claude-code' ? t('cc.changeNote') : t('pe.changeNote', {from: harnessLabel(current), to: harnessLabel(def), n: threads.length, running})}) : null]}),
-    def === 'claude-code' ? jsx(ClaudeConnection, {project,
+    def === 'claude-code' ? jsx(ClaudeConnection, {project, connection: ctx?.projectConnection,
       onBind: current === def && p.bindClaudeAccount ? binding => p.bindClaudeAccount(binding) : undefined}) : null,
     def !== NATIVE_HARNESS ? jsx(EngineModel, {ctx, harness: def, value: cur, onChange: setCur}) : jsx('p', {'data-testid': 'pe-native-model', style: {...S.small, ...S.muted, margin: 0}, children: t('pe.nativeModel')}),
     // Agents exist only for Hermes Native: with an external engine every thread runs in the
