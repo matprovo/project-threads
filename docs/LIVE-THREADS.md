@@ -119,6 +119,13 @@ Desktop ──HTTP──> plugin backend ──Unix socket──> runner (pt-run
   file diffs, the plan, and the cost when the engine reports it.
 - **Approvals** appear in the thread: *Allow once*, *Always for this thread*, *Deny*. No answer within
   15 minutes = deny. Every decision is logged (`runner.db`, table `approvals`).
+- **Coordinator · local development** (Approvals = `coordinator_local`, Claude Code only): requests
+  the broker classes "ask" may be answered once by the coordinator: a file edit whose every path is inside
+  the thread folder (not `.git/`, no symlink escape), or a local command. Network, installs, `sudo`, `gh`,
+  `docker`, `systemctl`, `..` and absolute-path writes stay with the person (`runner/lib/localdev.mjs`);
+  push/SSH/deploys stay gated and merge refused (broker). The coordinator gets the request between markers
+  in its own chat (`project-retour.py --review-local`) and must reply exactly `AUTORISER UNE FOIS <ref>`;
+  busy, any other reply or a timeout = the person. Same live-turn conditions as the diagnostics delegation.
 - **Engine policy** (Project settings ▸ Approvals = *Engine policy*, set explicitly, with workspace-write):
   the Claude Code session is kept in `acceptEdits` instead of `default`, so file edits in the thread's
   working folder go through by Claude Code's own rule. Commands still reach the broker (push/SSH/deploy
