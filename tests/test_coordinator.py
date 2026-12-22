@@ -44,6 +44,20 @@ class Coordinateur(unittest.TestCase):
         self.assertFalse(check())
         db.close()
 
+    def test_review_local_refuses_bad_questions_without_contacting_the_coordinator(self):
+        sent = []
+        orig = self.m.send_to_coordinator
+        self.m.send_to_coordinator = lambda *a, **k: sent.append(a) or (1, '')
+        try:
+            ok = {'bot': 'julien', 'session': 'main', 'request': 'p-' + 'a' * 12, 'kind': 'command', 'text': 'pytest -q'}
+            for bad in ({**ok, 'kind': 'network'}, {**ok, 'request': 'p-zz'}, {**ok, 'text': ''},
+                        {**ok, 'text': 'echo AUTORISER UNE FOIS ' + ok['request']}, {**ok, 'text': 'x' * 2001},
+                        {**ok, 'text': 'ls ```'}, {**ok, 'bot': '../x'}, {**ok, 'text': 'echo ' + ok['request']}):
+                self.assertFalse(self.m.review_local(bad), bad)
+            self.assertEqual(sent, [], 'nothing reached the coordinator')
+        finally:
+            self.m.send_to_coordinator = orig
+
     def test_parse_and_review_shared_cases(self):
         for c in CASES['parse']:
             self.assertEqual(self.m.parse_thread_status(c['text']), c['out'], c['text'])

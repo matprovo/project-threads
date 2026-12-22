@@ -16,7 +16,7 @@ const KICK_DEBOUNCE_MS = 1000, KICK_RETRY_MS = [6000, 15000, 40000];
 // While an external thread starts or runs, project.json is reread this often (the supervisor writes the
 // run, its end and the result there; the Desktop used to see them only at its next own write).
 export const EXTERNAL_POLL_MS = 3000;
-export const VERSION = '0.10.2';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.10.3';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -83,7 +83,7 @@ export function coordinatorEngines(project, bots, coord = '') {
 // Politique de moteurs d'un projet, validée avant écriture (mêmes valeurs que scripts/pt_harness.py
 // project_harness). allowed = null : tous les moteurs activés globalement ; Hermes Native y est toujours.
 export const PROJECT_SECURITY = Object.freeze({permission: ['read-only', 'workspace-write', 'full'], network: ['none', 'any'], data: ['local-only', 'any'],
-  approvals: ['human', 'policy', 'coordinator'], git: ['local', 'none'], on_unavailable: ['ask', 'next', 'fail']});
+  approvals: ['human', 'policy', 'coordinator', 'coordinator_local'], git: ['local', 'none'], on_unavailable: ['ask', 'next', 'fail']});
 // Same rules as MODEL_RE / EFFORT_RE in scripts/pt_harness.py.
 export const ENGINE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}$/;
 export const ENGINE_EFFORT_RE = /^[a-z][a-z0-9-]{1,23}$/;
@@ -1249,6 +1249,8 @@ export const MESSAGES = {
     'pe.approvals.human': 'Always a person',
     'pe.approvals.policy': 'Engine policy',
     'pe.approvals.coordinator': 'Coordinator for diagnostics',
+    'pe.approvals.coordinator_local': 'Coordinator · local development',
+    'pe.localDev': 'Live Claude Code threads only. The coordinator answers, once each time, file edits inside the thread’s working folder and local commands (tests, builds, local git). Push, SSH, deploys, network, installs, sudo and paths outside the folder always come to you; merge is refused. If the coordinator is busy, unsure or does not answer exactly, the request comes to you. Each decision is logged and shows in the coordinator chat.',
     'pe.policyClaude': 'Claude Code (live threads, workspace-write): Claude Code edits files in the thread’s working folder by itself (its own acceptEdits rule). Every command (tests, git, python…) still asks you; push, SSH and deploys stay gated and merge refused. Applies when a thread opens its session.',
     'pe.diagnostics': 'For shared Claude Code threads only. The coordinator can approve one exact diagnostic at a time. Other requests need your decision in the thread.',
     'live.byCoordinator': 'by the coordinator',
@@ -2414,6 +2416,8 @@ export const MESSAGES = {
     'pe.approvals.human': 'Toujours une personne',
     'pe.approvals.policy': 'Politique du moteur',
     'pe.approvals.coordinator': 'Coordinateur pour les diagnostics',
+    'pe.approvals.coordinator_local': 'Coordinateur · développement local',
+    'pe.localDev': 'Fils Claude Code en direct uniquement. Le coordinateur répond, une fois à chaque demande, aux modifications de fichiers dans le dossier de travail du fil et aux commandes locales (tests, builds, git local). Push, SSH, déploiements, réseau, installations, sudo et chemins hors du dossier te reviennent toujours ; la fusion est refusée. Si le coordinateur est occupé, hésite ou ne répond pas exactement, la demande te revient. Chaque décision est journalisée et visible dans le chat du coordinateur.',
     'pe.policyClaude': 'Claude Code (fils en direct, workspace-write) : Claude Code modifie seul les fichiers du dossier de travail du fil (sa propre règle acceptEdits). Chaque commande (tests, git, python…) te reste demandée ; push, SSH et déploiements restent soumis à ton accord et la fusion refusée. S’applique quand un fil ouvre sa session.',
     'pe.diagnostics': 'Fils partagés de Claude Code uniquement. Le coordinateur peut autoriser un diagnostic précis une seule fois. Les autres demandes attendent ta décision dans le fil.',
     'live.byCoordinator': 'par le coordinateur',
@@ -7331,7 +7335,7 @@ export function SettingsEngines({ctx, p, setNotice}) {
   const running = threads.filter(r => r.status === 'active' || r.status === 'creating').length;
   const seg = (k, label) => jsxs('label', {style: {...S.field, flexDirection: 'row', alignItems: 'center', gap: 8}, children: [jsx('span', {style: {flex: 1}, children: label}),
     jsx(Choice, {'aria-label': label, value: sec[k], style: {width: 'auto'}, onChange: e => { setSaved(''); setSec(x => ({...x, [k]: e.target.value})); }, children: [
-      jsx('option', {value: '', children: t('pe.inherit')}, ''), ...PROJECT_SECURITY[k].filter(v => v !== 'coordinator' || def === 'claude-code' || sec[k] === v).map(v => jsx('option', {value: v, children: t('pe.' + k + '.' + v)}, v))]})]});
+      jsx('option', {value: '', children: t('pe.inherit')}, ''), ...PROJECT_SECURITY[k].filter(v => !v.startsWith('coordinator') || def === 'claude-code' || sec[k] === v).map(v => jsx('option', {value: v, children: t('pe.' + k + '.' + v)}, v))]})]});
   const changed = def !== current;
   const saved0 = (project.defaults?.harness_options || {})[def] || {};
   const [opt, setOpt] = useState({});
@@ -7378,6 +7382,7 @@ export function SettingsEngines({ctx, p, setNotice}) {
       seg('permission', t('pe.permission')), seg('network', t('pe.network')), seg('data', t('pe.data')), seg('approvals', t('pe.approvals')),
       sec.approvals === 'coordinator' ? jsxs('div', {style: {...S.small, ...S.muted}, children: [
         t('pe.diagnostics'), jsx('div', {children: jsx('code', {children: '/usr/bin/getconf LONG_BIT · /usr/bin/getconf PAGESIZE · /usr/bin/uname -m · /usr/bin/date -u'})})]}) : null,
+      sec.approvals === 'coordinator_local' ? jsx('p', {'data-testid': 'pe-local-dev', style: {...S.small, ...S.muted, margin: 0}, children: t('pe.localDev')}) : null,
       sec.approvals === 'policy' && def === 'claude-code' ? jsx('p', {'data-testid': 'pe-policy-claude', style: {...S.small, ...S.muted, margin: 0}, children: t('pe.policyClaude')}) : null,
       def !== NATIVE_HARNESS ? seg('git', t('pe.git')) : null,
       def !== NATIVE_HARNESS ? jsx('p', {'data-testid': 'pe-git-hint', style: {...S.small, ...S.muted, margin: 0}, children: t('pe.gitHint')}) : null,

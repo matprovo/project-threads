@@ -24,6 +24,7 @@ import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {AcpSession, AcpError} from './lib/acp.mjs';
 import {consultDiagnostic} from './lib/diagnostics.mjs';
+import {consultLocal} from './lib/localdev.mjs';
 import {ApprovalBroker} from './lib/broker.mjs';
 import {RunWriter, Store, TERMINAL, RUN_ID, nowIso, readJson} from './lib/store.mjs';
 import {redact} from './lib/normalize.mjs';
@@ -214,8 +215,10 @@ export class Runner {
         const w = entry.run;
         if (!w) return Promise.resolve({outcome: {outcome: 'cancelled'}});
         return this.broker.request(params, {runId: w.run.id, thread: key, emit: (k, d) => w.event(k, d),
-          consult: requestId => consultDiagnostic({entry, writer: w, root: this.root, env: this.env,
-            script: path.join(SCRIPTS, 'project-retour.py'), params, requestId}),
+          consult: requestId => {
+            const a = {entry, writer: w, root: this.root, env: this.env, script: path.join(SCRIPTS, 'project-retour.py'), params, requestId};
+            return consultDiagnostic(a) || consultLocal(a);
+          },
           setState: s => { if (!TERMINAL.has(w.run.state)) w.save({state: s}); }});
       }});
     entry.acp = acp;  // _turn must close it even if opening the requested session fails.

@@ -588,6 +588,10 @@ test('project engine: ONE engine for new threads, chosen in the project, never r
   assert.equal(v.queryByTestId('pe-policy-claude'),null);
   fireEvent.change(v.getByLabelText('Approvals'),{target:{value:'policy'}});
   assert.match(v.getByTestId('pe-policy-claude').textContent,/acceptEdits.*still asks you.*merge refused/);
+  const opts=[...v.getByLabelText('Approvals').options].map(o=>o.value);
+  assert.ok(opts.includes('coordinator_local'),'offered for Claude Code');
+  fireEvent.change(v.getByLabelText('Approvals'),{target:{value:'coordinator_local'}});
+  assert.match(v.getByTestId('pe-local-dev').textContent,/Push, SSH, deploys.*always come to you; merge is refused/);
   fireEvent.change(v.getByLabelText('Approvals'),{target:{value:''}});
   const unsaved=JSON.stringify(f.project());
   const diagnostic=v.getByTestId('claude-connection');
