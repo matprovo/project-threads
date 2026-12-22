@@ -584,7 +584,7 @@ test('project engine: ONE engine for new threads, chosen in the project, never r
   assert.deepEqual(radios.filter(r=>r.checked).map(r=>r.value),['codex'],'exactly one engine');
   assert.equal(v.queryByLabelText(/Engine for Scout/),null,'no per-agent engine');
   fireEvent.click(radios[1]);
-  assert.match(v.getByTestId('pe-change-note').textContent,/Claude Code.*Launch is blocked/);
+  assert.match(v.getByTestId('pe-change-note').textContent,/Claude Code.*launch stays blocked until the account is linked/);
   const unsaved=JSON.stringify(f.project());
   const diagnostic=v.getByTestId('claude-connection');
   await waitFor(()=>assert.match(diagnostic.textContent,/No Hermes connection selected/));
