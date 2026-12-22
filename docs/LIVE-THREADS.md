@@ -119,6 +119,10 @@ Desktop ──HTTP──> plugin backend ──Unix socket──> runner (pt-run
   file diffs, the plan, and the cost when the engine reports it.
 - **Approvals** appear in the thread: *Allow once*, *Always for this thread*, *Deny*. No answer within
   15 minutes = deny. Every decision is logged (`runner.db`, table `approvals`).
+- **Engine policy** (Project settings ▸ Approvals = *Engine policy*, set explicitly, with workspace-write):
+  the Claude Code session is kept in `acceptEdits` instead of `default`, so file edits in the thread's
+  working folder go through by Claude Code's own rule. Commands still reach the broker (push/SSH/deploy
+  gated, merge refused). Read from `project.json` when the session opens; never `bypassPermissions`.
 - Always gated (allowed once at most, never "always"): `git push`, remote shell (`ssh`, `scp`, `rsync`
   to a host), SQL that changes data, deploy commands, service restarts, publishing a release.
   `gh pr merge` is refused by policy (and also blocked in the engine's own tool rules).

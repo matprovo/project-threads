@@ -16,7 +16,7 @@ const KICK_DEBOUNCE_MS = 1000, KICK_RETRY_MS = [6000, 15000, 40000];
 // While an external thread starts or runs, project.json is reread this often (the supervisor writes the
 // run, its end and the result there; the Desktop used to see them only at its next own write).
 export const EXTERNAL_POLL_MS = 3000;
-export const VERSION = '0.10.1';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.10.2';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -1249,6 +1249,7 @@ export const MESSAGES = {
     'pe.approvals.human': 'Always a person',
     'pe.approvals.policy': 'Engine policy',
     'pe.approvals.coordinator': 'Coordinator for diagnostics',
+    'pe.policyClaude': 'Claude Code (live threads, workspace-write): Claude Code edits files in the thread’s working folder by itself (its own acceptEdits rule). Every command (tests, git, python…) still asks you; push, SSH and deploys stay gated and merge refused. Applies when a thread opens its session.',
     'pe.diagnostics': 'For shared Claude Code threads only. The coordinator can approve one exact diagnostic at a time. Other requests need your decision in the thread.',
     'live.byCoordinator': 'by the coordinator',
     'pe.git': 'Local git (branch, commit) in the working folder',
@@ -1268,7 +1269,7 @@ export const MESSAGES = {
     'pe.err.badModel': 'Model id not valid (letters, digits, . _ : / - only).',
     'pe.err.badEffort': 'Reasoning level not valid.',
     'pe.nativeModel': 'Hermes Native threads use the model of the agent’s Hermes profile, set in Hermes as usual.',
-    'cc.changeNote': 'Saving selects Claude Code for new threads. Launch is blocked. Existing threads keep their engine, session and history.',
+    'cc.changeNote': 'Saving selects Claude Code for new threads. Then click “Use this account for new threads”: launch stays blocked until the account is linked. Existing threads keep their engine, session and history.',
     'cc.cli': 'CLI detected',
     'cc.account': 'Hermes account',
     'cc.verified': 'Connected',
@@ -2413,6 +2414,7 @@ export const MESSAGES = {
     'pe.approvals.human': 'Toujours une personne',
     'pe.approvals.policy': 'Politique du moteur',
     'pe.approvals.coordinator': 'Coordinateur pour les diagnostics',
+    'pe.policyClaude': 'Claude Code (fils en direct, workspace-write) : Claude Code modifie seul les fichiers du dossier de travail du fil (sa propre règle acceptEdits). Chaque commande (tests, git, python…) te reste demandée ; push, SSH et déploiements restent soumis à ton accord et la fusion refusée. S’applique quand un fil ouvre sa session.',
     'pe.diagnostics': 'Fils partagés de Claude Code uniquement. Le coordinateur peut autoriser un diagnostic précis une seule fois. Les autres demandes attendent ta décision dans le fil.',
     'live.byCoordinator': 'par le coordinateur',
     'pe.git': 'Git local (branche, commit) dans le dossier de travail',
@@ -2432,7 +2434,7 @@ export const MESSAGES = {
     'pe.err.badModel': 'Identifiant de modèle invalide (lettres, chiffres, . _ : / - seulement).',
     'pe.err.badEffort': 'Niveau de raisonnement invalide.',
     'pe.nativeModel': 'Les fils Hermes Native utilisent le modèle du profil Hermes de l’agent, réglé dans Hermes comme d’habitude.',
-    'cc.changeNote': 'L’enregistrement choisit Claude Code pour les nouveaux fils. Le lancement est bloqué. Les fils existants gardent leur moteur, leur session et leur historique.',
+    'cc.changeNote': 'L’enregistrement choisit Claude Code pour les nouveaux fils. Ensuite, clique « Utiliser ce compte pour les nouveaux fils » : le lancement reste bloqué tant que le compte n’est pas lié. Les fils existants gardent leur moteur, leur session et leur historique.',
     'cc.cli': 'CLI détecté',
     'cc.account': 'Compte Hermes',
     'cc.verified': 'Connecté',
@@ -4330,7 +4332,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const body = {text: msg, interrupt: !!interrupt, ref: 'person-' + id()};
       if (rec?.harness === 'claude-code') {
         if (!rec.claude_binding || rec.transport !== 'acp') throw Error(t('cc.binding'));
-        const data = await verifiedClaudeConnection(h, desktopBridge);
+        const data = await verifiedClaudeConnection(h, desktopBridge, ctx.projectConnection);
         if (rec.claude_binding !== data.binding) throw Error(t('cc.mismatch'));
         scope();
         if (ctx.projectConnection) return rest(path, {method: 'POST', body, owner: data.scope});
@@ -4593,7 +4595,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       let owner;
       if (engine === 'claude-code') {
         if (!binding) throw Error(t('cc.binding'));
-        const data = await verifiedClaudeConnection(h, desktopBridge);
+        const data = await verifiedClaudeConnection(h, desktopBridge, ctx.projectConnection);
         if (data.binding !== binding) throw Error(t('cc.mismatch'));
         owner = data.scope;
       }
@@ -5037,10 +5039,10 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     // Moteurs du projet (contrat d'adaptateurs) : moteurs autorisés, défaut du projet, préférence par
     // agent, exigences de sécurité. Ne touche aucun fil existant : son moteur est figé à sa création.
     async bindClaudeAccount(binding) {
-      const data = await verifiedClaudeConnection(h, desktopBridge);
+      const data = await verifiedClaudeConnection(h, desktopBridge, ctx.projectConnection);
       if (!binding || data.binding !== binding) throw Error(t('cc.mismatch'));
       await update(p => {
-        const current = claudeScope(h);
+        const current = claudeScope(h, ctx.projectConnection);
         if (projectEngine(p)[0] !== 'claude-code' || current.connectionId !== data.viewer.connectionId ||
             current.profile !== data.viewer.profile) throw Error(t('cc.mismatch'));
         p.defaults.claude_binding = binding;
@@ -7200,6 +7202,22 @@ export async function readClaudeConnection(bridge, scope) {
       ...(selected ? {binding: identity.binding} : {mismatch: true}),
       account: selected ? 'Claude Code (subscription) · ' + identity.binding.slice(0, 8) : null};
   }
+  // One sign-in per host (runner started with PT_CLAUDE_PRIMARY_PROFILE=default): the runner names the
+  // host profile's managed account even when the Desktop shows another bot. Match it against the
+  // accounts of that same host profile, on the same connection, never against the bot's own list.
+  if (scope.connectionId && scope.profile !== HOST_PROFILE && identity?.profile === HOST_PROFILE && !identity.error &&
+      info?.cli === true && info.runner === true && typeof identity.binding === 'string' && HEX64.test(identity.binding)) {
+    let hostRows = null;
+    try {
+      const v = await get('/api/providers/oauth/' + CLAUDE_PROVIDER + '/accounts', HOST_PROFILE);
+      hostRows = v?.provider === CLAUDE_PROVIDER && Array.isArray(v.accounts) ? v.accounts : null;
+    } catch {}
+    const hostActive = (hostRows || []).filter(r => r?.state === 'active' && typeof r.id === 'string' && r.id.trim());
+    const hostRow = hostActive.length === 1 ? hostActive[0] : null;
+    if (hostRow && hostRow.id === identity.id)
+      return {...diag, scope: {...scope, profile: HOST_PROFILE}, state: 'active', shared: true, binding: identity.binding,
+        account: typeof hostRow.label === 'string' && hostRow.label.trim() || hostRow.id};
+  }
   const matches = scope.connectionId && info?.cli === true && info.runner === true && row && identity?.id === row.id &&
     identity.profile === scope.profile && typeof identity.binding === 'string' && HEX64.test(identity.binding);
   return {...diag, state,
@@ -7208,28 +7226,32 @@ export async function readClaudeConnection(bridge, scope) {
     account: row ? (typeof row.label === 'string' && row.label.trim() || row.id) : null};
 }
 
-function claudeScope(h) {
+// `connection`: the connection the open project lives on (ctx.projectConnection). In project settings
+// no session is focused, so the owner is null; the project's own host is then the scope, read through
+// that host's primary profile (one runner and one Claude Code sign-in per host). Never the ambient window.
+export function claudeScope(h, connection) {
   const state = h?.state;
   // A tile can belong to a different connection with the same profile name.
   // On a host that exposes owners, null means ambiguous. Never use the ambient profile then.
   if (state?.focusedSessionOwner) {
     const owner = state.focusedSessionOwner.get?.();
-    return owner?.connectionId && owner?.profile ? {connectionId: owner.connectionId, profile: owner.profile} : {};
+    if (owner?.connectionId && owner?.profile) return {connectionId: owner.connectionId, profile: owner.profile};
+    return typeof connection === 'string' && connection ? {connectionId: connection, profile: HOST_PROFILE} : {};
   }
   return {connectionId: state?.connectionId?.get?.() || undefined, profile: state?.profile?.get?.()};
 }
 
-async function verifiedClaudeConnection(h, bridge) {
-  const scope = claudeScope(h);
+async function verifiedClaudeConnection(h, bridge, connection) {
+  const scope = claudeScope(h, connection);
   const data = await readClaudeConnection(bridge(), scope);
-  const current = claudeScope(h);
+  const current = claudeScope(h, connection);
   if (!data.binding || !scope.connectionId || scope.connectionId !== current.connectionId || scope.profile !== current.profile)
     throw Error(t('cc.mismatch'));
   // data.scope: the same host's primary profile when this bot's backend did not answer (one runner per host).
   return {...data, scope: data.scope || scope, viewer: scope};
 }
 
-export function ClaudeConnection({h = host, bridge = desktopBridge, project, onBind}) {
+export function ClaudeConnection({h = host, bridge = desktopBridge, project, onBind, connection}) {
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
   const attach = async () => {
@@ -7242,11 +7264,11 @@ export function ClaudeConnection({h = host, bridge = desktopBridge, project, onB
   const sequence = useRef(0);
   const check = async () => {
     const id = ++sequence.current;
-    const scope = claudeScope(h);
+    const scope = claudeScope(h, connection);
     setFailed(false);
     setResult(null);
     const data = await readClaudeConnection(bridge(), scope);
-    const current = claudeScope(h);
+    const current = claudeScope(h, connection);
     if (id === sequence.current && scope.connectionId === current.connectionId &&
         scope.profile === current.profile) setResult(data);
   };
@@ -7255,7 +7277,7 @@ export function ClaudeConnection({h = host, bridge = desktopBridge, project, onB
     const sources = owner ? [owner] : [h?.state?.profile, h?.state?.connectionId];
     let previous;
     const refresh = () => {
-      const scope = claudeScope(h);
+      const scope = claudeScope(h, connection);
       if (previous && previous.connectionId === scope.connectionId && previous.profile === scope.profile) return;
       previous = scope;
       check();
@@ -7263,10 +7285,11 @@ export function ClaudeConnection({h = host, bridge = desktopBridge, project, onB
     const stops = sources.map(atom => atom?.listen?.(refresh));
     refresh();
     return () => { ++sequence.current; for (const stop of stops) stop?.(); };
-  }, [h, bridge]);
+  }, [h, bridge, connection]);
   const needsLogin = result?.state === 'empty' && result.loginUnavailable && !project?.defaults?.claude_binding;
   const signal = v => !result ? t('cc.checking') : v === true ? t('cc.yes') : v === false ? t('cc.no')
-    : result.why === 'backend' ? t('cc.noBackend', {status: String(result.status || 'network')}) : t('cc.unknown');
+    : result.why === 'backend' ? t('cc.noBackend', {status: String(result.status || 'network')})
+    : result.why === 'noScope' ? t('cc.short.noScope') : t('cc.unknown');
   // A real reason instead of a generic block: what failed, and on which side (Desktop, backend, runner, login).
   const why = result?.why ? t('cc.why.' + result.why, {status: String(result.status || 'network')}) : '';
   return jsxs('section', {'data-testid': 'claude-connection', 'aria-label': 'Claude Code', style: {...S.col, gap: 6}, children: [
@@ -7344,7 +7367,7 @@ export function SettingsEngines({ctx, p, setNotice}) {
       enabled.length <= 1 ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.onlyNative')}) : null,
       changed ? jsx('p', {'data-testid': 'pe-change-note', role: 'note', style: {...S.small, margin: 0, color: 'var(--ui-text-secondary)'}, children:
         def === 'claude-code' ? t('cc.changeNote') : t('pe.changeNote', {from: harnessLabel(current), to: harnessLabel(def), n: threads.length, running})}) : null]}),
-    def === 'claude-code' ? jsx(ClaudeConnection, {project,
+    def === 'claude-code' ? jsx(ClaudeConnection, {project, connection: ctx?.projectConnection,
       onBind: current === def && p.bindClaudeAccount ? binding => p.bindClaudeAccount(binding) : undefined}) : null,
     def !== NATIVE_HARNESS ? jsx(EngineModel, {ctx, harness: def, value: cur, onChange: setCur}) : jsx('p', {'data-testid': 'pe-native-model', style: {...S.small, ...S.muted, margin: 0}, children: t('pe.nativeModel')}),
     // Agents exist only for Hermes Native: with an external engine every thread runs in the
@@ -7355,6 +7378,7 @@ export function SettingsEngines({ctx, p, setNotice}) {
       seg('permission', t('pe.permission')), seg('network', t('pe.network')), seg('data', t('pe.data')), seg('approvals', t('pe.approvals')),
       sec.approvals === 'coordinator' ? jsxs('div', {style: {...S.small, ...S.muted}, children: [
         t('pe.diagnostics'), jsx('div', {children: jsx('code', {children: '/usr/bin/getconf LONG_BIT · /usr/bin/getconf PAGESIZE · /usr/bin/uname -m · /usr/bin/date -u'})})]}) : null,
+      sec.approvals === 'policy' && def === 'claude-code' ? jsx('p', {'data-testid': 'pe-policy-claude', style: {...S.small, ...S.muted, margin: 0}, children: t('pe.policyClaude')}) : null,
       def !== NATIVE_HARNESS ? seg('git', t('pe.git')) : null,
       def !== NATIVE_HARNESS ? jsx('p', {'data-testid': 'pe-git-hint', style: {...S.small, ...S.muted, margin: 0}, children: t('pe.gitHint')}) : null,
       jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.securityHint')})]}),

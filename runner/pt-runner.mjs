@@ -226,7 +226,10 @@ export class Runner {
     const sessionId = b.session_id || saved?.session_id || null;
     const mcpServers = [{name: 'project-threads', command: process.execPath, args: [path.join(HERE, 'mcp-project-threads.mjs')],
       env: [{name: 'PT_RUNNER_SOCK', value: this.sock}, {name: 'PT_MCP_TOKEN', value: token}]}];
-    const opened = await acp.open({sessionId, cwd: b.cwd, mcpServers, meta: a.meta({model: b.model}), permission: b.permission});
+    // The project's own approvals choice (never an inherited default): only "policy" changes the mode.
+    const approvals = readJson(path.join(path.dirname(path.dirname(writer.runPath)), 'project.json'))?.security?.approvals;
+    const opened = await acp.open({sessionId, cwd: b.cwd, mcpServers, meta: a.meta({model: b.model}), permission: b.permission,
+      approvals: b.harness === 'claude-code' && approvals === 'policy' ? 'policy' : undefined});
     this.store.saveSession(key, {project_dir: path.dirname(path.dirname(writer.runPath)), harness: b.harness, session_id: opened.sessionId,
       cwd: b.cwd, protocol: init.protocolVersion, mode: opened.mode, adapter_version: init.agentInfo?.version || null});
     writer.event('status', {state: sessionId ? 'session.resumed' : 'session.started', session_id: opened.sessionId,

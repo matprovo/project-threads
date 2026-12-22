@@ -209,6 +209,26 @@ test('a bot profile whose backend does not answer reads the same host through it
   assert.deepEqual([d.why,d.status,d.binding],['backend',404,undefined]);
 });
 
+test('Julien shown, runner on the host account: matched on the host profile of the same connection',async()=>{
+  const identity={profile:'default',id:'acc-1',binding:'d'.repeat(64),primary:null,error:null};
+  const calls=[];
+  const bridge={api:async req=>{
+    calls.push([req.connectionId,req.profile,req.path.split('/').pop()]);
+    if(req.path.endsWith('/accounts'))return {provider:'claude-subscription-directsdk-experimental',
+      accounts:req.profile==='default'?[{state:'active',id:'acc-1',label:'Claude Max GX10'}]:[]};
+    return {cli:true,runner:true,identity};
+  }};
+  const r=await mod.readClaudeConnection(bridge,{connectionId:'gx10',profile:'julien'});
+  assert.equal(r.binding,identity.binding);
+  assert.equal(r.account,'Claude Max GX10');
+  assert.deepEqual(r.scope,{connectionId:'gx10',profile:'default'});
+  assert.ok(calls.every(c=>c[0]==='gx10'));
+  // Host account differs from the runner's: no binding.
+  const other={api:async req=>req.path.endsWith('/accounts')?{provider:'claude-subscription-directsdk-experimental',
+    accounts:[{state:'active',id:'acc-2'}]}:{cli:true,runner:true,identity}};
+  assert.equal((await mod.readClaudeConnection(other,{connectionId:'gx10',profile:'julien'})).binding,undefined);
+});
+
 test('runner refusing the host sign-in shows why instead of Unknown',async()=>{
   const h={state:{profile:{get:()=> 'julien'},connectionId:{get:()=> 'gx10'}}};
   const bridge=()=>({api:async ({path})=>{
@@ -340,6 +360,30 @@ test('Claude uses the focused session owner and never falls through to the windo
   await waitFor(()=>assert.match(v.container.textContent,/No Hermes connection selected/));
   assert.doesNotMatch(v.container.textContent,/remote-A|remote-B/);
   assert.deepEqual(calls.map(c=>c.connectionId),['remote-A','remote-A','remote-B','remote-B']);
+});
+
+test('project settings with no focused session read the project host, never the ambient window',async()=>{
+  const calls=[];
+  const h={state:{connectionId:{get:()=> 'ambient'},profile:{get:()=>'julien'},
+    focusedSessionOwner:{get:()=>null,listen:()=>()=>{}}}};
+  assert.deepEqual(mod.claudeScope(h,'gx10'),{connectionId:'gx10',profile:'default'});
+  assert.deepEqual(mod.claudeScope(h),{});
+  const api=async req=>{
+    calls.push(req);
+    return req.path.endsWith('/accounts')?{provider:'claude-subscription-directsdk-experimental',accounts:[{state:'active',id:'a1'}]}:{cli:true,runner:false};
+  };
+  const v=render(React.createElement(mod.ClaudeConnection,{h,bridge:()=>({api}),connection:'gx10',project:{defaults:{harness:'claude-code'}}}));
+  await waitFor(()=>assert.match(v.container.textContent,/ACP runner ready · No/));
+  assert.match(v.container.textContent,/CLI detected · Yes/);
+  assert.match(v.container.textContent,/install-runner\.sh/);
+  assert.ok(calls.length>=2 && calls.every(c=>c.connectionId==='gx10' && c.profile==='default'));
+});
+
+test('no scope at all says so instead of Unknown',async()=>{
+  const h={state:{focusedSessionOwner:{get:()=>null,listen:()=>()=>{}}}};
+  const v=render(React.createElement(mod.ClaudeConnection,{h,bridge:()=>({api:async()=>{throw Error('never');}})}));
+  await waitFor(()=>assert.match(v.container.textContent,/CLI detected · No Hermes connection selected/));
+  assert.doesNotMatch(v.container.textContent,/Unknown/);
 });
 
 function galleryHost() {
@@ -540,7 +584,11 @@ test('project engine: ONE engine for new threads, chosen in the project, never r
   assert.deepEqual(radios.filter(r=>r.checked).map(r=>r.value),['codex'],'exactly one engine');
   assert.equal(v.queryByLabelText(/Engine for Scout/),null,'no per-agent engine');
   fireEvent.click(radios[1]);
-  assert.match(v.getByTestId('pe-change-note').textContent,/Claude Code.*Launch is blocked/);
+  assert.match(v.getByTestId('pe-change-note').textContent,/Claude Code.*launch stays blocked until the account is linked/);
+  assert.equal(v.queryByTestId('pe-policy-claude'),null);
+  fireEvent.change(v.getByLabelText('Approvals'),{target:{value:'policy'}});
+  assert.match(v.getByTestId('pe-policy-claude').textContent,/acceptEdits.*still asks you.*merge refused/);
+  fireEvent.change(v.getByLabelText('Approvals'),{target:{value:''}});
   const unsaved=JSON.stringify(f.project());
   const diagnostic=v.getByTestId('claude-connection');
   await waitFor(()=>assert.match(diagnostic.textContent,/No Hermes connection selected/));

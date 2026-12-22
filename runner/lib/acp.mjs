@@ -17,9 +17,13 @@ export class AcpError extends Error {
   constructor(category, message) { super(message); this.category = category; }
 }
 
-/** Mode the session must stay in, from the thread's permission level (B1: "ask" by default). */
-export function wantedMode(permission, available) {
+/** Mode the session must stay in, from the thread's permission level (B1: "ask" by default).
+ * `approvals === 'policy'` set EXPLICITLY on the project ("Engine policy"), with workspace-write: Claude
+ * Code's own acceptEdits rule, i.e. file edits inside the working folder go through without a prompt.
+ * Every command (tests, git, python...) still reaches the broker: push/SSH/deploy gated, merge refused. */
+export function wantedMode(permission, available, approvals) {
   const ids = new Set((available || []).map(m => m.id));
+  if (permission === 'workspace-write' && approvals === 'policy' && ids.has('acceptEdits')) return 'acceptEdits';
   const order = permission === 'read-only' ? ['plan', 'read-only', 'ask', 'default']
     : ['default', 'ask', 'read-only'];
   for (const id of order) if (ids.has(id)) return id;
@@ -108,7 +112,7 @@ export class AcpSession {
   }
 
   /** Opens the thread's session: new, or resumed by id. */
-  async open({sessionId, cwd, mcpServers = [], meta, permission}) {
+  async open({sessionId, cwd, mcpServers = [], meta, permission, approvals}) {
     let res;
     if (sessionId) {
       if (this.canResume) {
@@ -131,7 +135,7 @@ export class AcpSession {
     }
     const modes = res?.modes;
     this.mode = modes?.currentModeId || null;
-    this.wanted = wantedMode(permission, modes?.availableModes);
+    this.wanted = wantedMode(permission, modes?.availableModes, approvals);
     if (this.wanted && this.mode !== this.wanted) await this.setMode(this.wanted);
     else if (!this.wanted && UNSAFE_MODES.has(this.mode)) {
       throw new AcpError('unsafe_mode', `engine starts in mode "${this.mode}" and offers no asking mode`);
