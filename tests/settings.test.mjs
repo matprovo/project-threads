@@ -585,6 +585,10 @@ test('project engine: ONE engine for new threads, chosen in the project, never r
   assert.equal(v.queryByLabelText(/Engine for Scout/),null,'no per-agent engine');
   fireEvent.click(radios[1]);
   assert.match(v.getByTestId('pe-change-note').textContent,/Claude Code.*launch stays blocked until the account is linked/);
+  assert.equal(v.queryByTestId('pe-policy-claude'),null);
+  fireEvent.change(v.getByLabelText('Approvals'),{target:{value:'policy'}});
+  assert.match(v.getByTestId('pe-policy-claude').textContent,/acceptEdits.*still asks you.*merge refused/);
+  fireEvent.change(v.getByLabelText('Approvals'),{target:{value:''}});
   const unsaved=JSON.stringify(f.project());
   const diagnostic=v.getByTestId('claude-connection');
   await waitFor(()=>assert.match(diagnostic.textContent,/No Hermes connection selected/));

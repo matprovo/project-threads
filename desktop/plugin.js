@@ -1249,6 +1249,7 @@ export const MESSAGES = {
     'pe.approvals.human': 'Always a person',
     'pe.approvals.policy': 'Engine policy',
     'pe.approvals.coordinator': 'Coordinator for diagnostics',
+    'pe.policyClaude': 'Claude Code (live threads, workspace-write): Claude Code edits files in the thread’s working folder by itself (its own acceptEdits rule). Every command (tests, git, python…) still asks you; push, SSH and deploys stay gated and merge refused. Applies when a thread opens its session.',
     'pe.diagnostics': 'For shared Claude Code threads only. The coordinator can approve one exact diagnostic at a time. Other requests need your decision in the thread.',
     'live.byCoordinator': 'by the coordinator',
     'pe.git': 'Local git (branch, commit) in the working folder',
@@ -2413,6 +2414,7 @@ export const MESSAGES = {
     'pe.approvals.human': 'Toujours une personne',
     'pe.approvals.policy': 'Politique du moteur',
     'pe.approvals.coordinator': 'Coordinateur pour les diagnostics',
+    'pe.policyClaude': 'Claude Code (fils en direct, workspace-write) : Claude Code modifie seul les fichiers du dossier de travail du fil (sa propre règle acceptEdits). Chaque commande (tests, git, python…) te reste demandée ; push, SSH et déploiements restent soumis à ton accord et la fusion refusée. S’applique quand un fil ouvre sa session.',
     'pe.diagnostics': 'Fils partagés de Claude Code uniquement. Le coordinateur peut autoriser un diagnostic précis une seule fois. Les autres demandes attendent ta décision dans le fil.',
     'live.byCoordinator': 'par le coordinateur',
     'pe.git': 'Git local (branche, commit) dans le dossier de travail',
@@ -7376,6 +7378,7 @@ export function SettingsEngines({ctx, p, setNotice}) {
       seg('permission', t('pe.permission')), seg('network', t('pe.network')), seg('data', t('pe.data')), seg('approvals', t('pe.approvals')),
       sec.approvals === 'coordinator' ? jsxs('div', {style: {...S.small, ...S.muted}, children: [
         t('pe.diagnostics'), jsx('div', {children: jsx('code', {children: '/usr/bin/getconf LONG_BIT · /usr/bin/getconf PAGESIZE · /usr/bin/uname -m · /usr/bin/date -u'})})]}) : null,
+      sec.approvals === 'policy' && def === 'claude-code' ? jsx('p', {'data-testid': 'pe-policy-claude', style: {...S.small, ...S.muted, margin: 0}, children: t('pe.policyClaude')}) : null,
       def !== NATIVE_HARNESS ? seg('git', t('pe.git')) : null,
       def !== NATIVE_HARNESS ? jsx('p', {'data-testid': 'pe-git-hint', style: {...S.small, ...S.muted, margin: 0}, children: t('pe.gitHint')}) : null,
       jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.securityHint')})]}),
