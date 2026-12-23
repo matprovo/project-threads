@@ -1192,6 +1192,9 @@ export const MESSAGES = {
     'ps.perm.full': 'Full',
     'ps.h.enginePerm': 'Permission for this engine',
     'ps.h.enginePermHint': 'Replaces the global ceiling for this engine only. A project or agent set lower still wins. Full = no sandbox, every command allowed.',
+    'ps.h.enginePermFull.claude-code': 'Full = file edits and local commands are approved at once, nobody is asked. Push, SSH, deploys and releases still ask you; merge stays refused.',
+    'ps.h.enginePermFull.codex': 'Full = Codex runs without its sandbox (danger-full-access, network on); it never asks anyway. Only offered when chosen here.',
+    'ps.h.enginePermFull.antigravity': 'Full = agy --mode auto without its sandbox: shell commands are no longer auto-denied.',
     'ps.h.enginePermGlobal': 'Global',
     'ps.sec.unavailable': 'When the chosen engine is unavailable',
     'ps.sec.unavailableHint': 'Ask = the thread waits for your decision. Never a silent switch when a thread asked for an engine explicitly.',
@@ -2392,6 +2395,9 @@ export const MESSAGES = {
     'ps.perm.full': 'Complet',
     'ps.h.enginePerm': 'Permission de ce moteur',
     'ps.h.enginePermHint': 'Remplace le plafond global pour ce moteur seulement. Un projet ou un agent réglé plus bas l’emporte toujours. Complet = sans bac à sable, toutes les commandes permises.',
+    'ps.h.enginePermFull.claude-code': 'Complet = éditions de fichiers et commandes locales approuvées d’office, personne n’est sollicité. Push, SSH, déploiements et releases te sont toujours demandés ; la fusion reste refusée.',
+    'ps.h.enginePermFull.codex': 'Complet = Codex tourne sans son bac à sable (danger-full-access, réseau ouvert) ; il ne demande jamais rien. Offert seulement si choisi ici.',
+    'ps.h.enginePermFull.antigravity': 'Complet = agy --mode auto sans bac à sable : les commandes shell ne sont plus refusées d’office.',
     'ps.h.enginePermGlobal': 'Global',
     'ps.sec.unavailable': 'Quand le moteur choisi est indisponible',
     'ps.sec.unavailableHint': 'Me demander = le fil attend ta décision. Jamais de bascule silencieuse quand un fil a demandé un moteur explicitement.',
@@ -9876,7 +9882,7 @@ function EngineCard({e, conf, st, store}) {
       jsx(Row, {title: t('ps.h.model'), description: t('ps.h.modelHint'), action: jsx(Field, {'aria-label': t('ps.h.model') + ' — ' + e.label, maxLength: 120, disabled: !st.meta, placeholder: t('ps.default'),
         value: model ?? (engineConf.model || ''), onChange: ev => setModel(ev.target.value), onBlur: () => { if (model !== null && model.trim() !== (engineConf.model || '')) set('model', model.trim()); setModel(null); }})}),
       // Plafond propre à ce moteur, à la place du plafond global (projet et agent s'appliquent toujours).
-      jsx(Row, {testid: 'ps-engine-permission-' + e.id, title: t('ps.h.enginePerm'), description: t('ps.h.enginePermHint'), action: jsx(Segmented, {label: t('ps.h.enginePerm') + ' — ' + e.label,
+      jsx(Row, {testid: 'ps-engine-permission-' + e.id, title: t('ps.h.enginePerm'), description: t('ps.h.enginePermHint') + (MESSAGES.fr['ps.h.enginePermFull.' + e.id] ? ' ' + t('ps.h.enginePermFull.' + e.id) : ''), action: jsx(Segmented, {label: t('ps.h.enginePerm') + ' — ' + e.label,
         value: PERMISSIONS.includes(engineConf.permission) ? engineConf.permission : '', disabled: !st.meta, onChange: v => set('permission', v || undefined),
         options: [{id: '', label: t('ps.h.enginePermGlobal')}, ...PERMISSIONS.map(id => ({id, label: t('ps.perm.' + id)}))]})}),
     ]}) : null

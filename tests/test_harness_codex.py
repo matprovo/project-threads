@@ -100,7 +100,7 @@ class Command(CodexBase):
         for bad in ('--trust', 'danger', 'bypass', '--yolo'):
             self.assertNotIn(bad, s)
         with self.assertRaises(H.HarnessError):
-            ad.command(m, session_id='x' * 8, resume=False, permission='full')
+            ad.command(m, session_id='x' * 8, resume=False, permission='full')   # not chosen for Codex
         r = ad.command(m, session_id='0199a0b1-2c3d-7e4f-8a9b-0c1d2e3f4a5b', resume=True, permission='workspace-write')
         self.assertEqual(r[-3:], ['resume', '0199a0b1-2c3d-7e4f-8a9b-0c1d2e3f4a5b', '-'])
         with self.assertRaises(H.HarnessError):
@@ -162,6 +162,29 @@ class Interchangeable(CodexBase):
         self.assertEqual((r['harness'], r['permission']), ('codex', 'workspace-write'), 'a ceiling: Codex runs at its highest level under it')
         r = H.resolve(conf, {'defaults': {'harness': 'codex'}, 'security': {'permission': 'read-only'}}, 'bravo', None, av)
         self.assertEqual(r['permission'], 'read-only')
+
+    def test_full_only_when_chosen_for_codex(self):
+        """Settings ▸ Engines ▸ Codex ▸ Complet: danger-full-access sandbox, never the approval bypass; a
+        global ceiling alone never opens it, and a 'no network' project is told Codex cannot enforce it."""
+        base = {'harnesses': {'enabled': ['codex'], 'permission': 'full', 'engines': {'codex': {'binary': FAKE}}}}
+        av = {'codex': self.ad().status()}
+        r = H.resolve(base, {'defaults': {'harness': 'codex'}}, 'bravo', None, av)
+        self.assertEqual(r['permission'], 'workspace-write', 'global full alone: still the sandbox')
+        conf = {'harnesses': {'enabled': ['codex'], 'engines': {'codex': {'binary': FAKE, 'permission': 'full'}}}}
+        ad = H.adapter('codex', conf)
+        st = ad.status()
+        self.assertIn('full', st['manifest']['capabilities']['permission.levels'])
+        self.assertEqual(st['manifest']['capabilities']['network.restrict'], 'none')
+        r = H.resolve(conf, {'defaults': {'harness': 'codex'}}, 'bravo', None, {'codex': st})
+        self.assertEqual((r['harness'], r['permission']), ('codex', 'full'))
+        r = H.resolve(conf, {'defaults': {'harness': 'codex'}, 'security': {'permission': 'workspace-write'}}, 'bravo', None, {'codex': st})
+        self.assertEqual(r['permission'], 'workspace-write', 'a project set lower still wins')
+        argv = ad.command(st['manifest'], session_id='x' * 8, resume=False, permission='full')
+        self.assertEqual(argv[argv.index('--sandbox') + 1], 'danger-full-access')
+        for bad in ('bypass', '--yolo', '--dangerously'):
+            self.assertNotIn(bad, ' '.join(argv))
+        r = H.resolve(conf, {'defaults': {'harness': 'codex'}, 'security': {'network': 'none'}}, 'bravo', None, {'codex': st})
+        self.assertEqual(r['decision'] != 'run', True, 'no-network project: Codex at full is not eligible')
 
 
 if __name__ == '__main__':

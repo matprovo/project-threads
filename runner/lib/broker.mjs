@@ -5,7 +5,8 @@
 //   never  -> refused at once, never shown as a choice (a worker never merges: gh pr merge)
 //   gate   -> always asks the person, "Allow once" or "Deny" only (no "always"): git push, SSH, SQL
 //             mutations, deploys, service restarts, releases
-//   ask    -> asks the person: Allow once / Always for this thread / Deny
+//   ask    -> asks the person: Allow once / Always for this thread / Deny ; allowed at once when the
+//             thread runs at the "full" level (Complet)
 // No answer within the timeout = deny. Every request and decision is logged (who, when, what).
 import crypto from 'node:crypto';
 import {inputSummary, redact} from './normalize.mjs';
@@ -83,6 +84,19 @@ export class ApprovalBroker {
       ctx.emit('permission.resolved', {request_id: requestId, tool, input, decision: 'deny', by: 'policy', rule});
       this.log(`approval ${requestId} refused by policy (${rule}): ${input || tool}`);
       return Promise.resolve({outcome: optionId ? {outcome: 'selected', optionId} : {outcome: 'cancelled'}});
+    }
+
+    // "Complet" (permission full, chosen in Settings ▸ Engines or for the project): nobody is asked for
+    // an ordinary request ("ask"). Push, SSH, SQL mutations, deploys, restarts and releases ("gate") still
+    // go to the person, merge stays refused. Answered here, at once, even when several tools ask together.
+    if (policy === 'ask' && ctx.permission === 'full') {
+      const optionId = pick(options, 'allow_once');
+      if (optionId) {
+        this.store.decideApproval(logId, 'allow_once', 'policy');
+        ctx.emit('permission.resolved', {request_id: requestId, tool, input, decision: 'allow_once', by: 'policy', rule: 'full'});
+        this.log(`approval ${requestId} allowed by the full permission level: ${input || tool}`);
+        return Promise.resolve({outcome: {outcome: 'selected', optionId}});
+      }
     }
 
     const shown = options
