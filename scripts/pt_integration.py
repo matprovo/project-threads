@@ -7,6 +7,7 @@ still has a non-atomic generation-check window.
 """
 import hashlib
 import json
+import types
 
 
 def project_settings(project):
@@ -21,6 +22,13 @@ def project_settings(project):
 def _module():
     from hermes_cli import kanban_db
     return kanban_db
+
+
+def _connect(kb, board):
+    if isinstance(kb, types.ModuleType):  # native Hermes keeps connect_closing in kanban_db_connect
+        from hermes_cli.kanban_db_connect import connect_closing
+        return connect_closing(board=board)
+    return kb.connect_closing(board=board)  # injected in-memory Kanban (tests)
 
 
 def _owner(root, pid, key):
@@ -152,7 +160,7 @@ def before_start(pid, root, project, key, rec, *, kb=None, task=None):
         return True
     kb = kb or _module()
     board = (rec.get('kanban') or {}).get('board') or kb.DEFAULT_BOARD
-    with kb.connect_closing(board=board) as conn:
+    with _connect(kb, board) as conn:
         task = _card(kb, conn, pid, root, key, rec, mode, new_turn=True)
         if mode == 'tracking':
             _tracking(kb, conn, task, _owner(root, pid, key), rec, start=True)
@@ -188,7 +196,7 @@ def observe(pid, root, project, key, rec, *, kb=None):
         return False  # Never publish or settle the fenced native turn.
     kb = kb or _module()
     board = (rec.get('kanban') or {}).get('board') or kb.DEFAULT_BOARD
-    with kb.connect_closing(board=board) as conn:
+    with _connect(kb, board) as conn:
         task = _card(kb, conn, pid, root, key, rec, mode)
         if mode == 'tracking':
             _tracking(kb, conn, task, _owner(root, pid, key), rec)
