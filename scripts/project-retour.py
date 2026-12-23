@@ -1191,7 +1191,7 @@ def desktop_directive(proj, key, rec):
             or rec.get('bot') != main.get('bot') or proj.get('paused')
             or thread_harness(rec) == NATIVE or thread_harness(rec) != HX.project_engine(proj)[0]
             or request.get('workdir') != (proj.get('workdir') or '')
-            or request.get('binding') != (defaults.get('claude_binding') or '')):
+            or request.get('binding') != (HX.project_claude_binding(proj, data_root()) or '')):
         return None
     d = {'bot': '', 'chantier': key, 'task': task, 'title': summarize(task, 60)}
     ref = delegation_ref(d)

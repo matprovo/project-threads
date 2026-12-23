@@ -229,6 +229,17 @@ test('Julien shown, runner on the host account: matched on the host profile of t
   assert.equal((await mod.readClaudeConnection(other,{connectionId:'gx10',profile:'julien'})).binding,undefined);
 });
 
+test('one approval for every project: a project without its own binding uses the host binding',()=>{
+  const host='e'.repeat(64), own='f'.repeat(64);
+  try {
+    mod.applySettings({harnesses:{claude_binding:host}});
+    assert.equal(mod.projectClaudeBinding({defaults:{harness:'claude-code'}}),host);
+    assert.equal(mod.projectClaudeBinding({defaults:{harness:'claude-code',claude_binding:own}}),own,'own binding wins');
+    mod.applySettings({harnesses:{claude_binding:'nope'}});
+    assert.equal(mod.projectClaudeBinding({defaults:{}}),'');
+  } finally { mod.applySettings({}); }
+});
+
 test('runner refusing the host sign-in shows why instead of Unknown',async()=>{
   const h={state:{profile:{get:()=> 'julien'},connectionId:{get:()=> 'gx10'}}};
   const bridge=()=>({api:async ({path})=>{

@@ -289,3 +289,48 @@ class SupervisorRefuses(TS.Supervisor):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class HostBinding(unittest.TestCase):
+    """One Claude Code sign-in per host: approved once in settings.json, used by every project that has
+    no binding of its own. A project's own binding still wins; an existing thread keeps its own."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.pdir = self.root / 'projects' / 'reveal'
+        self.pdir.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.host, self.other = 'a' * 64, 'b' * 64
+
+    def write(self, settings=None, defaults=None):
+        (self.root / 'settings.json').write_text(json.dumps(settings or {}))
+        (self.pdir / 'project.json').write_text(json.dumps({'id': 'reveal', 'defaults': {'harness': 'claude-code', **(defaults or {})}, 'threads': {}}))
+
+    def check(self, actual):
+        orig = H.runner_identity
+        H.runner_identity = lambda root: actual
+        try:
+            return H.check_account('claude-code', self.pdir)
+        finally:
+            H.runner_identity = orig
+
+    def test_project_without_binding_uses_the_host_binding(self):
+        self.write({'harnesses': {'claude_binding': self.host}})
+        self.assertEqual(H.project_claude_binding(json.loads((self.pdir / 'project.json').read_text()), self.root), self.host)
+        self.assertEqual(self.check({'profile': 'default', 'id': 'x', 'binding': self.host}), self.host)
+        with self.assertRaises(H.AccountRefused):
+            self.check({'profile': 'default', 'id': 'x', 'binding': self.other})
+
+    def test_own_binding_wins_and_nothing_approved_means_refused(self):
+        self.write({'harnesses': {'claude_binding': self.host}}, {'claude_binding': self.other})
+        with self.assertRaises(H.AccountRefused):
+            self.check({'profile': 'default', 'id': 'x', 'binding': self.host})
+        self.write({})
+        with self.assertRaises(H.AccountRefused):
+            self.check({'profile': 'default', 'id': 'x', 'binding': self.host})
+        self.write({'harnesses': {'claude_binding': 'not-hex'}})
+        self.assertEqual(H.host_claude_binding(self.root), '')
+
+    def test_settings_expose_it_and_validation_rejects_garbage(self):
+        self.assertEqual(H.harness_settings({'harnesses': {'claude_binding': self.host}})['claude_binding'], self.host)
+        self.assertEqual(H.harness_settings({'harnesses': {'claude_binding': 'x'}})['claude_binding'], '')

@@ -16,7 +16,7 @@ const KICK_DEBOUNCE_MS = 1000, KICK_RETRY_MS = [6000, 15000, 40000];
 // While an external thread starts or runs, project.json is reread this often (the supervisor writes the
 // run, its end and the result there; the Desktop used to see them only at its next own write).
 export const EXTERNAL_POLL_MS = 3000;
-export const VERSION = '0.10.3';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.10.4';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -38,7 +38,9 @@ export function applySettings(raw) {
   const harnesses = {enabled: enabled.includes(NATIVE_HARNESS) ? enabled : [NATIVE_HARNESS, ...enabled],
     default: HARNESS_ID.test(str(hs.default)) ? str(hs.default) : NATIVE_HARNESS,
     on_unavailable: ['ask', 'next', 'fail'].includes(hs.on_unavailable) ? hs.on_unavailable : 'ask',
-    agents: hs.agents && typeof hs.agents === 'object' ? hs.agents : {}};
+    agents: hs.agents && typeof hs.agents === 'object' ? hs.agents : {},
+    // One Claude Code sign-in per host, approved once for every project (Settings ▸ Plugins).
+    claude_binding: typeof hs.claude_binding === 'string' && /^[a-f0-9]{64}$/.test(hs.claude_binding) ? hs.claude_binding : ''};
   SETTINGS = {labels, coordinator_label: str(r.coordinator_label), default_bots: list(r.default_bots),
     default_coordinator_bot: str(r.default_coordinator_bot), hidden_bots: list(r.hidden_bots), pilot_name: str(r.pilot_name), harnesses,
     max_auto_rounds: Number.isInteger(r.max_auto_rounds) && r.max_auto_rounds >= 1 && r.max_auto_rounds <= 20 ? r.max_auto_rounds : 0,
@@ -51,6 +53,9 @@ export function applySettings(raw) {
 // thread, the agent nor the coordinator picks it, and nothing falls back to another engine. The install
 // default only seeds new projects. An external engine runs on the service side (the supervisor).
 export const NATIVE_HARNESS = 'hermes-native';
+// The project's own Claude Code binding, else the one approved for the whole installation.
+// scripts/pt_harness.py project_claude_binding is the authority (same rule).
+export const projectClaudeBinding = p => (p?.defaults?.claude_binding) || SETTINGS.harnesses?.claude_binding || '';
 const HARNESS_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 export function projectEngine(project) {
   const p = project && typeof project === 'object' ? project : {};
@@ -1308,6 +1313,8 @@ export const MESSAGES = {
     'cc.why.signedOut': 'The runner refused this host’s Claude Code sign-in: `claude auth status` must show a claude.ai subscription (no API key, no other login folder forced).',
     'cc.why.noScope': 'Select a Hermes connection, then test again.',
     'cc.attach': 'Use this account for new threads',
+    'cc.attachAll': 'Use this account for every project',
+    'cc.boundHost': 'This host’s account is approved for every project. Existing threads keep their original account.',
     'cc.bound': 'This account is linked to new threads. Existing threads keep their original account.',
     'cc.ready': 'Hermes and the runner report the same account.',
     'cc.mismatch': 'The runner cannot verify the original account. Check Settings → Providers. No replacement session was requested.',
@@ -2475,6 +2482,8 @@ export const MESSAGES = {
     'cc.why.signedOut': 'Le runner refuse la connexion Claude Code de cette machine : `claude auth status` doit montrer un abonnement claude.ai (pas de clé API, pas d’autre dossier de connexion imposé).',
     'cc.why.noScope': 'Choisis une connexion Hermes, puis teste à nouveau.',
     'cc.attach': 'Utiliser ce compte pour les nouveaux fils',
+    'cc.attachAll': 'Utiliser ce compte pour tous les projets',
+    'cc.boundHost': 'Le compte de cette machine est approuvé pour tous les projets. Les fils existants gardent leur compte d’origine.',
     'cc.bound': 'Ce compte est lié aux nouveaux fils. Les fils existants gardent leur compte d’origine.',
     'cc.ready': 'Hermes et le runner indiquent le même compte.',
     'cc.mismatch': 'Le runner ne peut pas vérifier le compte d’origine. Vérifie Settings → Providers. Aucune session de remplacement demandée.',
@@ -3161,7 +3170,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   const waitingExternal = () => pendingClaude.size > 0 || Object.values(state.project?.threads || {}).some(r => r && isExternal(r) && ((r.status === 'creating' && !r.run) || (r.pending_followups || []).length));
   const sameScope = () => connection && h.state.connectionId.get() === connection && (h.state.profile.get() ?? null) === activeProfile;
   let closing = false, closeTimer, offProfile, offConnection, finishingMain, kickStarted = false;
-  const boundMain = () => !state.project?.paused && projectEngine(state.project)[0] === 'claude-code' && state.project.defaults?.claude_binding;
+  const boundMain = () => !state.project?.paused && projectEngine(state.project)[0] === 'claude-code' && projectClaudeBinding(state.project);
   function stopRetries() {
     kickRetries.forEach(clearTimeout);
     kickRetries = [];
@@ -3426,7 +3435,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     let extra = '';
     if (forCoordinator) {
       const engine = projectEngine(state.project)[0];
-      if (engine === 'claude-code' && !state.project?.defaults?.claude_binding) {
+      if (engine === 'claude-code' && !projectClaudeBinding(state.project)) {
         extra = '\n\n' + t('cc.binding') + ' ' + t('cc.coordinator');
       } else if (engine !== NATIVE_HARNESS) {
         // One external engine for the project: no agent to pick. The block carries no "bot", the agent
@@ -3848,7 +3857,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       if (!handedOff.has(ref)) {
         handedOff.add(ref);
         const existing = shown || openChantier || pendingChantier?.[1];
-        const binding = existing ? existing.claude_binding : state.project.defaults?.claude_binding;
+        const binding = existing ? existing.claude_binding : projectClaudeBinding(state.project);
         if (intended === 'claude-code' && binding && (!route || route === intended)) {
           pendingClaude.add(ref);
           noteDelegation({bot: coordinatorBot(), title: d.title, verifying: true});
@@ -4595,7 +4604,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       const key = 'thread-' + id();
       if (!THREAD_KEY.test(key)) throw Error(t('err.badThreadId'));
       const ref = delegationRef({chantier: key, task});
-      const binding = project.defaults?.claude_binding;
+      const binding = projectClaudeBinding(project);
       let owner;
       if (engine === 'claude-code') {
         if (!binding) throw Error(t('cc.binding'));
@@ -4606,7 +4615,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       scope();
       await update(p => {
         if (p.paused || !sameMain(main, p.main) || projectEngine(p)[0] !== engine ||
-            p.defaults?.claude_binding !== binding || p.workdir !== project.workdir ||
+            projectClaudeBinding(p) !== binding || p.workdir !== project.workdir ||
             p.threads[key] || p.chantiers[key] || p.main.delegated_refs?.includes(ref) ||
             Object.values(p.threads).some(r => r?.ref === ref)) throw Error(t('err.idChanged'));
         if (Object.values(p.threads).filter(Boolean).length >= MAX_THREADS) throw Error(t('err.threadLimit', {n: MAX_THREADS}));
@@ -7255,7 +7264,7 @@ async function verifiedClaudeConnection(h, bridge, connection) {
   return {...data, scope: data.scope || scope, viewer: scope};
 }
 
-export function ClaudeConnection({h = host, bridge = desktopBridge, project, onBind, connection}) {
+export function ClaudeConnection({h = host, bridge = desktopBridge, project, onBind, connection, attachLabel}) {
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
   const attach = async () => {
@@ -7290,7 +7299,8 @@ export function ClaudeConnection({h = host, bridge = desktopBridge, project, onB
     refresh();
     return () => { ++sequence.current; for (const stop of stops) stop?.(); };
   }, [h, bridge, connection]);
-  const needsLogin = result?.state === 'empty' && result.loginUnavailable && !project?.defaults?.claude_binding;
+  const bound = projectClaudeBinding(project);
+  const needsLogin = result?.state === 'empty' && result.loginUnavailable && !bound;
   const signal = v => !result ? t('cc.checking') : v === true ? t('cc.yes') : v === false ? t('cc.no')
     : result.why === 'backend' ? t('cc.noBackend', {status: String(result.status || 'network')})
     : result.why === 'noScope' ? t('cc.short.noScope') : t('cc.unknown');
@@ -7307,11 +7317,11 @@ export function ClaudeConnection({h = host, bridge = desktopBridge, project, onB
           ? t('cc.short.' + result.why) : t('cc.' + (result?.state || 'checking')))}),
       jsx('div', {children: t('cc.runner') + ' · ' + signal(result?.runner)}),
     ]}),
-    result?.binding && !failed ? jsx(Note, {children: t(project?.defaults?.claude_binding === result.binding ? 'cc.bound' : 'cc.ready')})
+    result?.binding && !failed ? jsx(Note, {children: t(bound === result.binding ? (attachLabel === 'cc.attachAll' || !project?.defaults?.claude_binding ? 'cc.boundHost' : 'cc.bound') : 'cc.ready')})
       : result ? jsx(Note, {tone: 'warn', children: needsLogin ? t('cc.connect') : failed ? t('cc.mismatch')
         : why ? why + ' ' + t('cc.blocked') : t(result.mismatch ? 'cc.mismatch' : 'cc.binding')}) : null,
-    onBind && result?.binding && project?.defaults?.claude_binding !== result.binding
-      ? jsx(Button, {size: 'sm', ...ND, disabled: saving, onClick: attach, children: t('cc.attach')}) : null,
+    onBind && result?.binding && bound !== result.binding
+      ? jsx(Button, {size: 'sm', ...ND, disabled: saving, onClick: attach, children: t(attachLabel || 'cc.attach')}) : null,
     jsxs('div', {style: {display: 'flex', flexWrap: 'wrap', gap: 6}, children: [
       jsx(Button, {size: 'sm', ...ND, disabled: !result, onClick: check, children: t('cc.test')}),
       typeof h?.navigate === 'function' ? jsx(Button, {size: 'sm', ...ND, onClick: () => h.navigate('/settings?tab=providers'), children: t('cc.providers')})
@@ -7734,7 +7744,7 @@ function EnginePill({ctx, p, engine, open, onToggle, onClose, setNotice}) {
     jsx(Pill, {testid: 'engine-pill', label, aria: t('eng.aria', {engine: harnessLabel(engine)}), expanded: open, onClick: onToggle}),
     jsx(Popover, {open, onClose, width: 340, children: jsxs('div', {'data-testid': 'engine-pop', style: {padding: 12, ...S.col, gap: 8}, children: [
       jsx('p', {style: {...S.small, margin: 0, color: 'var(--ui-text-secondary)'}, children: t('eng.what', {engine: harnessLabel(engine)})}),
-      engine === 'claude-code' && !p.state.project?.defaults?.claude_binding ? jsx(Note, {tone: 'warn', children: t('cc.binding')}) : null,
+      engine === 'claude-code' && !projectClaudeBinding(p.state.project) ? jsx(Note, {tone: 'warn', children: t('cc.binding')}) : null,
       jsx(EngineModel, {ctx, harness: engine, value: cur, onChange: v => { setOk(''); setCur(c => ({...c, ...v})); }}),
       jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [
         jsx(Button, {size: 'sm', ...ND, style: NO_DRAG, 'data-testid': 'engine-save', disabled: cur.model === (saved.model || '') && cur.effort === (saved.effort || ''), onClick: save, children: t('save')}),
@@ -9665,6 +9675,7 @@ export function DetectedEngines({ctx, onEnabled}) {
     jsx(Button, {size: 'sm', ...ND, style: NO_DRAG, 'data-testid': 'detected-engines-enable', disabled: busy, onClick: enable, children: t(ready.length > 1 ? 'pe.enableAll' : 'pe.enableOne')})]});
 }
 
+const engineConfHost = store => { const v = store.get().doc?.harnesses?.claude_binding; return typeof v === 'string' && /^[a-f0-9]{64}$/.test(v) ? v : ''; };
 // Harnesses — moteurs, défaut global, détection, connexion, capacités, options propres.
 function EngineCard({e, conf, st, store}) {
   const enabled = conf.enabled.includes(e.id);
@@ -9687,7 +9698,8 @@ function EngineCard({e, conf, st, store}) {
     e.error ? jsx('p', {role: 'alert', style: {margin: 0, ...S.small, color: 'var(--ui-red)'}, children: e.error}) : null,
     !e.native && e.installed && e.binary ? jsxs('div', {'data-testid': 'ps-engine-found', 'data-selectable-text': 'true', style: {...S.small, ...S.muted, ...SELECTABLE}, children: [t('ps.h.foundAt') + ' ', jsx('code', {style: MONO, children: e.binary})]}) : null,
     !e.native && e.implemented && e.installed === false ? jsx(EngineMissing, {e}) : null,
-    e.id === 'claude-code' ? jsx(ClaudeConnection, {}) : !e.native && e.installed && e.auth.state !== 'ok' && (e.loginCmd || e.auth.login) ? jsxs('div', {'data-testid': 'ps-engine-login', style: {display: 'flex', flexDirection: 'column', gap: 4}, children: [
+    e.id === 'claude-code' ? jsx(ClaudeConnection, {project: {defaults: {claude_binding: engineConfHost(store)}}, attachLabel: 'cc.attachAll',
+      onBind: binding => store.save(d => setPath(d, ['harnesses', 'claude_binding'], binding))}) : !e.native && e.installed && e.auth.state !== 'ok' && (e.loginCmd || e.auth.login) ? jsxs('div', {'data-testid': 'ps-engine-login', style: {display: 'flex', flexDirection: 'column', gap: 4}, children: [
       jsx(Note, {children: t('ps.h.loginHint')}), jsx(CopyCommand, {cmd: e.loginCmd || e.auth.login})]}) : null,
     !e.native && e.implemented ? jsx(BinaryPathRow, {e, engineConf, st, store}) : null,
     !e.native && !e.implemented ? jsx(Note, {tone: 'warn', children: t('ps.h.notImplemented')}) : null,
