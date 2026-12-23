@@ -629,5 +629,10 @@ def end_return(pfd: int, mid: str, state: str, now: float | None = None, *, stat
     else:
         ret.pop('waiting_since', None)
     # A return still waiting pass after pass records one history event, not one every two minutes.
-    quiet = state == 'waiting' and 'waiting_since' in old
+    # begin_return changes the state to sending on each pass. A repeated
+    # unresolved receipt must not append the same full result until LIMIT.
+    quiet = (state == 'waiting' and 'waiting_since' in old) or (
+        state == 'uncertain' and old.get('delivery_id') and old.get('delivery_id') == ret.get('delivery_id')
+        and old.get('error') == ret.get('error') and rec.get('result') == fields.get('result')
+        and (not status or status == rec.get('status')))
     return update_record(pfd, mid, status or rec.get('status') or 'delivered', now, quiet=quiet, **{'return': ret}, **fields)

@@ -16,7 +16,7 @@ const KICK_DEBOUNCE_MS = 1000, KICK_RETRY_MS = [6000, 15000, 40000];
 // While an external thread starts or runs, project.json is reread this often (the supervisor writes the
 // run, its end and the result there; the Desktop used to see them only at its next own write).
 export const EXTERNAL_POLL_MS = 3000;
-export const VERSION = '0.10.4';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.10.6';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -88,7 +88,7 @@ export function coordinatorEngines(project, bots, coord = '') {
 // Politique de moteurs d'un projet, validée avant écriture (mêmes valeurs que scripts/pt_harness.py
 // project_harness). allowed = null : tous les moteurs activés globalement ; Hermes Native y est toujours.
 export const PROJECT_SECURITY = Object.freeze({permission: ['read-only', 'workspace-write', 'full'], network: ['none', 'any'], data: ['local-only', 'any'],
-  approvals: ['human', 'policy', 'coordinator', 'coordinator_local'], git: ['local', 'none'], on_unavailable: ['ask', 'next', 'fail']});
+  approvals: ['human', 'policy', 'coordinator', 'development', 'coordinator_local', 'autonomous'], git: ['local', 'none'], on_unavailable: ['ask', 'next', 'fail']});
 // Same rules as MODEL_RE / EFFORT_RE in scripts/pt_harness.py.
 export const ENGINE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}$/;
 export const ENGINE_EFFORT_RE = /^[a-z][a-z0-9-]{1,23}$/;
@@ -123,6 +123,18 @@ export function cleanHarnessPolicy(policy) {
     const v = p.security?.[k] || '';
     if (v && !values.includes(v)) throw Error(t('pe.err.badSecurity'));
     security[k] = v;
+  }
+  if ('approvals' in (p.security || {})) {
+    const bot = p.security.escalation_bot || '';
+    if (bot && (typeof bot !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,62}$/.test(bot))) throw Error(t('pe.err.badSecurity'));
+    security.escalation_bot = ['development','autonomous'].includes(security.approvals) ? bot : '';
+  }
+  if ('follow_bot' in (p.security || {})) {
+    const {follow_bot: bot, follow_task: task, follow_goal: goal} = p.security;
+    if (bot && (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(bot) || typeof bot !== 'string' ||
+        typeof task !== 'string' || !/^t_[a-f0-9]{8,32}$/.test(task.trim()) ||
+        typeof goal !== 'string' || !goal.trim() || goal.length > 600)) throw Error(t('pe.followInvalid'));
+    Object.assign(security, {follow_bot: bot || '', follow_task: bot ? task.trim() : '', follow_goal: bot ? goal.trim() : ''});
   }
   return {allowed, default: def, agent_prefs, security, options};
 }
@@ -522,6 +534,13 @@ export const MESSAGES = {
     'live.forwarded': 'Forwarded from project chat', 'live.forwardedMany': '{n} messages forwarded from project chat',
     'live.private': 'Private, only this thread sees it', 'live.privateTag': 'private', 'live.more': 'Show more', 'live.less': 'Show less', 'live.newMessages': 'New messages',
     'live.empty': 'No message yet. Write to {engine} below.', 'live.working': '{engine} is working…',
+    'lp.queued': 'Queued for the runner', 'lp.started': 'Turn started', 'lp.tool': 'Tool: {title}', 'lp.writing': 'Writing the answer',
+    'lp.thinking': 'Thinking', 'lp.working': 'Working', 'lp.approval': 'Waiting for an approval', 'lp.for': 'for {d}',
+    'lp.toolsDone': '{n} tool step(s) done', 'lp.stalled': 'Nothing new for {d}: the turn may be stuck. You can stop this thread and send again.',
+    'lp.stalledQueue': 'Still queued after {d}: the runner has not taken this turn. Check that it is running (Settings ▸ Engine & agents).',
+    'lp.slot': 'Waiting for a free slot: the {max} {engine} slots of this machine are taken by',
+    'lp.holder': '{who}, {state}', 'lp.slotHint': 'Answer their approval, or stop one of them: this turn then starts on its own.',
+    'time.lt1m': 'less than a minute', 'time.min': '{n} min', 'time.h': '{h} h {m} min',
     'live.hint': 'Sent to {engine} right away, in this same session.',
     'live.hintBusy': '{engine} is working: your message waits for the end of this turn, or interrupt it.',
     'live.interruptSend': 'Interrupt and send', 'live.queue': 'Queue', 'live.toBottom': 'Jump to latest messages',
@@ -1254,10 +1273,30 @@ export const MESSAGES = {
     'pe.approvals.human': 'Always a person',
     'pe.approvals.policy': 'Engine policy',
     'pe.approvals.coordinator': 'Coordinator for diagnostics',
-    'pe.approvals.coordinator_local': 'Coordinator · local development',
+    'pe.approvals.coordinator_local': 'Coordinator · all local edits and commands',
     'pe.localDev': 'Live Claude Code threads only. The coordinator answers, once each time, file edits inside the thread’s working folder and local commands (tests, builds, local git). Push, SSH, deploys, network, installs, sudo and paths outside the folder always come to you; merge is refused. If the coordinator is busy, unsure or does not answer exactly, the request comes to you. Each decision is logged and shows in the coordinator chat.',
     'pe.policyClaude': 'Claude Code (live threads, workspace-write): Claude Code edits files in the thread’s working folder by itself (its own acceptEdits rule). Every command (tests, git, python…) still asks you; push, SSH and deploys stay gated and merge refused. Applies when a thread opens its session.',
     'pe.diagnostics': 'For shared Claude Code threads only. The coordinator can approve one exact diagnostic at a time. Other requests need your decision in the thread.',
+    'pe.approvals.development': 'Coordinator · local development',
+    'pe.approvals.autonomous': 'Allow all supported local actions',
+    'pe.relay': ' If a human decision is required, end with a line starting [ESCALADE] followed by the question without private data.',
+    'pe.follow': 'Follow-up bot (Bot Chat)',
+    'pe.followOff': 'Off',
+    'pe.followTask': 'Starting Kanban card',
+    'pe.followGoal': 'Outcome to verify',
+    'pe.followInvalid': 'Enter a Kanban card ID and an outcome.',
+    'pe.followHint': 'Choose the Bot Chat that owns the card on the default board. The supervisor checks stalled work and asks this bot to verify the outcome after completion.',
+    'pe.followVerified': 'Verified',
+    'pe.followQuestion': 'Waiting for your decision',
+    'pe.followError': 'Follow-up needs attention',
+    'pe.followActive': 'Monitoring',
+    'pe.followCheck': 'Checking progress',
+    'pe.escalation': 'Escalation bot (Bot Chat)',
+    'pe.noEscalation': 'None — ask me here',
+    'pe.devHint': 'Shared Claude Code threads in a dedicated Git worktree only. Only enable for trusted code. Local edits, tests, builds and commits can run project code. Sensitive and unrecognized requests still need you.',
+    'pe.chatHint': 'When the coordinator is unsure, this bot reviews the request in its existing Bot Chat. If needed, reply there with the code shown on your phone.',
+    'live.scope.checks': 'Always allow local checks in this thread', 'live.scope.edits': 'Always allow source edits in this thread',
+    'live.byEscalation': 'by the escalation bot', 'live.byMobile': 'by you in Bot Chat',
     'live.byCoordinator': 'by the coordinator',
     'pe.git': 'Local git (branch, commit) in the working folder',
     'pe.git.local': 'Allowed',
@@ -1334,6 +1373,7 @@ export const MESSAGES = {
     'pe.model.effortDefaultOf': 'Model default ({level})',
     'pe.model.loading': 'Reading the engine’s model list…',
     'pe.model.fromCli': 'List read from the engine itself ({command}): {n} model(s) your account can use.',
+    'pe.model.claudeSuggestions': 'Suggested Claude models. Availability depends on your account. Choose the engine default or enter another model ID if needed.',
     'pe.model.noCatalog': '{engine} gives no model list: keep its default or type an exact id. An id the engine refuses stops the thread with the reason; nothing switches model on its own.',
     'pe.model.orchestrator': 'Orchestrator model: it plans and hands work to its own sub-agents, and chooses their reasoning itself. No level to set here.',
     'pe.model.noEffort': '{engine} sets no separate reasoning level here: it is part of the chosen model when the engine offers variants.',
@@ -1697,6 +1737,13 @@ export const MESSAGES = {
     'live.forwarded': 'Transféré depuis le chat du projet', 'live.forwardedMany': '{n} messages transférés depuis le chat du projet',
     'live.private': 'Privé, seul ce fil le voit', 'live.privateTag': 'privé', 'live.more': 'Voir plus', 'live.less': 'Voir moins', 'live.newMessages': 'Nouveaux messages',
     'live.empty': 'Aucun message pour l’instant. Écris à {engine} ci-dessous.', 'live.working': '{engine} travaille…',
+    'lp.queued': 'En file pour le runner', 'lp.started': 'Tour démarré', 'lp.tool': 'Outil : {title}', 'lp.writing': 'Écrit la réponse',
+    'lp.thinking': 'Réfléchit', 'lp.working': 'Travaille', 'lp.approval': 'Attend une approbation', 'lp.for': 'depuis {d}',
+    'lp.toolsDone': '{n} étape(s) d’outil terminée(s)', 'lp.stalled': 'Rien de nouveau depuis {d} : le tour est peut-être bloqué. Tu peux arrêter ce fil et renvoyer.',
+    'lp.stalledQueue': 'Toujours en file après {d} : le runner n’a pas pris ce tour. Vérifie qu’il tourne (Réglages ▸ Moteur et agents).',
+    'lp.slot': 'En attente d’une place libre : les {max} places {engine} de cette machine sont prises par',
+    'lp.holder': '{who}, {state}', 'lp.slotHint': 'Réponds à leur approbation, ou arrête l’un d’eux : ce tour démarrera tout seul.',
+    'time.lt1m': 'moins d’une minute', 'time.min': '{n} min', 'time.h': '{h} h {m} min',
     'live.hint': 'Envoyé tout de suite à {engine}, dans cette même session.',
     'live.hintBusy': '{engine} travaille : ton message attend la fin de ce tour, ou interromps-le.',
     'live.interruptSend': 'Interrompre et envoyer', 'live.queue': 'Mettre en file', 'live.toBottom': 'Aller aux derniers messages',
@@ -2423,10 +2470,30 @@ export const MESSAGES = {
     'pe.approvals.human': 'Toujours une personne',
     'pe.approvals.policy': 'Politique du moteur',
     'pe.approvals.coordinator': 'Coordinateur pour les diagnostics',
-    'pe.approvals.coordinator_local': 'Coordinateur · développement local',
+    'pe.approvals.coordinator_local': 'Coordinateur · toutes éditions et commandes locales',
     'pe.localDev': 'Fils Claude Code en direct uniquement. Le coordinateur répond, une fois à chaque demande, aux modifications de fichiers dans le dossier de travail du fil et aux commandes locales (tests, builds, git local). Push, SSH, déploiements, réseau, installations, sudo et chemins hors du dossier te reviennent toujours ; la fusion est refusée. Si le coordinateur est occupé, hésite ou ne répond pas exactement, la demande te revient. Chaque décision est journalisée et visible dans le chat du coordinateur.',
     'pe.policyClaude': 'Claude Code (fils en direct, workspace-write) : Claude Code modifie seul les fichiers du dossier de travail du fil (sa propre règle acceptEdits). Chaque commande (tests, git, python…) te reste demandée ; push, SSH et déploiements restent soumis à ton accord et la fusion refusée. S’applique quand un fil ouvre sa session.',
     'pe.diagnostics': 'Fils partagés de Claude Code uniquement. Le coordinateur peut autoriser un diagnostic précis une seule fois. Les autres demandes attendent ta décision dans le fil.',
+    'pe.approvals.development': 'Coordinateur · développement local',
+    'pe.approvals.autonomous': 'Tout autoriser pour les actions locales reconnues',
+    'pe.relay': ' Si une décision humaine est indispensable, termine par une ligne [ESCALADE] suivie de la question sans données privées.',
+    'pe.follow': 'Bot de suivi (Bot Chat)',
+    'pe.followOff': 'Désactivé',
+    'pe.followTask': 'Carte Kanban de départ',
+    'pe.followGoal': 'Résultat à vérifier',
+    'pe.followInvalid': 'Indique une carte Kanban et le résultat attendu.',
+    'pe.followHint': 'Choisis le Bot Chat propriétaire de la carte du tableau par défaut. Le superviseur détecte les arrêts et demande à ce bot de vérifier le résultat après la clôture.',
+    'pe.followVerified': 'Résultat vérifié',
+    'pe.followQuestion': 'En attente de ta décision',
+    'pe.followError': 'Suivi à vérifier',
+    'pe.followActive': 'Sous surveillance',
+    'pe.followCheck': 'Vérification en cours',
+    'pe.escalation': 'Bot de recours (Bot Chat)',
+    'pe.noEscalation': 'Aucun — me demander ici',
+    'pe.devHint': 'Fils Claude Code partagés dans un worktree Git dédié. Réservé aux projets de confiance. Les modifications, tests, builds et commits peuvent exécuter du code du projet. Les demandes sensibles ou non reconnues restent manuelles.',
+    'pe.chatHint': 'Si le coordinateur hésite, ce bot examine la demande dans son Bot Chat existant. Au besoin, réponds dans ce chat avec le code affiché sur ton téléphone.',
+    'live.scope.checks': 'Toujours autoriser les vérifications locales dans ce fil', 'live.scope.edits': 'Toujours autoriser les modifications de code dans ce fil',
+    'live.byEscalation': 'par le bot de recours', 'live.byMobile': 'par toi dans le Bot Chat',
     'live.byCoordinator': 'par le coordinateur',
     'pe.git': 'Git local (branche, commit) dans le dossier de travail',
     'pe.git.local': 'Autorisé',
@@ -2503,6 +2570,7 @@ export const MESSAGES = {
     'pe.model.effortDefaultOf': 'Défaut du modèle ({level})',
     'pe.model.loading': 'Lecture de la liste des modèles du moteur…',
     'pe.model.fromCli': 'Liste lue auprès du moteur lui-même ({command}) : {n} modèle(s) disponibles pour ton compte.',
+    'pe.model.claudeSuggestions': 'Modèles Claude suggérés selon les versions connues. La disponibilité dépend de ton compte. Tu peux aussi garder le modèle par défaut ou saisir un autre identifiant.',
     'pe.model.noCatalog': '{engine} ne donne pas de liste de modèles : garde son défaut ou saisis un identifiant exact. Un identifiant refusé par le moteur arrête le fil avec la raison ; rien ne change de modèle tout seul.',
     'pe.model.orchestrator': 'Modèle Orchestrator : il planifie et confie le travail à ses propres sous-agents, et choisit lui-même leur raisonnement. Aucun niveau à régler ici.',
     'pe.model.noEffort': '{engine} n’a pas de niveau de raisonnement séparé ici : il fait partie du modèle choisi quand le moteur propose des variantes.',
@@ -2810,7 +2878,7 @@ function threadTarget(project, key) {
   const slug = entries.length === 1 ? entries[0][0] : '';
   return slug && projectSlug(slug) === slug ? slug : '';
 }
-export function wrapThreadReport({key, bot, title, status, text, overview, turn, chantier}) {
+export function wrapThreadReport({key, bot, title, status, text, overview, turn, chantier, relay}) {
   let st = REPORT_STATUS.includes(status) ? status : 'done';
   const declared = st === 'done' ? parseThreadStatus(text) : null;
   if (declared && declared.state !== 'done') st = declared.state;
@@ -2821,7 +2889,7 @@ export function wrapThreadReport({key, bot, title, status, text, overview, turn,
   const next = REPORT_STATUS.indexOf(st) >= 2 ? ' ' + t('report.next.' + st, {note: defangEnvelopes(declared?.note || '') || t('report.noNote')}) : '';
   const route = st === 'waiting' && chantier && projectSlug(chantier) === chantier ? ' ' + t('decision.route', {slug: chantier}) : '';
   const view = overview ? '\n\n' + defangEnvelopes(overview) + '\n' + t('report.wrapUp') : '';
-  const body = t('report.prompt', {title: name, bot: botLabel(b), status: t('report.status.' + st)}) + next + route + view
+  const body = t('report.prompt', {title: name, bot: botLabel(b), status: t('report.status.' + st)}) + next + route + (relay ? t('pe.relay') : '') + view
     + '\n\n' + t('report.answer') + '\n' + (answer ? (answer.length > REPORT_MAX ? answer.slice(0, REPORT_MAX) + '…' : answer) : t('report.empty'));
   return '[THREAD REPORT thread=' + k + ' bot=' + b + ' status=' + st + ' ref=' + reportIdentity(text, turn) + ' title=' + name + ']\n' + body + '\n[/THREAD REPORT]' + (st === 'done' ? '\n\n' + t('report.replyHere') : '');
 }
@@ -3447,6 +3515,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         if (externalEngines().length) extra += '\n' + coordinatorEngines(state.project, state.availableBots?.length ? state.availableBots : (state.project?.bots || []), coordinatorBot());
       }
       extra += '\n' + t('prompt.threadActions');
+      if (state.project?.security?.escalation_bot) extra += t('pe.relay');
     } else extra = '\n\n' + t('prompt.threadStatus');
     extra += '\n\n' + autonomyPolicy(state.project);
     const mem = memoryItems(state.files['MEMORY.md']?.text);
@@ -4837,7 +4906,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         state.reportsPending = loadReports().length; emit();
         return 0;
       }
-      const envelope = wrapThreadReport({...item, chantier: threadTarget(state.project, item.key), overview: threadsOverview(state.project?.threads, item.key)});
+      const envelope = wrapThreadReport({...item, relay:state.project?.security?.escalation_bot, chantier: threadTarget(state.project, item.key), overview: threadsOverview(state.project?.threads, item.key)});
       trackReceipt({session: main.stored, size: envelope.length, digest: reportRef(envelope)});
       try { await api.send('main', envelope, [], [], {auto: true}); }
       catch (e) { state.error = t('err.reportSend', {reason: e.message || e}); emit(); return 0; }
@@ -5088,6 +5157,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         }
         if (Object.keys(prefs).length) p.agent_prefs = prefs; else delete p.agent_prefs;
         const sec = {...(p.security && typeof p.security === 'object' ? p.security : {})};
+        if (Object.keys(clean.security).some(k => k.startsWith('follow_') && (sec[k] || '') !== clean.security[k])) delete p.follow_status;
         for (const [k, v] of Object.entries(clean.security)) { if (v) sec[k] = v; else delete sec[k]; }
         if (Object.keys(sec).length) p.security = sec; else delete p.security;
       });
@@ -7112,11 +7182,18 @@ function DeleteProjectDialog({ctx, p, name, onClose, onDeleted}) {
 // avec lesquels il est né), n'interrompt rien et ne bascule jamais en silence vers un autre moteur.
 // Modèle et niveau de raisonnement du moteur externe pour ce projet. Le catalogue vient du CLI lui-même
 // (GET /harnesses/<id>/models : `codex debug models`, `agy models`) ; sans catalogue (Claude Code), le
-// défaut du CLI ou un identifiant saisi et vérifié. Rien n'est codé en dur ; le modèle du profil Hermes
+// menu propose des versions connues en plus du défaut et de la saisie libre. Le modèle du profil Hermes
 // du coordinateur n'est ni lu ni modifié. S'applique aux nouveaux fils seulement.
 // Route inconnue (404 « Not Found » générique de FastAPI) = le backend qui répond est antérieur à 0.9.0 :
 // Desktop peut parler à une copie du backend chargée au démarrage du gateway.
 export const isOldBackend404 = e => (e?.status === 404 || /\b404\b/.test(String(e?.message || e))) && /Not Found/i.test(String(e?.message || e)) && !/harness/i.test(String(e?.message || e));
+// Suggestions only. Never infer account access or replace a catalog returned by the engine.
+const CLAUDE_SUGGESTIONS = [
+  {id: 'claude-opus-5-5', label: 'Claude Opus 5.5'},
+  {id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5'},
+  {id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5'},
+  {id: 'claude-fable-5-2', label: 'Claude Fable 5.2'}
+];
 export function EngineModel({ctx, harness, value, onChange}) {
   const [cat, setCat] = useState(null), [err, setErr] = useState('');
   const [custom, setCustom] = useState(false);
@@ -7127,7 +7204,9 @@ export function EngineModel({ctx, harness, value, onChange}) {
       .catch(e => { setCat({source: 'none', models: []}); setErr(isOldBackend404(e) ? 'old' : (e?.message || String(e))); });
   };
   useEffect(() => { setCat(null); setCustom(false); load(false); }, [harness]);
-  const models = Array.isArray(cat?.models) ? cat.models.filter(m => m && ENGINE_MODEL_RE.test(String(m.id))) : [];
+  const catalog = Array.isArray(cat?.models) ? cat.models.filter(m => m && ENGINE_MODEL_RE.test(String(m.id))) : [];
+  const suggestClaude = harness === 'claude-code' && cat?.source === 'none' && !catalog.length && !err && !cat.error;
+  const models = suggestClaude ? CLAUDE_SUGGESTIONS : catalog;
   const known = models.find(m => m.id === value.model);
   const typed = custom || (value.model && !known && cat);
   const efforts = (known && Array.isArray(known.efforts) ? known.efforts : Array.isArray(cat?.efforts) ? cat.efforts : []).filter(e => ENGINE_EFFORT_RE.test(e));
@@ -7154,7 +7233,7 @@ export function EngineModel({ctx, harness, value, onChange}) {
         jsx(Field, {'aria-label': t('pe.model.effort'), 'data-testid': 'pe-effort-typed', placeholder: t('pe.model.effortDefault'), value: value.effort || '', onChange: e => onChange({model: value.model, effort: e.target.value.trim()}), style: {maxWidth: 240}})]}) : null,
     jsx('p', {'data-testid': 'pe-model-source', style: {...S.small, ...S.muted, margin: 0}, children: !cat ? t('pe.model.loading')
       : cat.source === 'cli' ? t('pe.model.fromCli', {command: cat.command || '', n: models.length})
-      : t('pe.model.noCatalog', {engine: label})}),
+      : suggestClaude ? t('pe.model.claudeSuggestions') : t('pe.model.noCatalog', {engine: label})}),
     orchestrator ? jsx('p', {'data-testid': 'pe-orchestrator', style: {...S.small, margin: 0, color: 'var(--ui-text-secondary)'}, children: t('pe.model.orchestrator')}) : null,
     !efforts.length && !effortFree && cat && !err ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('pe.model.noEffort', {engine: label})}) : null,
     err || cat?.error ? jsx('p', {'data-testid': 'pe-model-error', style: {...S.small, margin: 0, color: 'var(--ui-yellow)'}, children: err === 'old' ? t('pe.model.oldBackend') : t('pe.model.catalogError', {detail: err || cat.error})}) : null,
@@ -7336,7 +7415,9 @@ export function SettingsEngines({ctx, p, setNotice}) {
   const enabled = SETTINGS.harnesses?.enabled || [NATIVE_HARNESS];
   const current = projectEngine(project)[0];
   const [def, setDef] = useState(current);
-  const [sec, setSec] = useState(() => Object.fromEntries(Object.keys(PROJECT_SECURITY).filter(k => k !== 'on_unavailable').map(k => [k, project.security?.[k] || ''])));
+  const fallbackBots = (p.state.routableBots || []).filter(b => b !== (project.coordinator_bot || project.main?.bot));
+  const [sec, setSec] = useState(() => ({follow_bot: project.security?.follow_bot || '', follow_task: project.security?.follow_task || '',
+    follow_goal: project.security?.follow_goal || '', escalation_bot: project.security?.escalation_bot || '', ...Object.fromEntries(Object.keys(PROJECT_SECURITY).filter(k => k !== 'on_unavailable').map(k => [k, project.security?.[k] || '']))}));
   const [saved, setSaved] = useState(''), [error, setError] = useState('');
   const choices = [...new Set([NATIVE_HARNESS, ...enabled, current])];
   const threads = Object.values(project.threads || {}).filter(r => r && typeof r === 'object');
@@ -7345,7 +7426,7 @@ export function SettingsEngines({ctx, p, setNotice}) {
   const running = threads.filter(r => r.status === 'active' || r.status === 'creating').length;
   const seg = (k, label) => jsxs('label', {style: {...S.field, flexDirection: 'row', alignItems: 'center', gap: 8}, children: [jsx('span', {style: {flex: 1}, children: label}),
     jsx(Choice, {'aria-label': label, value: sec[k], style: {width: 'auto'}, onChange: e => { setSaved(''); setSec(x => ({...x, [k]: e.target.value})); }, children: [
-      jsx('option', {value: '', children: t('pe.inherit')}, ''), ...PROJECT_SECURITY[k].filter(v => !v.startsWith('coordinator') || def === 'claude-code' || sec[k] === v).map(v => jsx('option', {value: v, children: t('pe.' + k + '.' + v)}, v))]})]});
+      jsx('option', {value: '', children: t('pe.inherit')}, ''), ...PROJECT_SECURITY[k].filter(v => !['coordinator', 'development', 'coordinator_local', 'autonomous'].includes(v) || def === 'claude-code' || sec[k] === v).map(v => jsx('option', {value: v, children: t('pe.' + k + '.' + v)}, v))]})]});
   const changed = def !== current;
   const saved0 = (project.defaults?.harness_options || {})[def] || {};
   const [opt, setOpt] = useState({});
@@ -7390,6 +7471,27 @@ export function SettingsEngines({ctx, p, setNotice}) {
     jsxs('section', {'aria-label': t('pe.security'), style: {...S.col, gap: 8}, children: [
       jsx(SectionLabel, {style: {padding: '4px 0'}, children: t('pe.security')}),
       seg('permission', t('pe.permission')), seg('network', t('pe.network')), seg('data', t('pe.data')), seg('approvals', t('pe.approvals')),
+      ['development','autonomous'].includes(sec.approvals) && def === 'claude-code' ? jsxs('div', {style: {...S.col, gap: 6, ...S.small}, children: [
+        t('pe.devHint'),
+        jsxs('label', {style: S.field, children: [t('pe.escalation'), jsx(Choice, {'aria-label': t('pe.escalation'), value: sec.escalation_bot,
+          onChange: e => { setSaved(''); setSec(x => ({...x, escalation_bot:e.target.value})); },
+          children: [jsx('option', {value:'', children:t('pe.noEscalation')}, ''),
+            ...[...new Set([...fallbackBots, sec.escalation_bot].filter(Boolean))].map(b => jsx('option', {value:b, disabled:!fallbackBots.includes(b),
+              children:botLabel(b) + (fallbackBots.includes(b) ? '' : t('coord.unavailableHere'))}, b))]})]}),
+        sec.escalation_bot ? t('pe.chatHint') : null]}) : null,
+      jsxs('label', {style: S.field, children: [t('pe.follow'), jsx(Choice, {'aria-label': t('pe.follow'), value: sec.follow_bot,
+        onChange: e => { setSaved(''); setSec(x => ({...x, follow_bot:e.target.value})); },
+        children: [jsx('option', {value:'', children:t('pe.followOff')}, ''),
+          ...[...new Set([...fallbackBots, sec.follow_bot].filter(Boolean))].map(b => jsx('option', {value:b, disabled:!fallbackBots.includes(b), children:botLabel(b)}, b))]})]}),
+      sec.follow_bot ? jsxs('div', {style: {...S.col, gap:6, ...S.small}, children: [
+        t('pe.followHint'),
+        jsxs('label',{style:S.field, children:[t('pe.followTask'),jsx(Field,{'aria-label':t('pe.followTask'),value:sec.follow_task,placeholder:'t_12345678',
+          onChange:e=>{setSaved('');setSec(x=>({...x,follow_task:e.target.value}));}})]}),
+        jsxs('label',{style:S.field, children:[t('pe.followGoal'),jsx(Textarea,{'aria-label':t('pe.followGoal'),value:sec.follow_goal,maxLength:600,rows:3,
+          onChange:e=>{setSaved('');setSec(x=>({...x,follow_goal:e.target.value}));}})]}),
+        project.follow_status ? jsx('div',{role:'status',children:[project.follow_status.task, t('pe.follow'+
+          ({verified:'Verified',question:'Question',checking:'Check',delivery_unknown:'Error',route_error:'Error',missing:'Error',needs_attention:'Error',archived:'Error'}[project.follow_status.phase] || 'Active')),
+          project.follow_status.proof].filter(Boolean).join(' · ')}) : null]}) : null,
       sec.approvals === 'coordinator' ? jsxs('div', {style: {...S.small, ...S.muted}, children: [
         t('pe.diagnostics'), jsx('div', {children: jsx('code', {children: '/usr/bin/getconf LONG_BIT · /usr/bin/getconf PAGESIZE · /usr/bin/uname -m · /usr/bin/date -u'})})]}) : null,
       sec.approvals === 'coordinator_local' ? jsx('p', {'data-testid': 'pe-local-dev', style: {...S.small, ...S.muted, margin: 0}, children: t('pe.localDev')}) : null,
@@ -7882,11 +7984,13 @@ export const LIVE_BUSY = ['queued', 'starting', 'running', 'waiting_approval'];
 export function liveRows(runs) {
   const rows = [];
   for (const {run, events} of runs || []) {
-    const tools = {}, resolved = {}, consulting = new Set();
+    const tools = {}, resolved = {}, consulting = new Set(), escalated = new Map(), scopes = new Map();
     for (const e of events || []) {
       const id = e?.data?.request_id;
       if (e?.kind === 'permission.resolved') resolved[id] = e.data;
       if (e?.kind === 'permission.consulting') consulting.add(id);
+      if (e?.kind === 'permission.scope') scopes.set(id, e.data.family);
+      if (e?.kind === 'permission.escalated') escalated.set(id, e.data.bot);
       if (e?.kind === 'permission.human') consulting.delete(id);
     }
     let last = null;
@@ -7908,7 +8012,7 @@ export function liveRows(runs) {
         rows.push(tools[d.id]);
       } else if (e?.kind === 'permission.request') {
         rows.push({kind: 'approval', run: run.id, key: run.id + ':' + e.seq, req: d, resolved: resolved[d.request_id] || null,
-          consulting: consulting.has(d.request_id), open: !resolved[d.request_id] && run.state === 'waiting_approval'});
+          family: scopes.get(d.request_id), escalation: escalated.get(d.request_id), consulting: consulting.has(d.request_id), open: !resolved[d.request_id] && run.state === 'waiting_approval'});
       } else if (['user.message', 'plan', 'progress', 'question', 'result.submitted', 'error'].includes(e?.kind)) {
         rows.push({kind: e.kind, run: run.id, key: run.id + ':' + e.seq, at: e.at, data: d});
       } else if (e?.kind === 'mode' && d.forced) {
@@ -7919,6 +8023,61 @@ export function liveRows(runs) {
       rows.push({kind: 'end', run: run.id, key: run.id + ':end', state: run.state, error: run.error});
   }
   return rows;
+}
+// Where the current turn is, from the run record and its own events (no guess): queued -> started ->
+// current tool or step, with how long each has lasted. `stalled` when nothing new arrived for a while.
+export const LIVE_STALL_MS = 3 * 60 * 1000, LIVE_QUEUE_STALL_MS = 2 * 60 * 1000;
+export function liveProgress(run, events, now = Date.now()) {
+  if (!run || !LIVE_BUSY.includes(run.state)) return null;
+  const ms = v => { const n = Date.parse(v || ''); return Number.isFinite(n) ? n : null; };
+  const created = ms(run.created_at), started = ms(run.started_at);
+  const evs = events || [];
+  const last = evs.length ? ms(evs[evs.length - 1].at) : null;
+  const tools = {};
+  for (const e of evs) if (e?.kind === 'tool' && e.data?.id) tools[e.data.id] = {...tools[e.data.id], ...Object.fromEntries(Object.entries(e.data).filter(([, v]) => v != null)), at: tools[e.data.id]?.at || e.at};
+  const done = Object.values(tools).filter(x => x.status === 'completed' || x.status === 'failed').length;
+  const open = Object.values(tools).filter(x => x.status === 'in_progress' || x.status === 'pending').at(-1) || null;
+  const tail = [...evs].reverse().find(e => ['tool', 'message.delta', 'thought.delta', 'plan', 'progress', 'permission.request'].includes(e?.kind));
+  const steps = [{id: 'queued', status: run.state === 'queued' ? 'active' : 'done', at: created}];
+  if (run.state !== 'queued') steps.push({id: 'started', status: run.state === 'starting' ? 'active' : 'done', at: started});
+  if (run.state === 'waiting_approval') steps.push({id: 'approval', status: 'active', at: last});
+  else if (open) steps.push({id: 'tool', status: 'active', at: ms(open.at), title: open.title || open.kind || ''});
+  else if (run.state === 'running') steps.push({id: tail?.kind === 'message.delta' ? 'writing' : tail?.kind === 'thought.delta' ? 'thinking' : 'working', status: 'active', at: last || started});
+  const activity = Math.max(last || 0, started || 0, created || 0) || null;
+  const idle = activity ? now - activity : 0;
+  const stalled = run.state === 'queued' ? idle > LIVE_QUEUE_STALL_MS : run.state !== 'waiting_approval' && idle > LIVE_STALL_MS;
+  const slot = run.state === 'queued' && run.waiting_slot && Array.isArray(run.waiting_slot.holders) ? run.waiting_slot : null;
+  return {steps, tools: done, since: started || created, idle, stalled: stalled && !slot, state: run.state, slot};
+}
+export function elapsedText(msv) {
+  const m = Math.floor(Math.max(0, msv) / 60000);
+  return m < 1 ? t('time.lt1m') : m < 60 ? t('time.min', {n: m}) : t('time.h', {h: Math.floor(m / 60), m: m % 60});
+}
+function slotHolder(p, h) {
+  const here = p?.state?.project?.id === h.project;
+  const rec = here ? p.record?.(h.thread) : null;
+  const who = (rec?.title ? '« ' + rec.title + ' »' : h.thread) + (here ? '' : ' (' + h.project + ')');
+  const state = h.state === 'waiting_approval' ? t('live.waitingApproval') : RUN_STATES.includes(h.state) ? t('ext.st.' + h.state) : h.state;
+  return t('lp.holder', {who, state});
+}
+function LiveProgress({run, events, p}) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => { const id = setInterval(() => setNow(Date.now()), 15000); return () => clearInterval(id); }, []);
+  const g = liveProgress(run, events, now);
+  if (!g) return null;
+  const at = v => v ? ' · ' + t('lp.for', {d: elapsedText(now - v)}) : '';
+  return jsxs('div', {role: 'status', 'data-testid': 'live-progress', style: {...S.caption, ...S.muted, display: 'flex', flexDirection: 'column', gap: 3, margin: '8px 0'}, children: [
+    ...g.steps.map(x => jsxs('div', {'data-step': x.id, 'data-status': x.status, style: {display: 'flex', alignItems: 'center', gap: 6, minWidth: 0}, children: [
+      jsx(Icon, {name: x.status === 'done' ? 'check' : 'loading', spin: x.status === 'active', size: 12}),
+      jsx('span', {style: {...ELLIPSIS, textDecoration: x.status === 'done' ? 'line-through' : 'none'}, children:
+        t('lp.' + x.id, {title: x.title || '', n: g.tools}) + (x.status === 'active' ? at(x.at) : '')})]}, x.id)),
+    g.slot ? jsxs('div', {'data-testid': 'live-slot', role: 'alert', style: {color: 'var(--ui-yellow, var(--ui-text-secondary))', paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 2}, children: [
+      t('lp.slot', {max: g.slot.max, engine: engineLabel(g.slot.engine)}),
+      ...g.slot.holders.map((h, i) => jsx('span', {children: '• ' + slotHolder(p, h)}, i)),
+      g.slot.holders.some(h => h.state === 'waiting_approval') ? t('lp.slotHint') : null]}) : null,
+    g.tools ? jsx('div', {style: {paddingLeft: 18}, children: t('lp.toolsDone', {n: g.tools})}) : null,
+    g.stalled ? jsx('div', {'data-testid': 'live-stalled', role: 'alert', style: {color: 'var(--ui-yellow, var(--ui-text-secondary))', paddingLeft: 18},
+      children: t(g.state === 'queued' ? 'lp.stalledQueue' : 'lp.stalled', {d: elapsedText(g.idle)})}) : null]});
 }
 export function liveMeta(runs) {
   let cost = 0, currency = '', turns = 0;
@@ -7949,14 +8108,14 @@ function LiveApproval({row, coordinator, onDecide}) {
   const what = req.title || req.tool || '';
   return jsxs('div', {'data-testid': 'live-approval', role: open ? 'alertdialog' : undefined, 'aria-label': t('live.approvalAria'),
     style: {margin: '10px 0', padding: '8px 10px', borderRadius: 6, border: '1px solid ' + (open ? 'var(--ui-accent, var(--ui-stroke-secondary))' : 'var(--ui-stroke-secondary)'), ...S.small}, children: [
-    jsx('div', {style: {fontWeight: 600, marginBottom: 4}, children: open && row.consulting ? t('live.awaitCoordinator', {name: coordinator}) : open ? t('live.approvalAsk') : t('live.approvalPast')}),
+    jsx('div', {style: {fontWeight: 600, marginBottom: 4}, children: open && row.consulting ? t('live.awaitCoordinator', {name: row.escalation ? botLabel(row.escalation) : coordinator}) : open ? t('live.approvalAsk') : t('live.approvalPast')}),
     jsx('code', {style: {display: 'block', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere'}, children: what + (req.input && typeof req.input === 'object' && req.input.command ? '\n' + req.input.command : '')}),
     req.policy === 'gate' ? jsx('div', {style: {...S.caption, ...S.muted, marginTop: 4}, children: t('live.gate')}) : null,
     open ? jsxs('div', {style: {display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap'}, children: choices.map(c =>
       jsx(Button, {size: 'sm', variant: c === 'deny' ? 'ghost' : (c === 'allow_once' ? 'default' : 'secondary'), ...ND, style: NO_DRAG,
-        onClick: () => onDecide(row.run, req.request_id, c), children: t('live.choice.' + c)}, c))})
+        onClick: () => onDecide(row.run, req.request_id, c), children: c === 'allow_always' && row.family ? t('live.scope.' + row.family) : t('live.choice.' + c)}, c))})
       : jsx('div', {'data-testid': 'live-approval-outcome', style: {...S.caption, ...S.muted, marginTop: 4},
-          children: resolved ? t('live.decided.' + (String(resolved.decision).startsWith('allow') ? 'allow' : 'deny'), {by: resolved.by === 'coordinator' ? t('live.byCoordinator') : resolved.by === 'policy' ? t('live.byPolicy') : resolved.by === 'timeout' ? t('live.byTimeout') : t('live.byYou')}) : t('live.notAnswered')})]});
+          children: resolved ? t('live.decided.' + (String(resolved.decision).startsWith('allow') ? 'allow' : 'deny'), {by: resolved.by === 'mobile' ? t('live.byMobile') : resolved.by === 'escalation' ? t('live.byEscalation') : resolved.by === 'coordinator' ? t('live.byCoordinator') : resolved.by === 'policy' ? t('live.byPolicy') : resolved.by === 'timeout' ? t('live.byTimeout') : t('live.byYou')}) : t('live.notAnswered')})]});
 }
 // Conversation look of the native Threads panel: instructions (coordinator, person) in rounded bubbles
 // on the right, the engine's answers on the left without background, long ones folded.
@@ -8106,7 +8265,8 @@ export function LiveThreadView({p, k, onBack, setNotice}) {
     : ['waiting', 'blocked', 'review', 'closed'].includes(bucket) ? t('bucket.' + bucket)
     : bucket === 'running' && !busy ? t('bucket.running')
     : RUN_STATES.includes(state) ? t('ext.st.' + state) : '';
-  const metaText = [engine, current?.model, branch, label,
+  const since = busy ? Date.parse(current.started_at || current.created_at || '') : NaN;
+  const metaText = [engine, current?.model, branch, label, Number.isFinite(since) ? t('lp.for', {d: elapsedText(Date.now() - since)}) : '',
     meta.turns === 1 ? t('live.turn') : meta.turns ? t('live.turns', {n: meta.turns}) : '', meta.cost].filter(Boolean).join(' · ');
   useEffect(() => { ensureTextSelectable(); }, []);
   // Follow new messages only while the reader is at the bottom; reading history stops the follow.
@@ -8136,8 +8296,7 @@ export function LiveThreadView({p, k, onBack, setNotice}) {
         rows.length || readError ? null : jsx('p', {style: {...S.muted, ...S.caption, marginTop: 40, textAlign: 'center'}, children: t('live.empty', {engine})}),
         ...conversationRows(rows).map(row => jsx(LiveRow, {row, speaker: speakerName(rec?.harness), coordinator: p.coordinatorLabel,
           streaming: busy && current.id === row.run, onDecide: decide}, row.key)),
-        busy && state !== 'waiting_approval' ? jsxs('div', {role: 'status', style: {...S.caption, ...S.muted, display: 'flex', alignItems: 'center', gap: 6, margin: '8px 0'},
-          children: [jsx(Icon, {name: 'loading', spin: true, size: 12}), t('live.working', {engine: speakerName(rec?.harness)})]}) : null,
+        busy ? jsx(LiveProgress, {p, run: current, events: data.runs.at(-1)?.events}) : null,
         ...(data.queue || []).map((x, i) => jsxs('div', {'data-testid': 'live-queued', style: {display: 'flex', flexDirection: 'column', alignItems: 'flex-end', margin: '12px 0 4px', opacity: .7}, children: [
           jsx('div', {style: {...S.caption, ...S.muted, marginBottom: 4}, children: x.from === 'person' ? t('ext.queuedYou') : t('ext.queuedCoord')}),
           jsx('div', {style: {...LIVE_BUBBLE, whiteSpace: 'pre-wrap', background: 'transparent', border: '1px dashed var(--ui-stroke-secondary)'}, children: x.task})]}, x.ref || i))]})}),

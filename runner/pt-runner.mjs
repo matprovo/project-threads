@@ -215,8 +215,8 @@ export class Runner {
         const w = entry.run;
         if (!w) return Promise.resolve({outcome: {outcome: 'cancelled'}});
         return this.broker.request(params, {runId: w.run.id, thread: key, emit: (k, d) => w.event(k, d),
-          consult: requestId => {
-            const a = {entry, writer: w, root: this.root, env: this.env, script: path.join(SCRIPTS, 'project-retour.py'), params, requestId};
+          consult: (requestId, pending) => {
+            const a = {pending, entry, writer: w, root: this.root, env: this.env, script: path.join(SCRIPTS, 'project-retour.py'), params, requestId};
             return consultDiagnostic(a) || consultLocal(a);
           },
           setState: s => { if (!TERMINAL.has(w.run.state)) w.save({state: s}); }});
@@ -247,8 +247,20 @@ export class Runner {
     try {
       writer.event('user.message', {text: redact(b.user_text || b.prompt, 20000), from: b.from || 'coordinator'});
       writer.save();
+      // All slots of this engine taken: say by whom (project, thread, state), so the window shows
+      // "queued behind X and Y" instead of a turn that seems to work forever.
+      if (sem.n >= sem.max) {
+        const holders = [...this.threads.values()].filter(e => e !== entry && e.harness === b.harness && e.run?.run
+          && ['starting', 'running', 'waiting_approval'].includes(e.run.run.state)).slice(0, 8).map(e => ({
+            project: path.basename(path.dirname(path.dirname(e.run.runPath))), thread: e.run.run.thread || '',
+            state: e.run.run.state, since: e.run.run.started_at || null}));
+        const waiting = {engine: b.harness, max: sem.max, holders, ahead: sem.q.length, at: nowIso()};
+        writer.event('slot.wait', waiting);
+        writer.save({waiting_slot: waiting});
+      }
       await sem.acquire();
       held = true;
+      if (writer.run.waiting_slot) writer.save({waiting_slot: null});
       if (writer.run.cancel_requested) throw new AcpError('canceled', 'stopped before it started');
       writer.save({state: 'starting', started_at: nowIso()});
       this.store.setRunState(writer.run.id, 'starting');
@@ -273,7 +285,16 @@ export class Runner {
         }
       }, Math.min(this.watchdogMs, 30000));
       if (writer.run.cancel_requested) await acp.cancel();
-      const res = await acp.prompt(b.prompt);
+      const project = readJson(path.join(projectDir,'project.json'));
+      const guided = b.harness === 'claude-code' && entry.sender === 'coordinator' &&
+        ['development','autonomous'].includes(project?.security?.approvals) &&
+        project.threads?.[b.thread]?.worktree?.path === b.cwd && /^\/[a-zA-Z0-9_./-]+$/.test(b.cwd);
+      const hint = guided ? 'Project permissions: work only in your assigned worktree. Use Read, Edit and Write with absolute paths. ' +
+        'For each local test, lint, build or git check, use a single command prefixed with cd ' + b.cwd +
+        ' && (for example: cd ' + b.cwd + ' && python3 -m unittest discover -s tests). ' +
+        'Avoid shell scripts, temporary files outside the worktree, pipelines and inline interpreters. ' +
+        'If you need an exceptional action ask the coordinator.\n\n' : '';
+      const res = await acp.prompt(hint + b.prompt);
       writer.flush();
       const stop = res?.stopReason;
       const final = (writer.run.last_message_open ? writer.run.last_message : '') || writer.run.last_message || '';
