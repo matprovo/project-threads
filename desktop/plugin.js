@@ -16,7 +16,7 @@ const KICK_DEBOUNCE_MS = 1000, KICK_RETRY_MS = [6000, 15000, 40000];
 // While an external thread starts or runs, project.json is reread this often (the supervisor writes the
 // run, its end and the result there; the Desktop used to see them only at its next own write).
 export const EXTERNAL_POLL_MS = 3000;
-export const VERSION = '0.10.6';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.10.7';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -1190,6 +1190,9 @@ export const MESSAGES = {
     'ps.perm.read-only': 'Read only',
     'ps.perm.workspace-write': 'Project folder',
     'ps.perm.full': 'Full',
+    'ps.h.enginePerm': 'Permission for this engine',
+    'ps.h.enginePermHint': 'Replaces the global ceiling for this engine only. A project or agent set lower still wins. Full = no sandbox, every command allowed.',
+    'ps.h.enginePermGlobal': 'Global',
     'ps.sec.unavailable': 'When the chosen engine is unavailable',
     'ps.sec.unavailableHint': 'Ask = the thread waits for your decision. Never a silent switch when a thread asked for an engine explicitly.',
     'ps.unav.ask': 'Ask me',
@@ -2387,6 +2390,9 @@ export const MESSAGES = {
     'ps.perm.read-only': 'Lecture seule',
     'ps.perm.workspace-write': 'Dossier du projet',
     'ps.perm.full': 'Complet',
+    'ps.h.enginePerm': 'Permission de ce moteur',
+    'ps.h.enginePermHint': 'Remplace le plafond global pour ce moteur seulement. Un projet ou un agent réglé plus bas l’emporte toujours. Complet = sans bac à sable, toutes les commandes permises.',
+    'ps.h.enginePermGlobal': 'Global',
     'ps.sec.unavailable': 'Quand le moteur choisi est indisponible',
     'ps.sec.unavailableHint': 'Me demander = le fil attend ta décision. Jamais de bascule silencieuse quand un fil a demandé un moteur explicitement.',
     'ps.unav.ask': 'Me demander',
@@ -9869,6 +9875,10 @@ function EngineCard({e, conf, st, store}) {
         onChange: v => set('auth_mode', v === 'subscription' ? undefined : v), options: [{id: 'subscription', label: t('ps.h.subscription')}, {id: 'api', label: t('ps.h.api')}]})}),
       jsx(Row, {title: t('ps.h.model'), description: t('ps.h.modelHint'), action: jsx(Field, {'aria-label': t('ps.h.model') + ' — ' + e.label, maxLength: 120, disabled: !st.meta, placeholder: t('ps.default'),
         value: model ?? (engineConf.model || ''), onChange: ev => setModel(ev.target.value), onBlur: () => { if (model !== null && model.trim() !== (engineConf.model || '')) set('model', model.trim()); setModel(null); }})}),
+      // Plafond propre à ce moteur, à la place du plafond global (projet et agent s'appliquent toujours).
+      jsx(Row, {testid: 'ps-engine-permission-' + e.id, title: t('ps.h.enginePerm'), description: t('ps.h.enginePermHint'), action: jsx(Segmented, {label: t('ps.h.enginePerm') + ' — ' + e.label,
+        value: PERMISSIONS.includes(engineConf.permission) ? engineConf.permission : '', disabled: !st.meta, onChange: v => set('permission', v || undefined),
+        options: [{id: '', label: t('ps.h.enginePermGlobal')}, ...PERMISSIONS.map(id => ({id, label: t('ps.perm.' + id)}))]})}),
     ]}) : null
   ]});
 }

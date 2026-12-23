@@ -41,7 +41,10 @@ Le cœur fournit `start()`, `poll()`, `cancel()`, `result_text()` :
    d'appliquer les exigences de sécurité du projet. Sinon : **aucun repli** ; le fil attend la personne
    (`ask`) ou échoue (`fail`). L'ancienne valeur `next` est traitée comme `ask`.
 3. Niveau de permission = **minimum** des plafonds global, projet, agent et de la demande
-   (`read-only` < `workspace-write` < `full`).
+   (`read-only` < `workspace-write` < `full`). Un moteur peut avoir son propre plafond
+   (`harnesses.engines.<id>.permission`, Réglages ▸ Moteurs) qui remplace le plafond global pour lui
+   seul ; le projet et l'agent s'appliquent toujours. Le niveau est recalculé à **chaque tour** : une
+   suite dans un fil existant prend le réglage du moment, pas celui de la création du fil.
 4. Le moteur est **figé** à la création du fil. Changer le moteur du projet ne vaut que pour les
    nouveaux fils ; un fil ouvert garde son moteur et sa session.
 5. `harnesses.default` (installation) ne sert qu'à initialiser un **nouveau** projet.
@@ -65,7 +68,8 @@ Hermes du coordinateur n'est jamais modifié.
     "default": "hermes-native",
     "on_unavailable": "ask",
     "permission": "workspace-write",
-    "engines": {"claude-code": {"auth_mode": "subscription", "model": "sonnet", "max_turns": 40}}
+    "engines": {"claude-code": {"auth_mode": "subscription", "model": "sonnet", "max_turns": 40},
+                "antigravity": {"permission": "full"}}
   },
   "agents": {"<profil>": {"harness": "claude-code", "harnesses": ["hermes-native", "claude-code"], "permission": "workspace-write"}}
 }

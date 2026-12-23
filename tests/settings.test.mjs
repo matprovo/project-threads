@@ -120,6 +120,18 @@ test('Harnesses: real registry, native always on, default engine only among enab
   await waitFor(()=>assert.ok(b.calls.some(c=>c[1]==='/harnesses/probe'&&c[0]==='POST')));
 });
 
+test('Harnesses: an engine can have its own permission ceiling (Full = no sandbox), back to the global one in one click',async()=>{
+  const b=backend({settings:{harnesses:{enabled:['hermes-native','claude-code']}}});
+  const v=render(React.createElement(mod.SettingsPage,{ctx:b.ctx,page:'harnesses'}));
+  const row=await waitFor(()=>v.getByTestId('ps-engine-permission-claude-code'));
+  assert.match(row.textContent,/Permission for this engine/);
+  fireEvent.click(within(row).getByText('Full'));
+  await waitFor(()=>assert.equal(b.doc().harnesses.engines['claude-code'].permission,'full'));
+  assert.equal(b.doc().harnesses.permission,undefined,'the global ceiling is untouched');
+  fireEvent.click(within(row).getByText('Global'));
+  await waitFor(()=>assert.equal(b.doc().harnesses.engines['claude-code'].permission,undefined));
+});
+
 test('Harnesses: engines installed but not enabled are offered in one click, default engine unchanged',async()=>{
   const reg={contract:1,updated_at:'2026-12-14T02:00:00Z',implemented:['claude-code','codex','hermes-native'],load_errors:{},engines:{
     'claude-code':{installed:true,version:'2.1.337',auth:{state:'ok'},capabilities:{},probed_at:'2026-12-14T02:00:00Z'},
