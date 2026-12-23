@@ -260,6 +260,9 @@ def validate_settings(doc) -> dict:
             _bad('harnesses')
         if 'permission' in h and h['permission'] not in HARNESS_PERMISSIONS:
             _bad('harnesses')
+        if 'claude_binding' in h and h['claude_binding'] not in ('', None) and (
+                not isinstance(h['claude_binding'], str) or not re.fullmatch('[0-9a-f]{64}', h['claude_binding'])):
+            _bad('harnesses')
         engines = h.get('engines', {})
         if not isinstance(engines, dict) or len(engines) > 32 or any(not _ENGINE_ID_RE.fullmatch(str(k)) or not isinstance(v, dict) for k, v in engines.items()):
             _bad('engines')

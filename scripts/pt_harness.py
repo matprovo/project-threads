@@ -130,7 +130,10 @@ def harness_settings(conf) -> dict:
     default = raw.get('default') if isinstance(raw.get('default'), str) and HARNESS_ID.match(raw['default']) else NATIVE
     out = {'enabled': enabled, 'default': default,
            'on_unavailable': raw.get('on_unavailable') if raw.get('on_unavailable') in ON_UNAVAILABLE else 'ask',
-           'permission': _level(raw.get('permission')) or DEFAULT_PERMISSION, 'engines': {}}
+           'permission': _level(raw.get('permission')) or DEFAULT_PERMISSION, 'engines': {},
+           # Not a secret: a digest of the runner's Claude identity, approved once for every project.
+           'claude_binding': raw['claude_binding'] if isinstance(raw.get('claude_binding'), str)
+           and re.fullmatch('[0-9a-f]{64}', raw['claude_binding']) else ''}
     engines = raw.get('engines') if isinstance(raw.get('engines'), dict) else {}
     for hid, opts in list(engines.items())[:16]:
         if HARNESS_ID.match(str(hid)) and isinstance(opts, dict):
@@ -834,6 +837,24 @@ def runner_identity(root):
     return None
 
 
+def host_claude_binding(root) -> str:
+    """The Claude Code account approved once for every project of this installation (settings.json
+    harnesses.claude_binding, set from Settings ▸ Plugins). One sign-in per host: a project without its
+    own binding uses it. Only a 64-hex binding counts; the runner still has to report the same one."""
+    try:
+        conf = json.loads((Path(root) / 'settings.json').read_text(encoding='utf-8'))
+        v = (conf.get('harnesses') or {}).get('claude_binding')
+    except (OSError, ValueError, AttributeError, TypeError):
+        return ''
+    return v if isinstance(v, str) and re.fullmatch('[0-9a-f]{64}', v) else ''
+
+
+def project_claude_binding(project, root) -> str:
+    """A project's own binding, else the installation's (Desktop: projectClaudeBinding)."""
+    own = ((project or {}).get('defaults') or {}).get('claude_binding')
+    return own if isinstance(own, str) and own else host_claude_binding(root)
+
+
 def check_account(harness: str, pdir=None, thread=None):
     """A new thread uses project defaults. An existing thread NEVER inherits a new default."""
     CA = account_module()
@@ -844,7 +865,7 @@ def check_account(harness: str, pdir=None, thread=None):
         try:
             project = json.loads((Path(pdir) / 'project.json').read_text(encoding='utf-8'))
             if thread is None:
-                expected = (project.get('defaults') or {}).get('claude_binding')
+                expected = project_claude_binding(project, Path(pdir).resolve().parent.parent)
             else:
                 rec = (project.get('threads') or {}).get(thread) or {}
                 if rec.get('harness') == harness and rec.get('transport') == 'acp':
