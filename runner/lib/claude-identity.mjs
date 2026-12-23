@@ -44,6 +44,8 @@ export async function resolveClaude(env) {
 
 export function publicIdentity(row) {
   if (row.error) return {error: row.error};
+  // Desktop matches the provider row. Internally keep primary=true for the ACP identity checks.
+  if (row.primary && row.managed_id) return {profile: row.profile, id: row.managed_id, binding: row.binding};
   return {profile: row.profile, id: row.id, binding: row.binding, ...(row.primary ? {primary: true} : {})};
 }
 

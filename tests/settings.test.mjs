@@ -930,7 +930,8 @@ test('engine model and reasoning: catalog from the engine, typed id validated, s
   assert.equal(JSON.stringify(f.project().threads),before,'no existing thread changed');
   // Claude Code: no catalog, typed id checked, levels from its help
   fireEvent.click(v.getAllByRole('radio').find(r=>r.value==='claude-code'));
-  await waitFor(()=>assert.match(v.getByTestId('pe-model-source').textContent,/no model list/));
+  await waitFor(()=>assert.match(v.getByTestId('pe-model-source').textContent,/Suggested Claude/));
+  assert.ok([...v.getByTestId('pe-model-select').options].some(o=>o.value==='claude-opus-5-5'),'suggested Claude models');
   fireEvent.change(v.getByTestId('pe-model-select'),{target:{value:'__custom__'}});
   fireEvent.change(v.getByTestId('pe-model-typed'),{target:{value:'bad id!'}});
   assert.ok(v.getByText(/Model id not valid/));
