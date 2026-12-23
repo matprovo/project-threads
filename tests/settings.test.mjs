@@ -229,6 +229,24 @@ test('Julien shown, runner on the host account: matched on the host profile of t
   assert.equal((await mod.readClaudeConnection(other,{connectionId:'gx10',profile:'julien'})).binding,undefined);
 });
 
+test('turn progress: queued, started, current tool with its duration, stall and slot warnings',()=>{
+  const t0=Date.parse('2026-12-23T04:00:00Z'), iso=ms=>new Date(ms).toISOString();
+  const q=mod.liveProgress({state:'queued',created_at:iso(t0)},[{seq:1,at:iso(t0),kind:'user.message'}],t0+60000);
+  assert.deepEqual(q.steps.map(x=>[x.id,x.status]),[['queued','active']]);
+  assert.equal(q.stalled,false);
+  assert.equal(mod.liveProgress({state:'queued',created_at:iso(t0)},[],t0+5*60000).stalled,true,'still queued after minutes');
+  const slot=mod.liveProgress({state:'queued',created_at:iso(t0),waiting_slot:{engine:'claude-code',max:2,holders:[{project:'p',thread:'a',state:'waiting_approval'}]}},[],t0+5*60000);
+  assert.equal(slot.slot.holders.length,1); assert.equal(slot.stalled,false,'the slot notice explains the wait');
+  const ev=[{seq:1,at:iso(t0),kind:'user.message'},{seq:2,at:iso(t0+1000),kind:'tool',data:{id:'x',title:'Read app.js',status:'completed'}},
+    {seq:3,at:iso(t0+2000),kind:'tool',data:{id:'y',title:'Run tests',status:'in_progress'}}];
+  const r=mod.liveProgress({state:'running',created_at:iso(t0),started_at:iso(t0+500)},ev,t0+60000);
+  assert.deepEqual(r.steps.map(x=>[x.id,x.status]),[['queued','done'],['started','done'],['tool','active']]);
+  assert.equal(r.steps[2].title,'Run tests'); assert.equal(r.tools,1); assert.equal(r.stalled,false);
+  assert.equal(mod.liveProgress({state:'running',started_at:iso(t0)},ev,t0+10*60000).stalled,true,'nothing new for minutes');
+  assert.equal(mod.liveProgress({state:'completed'},ev,t0),null);
+  assert.equal(mod.elapsedText(125*60000),'2 h 5 min');
+});
+
 test('one approval for every project: a project without its own binding uses the host binding',()=>{
   const host='e'.repeat(64), own='f'.repeat(64);
   try {

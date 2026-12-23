@@ -16,7 +16,7 @@ const KICK_DEBOUNCE_MS = 1000, KICK_RETRY_MS = [6000, 15000, 40000];
 // While an external thread starts or runs, project.json is reread this often (the supervisor writes the
 // run, its end and the result there; the Desktop used to see them only at its next own write).
 export const EXTERNAL_POLL_MS = 3000;
-export const VERSION = '0.10.5';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.10.6';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -534,6 +534,13 @@ export const MESSAGES = {
     'live.forwarded': 'Forwarded from project chat', 'live.forwardedMany': '{n} messages forwarded from project chat',
     'live.private': 'Private, only this thread sees it', 'live.privateTag': 'private', 'live.more': 'Show more', 'live.less': 'Show less', 'live.newMessages': 'New messages',
     'live.empty': 'No message yet. Write to {engine} below.', 'live.working': '{engine} is working…',
+    'lp.queued': 'Queued for the runner', 'lp.started': 'Turn started', 'lp.tool': 'Tool: {title}', 'lp.writing': 'Writing the answer',
+    'lp.thinking': 'Thinking', 'lp.working': 'Working', 'lp.approval': 'Waiting for an approval', 'lp.for': 'for {d}',
+    'lp.toolsDone': '{n} tool step(s) done', 'lp.stalled': 'Nothing new for {d}: the turn may be stuck. You can stop this thread and send again.',
+    'lp.stalledQueue': 'Still queued after {d}: the runner has not taken this turn. Check that it is running (Settings ▸ Engine & agents).',
+    'lp.slot': 'Waiting for a free slot: the {max} {engine} slots of this machine are taken by',
+    'lp.holder': '{who}, {state}', 'lp.slotHint': 'Answer their approval, or stop one of them: this turn then starts on its own.',
+    'time.lt1m': 'less than a minute', 'time.min': '{n} min', 'time.h': '{h} h {m} min',
     'live.hint': 'Sent to {engine} right away, in this same session.',
     'live.hintBusy': '{engine} is working: your message waits for the end of this turn, or interrupt it.',
     'live.interruptSend': 'Interrupt and send', 'live.queue': 'Queue', 'live.toBottom': 'Jump to latest messages',
@@ -1730,6 +1737,13 @@ export const MESSAGES = {
     'live.forwarded': 'Transféré depuis le chat du projet', 'live.forwardedMany': '{n} messages transférés depuis le chat du projet',
     'live.private': 'Privé, seul ce fil le voit', 'live.privateTag': 'privé', 'live.more': 'Voir plus', 'live.less': 'Voir moins', 'live.newMessages': 'Nouveaux messages',
     'live.empty': 'Aucun message pour l’instant. Écris à {engine} ci-dessous.', 'live.working': '{engine} travaille…',
+    'lp.queued': 'En file pour le runner', 'lp.started': 'Tour démarré', 'lp.tool': 'Outil : {title}', 'lp.writing': 'Écrit la réponse',
+    'lp.thinking': 'Réfléchit', 'lp.working': 'Travaille', 'lp.approval': 'Attend une approbation', 'lp.for': 'depuis {d}',
+    'lp.toolsDone': '{n} étape(s) d’outil terminée(s)', 'lp.stalled': 'Rien de nouveau depuis {d} : le tour est peut-être bloqué. Tu peux arrêter ce fil et renvoyer.',
+    'lp.stalledQueue': 'Toujours en file après {d} : le runner n’a pas pris ce tour. Vérifie qu’il tourne (Réglages ▸ Moteur et agents).',
+    'lp.slot': 'En attente d’une place libre : les {max} places {engine} de cette machine sont prises par',
+    'lp.holder': '{who}, {state}', 'lp.slotHint': 'Réponds à leur approbation, ou arrête l’un d’eux : ce tour démarrera tout seul.',
+    'time.lt1m': 'moins d’une minute', 'time.min': '{n} min', 'time.h': '{h} h {m} min',
     'live.hint': 'Envoyé tout de suite à {engine}, dans cette même session.',
     'live.hintBusy': '{engine} travaille : ton message attend la fin de ce tour, ou interromps-le.',
     'live.interruptSend': 'Interrompre et envoyer', 'live.queue': 'Mettre en file', 'live.toBottom': 'Aller aux derniers messages',
@@ -8010,6 +8024,61 @@ export function liveRows(runs) {
   }
   return rows;
 }
+// Where the current turn is, from the run record and its own events (no guess): queued -> started ->
+// current tool or step, with how long each has lasted. `stalled` when nothing new arrived for a while.
+export const LIVE_STALL_MS = 3 * 60 * 1000, LIVE_QUEUE_STALL_MS = 2 * 60 * 1000;
+export function liveProgress(run, events, now = Date.now()) {
+  if (!run || !LIVE_BUSY.includes(run.state)) return null;
+  const ms = v => { const n = Date.parse(v || ''); return Number.isFinite(n) ? n : null; };
+  const created = ms(run.created_at), started = ms(run.started_at);
+  const evs = events || [];
+  const last = evs.length ? ms(evs[evs.length - 1].at) : null;
+  const tools = {};
+  for (const e of evs) if (e?.kind === 'tool' && e.data?.id) tools[e.data.id] = {...tools[e.data.id], ...Object.fromEntries(Object.entries(e.data).filter(([, v]) => v != null)), at: tools[e.data.id]?.at || e.at};
+  const done = Object.values(tools).filter(x => x.status === 'completed' || x.status === 'failed').length;
+  const open = Object.values(tools).filter(x => x.status === 'in_progress' || x.status === 'pending').at(-1) || null;
+  const tail = [...evs].reverse().find(e => ['tool', 'message.delta', 'thought.delta', 'plan', 'progress', 'permission.request'].includes(e?.kind));
+  const steps = [{id: 'queued', status: run.state === 'queued' ? 'active' : 'done', at: created}];
+  if (run.state !== 'queued') steps.push({id: 'started', status: run.state === 'starting' ? 'active' : 'done', at: started});
+  if (run.state === 'waiting_approval') steps.push({id: 'approval', status: 'active', at: last});
+  else if (open) steps.push({id: 'tool', status: 'active', at: ms(open.at), title: open.title || open.kind || ''});
+  else if (run.state === 'running') steps.push({id: tail?.kind === 'message.delta' ? 'writing' : tail?.kind === 'thought.delta' ? 'thinking' : 'working', status: 'active', at: last || started});
+  const activity = Math.max(last || 0, started || 0, created || 0) || null;
+  const idle = activity ? now - activity : 0;
+  const stalled = run.state === 'queued' ? idle > LIVE_QUEUE_STALL_MS : run.state !== 'waiting_approval' && idle > LIVE_STALL_MS;
+  const slot = run.state === 'queued' && run.waiting_slot && Array.isArray(run.waiting_slot.holders) ? run.waiting_slot : null;
+  return {steps, tools: done, since: started || created, idle, stalled: stalled && !slot, state: run.state, slot};
+}
+export function elapsedText(msv) {
+  const m = Math.floor(Math.max(0, msv) / 60000);
+  return m < 1 ? t('time.lt1m') : m < 60 ? t('time.min', {n: m}) : t('time.h', {h: Math.floor(m / 60), m: m % 60});
+}
+function slotHolder(p, h) {
+  const here = p?.state?.project?.id === h.project;
+  const rec = here ? p.record?.(h.thread) : null;
+  const who = (rec?.title ? '« ' + rec.title + ' »' : h.thread) + (here ? '' : ' (' + h.project + ')');
+  const state = h.state === 'waiting_approval' ? t('live.waitingApproval') : RUN_STATES.includes(h.state) ? t('ext.st.' + h.state) : h.state;
+  return t('lp.holder', {who, state});
+}
+function LiveProgress({run, events, p}) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => { const id = setInterval(() => setNow(Date.now()), 15000); return () => clearInterval(id); }, []);
+  const g = liveProgress(run, events, now);
+  if (!g) return null;
+  const at = v => v ? ' · ' + t('lp.for', {d: elapsedText(now - v)}) : '';
+  return jsxs('div', {role: 'status', 'data-testid': 'live-progress', style: {...S.caption, ...S.muted, display: 'flex', flexDirection: 'column', gap: 3, margin: '8px 0'}, children: [
+    ...g.steps.map(x => jsxs('div', {'data-step': x.id, 'data-status': x.status, style: {display: 'flex', alignItems: 'center', gap: 6, minWidth: 0}, children: [
+      jsx(Icon, {name: x.status === 'done' ? 'check' : 'loading', spin: x.status === 'active', size: 12}),
+      jsx('span', {style: {...ELLIPSIS, textDecoration: x.status === 'done' ? 'line-through' : 'none'}, children:
+        t('lp.' + x.id, {title: x.title || '', n: g.tools}) + (x.status === 'active' ? at(x.at) : '')})]}, x.id)),
+    g.slot ? jsxs('div', {'data-testid': 'live-slot', role: 'alert', style: {color: 'var(--ui-yellow, var(--ui-text-secondary))', paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 2}, children: [
+      t('lp.slot', {max: g.slot.max, engine: engineLabel(g.slot.engine)}),
+      ...g.slot.holders.map((h, i) => jsx('span', {children: '• ' + slotHolder(p, h)}, i)),
+      g.slot.holders.some(h => h.state === 'waiting_approval') ? t('lp.slotHint') : null]}) : null,
+    g.tools ? jsx('div', {style: {paddingLeft: 18}, children: t('lp.toolsDone', {n: g.tools})}) : null,
+    g.stalled ? jsx('div', {'data-testid': 'live-stalled', role: 'alert', style: {color: 'var(--ui-yellow, var(--ui-text-secondary))', paddingLeft: 18},
+      children: t(g.state === 'queued' ? 'lp.stalledQueue' : 'lp.stalled', {d: elapsedText(g.idle)})}) : null]});
+}
 export function liveMeta(runs) {
   let cost = 0, currency = '', turns = 0;
   for (const {run, events} of runs || []) {
@@ -8196,7 +8265,8 @@ export function LiveThreadView({p, k, onBack, setNotice}) {
     : ['waiting', 'blocked', 'review', 'closed'].includes(bucket) ? t('bucket.' + bucket)
     : bucket === 'running' && !busy ? t('bucket.running')
     : RUN_STATES.includes(state) ? t('ext.st.' + state) : '';
-  const metaText = [engine, current?.model, branch, label,
+  const since = busy ? Date.parse(current.started_at || current.created_at || '') : NaN;
+  const metaText = [engine, current?.model, branch, label, Number.isFinite(since) ? t('lp.for', {d: elapsedText(Date.now() - since)}) : '',
     meta.turns === 1 ? t('live.turn') : meta.turns ? t('live.turns', {n: meta.turns}) : '', meta.cost].filter(Boolean).join(' · ');
   useEffect(() => { ensureTextSelectable(); }, []);
   // Follow new messages only while the reader is at the bottom; reading history stops the follow.
@@ -8226,8 +8296,7 @@ export function LiveThreadView({p, k, onBack, setNotice}) {
         rows.length || readError ? null : jsx('p', {style: {...S.muted, ...S.caption, marginTop: 40, textAlign: 'center'}, children: t('live.empty', {engine})}),
         ...conversationRows(rows).map(row => jsx(LiveRow, {row, speaker: speakerName(rec?.harness), coordinator: p.coordinatorLabel,
           streaming: busy && current.id === row.run, onDecide: decide}, row.key)),
-        busy && state !== 'waiting_approval' ? jsxs('div', {role: 'status', style: {...S.caption, ...S.muted, display: 'flex', alignItems: 'center', gap: 6, margin: '8px 0'},
-          children: [jsx(Icon, {name: 'loading', spin: true, size: 12}), t('live.working', {engine: speakerName(rec?.harness)})]}) : null,
+        busy ? jsx(LiveProgress, {p, run: current, events: data.runs.at(-1)?.events}) : null,
         ...(data.queue || []).map((x, i) => jsxs('div', {'data-testid': 'live-queued', style: {display: 'flex', flexDirection: 'column', alignItems: 'flex-end', margin: '12px 0 4px', opacity: .7}, children: [
           jsx('div', {style: {...S.caption, ...S.muted, marginBottom: 4}, children: x.from === 'person' ? t('ext.queuedYou') : t('ext.queuedCoord')}),
           jsx('div', {style: {...LIVE_BUBBLE, whiteSpace: 'pre-wrap', background: 'transparent', border: '1px dashed var(--ui-stroke-secondary)'}, children: x.task})]}, x.ref || i))]})}),

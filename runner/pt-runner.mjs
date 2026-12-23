@@ -247,8 +247,20 @@ export class Runner {
     try {
       writer.event('user.message', {text: redact(b.user_text || b.prompt, 20000), from: b.from || 'coordinator'});
       writer.save();
+      // All slots of this engine taken: say by whom (project, thread, state), so the window shows
+      // "queued behind X and Y" instead of a turn that seems to work forever.
+      if (sem.n >= sem.max) {
+        const holders = [...this.threads.values()].filter(e => e !== entry && e.harness === b.harness && e.run?.run
+          && ['starting', 'running', 'waiting_approval'].includes(e.run.run.state)).slice(0, 8).map(e => ({
+            project: path.basename(path.dirname(path.dirname(e.run.runPath))), thread: e.run.run.thread || '',
+            state: e.run.run.state, since: e.run.run.started_at || null}));
+        const waiting = {engine: b.harness, max: sem.max, holders, ahead: sem.q.length, at: nowIso()};
+        writer.event('slot.wait', waiting);
+        writer.save({waiting_slot: waiting});
+      }
       await sem.acquire();
       held = true;
+      if (writer.run.waiting_slot) writer.save({waiting_slot: null});
       if (writer.run.cancel_requested) throw new AcpError('canceled', 'stopped before it started');
       writer.save({state: 'starting', started_at: nowIso()});
       this.store.setRunState(writer.run.id, 'starting');
