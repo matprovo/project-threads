@@ -498,6 +498,20 @@ test('thread Kanban: linked native cards read-only by exact id; hidden when the 
   assert.equal(none.length,0);
 });
 
+test('coordinator Kanban: keeps its height above the chat (no shrink, bounded, scrolls, opaque) and hides archived cards',async()=>{
+  const tasks=[{id:'t_8171f55e',title:'Live',status:'todo'},{id:'t_05291fc5',title:'Old',status:'archived'}];
+  const v=render(React.createElement(mod.ThreadKanban,{p:{kanbanCards:async()=>({available:true,tasks})},view:{},project:{},ids:['t_8171f55e','t_05291fc5'],links:{},testid:'coordinator-kanban'}));
+  const box=await v.findByTestId('coordinator-kanban');
+  assert.equal(box.style.flexShrink,'0'); assert.equal(box.style.maxHeight,'40vh'); assert.equal(box.style.overflowY,'auto');
+  assert.ok(box.style.background,'opaque background');
+  assert.ok(box.querySelector('[data-card="t_8171f55e"]')); assert.equal(box.querySelector('[data-card="t_05291fc5"]'),null);
+  cleanup();
+  // only archived cards → nothing rendered
+  const only=render(React.createElement(mod.ThreadKanban,{p:{kanbanCards:async()=>({available:true,tasks:[tasks[1]]})},view:{},project:{},ids:['t_05291fc5'],testid:'coordinator-kanban'}));
+  await new Promise(r=>setTimeout(r,20));
+  assert.equal(only.queryByTestId('coordinator-kanban'),null);
+});
+
 test('thread work: a plain word after "branche" is not a branch unless quoted or branch-shaped',()=>{
   const w=mod.threadWork({},{messages:[{role:'assistant',content:'Sur la branche principale, puis branche `main` et branch: hotfix_2.'}]},{});
   assert.deepEqual(w.branches,['main','hotfix_2']);

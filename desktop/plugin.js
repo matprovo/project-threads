@@ -7054,15 +7054,18 @@ export function ThreadKanban({p, rec, view, project, ids: given, extra, links, o
     const id = setInterval(() => setTick(n => n + 1), KANBAN_REFRESH_MS);
     return () => clearInterval(id);
   }, [active, key]);
-  if (!cards || !cards.length) return null;
-  const elsewhere = !view?.running && cards.some(c => KANBAN_ACTIVE.has(c.status));
-  return jsxs('div', {'data-testid': testid, 'data-selectable-text': 'true', [TEXT_SCOPE]: '', style: {...SELECTABLE, ...S.col, gap: 4, padding: '4px 12px 6px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
+  const shown = cards?.filter(c => c.status !== 'archived');
+  if (!shown?.length) return null;
+  const elsewhere = !view?.running && shown.some(c => KANBAN_ACTIVE.has(c.status));
+  // S.col met minHeight: 0 : quand ProjectOverview s'ouvre, la liste s'écrasait et débordait sur le
+  // Transcript. Taille de contenu (flexShrink: 0), bornée et défilante, sur fond opaque.
+  return jsxs('div', {'data-testid': testid, 'data-selectable-text': 'true', [TEXT_SCOPE]: '', style: {...SELECTABLE, ...S.col, flexShrink: 0, maxHeight: '40vh', overflowY: 'auto', background: 'var(--ui-bg-card, var(--ui-bg-elevated))', gap: 4, padding: '4px 12px 6px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
     jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 6, ...S.small, ...S.muted}, children: [
       jsx(Icon, {name: 'project', size: 12}), jsx('span', {style: {flex: 1}, children: title || t('kb.title')}),
       typeof p?.openKanban === 'function' ? jsx(Ghost, {icon: 'link-external', label: t('kb.open'), title: t('kb.openTitle'), onClick: () => p.openKanban(), children: t('kb.open')}) : null
     ]}),
     elsewhere && !links ? jsx('div', {'data-testid': 'thread-kanban-elsewhere', style: {...S.small, color: 'var(--ui-text-secondary)'}, children: t('kb.elsewhere')}) : null,
-    ...cards.map(c => jsxs('div', {'data-card': c.id, role: 'listitem', style: {display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, ...S.small}, children: [
+    ...shown.map(c => jsxs('div', {'data-card': c.id, role: 'listitem', style: {display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, ...S.small}, children: [
       jsx(Dot, {tone: kanbanTone(c.status), title: kanbanColumn(c.status)}),
       jsx('span', {style: {...MONO, color: 'var(--ui-text-secondary)'}, children: c.id}),
       jsx('span', {title: c.title || '', style: {flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: c.title || ''}),
