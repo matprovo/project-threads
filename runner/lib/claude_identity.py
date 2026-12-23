@@ -19,7 +19,26 @@ def primary(profile, home, owner):
     blocked = {'error': 'claude_account.unavailable'}
     if owner != 'default' or home.resolve() != (Path.home() / '.hermes').resolve():
         return blocked
-    if account_rows(profile.name) or getattr(profile, 'login_dir_env_var', None):
+    rows = account_rows(profile.name)
+    managed_id = None
+    if getattr(profile, 'login_dir_env_var', None):
+        # Only the explicitly enrolled, sole active default CLI directory.
+        from agent.credential_pool import load_pool, STATUS_DEAD, STATUS_EXHAUSTED
+        if (profile.login_dir_env_var != 'CLAUDE_CONFIG_DIR' or len(rows) != 1
+                or rows[0]['state'] != 'active' or not rows[0]['can_sign_in']):
+            return blocked
+        row = load_pool(profile.name).peek()
+        folder = Path.home() / '.claude'
+        pool = sys.modules[type(profile).__module__]._login_pool
+        if (not row or not row.id or row.id != rows[0]['id'] or row.provider != profile.name
+                or row.last_status in (STATUS_DEAD, STATUS_EXHAUSTED)
+                or row.source != pool.SOURCES['config_dir']
+                or (row.extra or {}).get('login_dir') != str(folder)
+                or pool.pool_login(row.access_token) != ('config_dir', str(folder))
+                or folder.resolve() != folder or folder.stat().st_uid != os.getuid()):
+            return blocked
+        managed_id = row.id
+    elif rows:
         return blocked
     # The registered provider, with exactly the same profile selection as setup_status.
     # Legacy DirectSDK has no handoff contract. Refuse unknown or non-primary overrides.
@@ -36,8 +55,13 @@ def primary(profile, home, owner):
     email = (auth.get('email') or '').strip().lower()
     if not ok or not email or not plan or metered or auth.get('authMethod') != 'claude.ai':
         return blocked
-    scope = (profile.name, owner, 'primary', str(home.resolve()))
-    return {'id': 'primary', 'profile': owner, 'binary': binary, 'primary': True,
+    if managed_id:
+        status = pool.login_status(('config_dir', str(folder)), command=[binary], timeout=3)
+        if (not status.get('logged_in') or status.get('metered') or
+                (status.get('email') or '').strip().lower() != email):
+            return blocked
+    scope = (profile.name, owner, managed_id or 'primary', str(home.resolve()))
+    return {'id': 'primary', 'profile': owner, 'binary': binary, 'primary': True, 'managed_id': managed_id,
             'subject': hashlib.sha256(email.encode()).hexdigest(),
             'binding': hashlib.sha256(chr(0).join((*scope, email)).encode()).hexdigest()}
 

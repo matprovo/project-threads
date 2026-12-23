@@ -214,7 +214,7 @@ export class Runner {
         const w = entry.run;
         if (!w) return Promise.resolve({outcome: {outcome: 'cancelled'}});
         return this.broker.request(params, {runId: w.run.id, thread: key, emit: (k, d) => w.event(k, d),
-          consult: requestId => consultDiagnostic({entry, writer: w, root: this.root, env: this.env,
+          consult: (requestId, pending) => consultDiagnostic({pending, entry, writer: w, root: this.root, env: this.env,
             script: path.join(SCRIPTS, 'project-retour.py'), params, requestId}),
           setState: s => { if (!TERMINAL.has(w.run.state)) w.save({state: s}); }});
       }});
@@ -267,7 +267,16 @@ export class Runner {
         }
       }, Math.min(this.watchdogMs, 30000));
       if (writer.run.cancel_requested) await acp.cancel();
-      const res = await acp.prompt(b.prompt);
+      const project = readJson(path.join(projectDir,'project.json'));
+      const guided = b.harness === 'claude-code' && entry.sender === 'coordinator' &&
+        ['development','autonomous'].includes(project?.security?.approvals) &&
+        project.threads?.[b.thread]?.worktree?.path === b.cwd && /^\/[a-zA-Z0-9_./-]+$/.test(b.cwd);
+      const hint = guided ? 'Project permissions: work only in your assigned worktree. Use Read, Edit and Write with absolute paths. ' +
+        'For each local test, lint, build or git check, use a single command prefixed with cd ' + b.cwd +
+        ' && (for example: cd ' + b.cwd + ' && python3 -m unittest discover -s tests). ' +
+        'Avoid shell scripts, temporary files outside the worktree, pipelines and inline interpreters. ' +
+        'If you need an exceptional action ask the coordinator.\n\n' : '';
+      const res = await acp.prompt(hint + b.prompt);
       writer.flush();
       const stop = res?.stopReason;
       const final = (writer.run.last_message_open ? writer.run.last_message : '') || writer.run.last_message || '';

@@ -283,6 +283,61 @@ class AllerRetour(Base):
         self.wait_sent(2)
         self.assertIn('Nouveau rapport.', self.sent()[1]['text'])
 
+    def test_two_delegations_same_chantier_relaunch_once_then_interrupted_turn_is_reported_and_frees_the_thread(self):
+        # Production 2026-12-16: two delegations relaunched the same thread twice in one pass, then the
+        # relaunched turn ended « interrupted » (gateway stop) and the thread stayed active forever.
+        self.answer('rien')
+        self.run_script()                                                  # ledger seeded
+        self.answer('```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Première."}\n```\n'
+                    '```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Seconde."}\n```')
+        self.run_script()
+        self.wait_sent(1)
+        time.sleep(0.2)
+        self.assertEqual([x['text'] for x in self.sent()], ['Première.'], 'one relaunch per thread and pass')
+        rec = self.pj()['threads']['thread-aaaa1111']
+        self.assertEqual([q['task'] for q in rec['pending_followups']], ['Seconde.'], 'the second one waits')
+        self.assertEqual(len(self.pj()['main']['delegated_refs']), 2)
+        self.run_script()
+        time.sleep(0.2)
+        self.assertEqual(len(self.sent()), 1, 'still waiting while the relaunched turn runs')
+        self.turn(self.alice, 'th-1', outcome='interrupted', age=0)
+        self.run_script('--settle', '0')
+        self.wait_sent(2)
+        rep = self.sent()[1]
+        self.assertEqual(rep['argv'][:3], ['chat', '--resume', 'main-1'], 'reported to the coordinator')
+        self.assertIn('status=error', rep['text'])
+        self.assertIn('interrompu', rep['text'])
+        rec = self.pj()['threads']['thread-aaaa1111']
+        self.assertNotIn('report_pending', rec)
+        self.assertEqual(rec['status'], 'error')
+        self.assertFalse(any(x['text'] == 'Première.' for x in self.sent()[1:]), 'never run again automatically')
+        self.run_script('--settle', '0')                                   # thread free: the waiting one goes
+        self.wait_sent(3)
+        self.assertEqual(self.sent()[2]['text'], 'Seconde.')
+        self.assertEqual(self.sent()[2]['argv'][:5], ['-p', 'alice', 'chat', '--resume', 'th-1'])
+
+    def test_interrupted_relaunch_alone_is_reported_once_as_not_run_again(self):
+        self.answer('rien')
+        self.run_script()
+        self.answer('```hermes-delegate\n{"bot":"alice","chantier":"export","task":"Refais."}\n```')
+        self.run_script()
+        self.wait_sent(1)
+        self.turn(self.alice, 'th-1', outcome='interrupted', age=0)
+        self.run_script('--settle', '0')
+        self.wait_sent(2)
+        self.assertRegex(self.sent()[1]['text'], r'^\[THREAD REPORT thread=thread-aaaa1111 bot=alice status=error ')
+        self.run_script('--settle', '0')
+        time.sleep(0.2)
+        self.assertEqual(len(self.sent()), 2, 'reported once, nothing re-run')
+        self.assertEqual(self.pj()['threads']['thread-aaaa1111']['status'], 'error')
+
+    def test_a_stopped_turn_without_relaunch_is_not_reported(self):
+        self.project({'thread-aaaa1111': {'session_id': 'th-1', 'bot': 'alice', 'status': 'active', 'report_pending': True,
+                                          'title': 'Export'}}, chantiers={'export': 'thread-aaaa1111'})
+        self.turn(self.alice, 'th-1', outcome='interrupted')
+        self.run_script()
+        self.assertEqual(self.sent(), [], 'unchanged: only a relaunched turn is reported when interrupted')
+
     def test_limit_new_threads_running_threads_and_recent_answers(self):
         self.answer('rien')
         self.run_script()                                                  # ledger seeded (empty)
