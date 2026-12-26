@@ -10,4 +10,5 @@ node_modules/
 /tests/_plugin_harness.gen.mjs
 /tests/_plugin_settings.gen.mjs
 /tests/_plugin_coordinator.gen.mjs
+/tests/_plugin_parallel.gen.mjs
 /tests/_plugin_sel.gen.mjs

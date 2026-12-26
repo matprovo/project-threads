@@ -271,3 +271,23 @@ test('primary Claude account is verified against the adapter, without passing ho
     CLAUDE_CODE_OAUTH_TOKEN: 'invalid'}, row);
   assert.deepEqual(env, {HOME: '/home/test', CLAUDE_CODE_EXECUTABLE: '/bin/claude', CLAUDE_AGENT_ACP_PROTOCOL: 'v1'});
 });
+
+test('all slots taken: the waiting turn names who holds them, then starts once one is free', async () => {
+  const a = await turn('t-slot-a', 'permission please');
+  const b = await turn('t-slot-b', 'permission please');
+  const ra = await until(() => events(a.runPath).find(e => e.kind === 'permission.request'));
+  const rb = await until(() => events(b.runPath).find(e => e.kind === 'permission.request'));
+  const c = await turn('t-slot-c', 'hello slot');
+  const w = await until(() => events(c.runPath).find(e => e.kind === 'slot.wait'));
+  assert.equal(w.data.max, 2);
+  assert.deepEqual(w.data.holders.map(h => [h.project, h.thread, h.state]).sort(),
+    [['demo', 't-slot-a', 'waiting_approval'], ['demo', 't-slot-b', 'waiting_approval']]);
+  assert.equal(readRun(c.runPath).state, 'queued');
+  assert.equal(readRun(c.runPath).waiting_slot.holders.length, 2);
+  await call(runner.sock, 'POST', '/approvals', {project_dir: pdir, run_id: a.id, request_id: ra.data.request_id, decision: 'allow_once'});
+  const run = await done(c.runPath);
+  assert.equal(run.state, 'completed');
+  assert.equal(run.waiting_slot, null, 'cleared once a slot was taken');
+  await call(runner.sock, 'POST', '/approvals', {project_dir: pdir, run_id: b.id, request_id: rb.data.request_id, decision: 'deny'});
+  await done(a.runPath); await done(b.runPath);
+});

@@ -97,13 +97,17 @@ export class ApprovalBroker {
       const finish = (decision, by) => {
         const p = this.pending.get(requestId);
         if (!p) return false;
+        if (decision === 'allow_always' && by === 'person' && ticket.scope) {
+          if (!ticket.scope.current()) return false;
+          this.store.allow(ctx.thread, ticket.scope.rule);
+        }
         this.pending.delete(requestId);
         clearTimeout(p.timer);
         this.store.decideApproval(logId, decision, by);
         ctx.emit('permission.resolved', {request_id: requestId, tool, input, decision, by});
         if (![...this.pending.values()].some(x => x.runId === ctx.runId)) ctx.setState('running');
         if (decision === 'cancelled') return resolve({outcome: {outcome: 'cancelled'}}), true;
-        const optionId = pick(options, KIND_OF[decision] || 'reject_once');
+        const optionId = pick(options, decision === 'allow_always' && ticket.scope ? 'allow_once' : KIND_OF[decision] || 'reject_once');
         resolve({outcome: optionId ? {outcome: 'selected', optionId} : {outcome: 'cancelled'}});
         return true;
       };
@@ -113,12 +117,22 @@ export class ApprovalBroker {
       this.pending.set(requestId, ticket);
       if (policy !== 'ask' || !ctx.consult || this.pendingFor(ctx.runId).length !== 1) return;
       let review;
-      try { review = ctx.consult(requestId); } catch { return; }
+      const pending = () => this.pending.get(requestId) === ticket && this.pendingFor(ctx.runId).length === 1;
+      pending.rule = (rule, family, current) => {
+        if (!choices.includes('allow_always') || !pending()) return false;
+        ticket.scope = {rule, current};
+        ctx.emit('permission.scope', {request_id: requestId, family});
+        return this.store.isAllowed(ctx.thread, rule);
+      };
+      try { review = ctx.consult(requestId, pending); } catch { return; }
       if (!review) return;
       ctx.emit('permission.consulting', {request_id: requestId});
       Promise.resolve(review).catch(() => false).then(ok => {
         if (this.pending.get(requestId) !== ticket) return; // person, timeout or cancellation won
-        if (ok === true && this.pendingFor(ctx.runId).length === 1) finish('allow_once', 'coordinator');
+        const reviewer = ok === true ? 'coordinator' : ok;
+        if (reviewer === 'mobile_deny') finish('deny', 'mobile');
+        else if (['policy','coordinator','escalation','mobile'].includes(reviewer) && this.pendingFor(ctx.runId).length === 1)
+          finish('allow_once', reviewer);
         else ctx.emit('permission.human', {request_id: requestId});
       });
     });
@@ -129,7 +143,7 @@ export class ApprovalBroker {
     const p = this.pending.get(requestId);
     if (!p) return {ok: false, error: 'unknown_or_answered'};
     if (!p.choices.includes(decision)) return {ok: false, error: 'not_offered'};
-    p.finish(decision, 'person');
+    if (!p.finish(decision, 'person')) return {ok:false,error:'approval_scope_changed'};
     return {ok: true};
   }
 

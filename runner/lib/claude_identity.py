@@ -19,12 +19,30 @@ def primary(profile, home, owner):
     blocked = {'error': 'claude_account.unavailable'}
     if owner != 'default' or home.resolve() != (Path.home() / '.hermes').resolve():
         return blocked
-    # Provider 0.5.5 always declares login_dir_env_var (= it CAN add pooled accounts). That alone is not
-    # a pooled login: refuse only real pool rows, or the login-folder variable actually forced here.
-    # (Before: any 0.5.5 provider closed the single-login path for every bot of the host.)
+    rows = account_rows(profile.name)
+    managed_id = None
+    # Provider 0.5.5+ always declares login_dir_env_var (= it CAN add pooled accounts). That alone is not
+    # a pooled login. Refuse the login-folder variable actually forced here, or pool rows that are not
+    # the sole, explicitly enrolled default CLI folder.
     forced = getattr(profile, 'login_dir_env_var', None)
-    if account_rows(profile.name) or (forced and os.environ.get(forced)):
+    if forced and os.environ.get(forced):
         return blocked
+    if rows:
+        if (forced != 'CLAUDE_CONFIG_DIR' or len(rows) != 1
+                or rows[0].get('state') != 'active' or not rows[0].get('can_sign_in')):
+            return blocked
+        from agent.credential_pool import load_pool, STATUS_DEAD, STATUS_EXHAUSTED
+        row = load_pool(profile.name).peek()
+        folder = Path.home() / '.claude'
+        pool = sys.modules[type(profile).__module__]._login_pool
+        if (not row or not row.id or row.id != rows[0]['id'] or row.provider != profile.name
+                or row.last_status in (STATUS_DEAD, STATUS_EXHAUSTED)
+                or row.source != pool.SOURCES['config_dir']
+                or (row.extra or {}).get('login_dir') != str(folder)
+                or pool.pool_login(row.access_token) != ('config_dir', str(folder))
+                or folder.resolve() != folder or folder.stat().st_uid != os.getuid()):
+            return blocked
+        managed_id = row.id
     # The registered provider, with exactly the same profile selection as setup_status.
     # Legacy DirectSDK has no handoff contract. Refuse unknown or non-primary overrides.
     setup = sys.modules[type(profile).__module__]._directsdk_setup
@@ -40,8 +58,13 @@ def primary(profile, home, owner):
     email = (auth.get('email') or '').strip().lower()
     if not ok or not email or not plan or metered or auth.get('authMethod') != 'claude.ai':
         return blocked
-    scope = (profile.name, owner, 'primary', str(home.resolve()))
-    return {'id': 'primary', 'profile': owner, 'binary': binary, 'primary': True,
+    if managed_id:
+        status = pool.login_status(('config_dir', str(folder)), command=[binary], timeout=3)
+        if (not status.get('logged_in') or status.get('metered') or
+                (status.get('email') or '').strip().lower() != email):
+            return blocked
+    scope = (profile.name, owner, managed_id or 'primary', str(home.resolve()))
+    return {'id': 'primary', 'profile': owner, 'binary': binary, 'primary': True, 'managed_id': managed_id,
             'subject': hashlib.sha256(email.encode()).hexdigest(),
             'binding': hashlib.sha256(chr(0).join((*scope, email)).encode()).hexdigest()}
 

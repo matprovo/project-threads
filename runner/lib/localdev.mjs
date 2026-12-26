@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {execFile} from 'node:child_process';
 import {readJson} from './store.mjs';
-import {diagnosticScope} from './diagnostics.mjs';
+import {diagnosticScope, hostClaudeBinding} from './diagnostics.mjs';
 
 export const MAX_COMMAND = 2000;
 // Kept for the person even when the broker would only "ask".
@@ -71,9 +71,9 @@ export function localRequest(tool, options, cwd) {
 }
 
 /** Same live-turn conditions as the diagnostics delegation, for the coordinator_local choice. */
-export function localScope(project, run, sender) {
+export function localScope(project, run, sender, host = '') {
   if (project?.security?.approvals !== 'coordinator_local') return false;
-  return diagnosticScope({...project, security: {...project.security, approvals: 'coordinator'}}, run, sender);
+  return diagnosticScope({...project, security: {...project.security, approvals: 'coordinator'}}, run, sender, host);
 }
 
 export function consultLocal({entry, writer, root, env, script, params, requestId}) {
@@ -83,7 +83,7 @@ export function consultLocal({entry, writer, root, env, script, params, requestI
   const req = localRequest(params.toolCall, params.options || [], cwd);
   const current = q => entry.run === writer && entry.acp?.mode === 'default'
     && entry.acp.sessionId === writer.run.session_id && params.sessionId === writer.run.session_id
-    && localScope(q, writer.run, entry.sender)
+    && localScope(q, writer.run, entry.sender, hostClaudeBinding(root))
     && q.main.session_id === p.main.session_id && q.main.bot === p.main.bot && q.id === p.id;
   if (!req || !p || !current(p) || dir !== path.join(root, 'projects', path.basename(dir)) || p.id !== path.basename(dir)) return null;
   const question = {kind: req.kind, text: req.text, request: requestId, bot: p.main.bot, session: p.main.session_id};

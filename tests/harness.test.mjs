@@ -594,3 +594,21 @@ test('ACP: restore draft and reading position only in the original scope and ses
     a.v.unmount();assert.equal((await open()).box.value,'');
   } finally {cleanup()}
 });
+
+test('live thread: a queued turn says it waits for a slot and who holds it, not "working"', async () => {
+  const rec={bot:'alice',harness:'claude-code',transport:'acp',status:'active',title:'Reveal',run:'r-000000000009',claude_binding:'e'.repeat(64)};
+  const holders=[{project:'autre',thread:'t-a',state:'waiting_approval'},{project:'autre',thread:'t-b',state:'running'}];
+  const p={record:()=>rec,state:{project:{id:'reveal'}},
+    liveEvents:async()=>({runs:[{run:{id:'r-000000000009',state:'queued',created_at:new Date(Date.now()-90000).toISOString(),
+      waiting_slot:{engine:'claude-code',max:2,holders}},events:[{seq:1,at:new Date().toISOString(),kind:'user.message',data:{text:'GO',from:'coordinator'}}]}],queue:[],thread:null}),
+    liveApprove:async()=>({}),liveSend:async()=>({}),liveInterrupt:async()=>({})};
+  const v=render(React.createElement(mod.LiveThreadView,{p,k:'thread-r',onBack(){},setNotice(){}}));
+  const prog=await waitFor(()=>v.getByTestId('live-progress'));
+  assert.match(prog.textContent,/En file pour le runner/);
+  const slot=v.getByTestId('live-slot');
+  assert.match(slot.textContent,/2 places Claude Code/);
+  assert.match(slot.textContent,/t-a \(autre\), attend ton approbation/);
+  assert.match(slot.textContent,/Réponds à leur approbation/);
+  assert.equal(v.queryByText(/travaille…/),null);
+  cleanup();
+});
