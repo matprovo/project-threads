@@ -233,6 +233,7 @@ test('stuck threads: Clos/En erreur leave « Attend ta réponse », archive one 
   pj.chantiers={'freefall-r1':'e1'};
   pj.threads={
     q:th('Fil question',{review:'awaiting_input'}),
+    b:th('Fil bloqué',{review:'blocked'}),
     c1:th('Fil clos en erreur',{status:'error',review:'resolved'}),
     e1:th('Fil moteur refusé',{session_id:null,status:'error',harness:'claude-code',summary:'Moteur « claude-code » refusé pour ce fil (claude_account.unavailable). Rien n’a été lancé.',chantier:'freefall-r1'}),
     e2:th('Fil en erreur',{session_id:'s-e2',status:'error'}),
@@ -248,6 +249,10 @@ test('stuck threads: Clos/En erreur leave « Attend ta réponse », archive one 
   assert.equal(within(waiting).queryByText('Fil clos en erreur'),null,'a resolved thread never sits in « waiting on you »');
   const failed=v.getByRole('region',{name:'En erreur'});
   assert.ok(within(failed).getByText('Fil moteur refusé'));assert.ok(within(failed).getByText('Fil en erreur'));
+  // « Tout archiver » only on closed / failed / done sections, never on « waiting on you » (waiting + blocked).
+  assert.ok(within(waiting).getByText('Fil bloqué'));
+  assert.equal(within(waiting).queryByTestId('archive-all'),null,'no bulk archive on « Attend ta réponse »');
+  assert.ok(within(failed).getByTestId('archive-all'));
   // The running thread offers no archive; a failed one offers relaunch, resolve, archive.
   const running=v.getByRole('region',{name:'En cours'});
   assert.equal(within(running).queryByTestId('row-actions'),null);
