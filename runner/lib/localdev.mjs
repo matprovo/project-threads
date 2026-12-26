@@ -31,7 +31,7 @@ export const PERSON_ONLY = [
   /AUTORISER|ALLOW ONCE|À LA PERSONNE|ASK USER/i,                            // no reply text in the request
 ];
 
-function realInside(file, root) {
+export function realInside(file, root) {
   let probe = path.resolve(root, file);
   // A new file: check its nearest existing parent (symlinks resolved).
   while (!fs.existsSync(probe)) {
