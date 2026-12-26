@@ -3,6 +3,7 @@
 // A closed list read by a small shell tokenizer. Anything it does not fully understand (`;`, `&&`, `$`,
 // backticks, unquoted globs/braces/backslashes, files written with `>`, heredocs, several lines, unknown
 // option...) returns null = the usual "ask". Nothing here ever refuses a command: it only decides who answers.
+import fs from 'node:fs';
 import path from 'node:path';
 import {realInside} from './localdev.mjs';
 
@@ -30,12 +31,20 @@ function parse(cmd) {
   return stages.every(s => s.length) ? stages : null;
 }
 
-/** Every reading of this argument as a path stays in the folder: `x`, `--opt=x`, `-ox`, `-abox`. */
+/** `.git` itself or anything in it, also through a link: its config may hold a token. */
+function inGitDir(p, cwd) {
+  let real = '';
+  try { real = path.relative(fs.realpathSync(cwd), fs.realpathSync(path.resolve(cwd, p))); } catch { /* no such file */ }
+  return [p, real].some(x => x.split('/').includes('.git'));
+}
+
+/** Every reading of this argument as a path stays in the folder and out of .git: `x`, `--opt=x`, `-ox`, `-abox`. */
 function argInside(arg, cwd) {
+  if (arg === '--exclude-dir=.git') return true;
   const reads = [arg];
   if (arg.startsWith('-')) for (let i = 2; i < arg.length && !arg.startsWith('--'); i++) reads.push(arg.slice(i));
   if (arg.includes('=')) reads.push(arg.slice(arg.indexOf('=') + 1));
-  return reads.every(p => !p.split('/').includes('..') && !p.startsWith('~') && !p.includes('\0') && realInside(p, cwd));
+  return reads.every(p => !p.split('/').includes('..') && !p.startsWith('~') && !p.includes('\0') && realInside(p, cwd) && !inGitDir(p, cwd));
 }
 
 const flags = args => args.filter(a => a.startsWith('-') && a !== '-');
@@ -63,12 +72,18 @@ const GIT = {
   // No --no-verify and no --amend: hooks stay, history is only added to.
   commit: only(/^(-[aqsv]*[mF]?|--all|--quiet|--signoff|--allow-empty|--(message|file)(=[\s\S]*)?|--)$/),
 };
+// A recursive search reads .git/config without naming it when .git is a real directory (plain clone, not a worktree).
+// shortcut: a clone nested deeper than the searched folder is not seen; walk the tree if threads ever hold some.
+const skipsGit = (recursive, args, cwd) => !flags(args).some(a => recursive.test(a)) || args.includes('--exclude-dir=.git')
+  || !['.', ...args].some(a => fs.existsSync(path.resolve(cwd, a, '.git', 'config')));
 const FIND = /^-(name|iname|path|ipath|type|maxdepth|mindepth|size|mtime|mmin|newer|empty|prune|not|a|o|and|or|print|print0)$/;
 const COMMANDS = {
   git: ([sub, ...args]) => Object.hasOwn(GIT, sub ?? '') && GIT[sub](args) && 'git_' + sub.replace('-', '_'),
   ls: any, cat: any, head: any, tail: any,
-  grep: except(/^--de|^-[^-]*R/),                                // -R follows links out of the folder
-  rg: except(/^--(pre|hostname-bin|follow|search-zip)|^-[^-]*[Lz]/), // --pre, --hostname-bin, -z run programs
+  grep: (args, cwd) => except(/^--de|^-[^-]*R/)(args)            // -R follows links out of the folder
+    && skipsGit(/^--(r|di)|^-[^-]*[rd]/, args, cwd),
+  rg: (args, cwd) => except(/^--(pre|hostname-bin|follow|search-zip)|^-[^-]*[Lz]/)(args) // --pre, --hostname-bin, -z run programs
+    && skipsGit(/^--(hidden|unrestricted|glob|iglob)|^-[^-]*[.ug]/, args, cwd),  // a glob also shows hidden files
   find: only(FIND),                                              // no -delete, -exec, -ok, -fprint, -L
   wc: except(/^--f/),                                            // --files0-from
   node: args => args[0] === '--check' ? noFlags(args.slice(1)) && 'node_check'
@@ -90,7 +105,7 @@ export function allowRule(toolCall, cwd) {
   if (!stages) return null;
   const names = stages.map(([name, ...args]) => {
     if (!Object.hasOwn(COMMANDS, name) || !args.every(a => argInside(a, cwd))) return null;
-    const ok = COMMANDS[name](args);
+    const ok = COMMANDS[name](args, cwd);
     return ok === true ? name : ok || null;
   });
   return names.every(Boolean) ? names[0] : null;

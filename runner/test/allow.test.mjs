@@ -68,6 +68,22 @@ test('table: allow, ask, gate, never', () => {
   for (const [policy, list] of [['ask', ASK], ['gate', GATE], ['never', NEVER]]) for (const c of list) assert.equal(classify(cmd(c), cwd).policy, policy, c);
 });
 
+test('.git is never read: named, through a link, or by a recursive search of a plain clone', () => {
+  const clone = path.join(base, 'clone'), policy = (c, dir) => classify(cmd(c), dir).policy;
+  fs.mkdirSync(path.join(clone, '.git'), {recursive: true});
+  fs.mkdirSync(path.join(clone, 'src'));
+  fs.writeFileSync(path.join(clone, '.git', 'config'), 'token');
+  fs.symlinkSync('.git/config', path.join(clone, 'conf'));
+  for (const c of ['cat .git/config', 'ls .git', 'ls ./.git/', 'grep -r token .git', 'find .git -name config', 'wc -l .git/config', 'grep -f.git/config a',
+    'rg --file=.git/config a', 'git diff --no-index a .git/config']) for (const dir of [cwd, clone]) assert.equal(policy(c, dir), 'ask', c);
+  for (const c of ['cat conf', `cat ${clone}/.git/config`, 'grep -r token', 'grep -rn token .', 'grep --recursive token', 'grep -d recurse token .',
+    'grep --directories=recurse token .', 'rg --hidden token', 'rg -. token', 'rg -uu token', "rg -g '*' token", "rg --glob='*' token"]) assert.equal(policy(c, clone), 'ask', c);
+  for (const c of ['grep -rn token --exclude-dir=.git .', 'grep -n token src/a.js', 'rg -n token src', 'cat .gitignore', 'git status', 'git add -A']) assert.equal(policy(c, clone), 'allow', c);
+  assert.equal(policy(`grep -rn ${'a'.repeat(400)} src`, cwd), 'allow', 'a pattern too long for a file name');
+  fs.writeFileSync(path.join(cwd, '.git'), 'gitdir: /x');   // worktree: .git is a file
+  for (const c of ['grep -rn token .', 'rg --hidden token']) assert.equal(policy(c, cwd), 'allow', c);
+});
+
 test('only a Bash command, with the folder known', () => {
   assert.equal(classify(cmd('ls')).policy, 'ask', 'no folder');
   assert.equal(classify(cmd('ls', {kind: 'edit'}), cwd).policy, 'ask');

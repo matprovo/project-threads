@@ -122,7 +122,8 @@ Desktop ──HTTP──> plugin backend ──Unix socket──> runner (pt-run
 - **Safe local commands** are allowed at once, without asking anyone (logged `by: policy`, rule `allow:<name>`):
   `git status|log|diff|show|branch|fetch origin|rev-parse|ls-files|ls-tree|switch -c|checkout -b|add|commit`,
   `ls`, `cat`, `head`, `tail`, `grep`, `rg`, `find`, `wc`, `node --check`, `python3 -m py_compile`, `npm test`,
-  `node --test`, `pytest`, alone or piped into each other. Every path must stay in the thread's folder. `;`, `&&`,
+  `node --test`, `pytest`, alone or piped into each other. Every path must stay in the thread's folder,
+  outside `.git/` (in a plain clone, a recursive `grep` needs `--exclude-dir=.git`). `;`, `&&`,
   `$(`, `>` to a file, unquoted globs, `rm`, `sudo`, `curl`, `wget` or an unknown option = asked as before. Not for a read-only
   thread. Closed list: `runner/lib/allow.mjs`, read after the merge and push/SSH/deploy rules.
 - **Coordinator · local development** (Approvals = `coordinator_local`, Claude Code only): requests
