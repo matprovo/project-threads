@@ -67,6 +67,11 @@ class Antigravity(H.Adapter):
     DENIAL_TEXT = re.compile(r'soft[- ]?denied|auto[- ]?denied|permission denied|denied permission|cannot prompt for|'
                              r'requires? (?:approval|permission)|required the "?\w+"? permission|was denied|'
                              r'not (?:allowed|approved)|to allow (?:it|this)', re.I)
+    # agy 1.6.4 on a host where AppArmor forbids unprivileged user namespaces (GX10, 2026-12-26):
+    # 'warning: --mode auto is not available: AppArmor restricts unprivileged user namespaces (…); continuing in
+    # the default mode.' and, in its own log, 'Terminal sandbox unavailable'. The run then goes on in the
+    # default (request-review) mode, which soft-denies commands in headless mode.
+    DEGRADED_TEXT = re.compile(r'--mode (\S+) is not available[^\n]*|terminal sandbox (?:is )?unavailable[^\n]*', re.I)
     STRIP = ('GEMINI_API_KEY', 'GOOGLE_API_KEY', 'AGY_ADC_AUTH', 'GOOGLE_APPLICATION_CREDENTIALS',
              'GOOGLE_CLOUD_PROJECT', 'GOOGLE_GENAI_USE_VERTEXAI')
 
@@ -259,13 +264,21 @@ class Antigravity(H.Adapter):
         for name in denied:                              # result.denied_actions: [{"action":"command","display_name":"Bash"}]
             if not any(t == name or t.startswith(name + '(') for t in (run.get('denied_tools') or [])):
                 run['denied_tools'] = ((run.get('denied_tools') or []) + [name])[:10]
+        m = self.DEGRADED_TEXT.search((run.get('stderr_head') or '') + '\n' + tail)
+        if m:
+            argv = run.get('argv') or []
+            asked = argv[argv.index('--mode') + 1] if '--mode' in argv and argv.index('--mode') + 1 < len(argv) else None
+            if '--sandbox' in argv:
+                asked = (asked or '?') + ' + --sandbox'
+            run['mode_degraded'] = {'requested': m.group(1) or asked or '?', 'detail': H.redact(m.group(0).strip(), 400)}
         if status == 'CANCELED' or (run.get('cancel_requested') and (status == 'INTERRUPTED' or code in (130, 143, -2, -15))):
             return 'canceled', None
         if status == 'SUCCESS' and code in (0, None):
             if run.get('denials') and not (done.get('result') or run.get('last_message')):
                 # agy stops the turn on an auto-denied tool and still says SUCCESS/exit 0 with an empty
-                # response: that is a blocked turn, never a silent "completed".
-                return 'failed', 'permission_denied'
+                # response: that is a blocked turn, never a silent "completed". When agy said it could not
+                # apply the requested mode (no sandbox on this host), that is the cause to report.
+                return 'failed', 'sandbox' if run.get('mode_degraded') else 'permission_denied'
             return 'completed', None                     # denials (if any) stay visible on the run
         text = ' '.join(filter(None, [done.get('result'), run.get('last_error'), tail]))
         if self.AUTH_TEXT.search(text):

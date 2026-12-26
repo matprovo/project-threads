@@ -23,9 +23,11 @@
       "thread-bbbb2222": {"session_id": "s2", "bot": "bob", "title": "Base de données", "status": "idle", "review": "awaiting_input", "updated_at": "2026-12-13T23:58:00Z"},
       "thread-cccc3333": {"session_id": "s3", "bot": "alice", "title": "Clos", "status": "idle", "review": "resolved", "updated_at": "2026-12-13T23:57:00Z"},
       "thread-dddd4444": {"session_id": "s4", "bot": "bob", "title": "Bloqué", "status": "idle", "review": "blocked", "updated_at": "2026-12-13T23:56:00Z"},
-      "thread-eeee5555": {"session_id": null, "bot": "bob", "title": "Sans session", "status": "creating", "updated_at": "2026-12-13T23:55:00Z"}
+      "thread-eeee5555": {"session_id": null, "bot": "bob", "title": "Sans session", "status": "creating", "updated_at": "2026-12-13T23:55:00Z"},
+      "thread-ffff6666": {"session_id": "s6", "bot": "alice", "title": "En panne", "status": "error", "updated_at": "2026-12-13T23:54:00Z"},
+      "thread-gggg7777": {"session_id": "s7", "bot": "alice", "title": "Archivé", "status": "error", "review": "resolved", "archived": "2026-12-13T23:59:30Z", "updated_at": "2026-12-13T23:53:00Z"}
     },
     "except": "thread-aaaa1111",
-    "fr": "Où en sont les autres fils du projet :\n- Base de données (Bob) · Attend ta réponse\n- Bloqué (Bob) · Bloqué"
+    "fr": "Où en sont les autres fils du projet :\n- Base de données (Bob) · Attend ta réponse\n- Bloqué (Bob) · Bloqué\n- En panne (Alice) · En erreur"
   }
 }

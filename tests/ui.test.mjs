@@ -155,8 +155,17 @@ test('Claude-like journey: cards → project, Agent principal centre, thread rig
   tsess.running=true;
   // steer while running
   fireEvent.change(v.getByRole('textbox',{name:'Consigne pour le tour en cours…'}),{target:{value:'Ajoute trois.'}});
-  fireEvent.click(v.getByRole('button',{name:'Envoyer la consigne'}));
+  fireEvent.click(v.getByRole('button',{name:'Orienter'}));
   await waitFor(()=>assert.ok(f.calls.some(c=>c[1]==='session.steer'&&c[2].text==='Ajoute trois.')));
+  // the three choices on a running native thread: Steer (above), Queue for the next turn, Stop
+  assert.ok(v.getByRole('button',{name:'Arrêter ce fil'}),'Stop stays');
+  await waitFor(()=>assert.equal(v.getByRole('textbox',{name:'Consigne pour le tour en cours…'}).value,''));
+  fireEvent.change(v.getByRole('textbox',{name:'Consigne pour le tour en cours…'}),{target:{value:'Puis relis.'}});
+  fireEvent.click(v.getByTestId('composer-alt'));
+  await waitFor(()=>assert.ok(f.calls.some(c=>c[1]==='prompt.submit'&&c[2].queued===true&&c[2].session_id===tsess.rt&&c[2].text==='Puis relis.')));
+  assert.ok(!f.calls.some(c=>c[1]==='session.steer'&&c[2].text==='Puis relis.'),'queued, not steered');
+  assert.ok(!f.calls.some(c=>c[1]==='session.interrupt'),'the running turn is not stopped');
+  tsess.messages.pop();
   tsess.running=false;tsess.messages.push({role:'assistant',content:'un deux trois'});
   f.emit({type:'message.complete',session_id:tsess.rt,profile:'alice',seq:4,payload:{text:'un deux trois'}});
   await waitFor(()=>assert.equal(JSON.parse(f.files['project.json'].text).threads[key].summary,'un deux trois'));
@@ -206,13 +215,75 @@ test('panel: the 5 Claude Projects states, a blocked thread sits under « Attend
   await waitFor(()=>v.getByText('Fil inactif'));
   const sections=[...v.container.querySelectorAll('section[data-bucket]')].map(x=>x.getAttribute('data-bucket'));
   assert.deepEqual(sections,['waiting','review','running','done','closed']);
-  assert.deepEqual(mod.LIST_GROUPS,['waiting','review','running','done','closed']);
+  assert.deepEqual(mod.LIST_GROUPS,['waiting','error','review','running','done','closed']);
   assert.match(v.getByTestId('project-digest').textContent,/Besoin de toi 3.*En cours 1.*Terminé 1/);
   const waiting=v.getByRole('region',{name:'Attend ta réponse'});
   assert.ok(within(waiting).getByText('Fil bloqué'));assert.ok(within(waiting).getByText('Fil attente'));
   assert.equal(v.queryByText('Fil résolu'),null,'resolved folded by default');
   fireEvent.click(v.getByTestId('closed-toggle'));
   await waitFor(()=>v.getByText('Fil résolu'));
+  v.unmount();pc.dispose();
+});
+
+test('stuck threads: Clos/En erreur leave « Attend ta réponse », archive one or a whole section, restore, ask the coordinator to relaunch',async()=>{
+  const now=new Date().toISOString();
+  const th=(title,o)=>({title,bot:'alice',status:'idle',updated_at:now,summary:title+' résumé',...o});
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const pj=JSON.parse(f.files['project.json'].text);
+  pj.chantiers={'freefall-r1':'e1'};
+  pj.threads={
+    q:th('Fil question',{review:'awaiting_input'}),
+    b:th('Fil bloqué',{review:'blocked'}),
+    c1:th('Fil clos en erreur',{status:'error',review:'resolved'}),
+    e1:th('Fil moteur refusé',{session_id:null,status:'error',harness:'claude-code',summary:'Moteur « claude-code » refusé pour ce fil (claude_account.unavailable). Rien n’a été lancé.',chantier:'freefall-r1'}),
+    e2:th('Fil en erreur',{session_id:'s-e2',status:'error'}),
+    r:th('Fil actif',{status:'active'})};
+  f.files['project.json'].text=JSON.stringify(pj);
+  const pc=mod.createProjects(sdk.host,f.ctx);
+  const v=render(React.createElement(mod.ProjectsPage,{ctx:f.ctx,controller:pc}));
+  fireEvent.click(await waitFor(()=>v.getByRole('button',{name:'Ouvrir Projet d’origine'})));
+  await waitFor(()=>v.getByText('Fil moteur refusé'));
+  const waiting=v.getByRole('region',{name:'Attend ta réponse'});
+  assert.ok(within(waiting).getByText('Fil question'));
+  assert.equal(within(waiting).queryByText('Fil moteur refusé'),null,'a failed thread is not « waiting on you »');
+  assert.equal(within(waiting).queryByText('Fil clos en erreur'),null,'a resolved thread never sits in « waiting on you »');
+  const failed=v.getByRole('region',{name:'En erreur'});
+  assert.ok(within(failed).getByText('Fil moteur refusé'));assert.ok(within(failed).getByText('Fil en erreur'));
+  // « Tout archiver » only on closed / failed / done sections, never on « waiting on you » (waiting + blocked).
+  assert.ok(within(waiting).getByText('Fil bloqué'));
+  assert.equal(within(waiting).queryByTestId('archive-all'),null,'no bulk archive on « Attend ta réponse »');
+  assert.ok(within(failed).getByTestId('archive-all'));
+  // The running thread offers no archive; a failed one offers relaunch, resolve, archive.
+  const running=v.getByRole('region',{name:'En cours'});
+  assert.equal(within(running).queryByTestId('row-actions'),null);
+  const line=within(failed).getByText('Fil moteur refusé').closest('[data-testid="thread-line"]');
+  assert.deepEqual([...line.querySelectorAll('[data-action]')].map(b=>b.getAttribute('data-action')),['retry','resolve','archive']);
+  // Relaunch = a message to the coordinator in the main chat (same chantier, the failure reason), nothing hidden.
+  fireEvent.click(line.querySelector('[data-action="retry"]'));
+  await until(()=>(f.calls.some(c=>c[0]==='default'&&c[1]==='prompt.submit'&&/Relance le fil « Fil moteur refusé » \(chantier : freefall-r1\)/.test(c[2].text)&&/claude_account\.unavailable/.test(c[2].text))));
+  // Archive a whole section: kept in project.json (flag + resolved), sessions untouched, shown folded under « Archivés ».
+  const deletes=f.calls.filter(c=>/delete/i.test(c[1])).length;
+  const sec=b=>v.container.querySelector('section[data-bucket="'+b+'"]');
+  fireEvent.click(within(failed).getByTestId('archive-all'));
+  await until(()=>!sec('error'));
+  const saved=JSON.parse(f.files['project.json'].text).threads;
+  assert.ok(saved.e1.archived&&saved.e2.archived);assert.equal(saved.e1.review,'resolved');assert.equal(saved.e2.session_id,'s-e2');
+  assert.equal(f.calls.filter(c=>/delete/i.test(c[1])).length,deletes,'no Hermes session is deleted');
+  await until(()=>sec('archived'));
+  assert.equal(sec('archived').getAttribute('aria-label'),'Archivés');
+  assert.doesNotMatch(sec('archived').textContent,/Fil en erreur/,'archived folded by default');
+  fireEvent.click(v.getByTestId('archived-toggle'));
+  await until(()=>/Fil en erreur/.test(sec('archived')?.textContent||''));
+  // Restore: back under « Résolus », where it can be reopened.
+  const aline=[...sec('archived').querySelectorAll('[data-testid="thread-line"]')].find(x=>/Fil en erreur/.test(x.textContent));
+  fireEvent.click(aline.querySelector('[data-action="restore"]'));
+  await until(()=>!JSON.parse(f.files['project.json'].text).threads.e2.archived);
+  assert.equal(mod.threadBucket(JSON.parse(f.files['project.json'].text).threads.e2),'closed');
+  // A single running thread cannot be archived.
+  await assert.rejects(()=>pc.archiveThreads(['r'],true),/arrête-le/);
+  // Archived threads leave the coordinator's overview and the gallery counts.
+  assert.doesNotMatch(mod.threadsOverview({a:{session_id:'x',title:'Caché',bot:'alice',status:'error',archived:'2026-01-01'}},''),/Caché/);
+  assert.deepEqual(mod.projectThreadStats({threads:[{status:'error',archived:'x'},{status:'error'}]}).total,1);
   v.unmount();pc.dispose();
 });
 
@@ -440,7 +511,7 @@ test('result badges do not claim a decision is required and status survives reop
   await fresh.setReview(key,'resolved');
   assert.equal(mod.threadBucket(fresh.record(key)), 'closed');
   assert.equal(mod.threadBucket({status:'idle',unread:true}),'done');
-  assert.equal(mod.threadBucket({status:'error',review:'resolved'}),'blocked');
+  assert.equal(mod.threadBucket({status:'error',review:'resolved'}),'closed','a resolution wins over a stale error');
   assert.deepEqual(mod.splitPrompt('[OUT-OF-BAND USER MESSAGE — annotation]\nPour Dana\n[/OUT-OF-BAND USER MESSAGE]'),{body:'Pour Dana',context:false,files:[],via:''});
   fresh.dispose();
 });
@@ -2463,7 +2534,7 @@ const iso = minutesAgo => new Date(Date.now() - minutesAgo * 60000).toISOString(
 test('gallery: projectThreadStats buckets threads like the thread list; sortProjects by activity or name', () => {
   const s = mod.projectThreadStats({threads: [{status: 'active'}, {status: 'creating', unread: true}, {status: 'idle', review: 'awaiting_input'}, {status: 'error'}, {status: 'idle', review: 'ready_review', unread: true}, {status: 'idle'}, null]});
   assert.equal(s.total, 6); assert.equal(s.unread, 2);
-  assert.deepEqual(s.counts, {waiting: 1, blocked: 1, review: 1, running: 2, done: 1, closed: 0});
+  assert.deepEqual(s.counts, {waiting: 1, blocked: 0, error: 1, review: 1, running: 2, done: 1, closed: 0});
   assert.deepEqual(mod.projectThreadStats({}).total, 0);
   const list = [{name: 'beta', updated_at: iso(60)}, {name: 'Alpha', updated_at: iso(5)}, {name: 'gamma'}];
   assert.deepEqual(mod.sortProjects(list).map(e => e.name), ['Alpha', 'beta', 'gamma']);
@@ -2498,7 +2569,7 @@ test('gallery: header with Nouveau projet, rich cards (goal, repo, coordinator, 
   assert.match(crm.textContent, /Actif il y a 2 h/);
   const dev = v.getByRole('button', {name: 'Ouvrir Hermes Dev'});
   assert.match(dev.textContent, /…\/hermes\/agent/);
-  assert.match(dev.textContent, /1 bloqué\b/); assert.doesNotMatch(dev.textContent, /1 bloqués/);
+  assert.match(dev.textContent, /1 en erreur/);
   assert.match(v.getByRole('button', {name: 'Ouvrir Projet d’origine'}).textContent, /Pas encore de description/);
   // Recent activity first; archived hidden; Archived tab offered.
   const order = () => v.getAllByRole('button', {name: /^Ouvrir /}).map(b => b.getAttribute('aria-label'));
@@ -2828,7 +2899,7 @@ test('a finished thread with no activity for a week shows as resolved; a review 
   assert.equal(mod.threadBucket({status: 'idle', updated_at: at(2)}, now), 'done');
   assert.equal(mod.threadBucket({status: 'idle', review: 'ready_review', updated_at: at(30)}, now), 'review');
   assert.equal(mod.threadBucket({status: 'idle', review: 'awaiting_input', updated_at: at(30)}, now), 'waiting');
-  assert.equal(mod.threadBucket({status: 'error', updated_at: at(30)}, now), 'blocked');
+  assert.equal(mod.threadBucket({status: 'error', updated_at: at(30)}, now), 'error');
   assert.equal(mod.threadBucket({status: 'active', updated_at: at(30)}, now), 'running');
 });
 
@@ -3768,4 +3839,62 @@ test('parallel request: external engine never falls back to a native chat or unb
   assert.equal(f.calls.filter(c=>c[1]==='session.create').length,1);
   assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,0);
   p.dispose();
+});
+
+test('steerState: Steer offered only during a turn, ready only when the engine announced steering', () => {
+  assert.equal(mod.steerState({state: 'running', steering: true}, false), null);
+  assert.deepEqual(mod.steerState({state: 'running', steering: true}, true), {ok: true});
+  assert.deepEqual(mod.steerState({state: 'waiting_approval', steering: true}, true), {ok: true});
+  assert.deepEqual(mod.steerState({state: 'running', steering: false}, true), {ok: false, why: 'unsupported'});
+  assert.deepEqual(mod.steerState({state: 'queued'}, true), {ok: false, why: 'starting'});
+  assert.deepEqual(mod.steerState({state: 'running', steering: true, cancel_requested: 'x'}, true), {ok: false, why: 'stopping'});
+});
+
+test('live thread during a turn: Steer joins the running turn, Queue and Interrupt-and-send stay, Stop stays; an engine without steering says so', async () => {
+  const f=fixture(); Object.assign(sdk.host,f.h);
+  const project=JSON.parse(f.files['project.json'].text);
+  const key='thread-0123456789ac';
+  project.threads={[key]:{harness:'codex',transport:'acp',bot:'default',title:'Fil orientable',status:'active',run:'r-000000000001',runs:['r-000000000001'],updated_at:new Date().toISOString()}};
+  f.files['project.json'].text=JSON.stringify(project);
+  let steering=true;
+  const posts=[];
+  const rest=f.ctx.rest;
+  f.ctx.rest=async(path,opts)=>{
+    if(path.endsWith('/threads/'+key+'/events')) return {runs:[{run:{id:'r-000000000001',state:'running',transport:'acp',steering,cancelable:true,started_at:new Date().toISOString()},
+      events:[{seq:1,kind:'user.message',data:{text:'Fais la tâche.',from:'person'}},{seq:2,kind:'user.message',data:{text:'Plus court.',from:'person',steer:true}}]}],queue:[]};
+    if(path.endsWith('/threads/'+key+'/steer')){posts.push(['steer',opts.body]);return {steered:true,run:'r-000000000001'};}
+    if(path.endsWith('/threads/'+key+'/messages')){posts.push(['messages',opts.body]);return {queued:true,position:1};}
+    return rest(path,opts);
+  };
+  const {v}=await openPilot(f);
+  fireEvent.click((await v.findAllByText('Fil orientable'))[0]);
+  const box=await v.findByTestId('live-input');
+  const steer=await waitFor(()=>within(box).getByTestId('live-steer'));
+  assert.equal(steer.textContent,'Orienter');
+  assert.ok(within(box).getByRole('button',{name:'Interrompre et envoyer'}));
+  assert.ok(within(box).getAllByRole('button',{name:'Mettre en file'}).length);
+  assert.ok(v.getByRole('button',{name:'Arrêter ce fil'}),'Stop stays');
+  // the steered message is tagged in the chat
+  await waitFor(()=>assert.ok(v.getByTestId('live-steered')));
+  const input=within(box).getByRole('textbox');
+  fireEvent.change(input,{target:{value:'Concentre-toi sur les tests.'}});
+  fireEvent.click(steer);
+  await waitFor(()=>assert.deepEqual(posts.map(x=>x[0]),['steer']));
+  assert.equal(posts[0][1].text,'Concentre-toi sur les tests.');
+  await waitFor(()=>assert.equal(input.value,''));
+  // Queue: a separate choice, still the /messages route without interrupt
+  fireEvent.change(input,{target:{value:'Ensuite, relis.'}});
+  fireEvent.click(within(box).getAllByRole('button',{name:'Mettre en file'}).at(-1));
+  await waitFor(()=>assert.equal(posts.length,2));
+  assert.deepEqual([posts[1][0],posts[1][1].text,posts[1][1].interrupt],['messages','Ensuite, relis.',false]);
+  // an engine that did not announce steering: the button says why, nothing is sent through it
+  steering=false;
+  await waitFor(()=>assert.ok(v.getByTestId('live-steer-limit')),{timeout:6000});
+  assert.match(v.getByTestId('live-steer-limit').textContent,/Orienter n’est pas disponible/);
+  fireEvent.change(input,{target:{value:'Change de cap.'}});
+  assert.equal(within(box).getByTestId('live-steer').disabled,true);
+  fireEvent.click(within(box).getByTestId('live-steer'));
+  await new Promise(r=>setTimeout(r,50));
+  assert.equal(posts.length,2,'nothing steered, nothing queued behind the person\'s back');
+  v.unmount();
 });

@@ -67,6 +67,19 @@ elif sc == 'denied_empty':
     out({'event': 'result', 'result': {'conversation_id': cid, 'status': 'SUCCESS', 'response': '', 'duration_seconds': 14.1, 'num_turns': 1,
          'usage': {'input_tokens': 30156, 'output_tokens': 823, 'total_tokens': 30979}, 'denied_actions': [{'action': 'command', 'display_name': 'Bash'}]}})
     sys.exit(0)
+elif sc in ('no_userns', 'no_userns_ok'):
+    # agy 1.6.4 on a host with kernel.apparmor_restrict_unprivileged_userns=1 (GX10, 2026-12-26).
+    if '--mode' in args and args[args.index('--mode') + 1] == 'auto':
+        print('warning: --mode auto is not available: AppArmor restricts unprivileged user namespaces '
+              '(kernel.apparmor_restrict_unprivileged_userns = 1; fix: add an AppArmor profile granting userns); continuing in the default mode.', file=sys.stderr)
+    if sc == 'no_userns_ok':
+        result('SUCCESS', 'TEST OBSIDIAN OK')
+    out({'event': 'step_update', 'step_update': {'conversation_id': cid, 'step_index': 3, 'state': 'ERROR', 'step_type': 'tool', 'tool_name': 'run_command',
+         'tool_info': {'error': 'permission check failed for unsandboxed "ps aux": user denied permission to run command. Proceed without performing this action'}}})
+    print('agy: no output produced \u2014 a tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied.', file=sys.stderr)
+    out({'event': 'result', 'result': {'conversation_id': cid, 'status': 'SUCCESS', 'response': '', 'num_turns': 1,
+         'usage': {'input_tokens': 900, 'output_tokens': 40, 'total_tokens': 940}, 'denied_actions': [{'action': 'command', 'display_name': 'Bash'}]}})
+    sys.exit(0)
 elif sc == 'streamed':
     for i, part in enumerate(['Analyse ', 'terminée.']):
         out({'event': 'step_update', 'step_update': {'conversation_id': cid, 'step_index': 1, 'state': 'ACTIVE', 'step_type': 'agent_response', 'text_delta': part}})

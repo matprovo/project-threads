@@ -163,6 +163,28 @@ class Runs(AgyBase):
         self.assertIn('"state": "blocked"', text)
         self.assertIn('blocked', H.result_text(end, 'en'))
 
+    def test_full_mode_refused_by_apparmor_is_reported_as_sandbox_not_permission(self):
+        # GX10 2026-12-26: `--mode auto` asked, agy cannot build its sandbox (AppArmor userns), falls back to the
+        # default mode and auto-denies a command. The report names the real cause, never a bypass.
+        _, end = self.run_once('no_userns', permission='full')
+        self.assertIn('auto', end['argv'])
+        self.assertNotIn('--dangerously-skip-permissions', end['argv'])
+        self.assertEqual((end['state'], end['error']['category']), ('failed', 'sandbox'))
+        self.assertEqual(end['mode_degraded']['requested'], 'auto')
+        self.assertIn('AppArmor', end['mode_degraded']['detail'])
+        text = H.result_text(end)
+        self.assertIn('(bloqué, sandbox)', text)
+        self.assertIn('Changer le modèle ou le plafond n’y fait rien', text)
+        self.assertIn('"state": "blocked"', text)
+        self.assertNotIn('permission_denied', text)
+
+    def test_full_mode_refused_but_no_tool_needed_still_completes_with_a_note(self):
+        _, end = self.run_once('no_userns_ok', permission='full')
+        self.assertEqual(end['state'], 'completed')
+        text = H.result_text(end)
+        self.assertTrue(text.startswith('TEST OBSIDIAN OK'), text)
+        self.assertIn('Mode demandé « auto » non appliqué', text)
+
     def test_streamed_answer_is_kept_when_response_is_empty(self):
         _, end = self.run_once('streamed')
         self.assertEqual(end['state'], 'completed')

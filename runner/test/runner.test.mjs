@@ -291,3 +291,46 @@ test('all slots taken: the waiting turn names who holds them, then starts once o
   await call(runner.sock, 'POST', '/approvals', {project_dir: pdir, run_id: b.id, request_id: rb.data.request_id, decision: 'deny'});
   await done(a.runPath); await done(b.runPath);
 });
+
+test('steer: a message joins the running turn of an engine that announces steering (same turn, no new run)', async () => {
+  const r2root = fs.mkdtempSync(path.join(os.tmpdir(), 'ptr-steer-'));
+  const p2 = path.join(r2root, 'projects', 'demo');
+  fs.mkdirSync(path.join(p2, 'runs'), {recursive: true});
+  const r2 = new Runner({root: r2root, drainCmd: null, env: {
+    PT_RUNNER_ADAPTERS: JSON.stringify({'acp-test': {command: process.execPath, args: [FAKE], env: {FAKE_ACP_STATE: path.join(r2root, 's.json'), FAKE_ACP_STEER: '1'}}}),
+    PT_APPROVAL_TIMEOUT_S: '3', PT_MAX_PER_ENGINE: '2'}});
+  await r2.listen();
+  try {
+    const id = 'r-' + crypto.randomBytes(6).toString('hex'), rp = path.join(p2, 'runs', id + '.json');
+    fs.writeFileSync(rp, JSON.stringify({id, contract: 1, thread: 't-steer', harness: 'acp-test', state: 'starting', transport: 'acp', last_event_seq: 0}));
+    await call(r2.sock, 'POST', '/turns', {run_path: rp, project_dir: p2, thread: 't-steer', harness: 'acp-test', cwd, prompt: 'slow please',
+      permission: 'workspace-write', env: {HOME: os.homedir()}});
+    await until(() => readRun(rp).state === 'running');
+    await sleep(250);
+    assert.equal(readRun(rp).steering, true);
+    const s = await call(r2.sock, 'POST', '/steer', {project_dir: p2, run_id: id, text: 'focus on the tests', ref: 'person-1'});
+    assert.equal(s.status, 200);
+    assert.equal(s.body.outcome, 'injected');
+    const run = await until(() => { const x = readRun(rp); return x.state === 'completed' && x; }, 10000);
+    assert.match(run.result.result, /steered: focus on the tests/);
+    const um = events(rp).filter(e => e.kind === 'user.message');
+    assert.equal(um.length, 2);
+    assert.equal(um[1].data.steer, true);
+    assert.equal(um[1].data.from, 'person');
+    // Turn over: steering refuses (never starts a hidden new turn).
+    const late = await call(r2.sock, 'POST', '/steer', {project_dir: p2, run_id: id, text: 'too late'});
+    assert.equal(late.status, 404);
+  } finally { await r2.close(); }
+});
+
+test('steer: an engine that does not announce steering is refused with the exact reason, the turn goes on', async () => {
+  const first = await turn('t-nosteer', 'slow please');
+  await until(() => readRun(first.runPath).state === 'running');
+  assert.equal(readRun(first.runPath).steering, false);
+  const s = await call(runner.sock, 'POST', '/steer', {project_dir: pdir, run_id: first.id, text: 'change course'});
+  assert.equal(s.status, 409);
+  assert.equal(s.body.error, 'steer.unsupported');
+  assert.ok(!events(first.runPath).some(e => e.kind === 'user.message' && e.data.steer));
+  await call(runner.sock, 'POST', '/cancel', {project_dir: pdir, run_id: first.id});
+  assert.equal((await done(first.runPath)).state, 'canceled');
+});

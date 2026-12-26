@@ -683,8 +683,8 @@ test('thread details: agent, engine, model, state, activity, session, repo, PR a
 });
 
 test('thread states use the Claude Projects vocabulary, waiting on you first',()=>{
-  assert.deepEqual(mod.GROUPS.slice(0,3),['waiting','blocked','review']);
-  assert.deepEqual(mod.GROUPS.map(mod.bucketLabel),['Waiting on you','Blocked','Ready for review','In progress','Idle','Resolved']);
+  assert.deepEqual(mod.GROUPS.slice(0,4),['waiting','blocked','error','review']);
+  assert.deepEqual(mod.GROUPS.map(mod.bucketLabel),['Waiting on you','Blocked','Failed','Ready for review','In progress','Idle','Resolved']);
 });
 
 test('switching profile or connection reloads the settings and refuses a write on the old document',async()=>{
