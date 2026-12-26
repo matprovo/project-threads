@@ -150,6 +150,12 @@ test('agent-facing text follows the language; transcripts read context markers o
   assert.match(sent,/^\[Project context /);assert.match(sent,/You are the project coordinator/);
   assert.match(sent,/Allowed bots: Alice, Bob\./);assert.match(sent,/```hermes-delegate/);
   assert.equal(FRENCH.test(sent),false,'English prompt carries no French');
+  // Split rule: one block per independent piece, no split for simple work, queue past the engine's slots, suggest mode kept.
+  for(const [loc,re] of [['en',/one block per piece in the same reply.*do not split simple work.*same files.*wait their turn.*neither the autonomy policy nor permissions.*hermes-suggest/],
+    ['fr',/un bloc par morceau dans la même réponse.*ne découpe pas un travail simple.*mêmes fichiers.*attendent leur tour.*ni la politique d’autonomie ni les permissions.*hermes-suggest/]]){
+    mod.setLocale(loc);assert.match(mod.t('prompt.coordinator',{bot:'b',roster:'b'}),re,loc);
+  }
+  mod.setLocale('en');
   assert.deepEqual(mod.splitPrompt(sent),{body:'Hello',context:true,files:[],via:''});
   // Messages sent in French before a language switch still display cleanly.
   const fr='[Contexte du projet X — CONTEXT.md]\nctx\n[/Contexte]\n\n[Fichier partagé : a.md]\nA\n[/Fichier]\n\nBonjour';
