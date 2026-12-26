@@ -908,6 +908,12 @@ export const MESSAGES = {
     'thread.resolve': 'Mark resolved',
     'thread.reopen': 'Reopen',
     'thread.resolvedNote': 'Resolved. Writing in this thread reopens it.',
+    'thread.delete': 'Delete thread',
+    'thread.deleteTitle': 'Delete the thread « {name} »?',
+    'thread.deleteHint': 'It leaves this project’s list for good: it is no longer relaunched, reported or reused, and a new task on the same chantier opens a new thread. Nothing is erased: its Hermes conversation, run logs, worktree, commits and uncommitted files stay as they are, and the thread stays recorded in project.json (deleted_threads) so it can be restored by hand.',
+    'thread.deleteConfirm': 'Delete this thread',
+    'thread.deleted': 'Thread « {name} » deleted. Its conversation and files are kept.',
+    'err.threadWorking': 'This thread is working: stop it first, then delete it.',
     'deliv.title': 'Produced by threads',
     'deliv.hint': 'Pull requests, links and files named in each thread’s final answer.',
     'deliv.none': 'Nothing yet. When a thread names a file, a link or a pull request in its final answer, it shows here.',
@@ -2108,6 +2114,12 @@ export const MESSAGES = {
     'thread.resolve': 'Marquer résolu',
     'thread.reopen': 'Rouvrir',
     'thread.resolvedNote': 'Résolu. Écrire dans ce fil le rouvre.',
+    'thread.delete': 'Supprimer le fil',
+    'thread.deleteTitle': 'Supprimer le fil « {name} » ?',
+    'thread.deleteHint': 'Il quitte définitivement la liste du projet : il n’est plus relancé, ne rend plus de rapport et n’est plus réutilisé ; une nouvelle consigne sur le même chantier ouvre un fil neuf. Rien n’est effacé : sa conversation Hermes, les journaux de ses runs, son worktree, ses commits et ses fichiers non commités restent tels quels, et le fil reste inscrit dans project.json (deleted_threads) pour être restauré à la main.',
+    'thread.deleteConfirm': 'Supprimer ce fil',
+    'thread.deleted': 'Fil « {name} » supprimé. Sa conversation et ses fichiers sont conservés.',
+    'err.threadWorking': 'Ce fil travaille : arrête-le d’abord, puis supprime-le.',
     'deliv.title': 'Produit par les fils',
     'deliv.hint': 'Pull requests, liens et fichiers cités dans la réponse finale de chaque fil.',
     'deliv.none': 'Rien pour l’instant. Quand un fil cite un fichier, un lien ou une pull request dans sa réponse finale, il apparaît ici.',
@@ -3749,6 +3761,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
 
   // Pending thread reports, kept in the plugin's storage per project so a reload does not lose them.
   const reportsKey = () => 'reports:' + projectId;
+  let sendingReport = '';                                     // thread whose report drainReports is sending
   let reportsMem = null;
   // The coordinator may reply while this page is closed. Keep only a receipt
   // fingerprint, never another copy of the answer. Match it against the latest
@@ -4807,6 +4820,41 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       await update(p => { const r = key === 'main' ? p.main : p.threads[key]; r.status = v.running ? 'active' : 'idle'; });
       return v;
     }),
+    // « Supprimer le fil » : UN fil choisi par la personne (jamais le coordinateur ; aucun bloc ne l'appelle).
+    // Le fil quitte `threads` pour `deleted_threads` (récupérable à la main) ; son chantier est libéré (une
+    // nouvelle consigne identique ouvre un fil neuf) et sa consigne marquée faite (jamais rejouée). Ni la
+    // session Hermes, ni les runs, ni le worktree ne sont touchés. Refusé tant qu'il travaille.
+    deleteThread: key => guard(key, async () => {
+      if (key === 'main' || !record(key)) throw Error(t('err.threadMissing'));
+      // Supervisor relaunch / creation marks are cleared only after the report: past INFLIGHT_MS they no longer
+      // prove work. A turn really running is caught by the server check below (and its relaunch is recent).
+      const recent = r => Date.now() - Date.parse(r.updated_at || r.created_at || 0) < INFLIGHT_MS;
+      const working = r => (supervisorTurn(r) && recent(r)) || (!!r.run && ['creating', 'active'].includes(r.status)) ||
+        (r.status === 'creating' && !r.session_id && recent(r));
+      const rec = record(key);
+      let running = sendingReport === key;                    // its report is going into the coordinator right now
+      // Server truth for a Hermes session; unreachable gateway + « active » = treated as working.
+      if (!running && rec.session_id && !isExternal(rec)) {
+        try { const v = await refresh(key, false); running = !!(v.running || (v.runtime && h.state.busyBySession?.get?.()?.[v.runtime])); }
+        catch { running = rec.status === 'active'; }
+      }
+      if (running || working(record(key) || rec)) throw Error(t('err.threadWorking'));
+      await update(p => {
+        const r = p.threads?.[key];
+        if (!r) return;
+        if (working(r)) throw Error(t('err.threadWorking'));
+        const slugs = Object.entries(p.chantiers || {}).filter(([, k]) => k === key).map(([slug]) => slug);
+        p.deleted_threads = {...(p.deleted_threads && typeof p.deleted_threads === 'object' ? p.deleted_threads : {}), [key]: {...r, chantier: r.chantier || slugs[0] || '', deleted_at: now()}};
+        delete p.threads[key];
+        for (const slug of slugs) delete p.chantiers[slug];
+        // Only an existing ledger: creating one would stop the first catch-up from seeding (and replay old directives).
+        if (r.ref && Array.isArray(p.main?.delegated_refs)) p.main.delegated_refs = [...new Set([...p.main.delegated_refs, r.ref])].slice(-60);
+        if (r.ref && p.main?.delegations_inflight?.[r.ref]) delete p.main.delegations_inflight[r.ref];
+      });
+      delete state.views[key];
+      saveReports(loadReports().filter(r => r.key !== key));   // no late report from the queue
+      state.reportsPending = loadReports().length;
+    }),
     // Continues, in the same session, the turns a usage limit stopped, once their wait is over. One at a
     // time; nothing while paused, while the turn runs, or when auto-continue is off.
     async resumeLimited(nowMs = Date.now()) {
@@ -4897,6 +4945,9 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         await api.send('main', t('report.clarify'), [], [], {auto: true});
         return 1;
       }
+      // A thread deleted meanwhile (here or by another Desktop) never reports.
+      const gone = r => !record(r.key) && !!state.project.deleted_threads?.[r.key];
+      if (loadReports().some(gone)) saveReports(loadReports().filter(r => !gone(r)));
       const list = loadReports();
       state.reportsPending = list.length;
       const item = list[0];
@@ -4910,8 +4961,10 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       }
       const envelope = wrapThreadReport({...item, relay:state.project?.security?.escalation_bot, chantier: threadTarget(state.project, item.key), overview: threadsOverview(state.project?.threads, item.key)});
       trackReceipt({session: main.stored, size: envelope.length, digest: reportRef(envelope)});
+      sendingReport = item.key;
       try { await api.send('main', envelope, [], [], {auto: true}); }
       catch (e) { state.error = t('err.reportSend', {reason: e.message || e}); emit(); return 0; }
+      finally { sendingReport = ''; }
       saveReports(loadReports().filter(r => !(r.key === item.key && r.at === item.at && r.turn === item.turn)));
       state.reportsPending = loadReports().length;
       emit();
@@ -8971,6 +9024,28 @@ function StopReply({p, main, name, setNotice}) {
   ]});
 }
 
+// « Supprimer le fil » ouvert (natif, externe ou direct), après une confirmation qui le nomme.
+function DeleteThread({p, k, setNotice, onDone}) {
+  const [confirm, setConfirm] = useState(false);
+  const name = p.record(k)?.title || t('row.thread');
+  const go = async () => {
+    setConfirm(false);
+    try { await p.deleteThread(k); onDone(); setNotice(t('thread.deleted', {name})); }
+    catch (e) { setNotice(e.message || String(e)); }
+  };
+  return jsxs('div', {children: [
+    jsx(Ghost, {icon: 'trash', label: t('thread.delete'), disabled: !!p.state.busy[k], onClick: () => setConfirm(true)}),
+    confirm ? jsx(Modal, {title: t('thread.deleteTitle', {name}), height: 'auto', width: 440, onClose: () => setConfirm(false),
+      children: jsxs('div', {style: {...S.col, gap: 12, padding: 16}, children: [
+        t('thread.deleteHint'),
+        jsxs('div', {style: {...S.bar, gap: 8, justifyContent: 'flex-end'}, children: [
+          jsx(Button, {variant: 'outline', onClick: () => setConfirm(false), children: t('cancel')}),
+          jsx(Button, {variant: 'destructive', onClick: go, children: t('thread.deleteConfirm')})
+        ]})
+      ]})}) : null
+  ]});
+}
+
 function ProjectView({ctx, p, onBack}) {
   const [, paint] = useState(0);
   const [panel, setPanel] = useState(() => appearance(ctx).panel);
@@ -9166,6 +9241,7 @@ function ProjectView({ctx, p, onBack}) {
           // « + » = AJOUTER UNE VUE (pas un fil : les fils viennent du coordinateur).
           jsx(Ghost, {icon: 'add', label: t('view.add'), 'aria-expanded': addView, onClick: () => setAddView(v => !v), children: t('view.tab')}),
           jsx('span', {style: {flex: 1}}),
+          open && knownTab === 'threads' ? jsx(DeleteThread, {p, k: open, setNotice, onDone: closeThread}, open) : null,
           open && knownTab === 'threads' ? jsx(Ghost, {icon: fullThread ? 'screen-normal' : 'screen-full',
             label: t(fullThread ? 'page.restoreThread' : 'page.expandThread'), 'aria-pressed': fullThread,
             onClick: () => setExpanded(v => !v)}) : null,
