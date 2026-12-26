@@ -64,6 +64,7 @@ test('every key used by the code exists in the catalogue (static + dynamic keys)
   const used=new Set([...SRC.matchAll(/\bt\('([\w.]+)'/g)].map(m=>m[1]));
   for(const m of SRC.matchAll(/t\(([\w.]+) \? '([\w.]+)' : '([\w.]+)'/g)){used.add(m[2]);used.add(m[3]);}
   for(const g of mod.GROUPS)used.add('bucket.'+g);
+  for(const g of [...mod.GROUPS,'archived'])used.add('next.'+g);   // threadSummary: t('next.' + bucket)
   for(const s of ['creating','active','ready_review','resolved','awaiting_input','idle','uncertain','uncertain_submission','error','interrupted'])used.add('status.'+s);
   assert.ok(used.size>150,'scan found the keys ('+used.size+')');
   for(const k of used)if(!k.endsWith('.'))assert.ok(k in mod.MESSAGES.en,'missing key '+k);   // 'status.' + id: dynamic prefixes, ids added above

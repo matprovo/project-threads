@@ -891,6 +891,8 @@ export const MESSAGES = {
     'next.review': 'Your turn: read the result, then mark it resolved or ask for a change.',
     'next.done': 'Nothing running. Write an instruction below to restart it, or mark it resolved.',
     'next.closed': 'This thread is resolved.',
+    'next.error': 'This thread failed. Retry it, write an instruction below, or mark it resolved.',
+    'next.archived': 'This thread is archived. Restore it from the list to resume it.',
     'deleg.pendingShort': 'instruction waiting for the end of its turn',
     'deleg.handedShort': 'handed off',
     'deleg.followups': '{n} follow-ups',
@@ -2126,6 +2128,8 @@ export const MESSAGES = {
     'next.review': 'À toi : relis le résultat, puis marque-le résolu ou demande une correction.',
     'next.done': 'Rien en cours. Écris une consigne en bas pour le relancer, ou marque-le résolu.',
     'next.closed': 'Ce fil est résolu.',
+    'next.error': 'Ce fil a échoué. Relance-le, écris une consigne en bas, ou marque-le résolu.',
+    'next.archived': 'Ce fil est archivé. Restaure-le depuis la liste pour le reprendre.',
     'deleg.pendingShort': 'consigne en attente de la fin du tour',
     'deleg.handedShort': 'confié',
     'deleg.followups': '{n} relances',
@@ -6998,8 +7002,8 @@ function ThreadList({p, onOpen, view, setNotice}) {
         if (!rows.length) return null;
         const label = group === 'done' && rows.every(([, r]) => r.run_state === 'completed') ? t('overview.done') : bucketLabel(group);
         const folded = !!fold[group] && !q.trim();
-        // « Tout archiver » sur une section (sauf « En cours ») : vide d'un geste les fils clos ou échoués.
-        const bulk = group !== 'running' && canWrite && typeof p.archiveThreads === 'function' && rows.length > 1;
+        // « Tout archiver » seulement sur les sections closes, en erreur ou terminées : jamais sur un fil qui attend la personne, en revue ou en cours.
+        const bulk = ['closed', 'error', 'done'].includes(group) && canWrite && typeof p.archiveThreads === 'function' && rows.length > 1;
         return jsxs('section', {'aria-label': label, 'data-bucket': group, children: [
           jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 4}, children: [
             jsx('button', {type: 'button', ...ND, 'aria-expanded': !folded, 'data-testid': group === 'closed' ? 'closed-toggle' : 'group-toggle', onClick: () => setFold(f => ({...f, [group]: !f[group]})),
