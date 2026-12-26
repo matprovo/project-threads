@@ -6,6 +6,8 @@
 //   "ask: <q>" / "progress: <s>" / "submit: <json>" -> calls the project-threads MCP server it was given
 //   "history?"    -> answers how many prompts this session has seen (proves resume keeps the session)
 //   anything else -> "Echo: <text>" with a plan and an edit (diff)
+// With FAKE_ACP_STEER=1 it announces the steering extension (_meta.steering.supported) and answers
+// `_session/steering`: a message steered into a running "slow" turn is said in that same turn ("steered: <text>").
 // State (sessions, prompt counts) persists in $FAKE_ACP_STATE so a new process can session/load it.
 import fs from 'node:fs';
 import {spawn} from 'node:child_process';
@@ -20,6 +22,8 @@ const MODES = [{id: 'default', name: 'Default'}, {id: 'acceptEdits', name: 'Acce
   {id: 'bypassPermissions', name: 'Bypass permissions'}];
 const START_MODE = process.env.FAKE_ACP_START_MODE || 'acceptEdits';
 const cancelled = new Set();
+const running = new Set();      // sessions with a turn in flight
+const steers = new Map();       // sessionId -> texts steered into the running turn
 const mcp = new Map();          // sessionId -> MCP server config
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -51,7 +55,15 @@ const app = agent()
       sessionCapabilities: process.env.FAKE_ACP_RESUME === '1' ? {resume: {}} : {}},
     agentInfo: {name: 'fake-acp-agent', version: '1.2.3'},
     authMethods: [],
+    ...(process.env.FAKE_ACP_STEER === '1' ? {_meta: {steering: {supported: true}}} : {}),
   }))
+  .onRequest('_session/steering', {parse: p => p}, ({params}) => {
+    const sid = params.sessionId;
+    const text = (params.prompt || []).map(b => b.text || '').join('');
+    if (!running.has(sid)) return {outcome: 'promptRequired', reason: 'noRunningTurn'};
+    steers.set(sid, [...(steers.get(sid) || []), text]);
+    return {outcome: 'injected'};
+  })
   .onRequest('session/new', ({params}) => {
     const sessionId = 'sess-' + Math.random().toString(16).slice(2, 10);
     state.sessions[sessionId] = {prompts: [], mode: START_MODE, cwd: params.cwd};
@@ -108,12 +120,17 @@ const app = agent()
     if (/push/.test(text)) return ask('git push origin threads/x');
     if (/permission/.test(text)) return ask('echo hi');
     if (/slow/.test(text)) {
-      for (let i = 0; i < 30; i++) {
-        if (cancelled.has(sid)) return {stopReason: 'cancelled'};
-        await say(`chunk${i} `);
-        await sleep(100);
-      }
-      return {stopReason: 'end_turn'};
+      running.add(sid);
+      try {
+        for (let i = 0; i < 30; i++) {
+          if (cancelled.has(sid)) return {stopReason: 'cancelled'};
+          for (const st of steers.get(sid) || []) await say(`steered: ${st} `);
+          steers.delete(sid);
+          await say(`chunk${i} `);
+          await sleep(100);
+        }
+        return {stopReason: 'end_turn'};
+      } finally { running.delete(sid); steers.delete(sid); }
     }
     if (/^mode/.test(text)) {
       s.mode = 'bypassPermissions'; save(state);

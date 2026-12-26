@@ -5,13 +5,17 @@
 // sessionCapabilities.resume) else session/load (if agentCapabilities.loadSession; its replayed history is
 // dropped: the chat is drawn from our own journal) -> session/set_mode (forced, then watched) ->
 // session/prompt (resolves with stopReason at the end of the turn) ; session/update notifications stream
-// in between ; session/request_permission is answered by the ApprovalBroker ; session/cancel stops a turn.
+// in between ; session/request_permission is answered by the ApprovalBroker ; session/cancel stops a turn ;
+// _session/steering (extension, only when the engine announces it) adds a message to the running turn.
 import {spawn} from 'node:child_process';
 import {Readable, Writable} from 'node:stream';
 import {client, ndJsonStream, PROTOCOL_VERSION} from '@agentclientprotocol/sdk';
 import {normalizeUpdate, redact} from './normalize.mjs';
 
 export const CLIENT_INFO = {name: 'project-threads', title: 'Project Threads', version: '0.10.0'};
+
+/** ACP steering extension method (claude-agent-acp `v1/steering.js`). */
+export const STEER_METHOD = '_session/steering';
 
 export class AcpError extends Error {
   constructor(category, message) { super(message); this.category = category; }
@@ -93,6 +97,9 @@ export class AcpSession {
   get agentInfo() { return this.init?.agentInfo || null; }
   get canLoad() { return !!this.init?.agentCapabilities?.loadSession; }
   get canResume() { return !!this.init?.agentCapabilities?.sessionCapabilities?.resume; }
+  /** The engine announces the ACP steering extension (`_session/steering`, claude-agent-acp >= 0.11x:
+   * InitializeResponse._meta.steering.supported): a message can join the turn that is running. */
+  get canSteer() { return this.init?._meta?.steering?.supported === true; }
 
   _update(params) {
     if (this.closed || !params || (this.sessionId && params.sessionId !== this.sessionId)) return;
@@ -155,6 +162,17 @@ export class AcpSession {
     return Promise.race([p, this.exited.then(r => {
       throw new AcpError('harness_crash', `engine exited during the turn (${r.code ?? r.sig}): ${redact(this.stderr, 600)}`);
     })]);
+  }
+
+  /** Steer the running turn (ACP extension `_session/steering`): the text joins the turn in flight (Claude
+   * Code takes it in at its next tool boundary, or after an open approval) instead of waiting as a new
+   * prompt. `idleBehavior: promptRequired`: with no turn running, the engine starts nothing and answers
+   * {outcome: 'promptRequired'}, so the caller never gets a hidden new turn. Resolves with {outcome}. */
+  async steer(text) {
+    if (this.closed || !this.sessionId) throw new AcpError('steer_unavailable', 'no open session');
+    if (!this.canSteer) throw new AcpError('steer_unsupported', 'this engine does not announce mid-turn steering');
+    return this.conn.agent.request(STEER_METHOD, {sessionId: this.sessionId, prompt: [{type: 'text', text}],
+      _meta: {steering: {idleBehavior: 'promptRequired'}}});
   }
 
   async cancel() {

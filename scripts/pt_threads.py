@@ -8,6 +8,9 @@ One logic for every writer, under the same flock as the plugin backend and the s
            engine session when the thread is idle; queued (pending_followups) while a turn runs. With
            interrupt=True it goes to the head of the queue and the current turn is cancelled
            (session/cancel): the runner sends it as soon as the turn has stopped.
+  steer()  a message from the person that joins the turn RUNNING now (ACP `_session/steering`, only when
+           the engine announces it). Never queued, never a new turn: refused with the exact reason
+           otherwise (steer.unsupported, steer.idle, ...), so the person picks queue or interrupt.
   drain()  called by the runner at the end of every turn (`pt_threads.py drain --pdir P --thread K`):
            the next queued message, if any. Desktop open or closed, nothing waits for the 2-minute pass.
 
@@ -190,6 +193,38 @@ def send(pdir: Path, key: str, text: str, sender: str = 'person', interrupt: boo
     elif idle_queue:                                      # older messages were waiting (e.g. runner was down)
         out['drain'] = drain(pdir, key, conf)
     return out
+
+
+def steer(pdir: Path, key: str, text: str, ref: str | None = None) -> dict:
+    """The person's instruction joins the turn in progress (no queue, no new turn, no fallback)."""
+    text = str(text or '').strip()
+    if not text:
+        raise ThreadError(422, 'message.empty')
+    if len(text) > TEXT_MAX:
+        raise ThreadError(413, 'message.tooLong')
+    pdir = Path(pdir)
+    try:
+        proj = json.loads((pdir / 'project.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        raise ThreadError(404, 'project.unknown') from None
+    rec = _thread(proj, key)
+    run = _busy(pdir, rec)
+    if not run:
+        raise ThreadError(409, 'steer.idle')
+    if run.get('transport') != 'acp':
+        raise ThreadError(409, 'steer.unsupported')
+    rc = HX.runner_client()
+    try:
+        out = rc.request('POST', '/steer', {'project_dir': str(pdir.resolve()), 'run_id': run['id'], 'text': text,
+                                            'ref': ref or 'p-' + uuid.uuid4().hex[:12], 'from': 'person'},
+                         root=pdir.resolve().parent.parent)
+    except rc.RunnerError as e:
+        if e.status == 404:
+            raise ThreadError(409, 'steer.idle') from None
+        if e.status == 409 and str(e.error).startswith('steer.'):
+            raise ThreadError(409, str(e.error)) from None
+        raise ThreadError(e.status or 503, 'runner.unavailable' if not e.status else str(e.error)) from None
+    return {'steered': True, 'run': run['id'], 'deferred': bool(out.get('deferred'))}
 
 
 def drain(pdir: Path, key: str, conf: dict | None = None) -> dict:
