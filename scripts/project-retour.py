@@ -1244,7 +1244,16 @@ def integration_observe(pid, pj, dry=False):
         HX.cancel(pj.parent, rid)
 
 
-def _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, session_id=None, mandate=None, task=None):
+def _launched_run(pdir, key, ref):
+    """The run already started for this instruction when the supervisor died before writing it in the thread.
+    Never polled, so still 'starting': a settled run of an identical older instruction does not count."""
+    if not ref:
+        return None
+    runs = (HX.load_run(pdir, f.stem) for f in HX.runs_dir(pdir).glob('r-*.json'))
+    return next((r for r in runs if r and r.get('thread') == key and r.get('ref') == ref and r.get('state') == 'starting'), None)
+
+
+def _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, session_id=None, mandate=None, task=None, ref=None):
     allowed = True
     def gate(p):
         nonlocal allowed
@@ -1258,7 +1267,7 @@ def _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, session_id=
         if not allowed:
             # Keep only the task in project.json, never duplicate CONTEXT/MEMORY there.
             held = prompt if session_id else rec.get('integration_task') or ((rec.get('pending_followups') or [{}])[0].get('task')) or prompt
-            rec['integration_pending'] = {'task': held, 'session_id': session_id}
+            rec['integration_pending'] = {'task': held, 'session_id': session_id, 'ref': ref}
             rec['review'] = 'blocked'
         else:
             rec.pop('integration_pending', None)
@@ -1279,7 +1288,7 @@ def _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, session_id=
     # the run waiting minutes, finished, for the next cron pass.
     on_exit = [sys.executable, str(Path(__file__).resolve()), '--once-project', pid, '--wait-lease', str(int(ON_EXIT_WAIT_LEASE))]
     return HX.start(pj.parent, ad, st.get('manifest') or {}, thread=key, bot=rec.get('bot') or '', prompt=prompt, on_exit=on_exit,
-                    cwd=workdir, permission=perm, session_id=session_id, mandate=mandate,
+                    cwd=workdir, permission=perm, session_id=session_id, mandate=mandate, ref=ref,
                     model=rec.get('harness_model'), effort=rec.get('harness_effort'), git=HX.project_git(proj))
 
 
@@ -1341,7 +1350,8 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
         try:
             resolved = None
             prompt = q[0]['task']
-            if rec.get('direct_chat') or held:
+            run = _launched_run(pj.parent, key, q[0].get('ref'))
+            if not run and (rec.get('direct_chat') or held):
                 basis = dict(proj, defaults={**(proj.get('defaults') or {}), 'harness': thread_harness(rec)})
                 resolved = HX.resolve(conf, basis, rec.get('bot') or '', None, HX.availability(conf, data_root()))
                 if resolved['decision'] != 'run' or resolved['harness'] == NATIVE:
@@ -1351,7 +1361,7 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                 if not sid and not rec.get('direct_chat'):
                     name = getattr(HX.adapter(thread_harness(rec), conf), 'label', '') or thread_harness(rec)
                     prompt = T['identity'].format(bot=label(rec.get('bot') or '', conf), engine=name) + prompt
-            run = _ext_start(pid, pj, proj, conf, lang, key, thread_harness(rec), resolved, prompt, session_id=sid, task=q[0]['task'])
+            run = run or _ext_start(pid, pj, proj, conf, lang, key, thread_harness(rec), resolved, prompt, session_id=sid, task=q[0]['task'], ref=q[0].get('ref'))
             if run is None:
                 continue
         except HX.HarnessError as e:
@@ -1434,8 +1444,9 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                     continue
                 sid = (old.get('harness_session') or {}).get('session_id')
                 try:
-                    run = _ext_start(pid, pj, proj, conf, lang, old_key, thread_harness(old), None, d['task'], session_id=sid,
-                                     mandate=d.get('mandate'), task=d['task'])
+                    run = _launched_run(pj.parent, old_key, ref) or _ext_start(
+                        pid, pj, proj, conf, lang, old_key, thread_harness(old), None, d['task'], session_id=sid,
+                        mandate=d.get('mandate'), task=d['task'], ref=ref)
                 except HX.HarnessError as e:
                     log('%s/%s: suite non lancée (%s)' % (pid, old_key, e))
                     write_project(pj, lambda p, r=ref: _finish_delegation(p, r))
@@ -1532,7 +1543,7 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
             write_project(pj, add)                        # recorded BEFORE the process starts
             proj = json.loads(pj.read_text(encoding='utf-8'))
             try:
-                run = _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, mandate=d.get('mandate'), task=d['task'])
+                run = _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, mandate=d.get('mandate'), task=d['task'], ref=ref)
             except HX.HarnessError as e:
                 write_project(pj, lambda p, k=key, m=str(e): p['threads'][k].update(status='error', summary=m[:300],
                                                                                   harness_block={'state': 'harness_unavailable', 'category': 'invalid_request'}))
