@@ -1258,7 +1258,7 @@ def public_run(run: dict, events: list | None = None) -> dict:
     """What the Desktop may show of a run: state, provider session id, result or error, usage. Never argv/env."""
     keys = ('id', 'thread', 'bot', 'harness', 'harness_version', 'session_id', 'resumed', 'permission', 'state', 'model',
             'started_at', 'ended_at', 'updated_at', 'usage', 'denials', 'denied_tools', 'error', 'cancel_requested', 'exit_code',
-            'transport', 'mode', 'progress', 'question', 'submitted', 'last_event_seq')
+            'transport', 'mode', 'steering', 'progress', 'question', 'submitted', 'last_event_seq')
     out = {k: run.get(k) for k in keys if run.get(k) is not None}
     res = run.get('result') or {}
     if res.get('result'):

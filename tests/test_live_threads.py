@@ -72,7 +72,8 @@ class LiveThreads(unittest.TestCase):
         py.chmod(0o755)
         env = dict(os.environ, PT_PYTHON=str(py), PT_APPROVAL_TIMEOUT_S='5',
                    PT_RUNNER_ADAPTERS=json.dumps({ENGINE: {'command': NODE, 'args': [str(FAKE_AGENT)],
-                                                                  'env': {'FAKE_ACP_STATE': str(cls.root / 'fake.json')}}}))
+                                                                  'env': {'FAKE_ACP_STATE': str(cls.root / 'fake.json'),
+                                                                          'FAKE_ACP_STEER': '1'}}}))
         cls.proc = subprocess.Popen([NODE, str(RUNNER)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         wait(lambda: (cls.root / 'runner.sock').exists())
         cls.conf = {'harnesses': {'enabled': ['hermes-native', ENGINE], 'engines': {ENGINE: {'binary': FAKE_CLAUDE}}}}
@@ -166,6 +167,39 @@ class LiveThreads(unittest.TestCase):
         rid = wait(lambda: (lambda r: r['run'] if r.get('run') != slow['run'] else None)(self.rec()))
         self.assertEqual(self.done(rid)['result']['result'], 'prompts in this session: 3')
 
+    def test_steer_joins_the_running_turn_no_queue_no_new_run(self):
+        self.first_turn()
+        slow = PT.send(self.pdir, self.key, 'slow please', 'person')
+        wait(lambda: self.run_of(slow['run'])['state'] == 'running')
+        time.sleep(0.3)
+        out = PT.steer(self.pdir, self.key, 'only the tests', ref='person-s1')
+        self.assertEqual((out['steered'], out['run']), (True, slow['run']))
+        self.assertNotIn('pending_followups', self.rec())        # not queued
+        rs = self.done(slow['run'])
+        self.assertEqual(rs['state'], 'completed')
+        self.assertIn('steered: only the tests', rs['result']['result'])
+        self.assertTrue(rs['steering'])
+        self.assertEqual(self.rec()['run'], slow['run'])            # no new turn
+        evs = [json.loads(l) for l in (H.runs_dir(self.pdir) / (slow['run'] + '.events.jsonl')).read_text().splitlines()]
+        st = [e['data'] for e in evs if e['kind'] == 'user.message' and e['data'].get('steer')]
+        self.assertEqual([(d['text'], d['from']) for d in st], [('only the tests', 'person')])
+        # Idle thread: refused with the exact reason, nothing sent, nothing queued.
+        with self.assertRaises(PT.ThreadError) as e:
+            PT.steer(self.pdir, self.key, 'too late')
+        self.assertEqual((e.exception.status, e.exception.code), (409, 'steer.idle'))
+        self.assertNotIn('pending_followups', self.rec())
+
+    def test_steer_refused_for_a_print_turn(self):
+        run = {'id': 'r-' + os.urandom(6).hex(), 'contract': 1, 'thread': self.key, 'harness': ENGINE, 'state': 'running',
+               'transport': 'print', 'last_event_seq': 0}
+        H.save_run(self.pdir, run)
+        p = self.proj()
+        p['threads'][self.key].update(run=run['id'], runs=[run['id']], status='active')
+        (self.pdir / 'project.json').write_text(json.dumps(p))
+        with self.assertRaises(PT.ThreadError) as e:
+            PT.steer(self.pdir, self.key, 'change course')
+        self.assertEqual(e.exception.code, 'steer.unsupported')
+
     def test_queue_is_bounded_and_needs_a_live_external_thread(self):
         self.first_turn()
         slow = PT.send(self.pdir, self.key, 'slow please', 'person')
@@ -242,6 +276,17 @@ class LiveThreads(unittest.TestCase):
         self.assertEqual(self.done(r['run'])['state'], 'canceled')
         nxt = wait(lambda: (lambda rec: rec['run'] if rec.get('run') != r['run'] else None)(self.rec()))
         self.assertEqual(self.done(nxt)['state'], 'completed')
+        # steer through the backend: joins the running turn
+        r = c.post(base + '/messages', json={'text': 'slow'}).json()
+        wait(lambda: (self.run_of(r['run']) or {}).get('state') == 'running')
+        time.sleep(0.3)
+        s = c.post(base + '/steer', json={'text': 'shorter please'})
+        self.assertEqual(s.status_code, 200, s.text)
+        self.assertEqual(s.json()['run'], r['run'])
+        self.assertIn('steered: shorter please', self.done(r['run'])['result']['result'])
+        idle = c.post(base + '/steer', json={'text': 'again'})
+        self.assertEqual((idle.status_code, idle.json()['detail']), (409, 'steer.idle'))
+        self.assertEqual(c.post(base + '/steer', json={'text': 'x', 'extra': 1}).status_code, 422)
         self.assertEqual(c.post(base + '/messages', json={'text': ''}).status_code, 422)
         self.assertEqual(c.post('/projects/%s/threads/nope/messages' % self.pid, json={'text': 'x'}).status_code, 404)
 

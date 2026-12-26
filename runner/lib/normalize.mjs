@@ -4,7 +4,7 @@
 // own transcript format. Field names follow @agentclientprotocol/sdk 2.15.0, protocol v1 (types.gen.d.ts).
 //
 // Event kinds written by the runner (a superset of scripts/pt_harness.py EVENT_KINDS):
-//   user.message      {text, from}                 a message the person or the coordinator sent
+//   user.message      {text, from, steer?}         a message the person or the coordinator sent (steer: joined the running turn)
 //   message.delta     {text}                       agent text (coalesced by the store)
 //   thought.delta     {text}                       agent reasoning text (coalesced, shown folded)
 //   tool              {id, title, kind, status, input?, diffs?, output?}

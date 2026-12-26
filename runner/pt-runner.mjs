@@ -236,7 +236,8 @@ export class Runner {
     this.store.saveSession(key, {project_dir: path.dirname(path.dirname(writer.runPath)), harness: b.harness, session_id: opened.sessionId,
       cwd: b.cwd, protocol: init.protocolVersion, mode: opened.mode, adapter_version: init.agentInfo?.version || null});
     writer.event('status', {state: sessionId ? 'session.resumed' : 'session.started', session_id: opened.sessionId,
-      engine: init.agentInfo?.name || b.harness, engine_version: init.agentInfo?.version || null, mode: opened.mode});
+      engine: init.agentInfo?.name || b.harness, engine_version: init.agentInfo?.version || null, mode: opened.mode,
+      steering: acp.canSteer});
     return acp;
   }
 
@@ -275,7 +276,7 @@ export class Runner {
       if (identity?.primary && !await samePrimary(acp, identity)) throw new AcpError('auth', 'claude_account.mismatch');
       // Session id saved from the first event on (never --continue / --last).
       writer.save({state: 'running', session_id: acp.sessionId, harness_version: acp.agentInfo?.version || writer.run.harness_version,
-        mode: acp.mode});
+        mode: acp.mode, steering: acp.canSteer});
       this.store.setRunState(writer.run.id, 'running');
       watchdog = setInterval(() => {
         if (Date.now() - last > this.watchdogMs && !this.broker.pendingFor(writer.run.id).length) {
@@ -357,6 +358,32 @@ export class Runner {
     return {status: 200, body: {run_id: t.run.run.id, cancel: 'requested'}};
   }
 
+  /** Steer: the person's message joins the turn that is running (ACP `_session/steering`), never a new
+   * turn and never a silent fallback. Refused (409) when the engine does not announce steering, when the
+   * session is not open yet, or when the turn already ended; the caller then offers queue or interrupt. */
+  async steer(b) {
+    if (!RUN_ID.test(String(b.run_id || ''))) throw httpError(422, 'invalid run id');
+    const text = String(b.text || '').trim();
+    if (!text) throw httpError(422, 'empty text');
+    if (text.length > 20000) throw httpError(413, 'text too long');
+    const t = this.findRun(b);
+    if (!t) return {status: 404, body: {error: 'not_running'}};
+    const w = t.run;
+    if (w.run.cancel_requested) return {status: 409, body: {error: 'steer.stopping'}};
+    if (!['running', 'waiting_approval'].includes(w.run.state) || !t.acp || t.acp.closed) return {status: 409, body: {error: 'steer.notStarted'}};
+    if (!t.acp.canSteer) return {status: 409, body: {error: 'steer.unsupported'}};
+    let res;
+    try { res = await t.acp.steer(text); }
+    catch (e) { return {status: 502, body: {error: 'steer.failed', detail: redact(e.message, 300)}}; }
+    if (res?.outcome !== 'injected') return {status: 409, body: {error: 'steer.noTurn', outcome: res?.outcome || null}};
+    // An open approval: Claude Code keeps the message until that cycle ends (priority "later").
+    const deferred = this.broker.pendingFor(w.run.id).length > 0;
+    w.event('user.message', {text: redact(text, 20000), from: b.from === 'coordinator' ? 'coordinator' : 'person', steer: true,
+      ...(b.ref ? {ref: String(b.ref).slice(0, 64)} : {}), ...(deferred ? {after_approval: true} : {})});
+    w.save();
+    return {status: 200, body: {run_id: w.run.id, outcome: 'injected', deferred}};
+  }
+
   approve(b) {
     if (!RUN_ID.test(String(b.run_id || ''))) throw httpError(422, 'invalid run id');
     const t = this.findRun(b);
@@ -410,6 +437,7 @@ export class Runner {
     switch (url.pathname) {
       case '/turns': return this.startTurn(b);
       case '/cancel': return this.cancel(b);
+      case '/steer': return this.steer(b);
       case '/approvals': return this.approve(b);
       case '/mcp': return this.mcp(b);
       default: return {status: 404, body: {error: 'not found'}};
