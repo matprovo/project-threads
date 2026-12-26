@@ -67,6 +67,11 @@ jobs:
           HERMES_DESKTOP_PACKAGE_JSON: ${{ runner.temp }}/deps/package.json
         run: node --test --test-timeout=60000 tests/coordinator.test.mjs
 
+      - name: Coordinateur, fils simultanés (Desktop)
+        env:
+          HERMES_DESKTOP_PACKAGE_JSON: ${{ runner.temp }}/deps/package.json
+        run: node --test --test-timeout=60000 tests/coordinator-parallel.test.mjs
+
       - name: Mandats (Desktop)
         env:
           HERMES_DESKTOP_PACKAGE_JSON: ${{ runner.temp }}/deps/package.json
