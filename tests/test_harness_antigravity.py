@@ -149,6 +149,32 @@ class Runs(AgyBase):
         self.assertEqual(end['state'], 'completed')
         self.assertEqual(end.get('denials'), 1, 'a soft-denied action never hides behind exit 0')
 
+    def test_auto_denied_empty_turn_is_blocked_not_completed(self):
+        # agy 1.6.2: SUCCESS / exit 0 / empty response after an auto-denied shell command (FreeFall, GX10).
+        _, end = self.run_once('denied_empty')
+        self.assertEqual((end['state'], end['error']['category']), ('failed', 'permission_denied'))
+        self.assertGreaterEqual(end['denials'], 1)
+        self.assertIn('Bash', end['denied_tools'])
+        self.assertTrue(any(t.startswith('run_command(git clone') for t in end['denied_tools']), end['denied_tools'])
+        text = H.result_text(end)
+        self.assertNotIn('Terminé sans texte de résultat', text)
+        self.assertIn('permission_denied', text)
+        self.assertIn('Permission « full »', text)
+        self.assertIn('"state": "blocked"', text)
+        self.assertIn('blocked', H.result_text(end, 'en'))
+
+    def test_streamed_answer_is_kept_when_response_is_empty(self):
+        _, end = self.run_once('streamed')
+        self.assertEqual(end['state'], 'completed')
+        self.assertEqual(H.result_text(end), 'Analyse terminée.')
+
+    def test_empty_answer_says_why(self):
+        _, end = self.run_once('empty')
+        self.assertEqual(end['state'], 'completed')
+        text = H.result_text(end)
+        self.assertTrue(text.startswith('Terminé sans texte de résultat : le moteur n’a renvoyé aucune réponse'), text)
+        self.assertIn('7 jetons produits', text)
+
     def test_limit_auth_model_crash(self):
         _, end = self.run_once('limit')
         self.assertEqual((end['state'], end['error']['category']), ('blocked_quota', 'quota'))

@@ -214,7 +214,7 @@ export class Runner {
       onPermission: params => {
         const w = entry.run;
         if (!w) return Promise.resolve({outcome: {outcome: 'cancelled'}});
-        return this.broker.request(params, {runId: w.run.id, thread: key, emit: (k, d) => w.event(k, d),
+        return this.broker.request(params, {runId: w.run.id, thread: key, emit: (k, d) => w.event(k, d), permission: w.run.permission, cwd: b.cwd,
           consult: (requestId, pending) => {
             const a = {pending, entry, writer: w, root: this.root, env: this.env, script: path.join(SCRIPTS, 'project-retour.py'), params, requestId};
             return consultDiagnostic(a) || consultLocal(a);

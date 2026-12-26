@@ -9,7 +9,10 @@ auth.json.
 Folder guard: Codex loads a project's own configuration and MCP servers only for TRUSTED projects;
 this adapter never passes --trust. Sandbox chosen before the run (no human can approve a background
 turn): read-only → `--sandbox read-only`, workspace-write → `--sandbox workspace-write` (network off by
-default). `danger-full-access` and the approval bypass are never used: the 'full' level is not offered.
+default). The 'full' level (`--sandbox danger-full-access`: commands outside the sandbox, network on) is
+offered ONLY when the person chose it for this engine (settings.json harnesses.engines.codex.permission =
+'full', Settings ▸ Engines): a global or project ceiling alone never opens it. The approval bypass flag is
+never used (`codex exec` does not ask anyway: what the sandbox refuses fails, nobody is prompted).
 """
 from __future__ import annotations
 
@@ -60,7 +63,11 @@ class Codex(H.Adapter):
     INSTALL = ('npm install -g @openai/codex', 'https://github.com/openai/codex')
     LOGIN = 'codex login'
     MIN_VERSION = (0, 30, 0)
-    SANDBOX = {'read-only': 'read-only', 'workspace-write': 'workspace-write'}
+    SANDBOX = {'read-only': 'read-only', 'workspace-write': 'workspace-write', 'full': 'danger-full-access'}
+
+    def full_allowed(self) -> bool:
+        """'full' only when chosen for THIS engine (Settings ▸ Engines ▸ Codex ▸ Complet)."""
+        return self.options.get('permission') == 'full'
     FLAGS = ('--json', '--sandbox', '--skip-git-repo-check', '--model', '--output-schema', '--cd', '--ignore-rules', '--config')
     AUTH_TEXT = re.compile(r'not logged in|unauthori[sz]ed|\b401\b|please (?:run )?.?codex login|login required|token (?:has )?expired', re.I)
 
@@ -130,8 +137,10 @@ class Codex(H.Adapter):
             'session.fork': False, 'turn.cancel': 'signal' if ok else 'none',   # SIGINT in exec: behaviour not documented
             'turn.steer': False, 'result.schema': '--output-schema' in flags, 'approvals.delegated': False,
             'approvals.denials_reported': False,
-            'permission.levels': ['read-only', 'workspace-write'] if ok else [],
-            'network.restrict': 'full' if ok else 'unknown',   # workspace-write sandbox: network off by default
+            'permission.levels': (['read-only', 'workspace-write'] + (['full'] if self.full_allowed() else [])) if ok else [],
+            # workspace-write sandbox: network off by default ; with 'full' chosen for Codex the sandbox is off,
+            # so a project that requires "no network" is told this engine cannot enforce it.
+            'network.restrict': ('none' if self.full_allowed() else 'full') if ok else 'unknown',
             'model.local': False, 'models.list': False, 'models.select': '--model' in flags,
             'usage.cost': False, 'usage.quota': False, 'worktree.native': False,
             'guard.project_config': ok,                       # project config only for trusted projects; never --trust
@@ -167,8 +176,8 @@ class Codex(H.Adapter):
         b = ((manifest or {}).get('detected') or {}).get('binary') or self.binary()
         if not caps.get('run.headless'):
             raise H.HarnessError('harness_unavailable', caps.get('unsupported') or 'Codex cannot run headless here')
-        if permission not in self.SANDBOX:
-            raise H.HarnessError('invalid_request', 'Codex runs only read-only or workspace-write here')
+        if permission not in self.SANDBOX or (permission == 'full' and not self.full_allowed()):
+            raise H.HarnessError('invalid_request', 'Codex runs at full only when Full is chosen for Codex in Settings ▸ Engines')
         argv = [b, 'exec', '--json', '--sandbox', self.SANDBOX[permission], '--skip-git-repo-check']
         m = model or self.options.get('model')
         if m and H.MODEL_RE.match(m):
