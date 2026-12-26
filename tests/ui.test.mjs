@@ -2902,6 +2902,8 @@ test('supprimer le fil : confirmation qui le nomme, Annuler ne change rien, réc
   assert.equal(saved.deleted_threads[key].review, 'blocked');
   assert.ok(saved.deleted_threads[key].deleted_at);
   assert.deepEqual(saved.chantiers, {}, 'chantier freed');
+  assert.equal(saved.deleted_threads[key].chantier, 'export', 'its chantier is kept in the deleted entry');
+  assert.equal(pc.state.views[key], undefined, 'its view is dropped');
   assert.ok(f.sessions[sid], 'the Hermes conversation is untouched');
   assert.deepEqual(f.calls.slice(before).filter(c => c[0] !== 'rest' && !['session.resume'].includes(c[1])), [], 'no gateway call deletes, stops or writes');
   // Relecture de la même consigne : jamais rejouée
@@ -2955,6 +2957,112 @@ test('supprimer le fil : en erreur, en attente, externe coincé oui ; en cours, 
   f.sessions[p.record(busy).session_id].running = false;
   await p.deleteThread(busy);
   assert.ok(JSON.parse(f.files['project.json'].text).deleted_threads[busy]);
+  p.dispose();
+});
+
+// Writes records straight into the fixture's project.json (another writer), then rereads it.
+async function seedThreads(f, p, edit) {
+  const cur = JSON.parse(f.files['project.json'].text);
+  edit(cur);
+  f.files['project.json'] = {name: 'project.json', text: JSON.stringify(cur), sha256: 'seed-' + Math.random()};
+  await p.rereadContext();
+}
+
+test('supprimer le fil : une relance du superviseur ancienne ne bloque plus, une récente oui', async () => {
+  const f = fixture(); Object.assign(sdk.host, f.h);
+  let n = 0; const p = mod.createProjects(sdk.host, f.ctx, () => 'rlkey-0000' + (++n));
+  await p.load();
+  const old = await p.newThread('alice', 'Relance ancienne', '', []);
+  const fresh = await p.newThread('alice', 'Relance récente', '', []);
+  const legacy = await p.newThread('alice', 'Relance ancienne (relaunched_at)', '', []);
+  await seedThreads(f, p, cur => {
+    Object.assign(cur.threads[old], {status: 'error', relaunch_seq: 3, updated_at: '2026-01-01T00:00:00Z'});
+    Object.assign(cur.threads[fresh], {status: 'error', relaunch_seq: 3, updated_at: new Date().toISOString()});
+    Object.assign(cur.threads[legacy], {status: 'error', relaunched_at: 1700000000, updated_at: '2026-01-01T00:00:00Z'});
+  });
+  await assert.rejects(p.deleteThread(fresh), {message: /travaille/});
+  await p.deleteThread(old);
+  await p.deleteThread(legacy);
+  const saved = JSON.parse(f.files['project.json'].text);
+  assert.deepEqual(Object.keys(saved.deleted_threads).sort(), [old, legacy].sort());
+  assert.ok(saved.threads[fresh]);
+  // The session really running stays refused, however old the mark.
+  f.sessions[p.record(fresh).session_id].running = true;
+  await seedThreads(f, p, cur => { cur.threads[fresh].updated_at = '2026-01-01T00:00:00Z'; });
+  await assert.rejects(p.deleteThread(fresh), {message: /travaille/});
+  p.dispose();
+});
+
+test('supprimer le fil : son rapport en file ne part jamais, même supprimé par un autre Desktop ; refus pendant l’envoi', async () => {
+  const f = fixture(); Object.assign(sdk.host, f.h);
+  const data = new Map();
+  f.ctx.storage = {get: (k, d) => data.has(k) ? structuredClone(data.get(k)) : d, set: (k, v) => data.set(k, structuredClone(v))};
+  let n = 0; const make = () => mod.createProjects(sdk.host, f.ctx, () => 'rpkey-0000' + (++n));
+  const seed = make(); await seed.load();
+  const a = await seed.newThread('alice', 'Rapport A', '', []);
+  const b = await seed.newThread('alice', 'Rapport B', '', []);
+  const c = await seed.newThread('alice', 'Rapport C', '', []);
+  seed.dispose();
+  const entry = k => ({key: k, bot: 'alice', title: k, status: 'done', text: 'Résultat de ' + k, at: 't-' + k});
+  data.set('reports:test', [entry(a), entry(b)]);
+  const p = make(); await p.load(); await p.openMain();
+  await p.deleteThread(a);
+  assert.deepEqual(data.get('reports:test').map(r => r.key), [b], 'purged from the queue');
+  assert.equal(p.state.reportsPending, 1);
+  // Another Desktop deleted b: this one only sees it in deleted_threads.
+  await seedThreads(f, p, cur => { cur.deleted_threads = {...cur.deleted_threads, [b]: cur.threads[b]}; delete cur.threads[b]; });
+  await p.drainReports();
+  const main = f.sessions[p.record('main').session_id];
+  assert.equal(main.messages.filter(m => String(m.content).includes('[THREAD REPORT')).length, 0, 'no late report');
+  assert.deepEqual(data.get('reports:test'), []);
+  // A report being sent right now: its thread cannot be deleted until the send ends.
+  data.set('reports:test', [entry(c)]);
+  const q = make(); await q.load(); await q.openMain();
+  let release; const gate = new Promise(r => { release = r; });
+  const request = sdk.host.requestProfile;
+  sdk.host.requestProfile = async (r, m, prm) => { if (m === 'prompt.submit') await gate; return request(r, m, prm); };
+  try {
+    const sending = q.drainReports();
+    await until(() => q.state.busy.main);
+    await assert.rejects(q.deleteThread(c), {message: /travaille/});
+    release(); await sending;
+  } finally { sdk.host.requestProfile = request; }
+  assert.ok(JSON.parse(f.files['project.json'].text).threads[c], 'still listed');
+  await q.deleteThread(c);
+  p.dispose(); q.dispose();
+});
+
+test('supprimer le fil : re-contrôle dans l’écriture, réservation de consigne purgée', async () => {
+  const f = fixture(); Object.assign(sdk.host, f.h);
+  const p = mod.createProjects(sdk.host, f.ctx, () => 'rckey-00001');
+  await p.load();
+  const until2 = new Date(Date.now() + 600000).toISOString();
+  await seedThreads(f, p, cur => {
+    cur.threads = {...(cur.threads || {}),
+      'thread-ext-race-0001': {session_id: null, bot: 'default', harness: 'codex', status: 'error', title: 'Course', updated_at: '2026-01-01T00:00:00Z'},
+      'thread-ext-infl-0001': {session_id: null, bot: 'default', harness: 'codex', status: 'error', title: 'Réservée', ref: 'r-x', updated_at: '2026-01-01T00:00:00Z'}};
+    cur.main = {...(cur.main || {}), delegated_refs: [], delegations_inflight: {'r-x': {by: 'desktop:a', until: until2}, 'r-y': {by: 'desktop:a', until: until2}}};
+  });
+  // The supervisor starts a run between the check and the write: the reread record is refused.
+  const rest = f.ctx.rest; let raced = false;
+  f.ctx.rest = async (path, o) => {
+    if (o?.method === 'PUT' && path.endsWith('/project.json') && !raced) {
+      raced = true;
+      const cur = JSON.parse(f.files['project.json'].text);
+      Object.assign(cur.threads['thread-ext-race-0001'], {status: 'active', run: 'run-9'});
+      f.files['project.json'] = {name: 'project.json', text: JSON.stringify(cur), sha256: 'raced'};
+    }
+    return rest(path, o);
+  };
+  await assert.rejects(p.deleteThread('thread-ext-race-0001'), {message: /travaille/});
+  f.ctx.rest = rest;
+  let saved = JSON.parse(f.files['project.json'].text);
+  assert.equal(saved.threads['thread-ext-race-0001'].run, 'run-9', 'the running thread stays');
+  assert.ok(!saved.deleted_threads?.['thread-ext-race-0001']);
+  await p.deleteThread('thread-ext-infl-0001');
+  saved = JSON.parse(f.files['project.json'].text);
+  assert.deepEqual(Object.keys(saved.main.delegations_inflight), ['r-y'], 'its reservation is released, the others kept');
+  assert.deepEqual(saved.main.delegated_refs, ['r-x']);
   p.dispose();
 });
 

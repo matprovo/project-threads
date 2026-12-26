@@ -4,6 +4,7 @@ task on the same chantier opens a NEW thread, and no late report — even when t
 the pass. Temporary folders, fake `hermes` CLI, synthetic profiles only."""
 import json
 import os
+import sys
 from importlib import util
 import time
 import unittest
@@ -11,6 +12,7 @@ from unittest import mock
 
 from test_retour import SCRIPT
 import test_supervisor as S
+import test_supervisor_external as TE
 from test_supervisor import DIRECTIVE
 
 OLD = 'thread-dead00000001'
@@ -88,9 +90,60 @@ class DeletedThread(S.Supervisor):
         self.assertIn(OLD, self.proj()['deleted_threads'])
 
 
-for _name in dir(S.Supervisor):                      # inherited cases already run in test_supervisor
-    if _name.startswith('test_'):
-        setattr(DeletedThread, _name, None)
+class ExternalDeleted(TE.External):
+    """The person deletes the Desktop placeholder while the supervisor prepares it: refuse() and add() must not
+    write it back into `threads` (nor start a run)."""
+    delete_on_disk = DeletedThread.delete_on_disk
+
+    def pass_with_deletion_before(self, name):
+        # Load the test's plugin copy and ITS helper modules (not the real ones other tests imported).
+        with mock.patch.dict(sys.modules), mock.patch.object(sys, 'path', [str(self.script.parent)] + sys.path):
+            for mod in [k for k in sys.modules if k.startswith('pt_')]:
+                del sys.modules[mod]
+            self._run_pass(name)
+
+    def _run_pass(self, name):
+        spec = util.spec_from_file_location('retour_ext_del', self.script)
+        m = util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        orig, hit = m.write_project, []
+
+        def write_project(path, change, *a, **kw):
+            if getattr(change, '__name__', '') == name and not hit:
+                hit.append(name)
+                self.delete_on_disk()
+            return orig(path, change, *a, **kw)
+        m.write_project = write_project
+        with mock.patch.dict(os.environ, {**self.env, 'HERMES_PROJECTS_RETOUR_DELEGATED': '1'}):
+            m.main(['--once-project', 'demo', '--no-inbox'])
+        self.assertEqual(hit, [name], 'the deletion landed right before ' + name + '()')
+
+    def check_not_back(self):
+        p = self.proj()
+        self.assertEqual(p['threads'], {}, 'never written back')
+        self.assertEqual(p['chantiers'], {})
+        self.assertIn('thread-desk0001', p['deleted_threads'])
+        self.assertEqual(self.runs(), [], 'no run started')
+
+    def test_add_never_writes_back_a_deleted_placeholder(self):
+        self.directive()
+        self._placeholder(self._ref())
+        self.pass_with_deletion_before('add')
+        self.check_not_back()
+
+    def test_refuse_never_writes_back_a_deleted_placeholder(self):
+        self.fake({'auth': {'authMethod': 'none'}, 'auth_code': 1})
+        self.directive()
+        self._placeholder(self._ref())
+        self.pass_with_deletion_before('refuse')
+        self.check_not_back()
+
+
+for _cls, _base in ((DeletedThread, S.Supervisor), (ExternalDeleted, TE.External)):   # inherited cases run in their own files
+    for _name in dir(_base):
+        if _name.startswith('test_'):
+            setattr(_cls, _name, None)
+del _cls, _base, _name                               # a TestCase left in the module namespace would run again
 
 
 if __name__ == '__main__':
