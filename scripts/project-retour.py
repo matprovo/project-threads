@@ -140,6 +140,7 @@ TEXT = {
         'wrapUp': "Quand plus aucun fil ne travaille ni n’attend, termine par un bilan du projet en deux phrases pour la personne.",
         'b.waiting': "Attend ta réponse",
         'b.blocked': "Bloqué",
+        'b.error': "En erreur",
         'b.review': "Prêt pour revue",
         'b.running': "En cours",
         'b.done': "Terminé",
@@ -164,6 +165,7 @@ TEXT = {
         'wrapUp': "When no thread is running or waiting any more, end with a two-sentence wrap-up of the whole project for the person.",
         'b.waiting': "Waiting on you",
         'b.blocked': "Blocked",
+        'b.error': "Failed",
         'b.review': "Ready for review",
         'b.running': "In progress",
         'b.done': "Done",
@@ -392,16 +394,20 @@ AUTO_RESOLVE_DAYS = 7
 def thread_bucket(r, now=None):
     """Same as threadBucket in plugin.js."""
     st, rv = str(r.get('status') or ''), r.get('review') or ''
+    if r.get('archived'):
+        return 'archived'
     if st in ('creating', 'active'):
         return 'running'
-    if st == 'error' or st.startswith('uncertain') or rv == 'blocked':
+    if rv == 'resolved':
+        return 'closed'
+    if st == 'error' or st.startswith('uncertain'):
+        return 'error'
+    if rv == 'blocked':
         return 'blocked'
     if rv == 'awaiting_input' or (not rv and st == 'awaiting_input'):
         return 'waiting'
     if rv == 'ready_review':
         return 'review'
-    if rv == 'resolved':
-        return 'closed'
     at = to_epoch(r.get('updated_at'))
     if not rv and at is not None and (now if now is not None else time.time()) - at > AUTO_RESOLVE_DAYS * 86400:
         return 'closed'
@@ -412,7 +418,7 @@ def threads_overview(lang, threads, except_key, conf, now=None):
     """Same lines as threadsOverview in plugin.js: every OTHER open thread and where it stands."""
     T = TEXT.get(lang, TEXT['fr'])
     rows = [(k, r) for k, r in (threads or {}).items()
-            if k != except_key and isinstance(r, dict) and r.get('session_id') and thread_bucket(r, now) != 'closed']
+            if k != except_key and isinstance(r, dict) and r.get('session_id') and thread_bucket(r, now) not in ('closed', 'archived')]
     rows.sort(key=lambda kr: str(kr[1].get('updated_at') or ''), reverse=True)
     if not rows:
         return T['overviewNone']

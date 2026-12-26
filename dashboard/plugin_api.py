@@ -1711,7 +1711,7 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
             if not isinstance(rec, dict):
                 continue
             stamps.append(rec.get('updated_at'))
-            rows.append({'status': _text(rec.get('status'), 40), 'review': _text(rec.get('review'), 40), 'unread': rec.get('unread') is True})
+            rows.append({'status': _text(rec.get('status'), 40), 'review': _text(rec.get('review'), 40), 'unread': rec.get('unread') is True, 'archived': bool(rec.get('archived'))})
         stamps = [x for x in stamps if isinstance(x, str) and 0 < len(x) <= 40]
         return {'goal': _text(doc.get('goal'), 400), 'icon': _text(doc.get('icon'), 16),
                 'workdir': _text(doc.get('workdir'), 400), 'repo_url': _text(doc.get('repo_url'), 300),
