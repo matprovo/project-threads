@@ -586,7 +586,7 @@ class ProjectLifecycle(unittest.TestCase):
         self.assertEqual((d['goal'], d['icon'], d['repo_url'], d['repo_branch']), ('Refaire le CRM', '📦', 'https://github.com/acme/crm', 'main'))
         self.assertEqual(d['updated_at'], '2026-12-12T03:00:00Z')
         self.assertEqual(sorted(d['threads'], key=lambda r: r['status']), [
-            {'status': 'active', 'review': '', 'unread': True}, {'status': 'idle', 'review': 'awaiting_input', 'unread': False}])
+            {'status': 'active', 'review': '', 'unread': True, 'archived': False}, {'status': 'idle', 'review': 'awaiting_input', 'unread': False, 'archived': False}])
         self.assertEqual(d['session'], 's-main')
         self.assertIs(d['paused'], False)
         pj = self.c.get('/projects/demo/files/project.json').json()
