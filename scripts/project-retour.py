@@ -1490,6 +1490,8 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                     rec['review'] = 'awaiting_input'
 
                 def refuse(p, k=key, r=rec):
+                    if k in (p.get('deleted_threads') or {}):
+                        raise ValueError('thread deleted by the person')
                     p.setdefault('threads', {})[k] = r
                     tag_mandate(r, d.get('mandate'))
                     if slug:
@@ -1509,6 +1511,8 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
             prompt += d['task']
 
             def add(p, k=key, r=rec):
+                if k in (p.get('deleted_threads') or {}):
+                    raise ValueError('thread deleted by the person')
                 if (proj.get('threads', {}).get(k) or {}).get('desktop_request'):
                     if desktop_directive(p, k, (p.get('threads') or {}).get(k)) != d:
                         raise ValueError('Desktop thread request changed before start')
@@ -3241,6 +3245,12 @@ def _pass(a, root, summary):
             if a.dry_run:
                 log('%s/%s: [dry-run] retour prêt (ref=%s)' % (pid, key, ref))
                 return 0
+            try:
+                if key not in (json.loads(pj.read_text(encoding='utf-8')).get('threads') or {}):
+                    log('%s/%s: fil supprimé entre-temps, aucun retour' % (pid, key))
+                    continue
+            except (OSError, ValueError):
+                continue
             code, err = send_to_coordinator(mbot, msid, env)
             # 3 = the coordinator's turn waits for an approval in Desktop: the report itself was submitted.
             if code in (0, 3):

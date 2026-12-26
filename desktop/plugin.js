@@ -907,6 +907,12 @@ export const MESSAGES = {
     'thread.resolve': 'Mark resolved',
     'thread.reopen': 'Reopen',
     'thread.resolvedNote': 'Resolved. Writing in this thread reopens it.',
+    'thread.delete': 'Delete thread',
+    'thread.deleteTitle': 'Delete the thread « {name} »?',
+    'thread.deleteHint': 'It leaves this project’s list for good: it is no longer relaunched, reported or reused, and a new task on the same chantier opens a new thread. Nothing is erased: its Hermes conversation, run logs, worktree, commits and uncommitted files stay as they are, and the thread stays recorded in project.json (deleted_threads) so it can be restored by hand.',
+    'thread.deleteConfirm': 'Delete this thread',
+    'thread.deleted': 'Thread « {name} » deleted. Its conversation and files are kept.',
+    'err.threadWorking': 'This thread is working: stop it first, then delete it.',
     'deliv.title': 'Produced by threads',
     'deliv.hint': 'Pull requests, links and files named in each thread’s final answer.',
     'deliv.none': 'Nothing yet. When a thread names a file, a link or a pull request in its final answer, it shows here.',
@@ -2106,6 +2112,12 @@ export const MESSAGES = {
     'thread.resolve': 'Marquer résolu',
     'thread.reopen': 'Rouvrir',
     'thread.resolvedNote': 'Résolu. Écrire dans ce fil le rouvre.',
+    'thread.delete': 'Supprimer le fil',
+    'thread.deleteTitle': 'Supprimer le fil « {name} » ?',
+    'thread.deleteHint': 'Il quitte définitivement la liste du projet : il n’est plus relancé, ne rend plus de rapport et n’est plus réutilisé ; une nouvelle consigne sur le même chantier ouvre un fil neuf. Rien n’est effacé : sa conversation Hermes, les journaux de ses runs, son worktree, ses commits et ses fichiers non commités restent tels quels, et le fil reste inscrit dans project.json (deleted_threads) pour être restauré à la main.',
+    'thread.deleteConfirm': 'Supprimer ce fil',
+    'thread.deleted': 'Fil « {name} » supprimé. Sa conversation et ses fichiers sont conservés.',
+    'err.threadWorking': 'Ce fil travaille : arrête-le d’abord, puis supprime-le.',
     'deliv.title': 'Produit par les fils',
     'deliv.hint': 'Pull requests, liens et fichiers cités dans la réponse finale de chaque fil.',
     'deliv.none': 'Rien pour l’instant. Quand un fil cite un fichier, un lien ou une pull request dans sa réponse finale, il apparaît ici.',
@@ -4804,6 +4816,34 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       v.uncertain = false;
       await update(p => { const r = key === 'main' ? p.main : p.threads[key]; r.status = v.running ? 'active' : 'idle'; });
       return v;
+    }),
+    // « Supprimer le fil » : UN fil choisi par la personne (jamais le coordinateur ; aucun bloc ne l'appelle).
+    // Le fil quitte `threads` pour `deleted_threads` (récupérable à la main) ; son chantier est libéré (une
+    // nouvelle consigne identique ouvre un fil neuf) et sa consigne marquée faite (jamais rejouée). Ni la
+    // session Hermes, ni les runs, ni le worktree ne sont touchés. Refusé tant qu'il travaille.
+    deleteThread: key => guard(key, async () => {
+      if (key === 'main' || !record(key)) throw Error(t('err.threadMissing'));
+      const working = r => supervisorTurn(r) || (!!r.run && ['creating', 'active'].includes(r.status)) ||
+        (r.status === 'creating' && !r.session_id && Date.now() - Date.parse(r.updated_at || r.created_at || 0) < INFLIGHT_MS);
+      const rec = record(key);
+      let running = false;
+      // Server truth for a Hermes session; unreachable gateway + « active » = treated as working.
+      if (rec.session_id && !isExternal(rec)) {
+        try { running = !!(await refresh(key, false)).running; } catch { running = rec.status === 'active'; }
+      }
+      if (running || working(record(key) || rec)) throw Error(t('err.threadWorking'));
+      await update(p => {
+        const r = p.threads?.[key];
+        if (!r) return;
+        if (working(r)) throw Error(t('err.threadWorking'));
+        p.deleted_threads = {...(p.deleted_threads && typeof p.deleted_threads === 'object' ? p.deleted_threads : {}), [key]: {...r, deleted_at: now()}};
+        delete p.threads[key];
+        for (const [slug, k] of Object.entries(p.chantiers || {})) if (k === key) delete p.chantiers[slug];
+        // Only an existing ledger: creating one would stop the first catch-up from seeding (and replay old directives).
+        if (r.ref && Array.isArray(p.main?.delegated_refs)) p.main.delegated_refs = [...new Set([...p.main.delegated_refs, r.ref])].slice(-60);
+        if (r.ref && p.main?.delegations_inflight?.[r.ref]) delete p.main.delegations_inflight[r.ref];
+      });
+      delete state.views[key];
     }),
     // Continues, in the same session, the turns a usage limit stopped, once their wait is over. One at a
     // time; nothing while paused, while the turn runs, or when auto-continue is off.
@@ -8969,6 +9009,28 @@ function StopReply({p, main, name, setNotice}) {
   ]});
 }
 
+// « Supprimer le fil » ouvert (natif, externe ou direct), après une confirmation qui le nomme.
+function DeleteThread({p, k, setNotice, onDone}) {
+  const [confirm, setConfirm] = useState(false);
+  const name = p.record(k)?.title || t('row.thread');
+  const go = async () => {
+    setConfirm(false);
+    try { await p.deleteThread(k); onDone(); setNotice(t('thread.deleted', {name})); }
+    catch (e) { setNotice(e.message || String(e)); }
+  };
+  return jsxs('div', {children: [
+    jsx(Ghost, {icon: 'trash', label: t('thread.delete'), disabled: !!p.state.busy[k], onClick: () => setConfirm(true)}),
+    confirm ? jsx(Modal, {title: t('thread.deleteTitle', {name}), height: 'auto', width: 440, onClose: () => setConfirm(false),
+      children: jsxs('div', {style: {...S.col, gap: 12, padding: 16}, children: [
+        t('thread.deleteHint'),
+        jsxs('div', {style: {...S.bar, gap: 8, justifyContent: 'flex-end'}, children: [
+          jsx(Button, {variant: 'outline', onClick: () => setConfirm(false), children: t('cancel')}),
+          jsx(Button, {variant: 'destructive', onClick: go, children: t('thread.deleteConfirm')})
+        ]})
+      ]})}) : null
+  ]});
+}
+
 function ProjectView({ctx, p, onBack}) {
   const [, paint] = useState(0);
   const [panel, setPanel] = useState(() => appearance(ctx).panel);
@@ -9164,6 +9226,7 @@ function ProjectView({ctx, p, onBack}) {
           // « + » = AJOUTER UNE VUE (pas un fil : les fils viennent du coordinateur).
           jsx(Ghost, {icon: 'add', label: t('view.add'), 'aria-expanded': addView, onClick: () => setAddView(v => !v), children: t('view.tab')}),
           jsx('span', {style: {flex: 1}}),
+          open && knownTab === 'threads' ? jsx(DeleteThread, {p, k: open, setNotice, onDone: closeThread}, open) : null,
           open && knownTab === 'threads' ? jsx(Ghost, {icon: fullThread ? 'screen-normal' : 'screen-full',
             label: t(fullThread ? 'page.restoreThread' : 'page.expandThread'), 'aria-pressed': fullThread,
             onClick: () => setExpanded(v => !v)}) : null,
