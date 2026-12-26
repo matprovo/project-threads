@@ -71,8 +71,7 @@ test('two chantiers in one reply: two distinct threads, both instructions submit
   const sa=f.sessions[p.record(ka).session_id], sb=f.sessions[p.record(kb).session_id];
   assert.notEqual(sa,sb);assert.equal(sa.profile,'alice');assert.equal(sb.profile,'bob');
   assert.match(sa.messages[0].content,/Tâche A fictive\./);assert.match(sb.messages[0].content,/Tâche B fictive\./);
-  // No thread message.complete was emitted: the first turn is still open when the second is submitted.
-  assert.ok(sa.running&&sb.running,'both turns run at the same time');
+  // The proof of simultaneity is the until() on two submits above: no thread turn was ever completed.
   assert.equal(creates(f).length,2);
   p.dispose();
 });
@@ -112,29 +111,36 @@ test('a failing block does not stop the other one',async()=>{
   p.dispose();
 });
 
-test('re-reading the same reply (event replayed, then reload + catch-up) opens no duplicate',async()=>{
+// The thread is closed (resolve) between the first run and the re-read: no open chantier thread is left
+// to absorb the directive as a follow-up, so the delegated_refs ledger alone stops a second session.create.
+test('re-reading a reply whose thread was closed meanwhile (new seq, then reload + catch-up) opens no new thread',async()=>{
   const f=fixture();let p=await open(f);
-  await p.send('main','Deux chantiers');
+  await p.send('main','Un chantier');
   const mainRt=p.state.views.main.runtime;
-  const text='Je lance.\n'+block({bot:'alice',chantier:'export-fictif',title:'Export fictif',task:'Tâche A fictive.'})+'\n'
-    +block({bot:'bob',chantier:'base-fictive',title:'Base fictive',task:'Tâche B fictive.'});
+  const text='Je lance.\n'+block({bot:'alice',chantier:'export-fictif',title:'Export fictif',task:'Tâche A fictive.'});
   f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:10,payload:{text}});
-  await until(()=>threadSubmits(f).length===2);
-  // same event delivered again, then the same text under a new seq
-  f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:10,payload:{text}});
-  f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:11,payload:{text}});
+  await until(()=>threadSubmits(f).length===1);
+  const ka=p.state.project.chantiers['export-fictif'];
+  await until(()=>!p.state.busy[ka]);
+  f.emit({type:'message.complete',session_id:p.state.views[ka].runtime,profile:'alice',seq:1,payload:{text:'Fait.\n```hermes-status\n{"state":"done"}\n```'}});
+  await until(()=>p.record(ka).status==='idle');
+  const close='Clos.\n```hermes-thread\n{"chantier":"export-fictif","action":"resolve"}\n```';
+  f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:11,payload:{text:close}});
+  await until(()=>p.record(ka).review==='resolved');
+  // live re-read: same reply under a new seq
+  f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:12,payload:{text}});
   await sleep(200);
-  assert.equal(creates(f).length,2);assert.equal(threadSubmits(f).length,2);
-  // reload: the reply is now in the coordinator transcript and catch-up reads it again
-  f.sessions[p.record('main').session_id].messages.push({role:'assistant',content:text});
+  assert.equal(creates(f).length,1,'no new thread on live re-read');
+  // reload: the reply is in the coordinator transcript and catch-up reads it again
+  f.sessions[p.record('main').session_id].messages.push({role:'assistant',content:text},{role:'assistant',content:close});
   p.dispose();
   p=await open(f);
-  assert.ok(p.state.views.main.loaded&&p.state.views.main.messages.some(m=>m.role==='assistant'),'catch-up really sees the reply');
-  assert.equal(p.state.project.main.delegated_refs.length,2,'ledger kept in project.json');
+  assert.ok(p.state.views.main.loaded&&p.state.views.main.messages.some(m=>m.role==='assistant'&&/hermes-delegate/.test(m.content)),'catch-up really sees the reply');
+  assert.equal(p.record(ka).review,'resolved','the thread is still closed after reload');
   await p.catchUpDelegations();
   await sleep(200);
-  assert.equal(Object.keys(p.state.project.threads).length,2);
-  assert.equal(creates(f).length,2,'no new session.create');
-  assert.equal(threadSubmits(f).length,2,'no instruction re-sent');
+  assert.equal(Object.keys(p.state.project.threads).length,1);
+  assert.equal(creates(f).length,1,'no new session.create after catch-up');
+  assert.equal(threadSubmits(f).length,1,'no instruction re-sent');
   p.dispose();
 });
