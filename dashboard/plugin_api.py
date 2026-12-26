@@ -274,6 +274,8 @@ def validate_settings(doc) -> dict:
                 _bad('env_pass')
             if 'max_turns' in e:
                 _int(e['max_turns'], 1, 500, 'engines')
+            if 'permission' in e and e['permission'] not in HARNESS_PERMISSIONS:
+                _bad('engines')
             for k in ('binary', 'model'):
                 if k in e and (not isinstance(e[k], str) or len(e[k]) > 300 or any(ord(c) < 32 for c in e[k])):
                     _bad('engines')
@@ -428,6 +430,12 @@ class ThreadMessage(BaseModel):
     model_config = ConfigDict(extra='forbid')
     text: str = Field(max_length=20000)
     interrupt: bool = False
+    ref: str | None = Field(default=None, max_length=64, pattern=r'^[A-Za-z0-9._:-]+$')
+
+
+class ThreadSteer(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    text: str = Field(max_length=20000)
     ref: str | None = Field(default=None, max_length=64, pattern=r'^[A-Za-z0-9._:-]+$')
 
 
@@ -2292,6 +2300,15 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
             raise HTTPException(e.status, e.code) from None
         except PT.HX.HarnessError as e:
             raise HTTPException(409, str(e)) from None
+
+    # Steer: the instruction joins the turn running now (engine steering), never a queued message.
+    @router.post('/projects/{project}/threads/{key}/steer')
+    def thread_steer(project: str, key: str, body: ThreadSteer):
+        PT, pdir = _live(project)
+        try:
+            return PT.steer(pdir, key, body.text, body.ref)
+        except PT.ThreadError as e:
+            raise HTTPException(e.status, e.code) from None
 
     @router.post('/projects/{project}/threads/{key}/events')
     def thread_events(project: str, key: str, body: ThreadEventsQuery):

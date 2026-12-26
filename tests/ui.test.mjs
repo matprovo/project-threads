@@ -155,8 +155,17 @@ test('Claude-like journey: cards → project, Agent principal centre, thread rig
   tsess.running=true;
   // steer while running
   fireEvent.change(v.getByRole('textbox',{name:'Consigne pour le tour en cours…'}),{target:{value:'Ajoute trois.'}});
-  fireEvent.click(v.getByRole('button',{name:'Envoyer la consigne'}));
+  fireEvent.click(v.getByRole('button',{name:'Orienter'}));
   await waitFor(()=>assert.ok(f.calls.some(c=>c[1]==='session.steer'&&c[2].text==='Ajoute trois.')));
+  // the three choices on a running native thread: Steer (above), Queue for the next turn, Stop
+  assert.ok(v.getByRole('button',{name:'Arrêter ce fil'}),'Stop stays');
+  await waitFor(()=>assert.equal(v.getByRole('textbox',{name:'Consigne pour le tour en cours…'}).value,''));
+  fireEvent.change(v.getByRole('textbox',{name:'Consigne pour le tour en cours…'}),{target:{value:'Puis relis.'}});
+  fireEvent.click(v.getByTestId('composer-alt'));
+  await waitFor(()=>assert.ok(f.calls.some(c=>c[1]==='prompt.submit'&&c[2].queued===true&&c[2].session_id===tsess.rt&&c[2].text==='Puis relis.')));
+  assert.ok(!f.calls.some(c=>c[1]==='session.steer'&&c[2].text==='Puis relis.'),'queued, not steered');
+  assert.ok(!f.calls.some(c=>c[1]==='session.interrupt'),'the running turn is not stopped');
+  tsess.messages.pop();
   tsess.running=false;tsess.messages.push({role:'assistant',content:'un deux trois'});
   f.emit({type:'message.complete',session_id:tsess.rt,profile:'alice',seq:4,payload:{text:'un deux trois'}});
   await waitFor(()=>assert.equal(JSON.parse(f.files['project.json'].text).threads[key].summary,'un deux trois'));
@@ -3825,4 +3834,62 @@ test('parallel request: external engine never falls back to a native chat or unb
   assert.equal(f.calls.filter(c=>c[1]==='session.create').length,1);
   assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,0);
   p.dispose();
+});
+
+test('steerState: Steer offered only during a turn, ready only when the engine announced steering', () => {
+  assert.equal(mod.steerState({state: 'running', steering: true}, false), null);
+  assert.deepEqual(mod.steerState({state: 'running', steering: true}, true), {ok: true});
+  assert.deepEqual(mod.steerState({state: 'waiting_approval', steering: true}, true), {ok: true});
+  assert.deepEqual(mod.steerState({state: 'running', steering: false}, true), {ok: false, why: 'unsupported'});
+  assert.deepEqual(mod.steerState({state: 'queued'}, true), {ok: false, why: 'starting'});
+  assert.deepEqual(mod.steerState({state: 'running', steering: true, cancel_requested: 'x'}, true), {ok: false, why: 'stopping'});
+});
+
+test('live thread during a turn: Steer joins the running turn, Queue and Interrupt-and-send stay, Stop stays; an engine without steering says so', async () => {
+  const f=fixture(); Object.assign(sdk.host,f.h);
+  const project=JSON.parse(f.files['project.json'].text);
+  const key='thread-0123456789ac';
+  project.threads={[key]:{harness:'codex',transport:'acp',bot:'default',title:'Fil orientable',status:'active',run:'r-000000000001',runs:['r-000000000001'],updated_at:new Date().toISOString()}};
+  f.files['project.json'].text=JSON.stringify(project);
+  let steering=true;
+  const posts=[];
+  const rest=f.ctx.rest;
+  f.ctx.rest=async(path,opts)=>{
+    if(path.endsWith('/threads/'+key+'/events')) return {runs:[{run:{id:'r-000000000001',state:'running',transport:'acp',steering,cancelable:true,started_at:new Date().toISOString()},
+      events:[{seq:1,kind:'user.message',data:{text:'Fais la tâche.',from:'person'}},{seq:2,kind:'user.message',data:{text:'Plus court.',from:'person',steer:true}}]}],queue:[]};
+    if(path.endsWith('/threads/'+key+'/steer')){posts.push(['steer',opts.body]);return {steered:true,run:'r-000000000001'};}
+    if(path.endsWith('/threads/'+key+'/messages')){posts.push(['messages',opts.body]);return {queued:true,position:1};}
+    return rest(path,opts);
+  };
+  const {v}=await openPilot(f);
+  fireEvent.click((await v.findAllByText('Fil orientable'))[0]);
+  const box=await v.findByTestId('live-input');
+  const steer=await waitFor(()=>within(box).getByTestId('live-steer'));
+  assert.equal(steer.textContent,'Orienter');
+  assert.ok(within(box).getByRole('button',{name:'Interrompre et envoyer'}));
+  assert.ok(within(box).getAllByRole('button',{name:'Mettre en file'}).length);
+  assert.ok(v.getByRole('button',{name:'Arrêter ce fil'}),'Stop stays');
+  // the steered message is tagged in the chat
+  await waitFor(()=>assert.ok(v.getByTestId('live-steered')));
+  const input=within(box).getByRole('textbox');
+  fireEvent.change(input,{target:{value:'Concentre-toi sur les tests.'}});
+  fireEvent.click(steer);
+  await waitFor(()=>assert.deepEqual(posts.map(x=>x[0]),['steer']));
+  assert.equal(posts[0][1].text,'Concentre-toi sur les tests.');
+  await waitFor(()=>assert.equal(input.value,''));
+  // Queue: a separate choice, still the /messages route without interrupt
+  fireEvent.change(input,{target:{value:'Ensuite, relis.'}});
+  fireEvent.click(within(box).getAllByRole('button',{name:'Mettre en file'}).at(-1));
+  await waitFor(()=>assert.equal(posts.length,2));
+  assert.deepEqual([posts[1][0],posts[1][1].text,posts[1][1].interrupt],['messages','Ensuite, relis.',false]);
+  // an engine that did not announce steering: the button says why, nothing is sent through it
+  steering=false;
+  await waitFor(()=>assert.ok(v.getByTestId('live-steer-limit')),{timeout:6000});
+  assert.match(v.getByTestId('live-steer-limit').textContent,/Orienter n’est pas disponible/);
+  fireEvent.change(input,{target:{value:'Change de cap.'}});
+  assert.equal(within(box).getByTestId('live-steer').disabled,true);
+  fireEvent.click(within(box).getByTestId('live-steer'));
+  await new Promise(r=>setTimeout(r,50));
+  assert.equal(posts.length,2,'nothing steered, nothing queued behind the person\'s back');
+  v.unmount();
 });

@@ -119,6 +119,13 @@ Desktop ──HTTP──> plugin backend ──Unix socket──> runner (pt-run
   file diffs, the plan, and the cost when the engine reports it.
 - **Approvals** appear in the thread: *Allow once*, *Always for this thread*, *Deny*. No answer within
   15 minutes = deny. Every decision is logged (`runner.db`, table `approvals`).
+- **Safe local commands** are allowed at once, without asking anyone (logged `by: policy`, rule `allow:<name>`):
+  `git status|log|diff|show|branch|fetch origin|rev-parse|ls-files|ls-tree|switch -c|checkout -b|add|commit`,
+  `ls`, `cat`, `head`, `tail`, `grep`, `rg`, `find`, `wc`, `node --check`, `python3 -m py_compile`, `npm test`,
+  `node --test`, `pytest`, alone or piped into each other. Every path must stay in the thread's folder,
+  outside `.git/` (in a plain clone, a recursive `grep` needs `--exclude-dir=.git`). `;`, `&&`,
+  `$(`, `>` to a file, unquoted globs, `rm`, `sudo`, `curl`, `wget` or an unknown option = asked as before. Not for a read-only
+  thread. Closed list: `runner/lib/allow.mjs`, read after the merge and push/SSH/deploy rules.
 - **Coordinator · local development** (Approvals = `coordinator_local`, Claude Code only): requests
   the broker classes "ask" may be answered once by the coordinator: a file edit whose every path is inside
   the thread folder (not `.git/`, no symlink escape), or a local command. Network, installs, `sudo`, `gh`,
@@ -136,8 +143,21 @@ Desktop ──HTTP──> plugin backend ──Unix socket──> runner (pt-run
 - The thread starts in the engine's asking mode (`default`; `plan` for a read-only thread). If the engine
   switches to an unsafe mode by itself, the runner sets it back and says so in the thread.
 - **Writing to the thread**: sent right away when the thread is idle, in the same engine session.
-  While a turn runs, the message is queued (up to 5) and sent when the turn ends. *Interrupt and send*
-  stops the current turn and sends your message first.
+  While a turn runs, you choose (0.10.9):
+  - **Steer**: the instruction joins the turn **running now** (ACP extension `_session/steering`,
+    announced by the engine in `InitializeResponse._meta.steering.supported`; Claude Code's adapter
+    `@agentclientprotocol/claude-agent-acp` 0.117.1 does). Claude Code takes it in at its next tool
+    step; while an approval is open, after that approval. No new turn, no queue: the runner sends it with
+    `idleBehavior: promptRequired`, so if the turn has already ended the engine starts nothing and the
+    thread says "the turn has already ended". The message shows in the chat tagged *Instruction during the
+    turn*. When the engine does not announce steering (`run.steering === false`), the button stays,
+    disabled, and the thread says so: nothing is sent behind your back.
+  - **Queue**: the message waits (up to 5) and is sent when the turn ends.
+  - **Interrupt and send**: stops the current turn and sends your message first.
+  - **Stop** (thread bar): stops the turn.
+  Route: `POST /projects/{id}/threads/{key}/steer` → `pt_threads.steer()` → runner `POST /steer`.
+  Errors: `steer.unsupported` (engine or print turn), `steer.idle` (no turn running),
+  `steer.notStarted` (session not open yet), `steer.stopping` (stop requested).
 - **Coordinator**: the thread can call three tools of the `project-threads` MCP server the runner gives
   it: `report_progress`, `ask_coordinator` (the question reaches the coordinator with the thread's
   report; the answer comes back through the same workstream), `submit_result` (summary, files changed,

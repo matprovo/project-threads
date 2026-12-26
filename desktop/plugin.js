@@ -16,7 +16,7 @@ const KICK_DEBOUNCE_MS = 1000, KICK_RETRY_MS = [6000, 15000, 40000];
 // While an external thread starts or runs, project.json is reread this often (the supervisor writes the
 // run, its end and the result there; the Desktop used to see them only at its next own write).
 export const EXTERNAL_POLL_MS = 3000;
-export const VERSION = '0.10.6';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.10.9';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -338,6 +338,7 @@ export const MESSAGES = {
     'err.archiveRunning': 'A running thread cannot be archived: stop it first.',
     // transcript and composer
     'tr.steer': 'Instruction during the turn',
+    'tr.queued': 'Queued for the next turn',
     'tr.context': 'Project context attached',
     'tr.file': 'File: {name}',
     'tr.via': 'Sent by {bot} on your behalf',
@@ -562,6 +563,12 @@ export const MESSAGES = {
     'time.lt1m': 'less than a minute', 'time.min': '{n} min', 'time.h': '{h} h {m} min',
     'live.hint': 'Sent to {engine} right away, in this same session.',
     'live.hintBusy': '{engine} is working: your message waits for the end of this turn, or interrupt it.',
+    'live.steer': 'Steer', 'live.steerTitle': 'Steer the turn running now: {engine} takes the instruction in at its next step, without stopping or waiting for the end of the turn.',
+    'live.steerUnsupported': 'Steer is not available: {engine} does not offer a way to add an instruction to a running turn here. Queue it for the next turn, or interrupt and send.',
+    'live.steerStarting': 'Steer is available once {engine} has started the turn.',
+    'live.steerStopping': 'This turn is stopping: queue the instruction instead.',
+    'live.steerIdle': 'The turn has already ended: nothing was sent. Send the instruction as a new message.',
+    'live.steeredTitle': 'Added to the turn that was running', 'live.steeredAfterApproval': 'Added to the running turn; taken in after the pending approval',
     'live.interruptSend': 'Interrupt and send', 'live.queue': 'Queue', 'live.toBottom': 'Jump to latest messages',
     'ext.st.finishing': 'finished, sending the result', 'ext.elapsed': '{state} · {s} s',
     'ext.cronOnly': 'This backend cannot start it right away (not reloaded since 0.9.4): the Project Threads background task starts it at its next pass, within about 3 minutes.',
@@ -940,8 +947,10 @@ export const MESSAGES = {
     'thread.verify': 'Check history',
     'thread.steerPh': 'Instruction for the running turn…',
     'thread.replyPh': 'Reply to {bot}…',
-    'thread.sendSteer': 'Send instruction',
-    'thread.steerHint': 'The instruction joins this thread’s active turn only.',
+    'thread.sendSteer': 'Steer',
+    'thread.steerHint': 'Steer: the instruction joins the running turn after its current step. Queue: it waits for the next turn.',
+    'thread.queuedHint': 'A message is queued for the next turn.',
+    'thread.queueTitle': 'Queue for the next turn: the running turn is not changed',
     // context panel
     'ctx.dropped': '[Dropped file: {name}]',
     'ctx.droppedDefault': 'file',
@@ -1211,6 +1220,12 @@ export const MESSAGES = {
     'ps.perm.read-only': 'Read only',
     'ps.perm.workspace-write': 'Project folder',
     'ps.perm.full': 'Full',
+    'ps.h.enginePerm': 'Permission for this engine',
+    'ps.h.enginePermHint': 'Replaces the global ceiling for this engine only. A project or agent set lower still wins. Full = no sandbox, every command allowed.',
+    'ps.h.enginePermFull.claude-code': 'Full = file edits and local commands are approved at once, nobody is asked. Push, SSH, deploys and releases still ask you; merge stays refused.',
+    'ps.h.enginePermFull.codex': 'Full = Codex runs without its sandbox (danger-full-access, network on); it never asks anyway. Only offered when chosen here.',
+    'ps.h.enginePermFull.antigravity': 'Full = agy --mode auto without its sandbox: shell commands are no longer auto-denied.',
+    'ps.h.enginePermGlobal': 'Global',
     'ps.sec.unavailable': 'When the chosen engine is unavailable',
     'ps.sec.unavailableHint': 'Ask = the thread waits for your decision. Never a silent switch when a thread asked for an engine explicitly.',
     'ps.unav.ask': 'Ask me',
@@ -1563,6 +1578,7 @@ export const MESSAGES = {
     'retry.sent': 'Relance demandée à {name} dans le chat principal.',
     'err.archiveRunning': 'Un fil en cours ne peut pas être archivé : arrête-le d’abord.',
     'tr.steer': 'Consigne en cours de tour',
+    'tr.queued': 'En file pour le prochain tour',
     'tr.context': 'Contexte du projet joint',
     'tr.file': 'Fichier : {name}',
     'tr.via': 'Déposé par {bot} en ton nom',
@@ -1786,6 +1802,12 @@ export const MESSAGES = {
     'time.lt1m': 'moins d’une minute', 'time.min': '{n} min', 'time.h': '{h} h {m} min',
     'live.hint': 'Envoyé tout de suite à {engine}, dans cette même session.',
     'live.hintBusy': '{engine} travaille : ton message attend la fin de ce tour, ou interromps-le.',
+    'live.steer': 'Orienter', 'live.steerTitle': 'Oriente le tour en cours : {engine} reçoit la consigne à sa prochaine étape, sans s’arrêter ni attendre la fin du tour.',
+    'live.steerUnsupported': 'Orienter n’est pas disponible : {engine} n’offre pas ici de moyen d’ajouter une consigne à un tour en cours. Mets-la en file pour le prochain tour, ou interromps et envoie.',
+    'live.steerStarting': 'Orienter sera possible dès que {engine} aura démarré le tour.',
+    'live.steerStopping': 'Ce tour est en train de s’arrêter : mets plutôt la consigne en file.',
+    'live.steerIdle': 'Le tour est déjà terminé : rien n’a été envoyé. Envoie la consigne comme nouveau message.',
+    'live.steeredTitle': 'Ajoutée au tour qui tournait', 'live.steeredAfterApproval': 'Ajoutée au tour en cours ; prise en compte après l’approbation en attente',
     'live.interruptSend': 'Interrompre et envoyer', 'live.queue': 'Mettre en file', 'live.toBottom': 'Aller aux derniers messages',
     'ext.st.finishing': 'terminé, envoi du résultat', 'ext.elapsed': '{state} · {s} s',
     'ext.cronOnly': 'Ce backend ne peut pas le lancer tout de suite (pas rechargé depuis la 0.9.4) : la tâche de fond Project Threads le lance à son prochain passage, d’ici 3 minutes environ.',
@@ -2160,8 +2182,10 @@ export const MESSAGES = {
     'thread.verify': 'Vérifier l’historique',
     'thread.steerPh': 'Consigne pour le tour en cours…',
     'thread.replyPh': 'Répondre à {bot}…',
-    'thread.sendSteer': 'Envoyer la consigne',
-    'thread.steerHint': 'La consigne rejoint le tour actif de ce fil uniquement.',
+    'thread.sendSteer': 'Orienter',
+    'thread.steerHint': 'Orienter : la consigne entre dans le tour en cours, après son étape actuelle. Mettre en file : elle attend le prochain tour.',
+    'thread.queuedHint': 'Un message attend le prochain tour.',
+    'thread.queueTitle': 'Mettre en file pour le prochain tour : le tour en cours n’est pas modifié',
     'ctx.dropped': '[Fichier déposé : {name}]',
     'ctx.droppedDefault': 'fichier',
     'ctx.noTextDropped': 'Aucun fichier texte lisible n’a été déposé.',
@@ -2429,6 +2453,12 @@ export const MESSAGES = {
     'ps.perm.read-only': 'Lecture seule',
     'ps.perm.workspace-write': 'Dossier du projet',
     'ps.perm.full': 'Complet',
+    'ps.h.enginePerm': 'Permission de ce moteur',
+    'ps.h.enginePermHint': 'Remplace le plafond global pour ce moteur seulement. Un projet ou un agent réglé plus bas l’emporte toujours. Complet = sans bac à sable, toutes les commandes permises.',
+    'ps.h.enginePermFull.claude-code': 'Complet = éditions de fichiers et commandes locales approuvées d’office, personne n’est sollicité. Push, SSH, déploiements et releases te sont toujours demandés ; la fusion reste refusée.',
+    'ps.h.enginePermFull.codex': 'Complet = Codex tourne sans son bac à sable (danger-full-access, réseau ouvert) ; il ne demande jamais rien. Offert seulement si choisi ici.',
+    'ps.h.enginePermFull.antigravity': 'Complet = agy --mode auto sans bac à sable : les commandes shell ne sont plus refusées d’office.',
+    'ps.h.enginePermGlobal': 'Global',
     'ps.sec.unavailable': 'Quand le moteur choisi est indisponible',
     'ps.sec.unavailableHint': 'Me demander = le fil attend ta décision. Jamais de bascule silencieuse quand un fil a demandé un moteur explicitement.',
     'ps.unav.ask': 'Me demander',
@@ -4465,6 +4495,25 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       }
       return rest(path, {method: 'POST', body});
     },
+    // Steer a live thread: the instruction joins the turn running now (engine steering, runner
+    // `_session/steering`). Refused with the exact reason when the engine cannot: never queued silently.
+    liveSteer: async (key, text) => {
+      const rec = record(key);
+      const msg = String(text || '').trim().slice(0, 20000);
+      if (!msg) return null;
+      const path = '/projects/' + projectId + '/threads/' + encodeURIComponent(key) + '/steer';
+      const body = {text: msg, ref: 'person-' + id()};
+      if (rec?.harness === 'claude-code') {
+        if (!rec.claude_binding || rec.transport !== 'acp') throw Error(t('cc.binding'));
+        const data = await verifiedClaudeConnection(h, desktopBridge, ctx.projectConnection);
+        if (rec.claude_binding !== data.binding) throw Error(t('cc.mismatch'));
+        scope();
+        if (ctx.projectConnection) return rest(path, {method: 'POST', body, owner: data.scope});
+        return desktopBridge().api({...data.scope, path: '/api/plugins/hermes-projects' + path,
+          priority: 'foreground', method: 'POST', body});
+      }
+      return rest(path, {method: 'POST', body});
+    },
     liveApprove: async (key, run, request_id, decision) => rest('/projects/' + projectId + '/threads/' + encodeURIComponent(key) + '/approvals', {method: 'POST', body: {run, request_id, decision}}),
     liveInterrupt: async key => rest('/projects/' + projectId + '/threads/' + encodeURIComponent(key) + '/interrupt', {method: 'POST', body: {}}),
     cancelRun: async key => {
@@ -4797,6 +4846,21 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       await submit(key, text, []);
       v.steer = {kind: t('steer.fallback'), status: t('steer.sent'), at: now()};
       return v.steer;
+    }),
+    // Queue for the NEXT turn of one native thread (Hermes FIFO, prompt.submit queued): the running turn
+    // is left alone. The counterpart of instruct (steer) and interrupt (stop).
+    queueThread: (key, text) => guard(key, async () => {
+      if (key === 'main') throw Error(t('err.instructThreadOnly'));
+      if (!text.trim()) throw Error(t('err.emptyInstruction'));
+      const v = await refresh(key, false), rec = record(key);
+      if (!(v.running || h.state.busyBySession.get()[v.runtime])) { await submit(key, text, []); return {status: 'sent'}; }
+      const route = await routeFor(rec.bot, rec.route);
+      const receipt = await rpc(route, 'prompt.submit', {session_id: v.runtime, text, input_id: id(), queued: true});
+      if (!['queued', 'started', 'streaming', 'accepted'].includes(receipt?.status)) throw Error(t('err.sendUnconfirmed', {reason: receipt?.status || '?'}));
+      v.hasQueue = receipt.status === 'queued';
+      v.messages = [...v.messages, {role: 'user', content: text, queued: v.hasQueue}];
+      emit();
+      return receipt;
     }),
     setReview: (key, review) => guard(key, async () => {
       if (key === 'main' || !['', 'awaiting_input', 'blocked', 'ready_review', 'resolved'].includes(review))
@@ -6176,7 +6240,7 @@ export function Transcript({threadKey = 'main', view, name, empty, onReact, onRe
       const {quote, rest: body} = splitQuote(full);
       return [...divider, jsxs(MessageRow, {m, align: 'end', onReact, onReply, children: [
         quote ? jsx('div', {'data-testid': 'message-quote', style: {...S.caption, ...S.muted, borderLeft: '2px solid var(--ui-stroke-secondary)', padding: '2px 0 2px 8px', marginBottom: 4, maxWidth: '85%', whiteSpace: 'pre-wrap'}, children: quote}) : null,
-        (context || files.length || m.steer || via) ? jsx('div', {style: {...S.muted, ...S.caption, marginBottom: 4}, children: [m.steer ? t('tr.steer') : '', via ? t('tr.via', {bot: botLabel(via)}) : '', context ? t('tr.context') : '', ...files.map(f => t('tr.file', {name: f}))].filter(Boolean).join(' · ')}) : null,
+        (context || files.length || m.steer || m.queued || via) ? jsx('div', {style: {...S.muted, ...S.caption, marginBottom: 4}, children: [m.steer ? t('tr.steer') : '', m.queued ? t('tr.queued') : '', via ? t('tr.via', {bot: botLabel(via)}) : '', context ? t('tr.context') : '', ...files.map(f => t('tr.file', {name: f}))].filter(Boolean).join(' · ')}) : null,
         m.images?.length ? jsx('div', {'data-testid': 'message-images', style: {display: 'flex', flexWrap: 'wrap', gap: 6, justifyContent: 'flex-end', marginBottom: 6, maxWidth: '85%'}, children: m.images.map((im, j) =>
           jsx('img', {src: im.src, alt: im.name, title: im.name, style: {maxWidth: 220, maxHeight: 160, borderRadius: 10, border: '1px solid var(--ui-stroke-secondary)', objectFit: 'cover'}}, j))}) : null,
         compactPrompts && isLongPrompt(body)
@@ -6352,7 +6416,7 @@ function CompletionMenu({menu, onPick, onHover}) {
 }
 
 const isEditableEl = el => !!el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
-function Composer({threadKey, placeholder, disabled, onSend, parallel, stopControl, queueOnly, attachments, onDrop, hint, controls, voice, uploadsBlocked, capturePaste, reply, onReplyMode, onCancelReply, slash, submitLabel = t('composer.send')}) {
+function Composer({threadKey, placeholder, disabled, onSend, alt, parallel, stopControl, queueOnly, attachments, onDrop, hint, controls, voice, uploadsBlocked, capturePaste, reply, onReplyMode, onCancelReply, slash, submitLabel = t('composer.send')}) {
   const boxRef = useRef(null);
   const [text, setTextRaw] = useThreadDraft(threadKey);
   // Complétion « / » et « @ » (slash = {complete, path, run} fourni par la page ; absent = champ simple).
@@ -6412,6 +6476,7 @@ function Composer({threadKey, placeholder, disabled, onSend, parallel, stopContr
       setUploadErr(t('busy.plain')); return;
     }
     if (separate === true && !parallel) return;
+    if (separate === 'alt' && (!alt || uploads.length)) { if (uploads.length) setUploadErr(t('busy.plain')); return; }
     seq.current++; setMenu(null);
     // « /commande » en tête du message : exécutée comme dans le chat natif, pas envoyée au modèle.
     if (slash?.run && SLASH_COMMAND_RE.test(text) && reply?.mode !== 'aside') {
@@ -6426,7 +6491,7 @@ function Composer({threadKey, placeholder, disabled, onSend, parallel, stopContr
     setSending(true);
     submitBusy.current = true;
     try {
-      const ok = separate === true ? await parallel.run(text) : await onSend(text, uploads);
+      const ok = separate === true ? await parallel.run(text) : separate === 'alt' ? await alt.run(text) : await onSend(text, uploads);
       if (ok) { setText(cur => cur === text ? '' : cur); setUploads([]); setUploadErr(''); }
     } finally { submitBusy.current = false; setSending(false); }
   };
@@ -6514,6 +6579,8 @@ function Composer({threadKey, placeholder, disabled, onSend, parallel, stopContr
       voice?.chat ? jsx(Button, {variant: 'ghost', size: 'icon', 'data-testid': 'voice-chat-button', ...ND, className: sdk.GHOST_ICON_BTN || undefined,
         'aria-label': voice.chatInPlace ? t('voice.chat') : t('voice.chatNative'), title: voice.chatInPlace ? t('voice.chat') : t('voice.chatNative'),
         disabled: !!voice.chatDisabled, style: {...NO_DRAG, width: 28, height: 28}, onClick: voice.chat, children: jsx(Icon, {name: 'unmute'})}) : null,
+      alt ? jsx(Button, {variant: 'ghost', size: 'xs', 'data-testid': 'composer-alt', title: alt.title || alt.label, ...ND, style: NO_DRAG,
+        disabled: disabled || sending || !text.trim() || !!uploads.length, onClick: () => send('alt'), children: alt.label}) : null,
       sdk.PRIMARY_ICON_BTN
         ? jsx(Button, {variant: 'ghost', size: 'icon', 'aria-label': submitLabel, title: submitLabel, className: sdk.PRIMARY_ICON_BTN, style: {width: 28, height: 28}, disabled: disabled || sending || !ready, onClick: () => send(), children: jsx(Icon, {name: 'arrow-up'})})
         : jsx(Button, {size: 'sm', disabled: disabled || sending || !ready, onClick: () => send(), children: submitLabel})
@@ -8310,7 +8377,8 @@ function LiveRow({row, speaker, coordinator, streaming, onDecide}) {
       // One discreet line says who and where from; the bubbles carry only the text.
       const caption = items.length > 1 ? t('live.forwardedMany', {n: items.length}) : t('live.forwarded');
       const extra = forwarded ? jsx('span', {'data-testid': 'live-forwarded', children: caption})
-        : jsxs('span', {'data-testid': 'live-private', title: t('live.private'), children: [jsx(Icon, {name: 'lock', size: 10, style: {marginRight: 3, verticalAlign: '-1px'}}), t('live.privateTag')]});
+        : jsxs('span', {'data-testid': 'live-private', title: t('live.private'), children: [jsx(Icon, {name: 'lock', size: 10, style: {marginRight: 3, verticalAlign: '-1px'}}), t('live.privateTag'),
+          row.data?.steer ? jsx('span', {'data-testid': 'live-steered', title: row.data.after_approval ? t('live.steeredAfterApproval') : t('live.steeredTitle'), children: ' · ' + t('tr.steer')}) : null]});
       return jsxs('div', {style: {display: 'flex', flexDirection: 'column', alignItems: 'flex-end', justifyContent: 'flex-end', gap: 4, margin: '18px 0 6px'}, children: [
         label(forwarded ? coordinator || t('live.coordinator') : t('live.you'), items[0].at, extra, true),
         ...items.map(item => jsx('div', {'data-testid': 'live-user', 'data-from': forwarded ? 'coordinator' : 'person', 'data-private': forwarded ? undefined : 'true', style: LIVE_BUBBLE,
@@ -8440,14 +8508,34 @@ export function LiveThreadView({p, k, onBack, setNotice}) {
         display: 'inline-flex', alignItems: 'center', justifyContent: 'center', whiteSpace: 'nowrap', ...S.caption,
         background: 'var(--ui-bg-elevated)', color: 'var(--ui-text-primary)', border: '1px solid var(--ui-stroke-secondary)', boxShadow: 'var(--portal-shadow-popover, none)'},
       children: [jsx(Icon, {name: 'arrow-down', size: 12}), fresh ? t('live.newMessages') : null]}) : null]}),
-    rec?.harness === 'claude-code' && !rec.claude_binding ? jsx(Note, {tone: 'warn', children: t('cc.binding')}) : jsx(LiveInput, {p, k, engine, busy, setNotice, onSent: () => { follow(); refresh(); }})]});
+    rec?.harness === 'claude-code' && !rec.claude_binding ? jsx(Note, {tone: 'warn', children: t('cc.binding')}) : jsx(LiveInput, {p, k, engine, busy, run: current, setNotice, onSent: () => { follow(); refresh(); }})]});
 }
-function LiveInput({p, k, engine, busy, setNotice, onSent}) {
+// Steer on a live thread: offered only while a turn runs. Ready when the runner says the engine announced
+// steering for this session (run.steering === true); otherwise the button stays and says exactly why not.
+export function steerState(run, busy) {
+  if (!busy) return null;
+  if (run?.steering === true && ['running', 'waiting_approval'].includes(run.state) && !run.cancel_requested) return {ok: true};
+  if (run?.steering === false) return {ok: false, why: 'unsupported'};
+  if (run?.cancel_requested) return {ok: false, why: 'stopping'};
+  return {ok: false, why: 'starting'};
+}
+const STEER_ERRORS = {'steer.unsupported': 'live.steerUnsupported', 'steer.idle': 'live.steerIdle', 'steer.noTurn': 'live.steerIdle',
+  'steer.notStarted': 'live.steerStarting', 'steer.stopping': 'live.steerStopping'};
+
+function LiveInput({p, k, engine, busy, run, setNotice, onSent}) {
   const [text, setText] = useThreadDraft(k), [sending, setSending] = useState(false);
+  const steer = steerState(run, busy);
   const send = async interrupt => {
     if (!text.trim() || sending) return;
     setSending(true);
     try { await p.liveSend(k, text, interrupt); setText(cur => cur === text ? '' : cur); onSent(); } catch (e) { setNotice(e.message || String(e)); } finally { setSending(false); }
+  };
+  const steerNow = async () => {
+    if (!text.trim() || sending || !steer?.ok) return;
+    setSending(true);
+    try { await p.liveSteer(k, text); setText(cur => cur === text ? '' : cur); onSent(); }
+    catch (e) { const m = e.message || String(e), key = Object.keys(STEER_ERRORS).find(c => m.includes(c)); setNotice(key ? t(STEER_ERRORS[key], {engine}) : m); }
+    finally { setSending(false); }
   };
   // Auto height: one line at rest, grows with the text up to a cap, then scrolls.
   const box = useRef(null);
@@ -8463,10 +8551,14 @@ function LiveInput({p, k, engine, busy, setNotice, onSent}) {
     jsxs('div', {style: {display: 'flex', alignItems: 'center', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 6, marginLeft: 'auto'}, children: [
       p.transcribe && dictationSupport() ? jsx(DictationButton, {disabled: sending, transcribe: blob => p.transcribe(k, blob), onError: setNotice,
         onText: said => setText(cur => cur.trim() ? cur.replace(/\s+$/, '') + ' ' + said : said)}) : null,
+      steer ? jsx(Button, {size: 'xs', variant: 'outline', 'data-testid': 'live-steer', disabled: off || !steer.ok, ...ND, style: NO_DRAG,
+        title: steer.ok ? t('live.steerTitle', {engine}) : t(steer.why === 'unsupported' ? 'live.steerUnsupported' : steer.why === 'stopping' ? 'live.steerStopping' : 'live.steerStarting', {engine}),
+        onClick: steerNow, children: t('live.steer')}) : null,
       busy ? jsx(Button, {size: 'xs', variant: 'ghost', disabled: off, ...ND, style: NO_DRAG, onClick: () => send(true), children: t('live.interruptSend')}) : null,
       sdk.PRIMARY_ICON_BTN
         ? jsx(Button, {variant: 'ghost', size: 'icon', 'aria-label': sendLabel, title: sendLabel, className: sdk.PRIMARY_ICON_BTN, ...ND, style: {...NO_DRAG, width: 28, height: 28}, disabled: off, onClick: () => send(false), children: jsx(Icon, {name: 'arrow-up'})})
-        : jsx(Button, {size: 'sm', disabled: off, ...ND, style: NO_DRAG, onClick: () => send(false), children: sendLabel})]})]})});
+        : jsx(Button, {size: 'sm', disabled: off, ...ND, style: NO_DRAG, onClick: () => send(false), children: sendLabel})]}),
+    steer && !steer.ok && steer.why === 'unsupported' ? jsx('div', {role: 'note', 'data-testid': 'live-steer-limit', style: {...S.caption, ...S.muted, flex: '1 0 100%'}, children: t('live.steerUnsupported', {engine})}) : null]})});
 }
 
 function handoffBusy(r) {
@@ -8546,7 +8638,10 @@ function ThreadView({p, k, onBack, onMain, attachments, onDrop, setNotice}) {
       commands: view ? p.commandNotes(k) : [], onDismissCommand: idv => p.dismissCommand(k, idv)}),
     uncertain ? jsxs('div', {role: 'alert', style: {padding: '8px 16px', ...S.small}, children: [t('thread.unconfirmed'), jsx(Button, {variant: 'link', size: 'xs', onClick: () => p.verify(k).catch(e => setNotice(e.message)), children: t('thread.verify')})]}) : null,
     p.state.project?.paused ? jsx(PausedBanner, {p, setNotice}) : jsx(Composer, {threadKey: k, placeholder: running ? t('thread.steerPh') : t('thread.replyPh', {bot: botLabel(rec?.bot)}), disabled: !view || uncertain, attachments: running ? [] : attachments, onDrop,
-      submitLabel: running ? t('thread.sendSteer') : t('composer.send'), hint: running ? t('thread.steerHint') : '',
+      submitLabel: running ? t('thread.sendSteer') : t('composer.send'), hint: running ? (view?.hasQueue ? t('thread.queuedHint') : t('thread.steerHint')) : '',
+      alt: running ? {label: t('live.queue'), title: t('thread.queueTitle'), run: async text => {
+        try { await p.queueThread(k, text); return true; } catch (e) { setNotice(e.message || String(e)); return false; }
+      }} : null,
       controls: jsx(ComposerModelBar, {p, k, setNotice}),
       voice: composerVoice(p, k, setNotice),
       uploadsBlocked: running,
@@ -10010,6 +10105,10 @@ function EngineCard({e, conf, st, store}) {
         onChange: v => set('auth_mode', v === 'subscription' ? undefined : v), options: [{id: 'subscription', label: t('ps.h.subscription')}, {id: 'api', label: t('ps.h.api')}]})}),
       jsx(Row, {title: t('ps.h.model'), description: t('ps.h.modelHint'), action: jsx(Field, {'aria-label': t('ps.h.model') + ' — ' + e.label, maxLength: 120, disabled: !st.meta, placeholder: t('ps.default'),
         value: model ?? (engineConf.model || ''), onChange: ev => setModel(ev.target.value), onBlur: () => { if (model !== null && model.trim() !== (engineConf.model || '')) set('model', model.trim()); setModel(null); }})}),
+      // Plafond propre à ce moteur, à la place du plafond global (projet et agent s'appliquent toujours).
+      jsx(Row, {testid: 'ps-engine-permission-' + e.id, title: t('ps.h.enginePerm'), description: t('ps.h.enginePermHint') + (MESSAGES.fr['ps.h.enginePermFull.' + e.id] ? ' ' + t('ps.h.enginePermFull.' + e.id) : ''), action: jsx(Segmented, {label: t('ps.h.enginePerm') + ' — ' + e.label,
+        value: PERMISSIONS.includes(engineConf.permission) ? engineConf.permission : '', disabled: !st.meta, onChange: v => set('permission', v || undefined),
+        options: [{id: '', label: t('ps.h.enginePermGlobal')}, ...PERMISSIONS.map(id => ({id, label: t('ps.perm.' + id)}))]})}),
     ]}) : null
   ]});
 }

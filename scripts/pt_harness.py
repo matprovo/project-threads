@@ -162,6 +162,9 @@ def engine_options(hid, opts) -> dict:
         o['max_turns'] = opts['max_turns']
     if isinstance(opts.get('mcp_servers'), dict) and len(json.dumps(opts['mcp_servers'])) < 16384:
         o['mcp_servers'] = opts['mcp_servers']          # passed explicitly; the folder's own .mcp.json never loads
+    if opts.get('permission') in PERMISSION_LEVELS:
+        # This engine's own ceiling, in place of the global one (project and agent ceilings still apply).
+        o['permission'] = opts['permission']
     if isinstance(opts.get('disable_skills'), bool):
         o['disable_skills'] = opts['disable_skills']
     if opts.get('transport') in TRANSPORTS:            # 'print' pins the one-process-per-turn path
@@ -254,10 +257,23 @@ def allowed(conf, project=None, bot=None) -> list[str]:
     return list(harness_settings(conf)['enabled'])
 
 
-def effective_permission(conf, project, bot, requested=None) -> str:
+def effective_permission(conf, project, bot, requested=None, harness=None) -> str:
+    """Minimum of the ceilings: global (or the engine's own, settings.json harnesses.engines.<id>.permission,
+    when set), project, agent and request."""
     g, p = harness_settings(conf), project_harness(project)
-    levels = [g['permission'], p['permission'], (g['agents'].get(bot) or {}).get('permission'), _level(requested)]
+    top = ((g['engines'].get(harness) or {}).get('permission') if harness else None) or g['permission']
+    levels = [top, p['permission'], (g['agents'].get(bot) or {}).get('permission'), _level(requested)]
     return PERMISSION_LEVELS[min(PERMISSION_LEVELS.index(lv) for lv in levels if lv in PERMISSION_LEVELS)]
+
+
+def engine_permission(perm, manifest, native=False):
+    """The effective level is a CEILING: the engine runs at the highest level it supports under it
+    (None when it supports none of them)."""
+    if native:
+        return perm
+    levels = ((manifest or {}).get('capabilities') or {}).get('permission.levels') or []
+    ok = [lv for lv in PERMISSION_LEVELS[:PERMISSION_LEVELS.index(perm) + 1] if lv in levels]
+    return ok[-1] if ok else None
 
 
 def security_gaps(project, manifest) -> list[str]:
@@ -288,15 +304,10 @@ def resolve(conf, project, bot, requested=None, availability=None) -> dict:
     configured = allowed(conf, project, bot)
     policy = 'fail' if (p['on_unavailable'] or g['on_unavailable']) == 'fail' else 'ask'
     want, by = project_engine(project)
-    perm = effective_permission(conf, project, bot)
+    perm = effective_permission(conf, project, bot, harness=want)
 
-    def engine_permission(h):
-        # The effective level is a CEILING: the engine runs at the highest level it supports under it.
-        if h == NATIVE:
-            return perm
-        levels = (((availability.get(h) or {}).get('manifest') or {}).get('capabilities') or {}).get('permission.levels') or []
-        ok = [lv for lv in PERMISSION_LEVELS[:PERMISSION_LEVELS.index(perm) + 1] if lv in levels]
-        return ok[-1] if ok else None
+    def engine_level(h):
+        return engine_permission(perm, (availability.get(h) or {}).get('manifest'), native=h == NATIVE)
 
     def unavailable(h):
         if h == NATIVE:
@@ -316,7 +327,7 @@ def resolve(conf, project, bot, requested=None, availability=None) -> dict:
         gaps = security_gaps(project, st.get('manifest'))
         if gaps:
             return 'security:' + ','.join(gaps)
-        if engine_permission(h) is None:
+        if engine_level(h) is None:
             return 'permission_level'
         return None
 
@@ -327,7 +338,7 @@ def resolve(conf, project, bot, requested=None, availability=None) -> dict:
                 'refused': {'harness': want, 'reason': reason}, 'decision': 'fail'}
     why = unavailable(want)
     if why is None:
-        return {'harness': want, 'resolved_by': by, 'permission': engine_permission(want), 'skipped': [], 'refused': None, 'decision': 'run'}
+        return {'harness': want, 'resolved_by': by, 'permission': engine_level(want), 'skipped': [], 'refused': None, 'decision': 'run'}
     return {'harness': None, 'resolved_by': by, 'permission': perm, 'skipped': [],
             'refused': {'harness': want, 'reason': why}, 'decision': policy}
 
@@ -1142,6 +1153,14 @@ def poll(pdir: Path, rid: str, ad: Adapter) -> dict | None:
             run['last_retry'] = data.get('category')
         elif kind == 'usage':
             run['usage'] = data
+        elif kind == 'message' and data.get('delta'):
+            # Streamed fragments of one answer step: appended; a new step starts a new answer. A final
+            # event that repeats the whole text replaces the fragments instead of doubling them.
+            text, prev = data.get('text') or '', run.get('last_message') or ''
+            if run.get('last_message_step') != data.get('step'):
+                prev = ''
+            run['last_message'] = text if (prev and text.startswith(prev)) else prev + text
+            run['last_message_step'] = data.get('step')
         elif kind == 'message':
             run['last_message'] = data.get('text') or ''
         elif kind == 'error':
@@ -1175,7 +1194,10 @@ def poll(pdir: Path, rid: str, ad: Adapter) -> dict | None:
     if ended is not None:
         run['exit_code'] = ended.get('code')
         try:
-            run['stderr_tail'] = redact((d / ('%s.err' % rid)).read_text(encoding='utf-8', errors='replace')[-1500:], 1500)
+            errtext = (d / ('%s.err' % rid)).read_text(encoding='utf-8', errors='replace')
+            run['stderr_tail'] = redact(errtext[-1500:], 1500)
+            if len(errtext) > 1500:
+                run['stderr_head'] = redact(errtext[:800], 800)   # start-up warnings (e.g. a mode the tool could not apply)
         except OSError:
             pass
         state, cat = ad.final_state(run)
@@ -1236,7 +1258,7 @@ def public_run(run: dict, events: list | None = None) -> dict:
     """What the Desktop may show of a run: state, provider session id, result or error, usage. Never argv/env."""
     keys = ('id', 'thread', 'bot', 'harness', 'harness_version', 'session_id', 'resumed', 'permission', 'state', 'model',
             'started_at', 'ended_at', 'updated_at', 'usage', 'denials', 'denied_tools', 'error', 'cancel_requested', 'exit_code',
-            'transport', 'mode', 'progress', 'question', 'submitted', 'last_event_seq')
+            'transport', 'mode', 'steering', 'progress', 'question', 'submitted', 'last_event_seq')
     out = {k: run.get(k) for k in keys if run.get(k) is not None}
     res = run.get('result') or {}
     if res.get('result'):
@@ -1255,6 +1277,13 @@ def permission_note(run: dict, fr=True) -> str:
     if remote:
         return ('permission : push/PR/fusion refusés au moteur ; à faire par toi ou le coordinateur après accord'
                 if fr else 'permission: push/PR/merge are refused to the engine; done by you or the coordinator after approval')
+    if run.get('harness') == 'antigravity' and run.get('permission') != 'full':
+        # agy headless: a shell command it cannot run inside its sandbox needs the "command" permission,
+        # which nobody can grant during an unattended turn (it is auto-denied, the turn stops).
+        return ('permission : Antigravity refuse en mode %s les commandes shell hors de son bac à sable ; il faut soit '
+                'Permission « full » pour ce projet, soit des règles d’autorisation pour ces commandes (décision à prendre)'
+                if fr else 'permission: in %s mode Antigravity denies shell commands outside its sandbox; this project needs '
+                'either Permission "full" or allow rules for those commands (a decision to make)') % (run.get('permission') or '?')
     if git and run.get('permission') == 'read-only':
         return ('permission : le projet est en lecture seule ; passer « Permission » à « workspace-write » dans les réglages du projet'
                 if fr else 'permission: the project is read-only; set Permission to workspace-write in the project settings')
@@ -1263,6 +1292,20 @@ def permission_note(run: dict, fr=True) -> str:
                 if fr else 'permission: local git is off for this project (Project settings ▸ Local git)')
     return ('permission : actions refusées par le moteur (%s) ; vérifier le dossier de travail du projet et sa permission'
             if fr else 'permission: actions denied by the engine (%s); check the project working folder and permission') % (tools or '?')
+
+
+def empty_reason(run: dict, fr=True) -> str:
+    """A completed turn with no answer text: say so, with what the run shows (never a bare 'done')."""
+    bits = []
+    u = run.get('usage') or {}
+    if u.get('output_tokens') is not None:
+        bits.append(('%s jetons produits' if fr else '%s tokens produced') % u['output_tokens'])
+    tail = ' '.join((run.get('stderr_tail') or '').split())
+    if tail:
+        bits.append(('sortie d’erreur du moteur : « %s »' if fr else 'engine stderr: "%s"') % redact(tail, 300))
+    head = ('Terminé sans texte de résultat : le moteur n’a renvoyé aucune réponse' if fr
+            else 'Finished without a result text: the engine returned no answer')
+    return head + (' (' + ' ; '.join(bits) + ')' if bits else '') + '.'
 
 
 def result_text(run: dict, lang='fr') -> str:
@@ -1296,8 +1339,39 @@ def result_text(run: dict, lang='fr') -> str:
                 tail += '\n\n```hermes-status\n' + json.dumps({'state': 'blocked', 'note': note}, ensure_ascii=False) + '\n```'
             elif not vcs:
                 tail += '\n' + note
-        return (res or ('Terminé sans texte de résultat.' if fr else 'Finished without a result text.')) + tail
+        deg = run.get('mode_degraded') if isinstance(run.get('mode_degraded'), dict) else None
+        if deg:
+            tail += ('\n\n(Mode demandé « %s » non appliqué par le moteur sur cette machine : « %s »)' if fr
+                     else '\n\n(Requested mode "%s" not applied by the engine on this machine: "%s")') % (deg.get('requested') or '?', deg.get('detail') or '')
+        return (res or empty_reason(run, fr)) + tail
     err = run.get('error') or {}
+    deg = run.get('mode_degraded') if isinstance(run.get('mode_degraded'), dict) else None
+    if err.get('category') == 'sandbox' and deg:
+        tools = ', '.join(run.get('denied_tools') or []) or '?'
+        if fr:
+            note = ('le moteur n’a pas pu appliquer le mode demandé (%s) sur cette machine et est retombé dans son mode par défaut, '
+                    'qui refuse les commandes en tour sans surveillance. Changer le modèle ou le plafond n’y fait rien : '
+                    'il faut que la machine autorise le bac à sable du moteur (décision de la personne). Message du moteur : « %s »') % (deg.get('requested') or '?', deg.get('detail') or '')
+            line = '%s (bloqué, sandbox) : %d action(s) refusée(s) (%s), arrêt sans réponse ; rien d’autre n’a été fait. ' % (
+                run.get('harness') or '', int(run.get('denials') or 0) or 1, tools)
+        else:
+            note = ('the engine could not apply the requested mode (%s) on this machine and fell back to its default mode, which '
+                    'denies commands in an unattended turn. Changing the model or the ceiling does not help: the machine must allow '
+                    'the engine sandbox (the person decides). Engine message: "%s"') % (deg.get('requested') or '?', deg.get('detail') or '')
+            line = '%s (blocked, sandbox): %d action(s) denied (%s), stopped without an answer; nothing else was done. ' % (
+                run.get('harness') or '', int(run.get('denials') or 0) or 1, tools)
+        return line + note + '\n\n```hermes-status\n' + json.dumps({'state': 'blocked', 'note': note[:400]}, ensure_ascii=False) + '\n```'
+    if err.get('category') == 'permission_denied':
+        tools = ', '.join(run.get('denied_tools') or []) or '?'
+        n = int(run.get('denials') or 0) or 1
+        if fr:
+            line = ('%s (bloqué, permission_denied) : le moteur a refusé %d action(s) qu’un tour sans surveillance ne peut pas '
+                    'approuver (%s) et s’est arrêté sans réponse ; rien d’autre n’a été fait. ') % (run.get('harness') or '', n, tools)
+        else:
+            line = ('%s (blocked, permission_denied): the engine denied %d action(s) that an unattended turn cannot approve '
+                    '(%s) and stopped without an answer; nothing else was done. ') % (run.get('harness') or '', n, tools)
+        return line + permission_note(run, fr) + '\n\n```hermes-status\n' + json.dumps(
+            {'state': 'blocked', 'note': permission_note(run, fr)}, ensure_ascii=False) + '\n```'
     label = {'blocked_auth': 'connexion requise' if fr else 'sign-in required',
              'blocked_quota': "limite d'usage atteinte" if fr else 'usage limit reached',
              'canceled': 'arrêté' if fr else 'stopped', 'interrupted': 'interrompu' if fr else 'interrupted',

@@ -328,6 +328,44 @@ class Interchangeable(External):
         self.assertNotIn('harness', threads[k4])
         self.assertEqual((threads[k1]['harness'], threads[k2]['harness']), ('codex', 'antigravity'))
 
+    def test_antigravity_engine_ceiling_applies_to_new_and_existing_threads(self):
+        engines = {'antigravity': {'binary': FAKE_AGY}}
+        self.settings({'harnesses': {'enabled': ['antigravity'], 'default': 'antigravity', 'engines': engines}})
+        self.directive()
+        self.run_script()
+        self.wait_run()
+        self.run_script()
+        (key, rec), = self.proj()['threads'].items()
+        self.assertEqual(rec['permission'], 'workspace-write')
+        agy = [json.loads(l) for l in (self.tmp / 'agy-argv.log').read_text().splitlines() if '"-p"' in l]
+        self.assertEqual(agy[-1]['argv'][agy[-1]['argv'].index('--mode') + 1], 'accept-edits')
+        self.assertIn('--sandbox', agy[-1]['argv'])
+        # The person sets Antigravity to Full: the SAME thread's next turn runs `--mode auto` (no sandbox),
+        # never at the level recorded when the thread was created; never --dangerously-skip-permissions.
+        self.settings({'harnesses': {'enabled': ['antigravity'], 'default': 'antigravity',
+                                     'engines': {'antigravity': {'binary': FAKE_AGY, 'permission': 'full'}}}})
+        self.directive(text=FOLLOW)
+        self.run_script()
+        self.wait_run(2)
+        self.run_script()
+        agy = [json.loads(l) for l in (self.tmp / 'agy-argv.log').read_text().splitlines() if '"-p"' in l]
+        argv = agy[-1]['argv']
+        self.assertEqual(argv[argv.index('--mode') + 1], 'auto')
+        self.assertNotIn('--sandbox', argv)
+        self.assertNotIn('--dangerously-skip-permissions', argv)
+        self.assertIn('--conversation', argv, 'same conversation resumed')
+        self.assertEqual(self.proj()['threads'][key]['permission'], 'full')
+        # A project set lower still wins, for the existing thread too.
+        pj = self.root / 'projects' / 'demo' / 'project.json'
+        p = json.loads(pj.read_text())
+        p['security'] = {'permission': 'read-only'}
+        pj.write_text(json.dumps(p))
+        self.directive(text=FOLLOW.replace('Ajoute un test.', 'Ajoute un autre test.'))
+        self.run_script()
+        self.wait_run(3)
+        agy = [json.loads(l) for l in (self.tmp / 'agy-argv.log').read_text().splitlines() if '"-p"' in l]
+        self.assertEqual(agy[-1]['argv'][agy[-1]['argv'].index('--mode') + 1], 'plan')
+
 
 class NativeUntouched(TS.Supervisor):
     locals().update({n: None for n in dir(TS.Supervisor) if n.startswith('test')})
