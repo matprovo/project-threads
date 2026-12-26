@@ -1194,7 +1194,10 @@ def poll(pdir: Path, rid: str, ad: Adapter) -> dict | None:
     if ended is not None:
         run['exit_code'] = ended.get('code')
         try:
-            run['stderr_tail'] = redact((d / ('%s.err' % rid)).read_text(encoding='utf-8', errors='replace')[-1500:], 1500)
+            errtext = (d / ('%s.err' % rid)).read_text(encoding='utf-8', errors='replace')
+            run['stderr_tail'] = redact(errtext[-1500:], 1500)
+            if len(errtext) > 1500:
+                run['stderr_head'] = redact(errtext[:800], 800)   # start-up warnings (e.g. a mode the tool could not apply)
         except OSError:
             pass
         state, cat = ad.final_state(run)
@@ -1336,8 +1339,28 @@ def result_text(run: dict, lang='fr') -> str:
                 tail += '\n\n```hermes-status\n' + json.dumps({'state': 'blocked', 'note': note}, ensure_ascii=False) + '\n```'
             elif not vcs:
                 tail += '\n' + note
+        deg = run.get('mode_degraded') if isinstance(run.get('mode_degraded'), dict) else None
+        if deg:
+            tail += ('\n\n(Mode demandé « %s » non appliqué par le moteur sur cette machine : « %s »)' if fr
+                     else '\n\n(Requested mode "%s" not applied by the engine on this machine: "%s")') % (deg.get('requested') or '?', deg.get('detail') or '')
         return (res or empty_reason(run, fr)) + tail
     err = run.get('error') or {}
+    deg = run.get('mode_degraded') if isinstance(run.get('mode_degraded'), dict) else None
+    if err.get('category') == 'sandbox' and deg:
+        tools = ', '.join(run.get('denied_tools') or []) or '?'
+        if fr:
+            note = ('le moteur n’a pas pu appliquer le mode demandé (%s) sur cette machine et est retombé dans son mode par défaut, '
+                    'qui refuse les commandes en tour sans surveillance. Changer le modèle ou le plafond n’y fait rien : '
+                    'il faut que la machine autorise le bac à sable du moteur (décision de la personne). Message du moteur : « %s »') % (deg.get('requested') or '?', deg.get('detail') or '')
+            line = '%s (bloqué, sandbox) : %d action(s) refusée(s) (%s), arrêt sans réponse ; rien d’autre n’a été fait. ' % (
+                run.get('harness') or '', int(run.get('denials') or 0) or 1, tools)
+        else:
+            note = ('the engine could not apply the requested mode (%s) on this machine and fell back to its default mode, which '
+                    'denies commands in an unattended turn. Changing the model or the ceiling does not help: the machine must allow '
+                    'the engine sandbox (the person decides). Engine message: "%s"') % (deg.get('requested') or '?', deg.get('detail') or '')
+            line = '%s (blocked, sandbox): %d action(s) denied (%s), stopped without an answer; nothing else was done. ' % (
+                run.get('harness') or '', int(run.get('denials') or 0) or 1, tools)
+        return line + note + '\n\n```hermes-status\n' + json.dumps({'state': 'blocked', 'note': note[:400]}, ensure_ascii=False) + '\n```'
     if err.get('category') == 'permission_denied':
         tools = ', '.join(run.get('denied_tools') or []) or '?'
         n = int(run.get('denials') or 0) or 1
