@@ -3,6 +3,10 @@ the service side, the thread keeps its provider session for follow-ups, the resu
 coordinator once, and an unavailable engine is stated, never replaced in silence. Synthetic data only."""
 import json
 from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
 import time
 import unittest
 
@@ -110,6 +114,48 @@ class External(TS.Supervisor):
         p.setdefault('threads', {})['thread-desk0001'] = {'session_id': None, 'bot': 'alice', 'harness': 'claude-code', 'status': 'creating',
                                                          'title': 'Export', 'summary': 'D\u00e9marrage', 'created_by': 'desktop', 'ref': ref, 'chantier': 'export-csv'}
         pj.write_text(json.dumps(p))
+
+    def killed_pass(self, before):
+        """One pass whose supervisor gets SIGKILL inside HX.start(), just before the given line."""
+        self.directive()
+        stage = self.tmp / 'killed'
+        shutil.copytree(TS.SCRIPT.parent, stage)
+        src = (stage / 'pt_harness.py').read_text(encoding='utf-8')
+        self.assertEqual(src.count(before), 1)
+        (stage / 'pt_harness.py').write_text(src.replace(before, '    os.kill(os.getpid(), signal.SIGKILL)\n' + before), encoding='utf-8')
+        killed = subprocess.run([sys.executable, '-I', str(stage / TS.SCRIPT.name)], env=self.env, capture_output=True, timeout=60)
+        self.assertEqual(killed.returncode, -signal.SIGKILL)
+        (key, t), = self.proj()['threads'].items()
+        self.assertEqual((t['status'], t.get('run')), ('creating', None))
+        rec, = (self.root / 'projects' / 'demo' / 'runs').glob('r-*.json')
+        return key, rec
+
+    def assert_settled_once(self, key, rec, status, state, launches):
+        self.run_script()                                    # one pass is enough
+        t = self.proj()['threads'][key]
+        self.assertEqual((t['status'], t.get('run_state'), t.get('run'), t.get('runs')), (status, state, rec.stem, [rec.stem]))
+        self.run_script()
+        self.run_script()
+        self.assertEqual(len(self.proj()['threads']), 1)
+        self.assertEqual(len(self.runs()), launches, 'never relaunched')
+        self.assertEqual(len(list(rec.parent.glob('r-*.json'))), 1)
+        self.assertEqual(len([s for s in self.sent() if '[THREAD REPORT' in s['text']]), 1, 'reported once')
+
+    def test_supervisor_killed_before_the_engine_started(self):
+        key, rec = self.killed_pass("    pfile = d / ('%s.prompt' % rid)\n")
+        # Supervisor back long after: past poll()'s 5 s grace and past INFLIGHT_SECONDS.
+        run = {**json.loads(rec.read_text()), 'started_at': '2026-01-01T00:00:00Z'}
+        rec.write_text(json.dumps(run))
+        pj = self.root / 'projects' / 'demo' / 'project.json'
+        p = self.proj()
+        p['threads'][key]['created_at'] = run['started_at']
+        pj.write_text(json.dumps(p))
+        self.assert_settled_once(key, rec, 'error', 'unknown', 0)
+
+    def test_supervisor_killed_after_the_engine_started(self):
+        key, rec = self.killed_pass("    run['wrapper_pid'] = p.pid\n")
+        self.wait_run()
+        self.assert_settled_once(key, rec, 'idle', 'completed', 1)
 
     def test_the_thread_the_desktop_already_shows_is_the_one_started(self):
         self.directive()

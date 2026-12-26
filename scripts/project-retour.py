@@ -1042,6 +1042,14 @@ def _thread_not_created(p, key, status, why=''):
             r['summary'] = why
 
 
+def _orphan_run(pdir, key, rec):
+    """The run HX.start() recorded for this external thread when the supervisor died before writing it in the thread."""
+    if HX is None or thread_harness(rec) == NATIVE or rec.get('run'):
+        return None
+    runs = (HX.load_run(pdir, f.stem) for f in HX.runs_dir(pdir).glob('r-*.json'))
+    return next((r for r in runs if r and r.get('thread') == key), None)
+
+
 def reconcile_creating(pid, pj, proj, now, dry=False):
     """Threads the supervisor started but whose session id was not read yet: read it from the launch
     log; after INFLIGHT_SECONDS with none, the thread is marked uncertain (never created twice)."""
@@ -1065,6 +1073,11 @@ def reconcile_creating(pid, pj, proj, now, dry=False):
                 log(('[dry-run] ' if dry else '') + '%s/%s: création du fil refusée par Hermes (journal relu), fil en erreur (%s)' % (pid, key, failed))
             continue
         if rec.get('status') != 'creating':
+            continue
+        run = _orphan_run(pj.parent, key, rec)
+        if run:
+            _write(pj, lambda p, k=key, r=run: _ext_record(p['threads'][k], r))
+            log(('[dry-run] ' if dry else '') + '%s/%s: run %s retrouvé après un arrêt du superviseur, rattaché au fil (pas de relance)' % (pid, key, run['id']))
             continue
         sid = _thread_session(pid, proj, key, rec, qdir)
         age = now - (to_epoch(rec.get('created_at')) or now)
@@ -2628,6 +2641,7 @@ def _pass(a, root, summary):
             continue                                     # paused project: reports, relaunches and bot tasks wait for resume
         try:
             reconcile_creating(pid, pj, proj, now, a.dry_run)
+            proj = json.loads(pj.read_text(encoding='utf-8'))
             # Several threads delegated together all start in this pass (bounded), not one per pass:
             # three threads used to wait up to three passes (6 minutes).
             started = 0
