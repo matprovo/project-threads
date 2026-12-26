@@ -573,6 +573,10 @@ class WriteFile(BaseModel):
 WORKDIR_LIMIT = 1024
 
 
+class IntegrationPrepare(BaseModel):
+    text: str = Field(default='', max_length=8000)
+
+
 class NewProject(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     id: str = Field(min_length=1, max_length=63)
@@ -583,6 +587,7 @@ class NewProject(BaseModel):
     # The project's ONE engine, chosen at creation (empty = the install default). Must be Hermes
     # Native or an engine enabled in Settings ▸ Harnesses; changed later in the project settings.
     engine: str = Field(default='', max_length=40)
+    bot_mode: str = Field(default='off', pattern=r'^(off|thin|full)$')
 
 
 class CheckFolder(BaseModel):
@@ -726,6 +731,12 @@ def _read(dir_fd: int, name: str) -> dict:
     except UnicodeDecodeError:
         raise HTTPException(422, 'UTF-8 required') from None
     return {'name': name, 'text': text, 'sha256': hashlib.sha256(data).hexdigest()}
+
+
+_integration_spec = _ilu.spec_from_file_location('pt_integration', Path(__file__).resolve().parent.parent / 'scripts' / 'pt_integration.py')
+I = _ilu.module_from_spec(_integration_spec)
+_integration_spec.loader.exec_module(I)
+project_settings = I.project_settings
 
 
 def _validate(name: str, text: str, pid: str) -> None:
@@ -1686,7 +1697,8 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                     bots = [b for b in cfg['default_bots'] if b != coord and b not in cfg['hidden_bots']]
                     seed = {'id': pid, 'name': name, 'version': PLUGIN_VERSION,
                             'bots': bots, 'default_bot': bots[0] if bots else '',
-                            'coordinator_bot': coord, 'threads': {}, 'main': None}
+                            'coordinator_bot': coord, 'threads': {}, 'main': None,
+                            'settings': {'kanban_integration': 'off', 'bot_mode': body.bot_mode}}
                     if workdir:
                         seed['workdir'] = workdir
                     # One engine per project: a new project starts on the install's default engine
@@ -1784,7 +1796,49 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                         guard_workdir(pid, pfd, doc.get('workdir'))
                         if pid == 'test' and doc.get('archived'):
                             raise HTTPException(403, 'project.pilot')
-                    return _write(pfd, nm, body.text, body.expected_sha256)
+                    text = body.text
+                    if nm == 'project.json' and 'settings' in doc:
+                        # Keep unknown extension keys; never add settings to a legacy document.
+                        raw = doc['settings'] if isinstance(doc['settings'], dict) else {}
+                        doc['settings'] = {**raw, **project_settings(doc)}
+                        text = json.dumps(doc, ensure_ascii=False, indent=2)
+                    return _write(pfd, nm, text, body.expected_sha256)
+                finally:
+                    os.close(pfd)
+            finally:
+                os.close(fd)
+
+    @router.post('/projects/{project}/integration/{key}/prepare')
+    def integration_prepare(project: str, key: str, body: IntegrationPrepare):
+        pid = _pid(project)
+        if key != 'main' and not re.fullmatch(r'thread-[a-zA-Z0-9-]{8,80}', key):
+            raise HTTPException(422, 'integration.invalid_thread')
+        with lock:
+            fd = open_data()
+            try:
+                pfd = open_project(fd, pid)
+                try:
+                    current = _read(pfd, 'project.json')
+                    doc = json.loads(current['text'])
+                    rec = doc.get('main') if key == 'main' else (doc.get('threads') or {}).get(key)
+                    if not isinstance(rec, dict):
+                        raise HTTPException(409, 'integration.missing_session')
+                    rec['integration_task'] = body.text
+                    mode = project_settings(doc)['kanban_integration']
+                    if I.stop_pending(rec):
+                        return {'allowed': False, 'kanban': rec.get('kanban'), 'error': rec.get('integration_error')}
+                    if mode == 'off' and not rec.get('integration_stop'):
+                        return {'allowed': True}
+                    try:
+                        if mode == 'full' and rec.get('status') == 'idle' and (rec.get('kanban') or {}).get('seen_active'):
+                            I.observe(pid, str(base / pid), doc, key, rec)
+                        allowed = I.before_start(pid, str(base / pid), doc, key, rec)
+                        rec.pop('integration_error', None)
+                    except Exception as e:
+                        rec['integration_error'] = 'kanban: ' + str(e)[:200]
+                        allowed = mode == 'tracking'
+                    _write(pfd, 'project.json', json.dumps(doc, ensure_ascii=False, indent=2), current['sha256'])
+                    return {'allowed': allowed, 'kanban': rec.get('kanban'), 'error': rec.get('integration_error')}
                 finally:
                     os.close(pfd)
             finally:

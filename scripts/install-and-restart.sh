@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Installation + activation du plugin hermes-projects en UN geste, sur la machine qui fait tourner Hermes.
 #
-#   1. scripts/update.sh : compare à la dernière Release, sauvegarde l'installé, pose les fichiers.
+#   1. scripts/update.sh : valide les assets requis (dont pt_integration.py), puis sauvegarde
+#      l'installé et pose les fichiers. Un asset manquant interrompt ici avant tout redémarrage.
 #   2. settings.json ($HERMES_PROJECTS_HOME ou ~/hermes-projects) : copié avant, vérifié après,
 #      restauré s'il a bougé. Les données des projets ne sont jamais touchées.
 #   3. Redémarre UNIQUEMENT hermes-desktop-backend.service et hermes-remote-access.service,

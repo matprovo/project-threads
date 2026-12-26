@@ -399,6 +399,7 @@ test('create a second project, isolate context, and reopen the same Coordinateur
   const view = render(React.createElement(mod.ProjectsPage,{ctx}));
   await waitFor(()=>view.getByRole('button',{name:'Nouveau projet'}));
   fireEvent.click(view.getByRole('button',{name:'Nouveau projet'}));
+  fireEvent.change(view.getByTestId('new-project-bot-mode'),{target:{value:'full'}});
   fireEvent.change(view.getByRole('textbox',{name:'Nom du projet'}),{target:{value:'Application Lapin'}});
   fireEvent.click(view.getByRole('button',{name:'Créer'}));
   await waitFor(()=>assert.equal(JSON.parse(projects['application-lapin']['project.json'].text).main?.session_id,'durable-1'));
@@ -419,7 +420,7 @@ test('create a second project, isolate context, and reopen the same Coordinateur
   assert.equal(resumed.state.files['CONTEXT.md'].text,'Contexte Lapin seulement');
   assert.equal(f.files['CONTEXT.md'].text,'# Fixture\n');
   assert.equal(next,2);
-  await assert.rejects(()=>mod.createProject(ctx,'Application Lapin'),{status:409});
+  await assert.rejects(()=>mod.createProject(ctx,'Application Lapin', '', '', 'full'),{status:409});
   resumed.dispose();
 });
 
@@ -469,7 +470,7 @@ test('per-project settings persist, survive reopen, and new threads use the proj
       return projects[id][file]={text:o.body.text,sha256:String(++stamp)};}};
   const seq = pfx => { let i=0; return ()=> pfx+String(++i).padStart(8,'0'); };
   // Project A: general + models, then a thread that must carry thread_model
-  await mod.createProject(ctx,'Application Lapin');
+  await mod.createProject(ctx,'Application Lapin', '', '', 'full');
   const A = mod.createProjects(h,ctx,seq('ka-'),{id:'application-lapin',name:'Application Lapin'});
   await A.load();
   await A.saveGeneral({name:'Lapin Pro',icon:'🐰',goal:'Livrer le proto'});
@@ -484,7 +485,7 @@ test('per-project settings persist, survive reopen, and new threads use the proj
   assert.equal(created.length, createsBefore, 'changer le défaut ne recrée aucun fil');
   A.dispose();
   // Project B: its own, different model
-  await mod.createProject(ctx,'Atelier Nord');
+  await mod.createProject(ctx,'Atelier Nord', '', '', 'full');
   const B = mod.createProjects(h,ctx,seq('kb-'),{id:'atelier-nord',name:'Atelier Nord'});
   await B.load();
   await B.saveModels({coordinator_model:'',thread_model:'thread-llama',thread_provider:'local-llm'});
@@ -1264,6 +1265,7 @@ test('a project is created in a chosen existing folder (native picker), a danger
   const view = render(React.createElement(mod.ProjectsPage, {ctx: w.ctx}));
   await waitFor(() => view.getByRole('button', {name: 'Nouveau projet'}));
   fireEvent.click(view.getByRole('button', {name: 'Nouveau projet'}));
+  fireEvent.change(view.getByTestId('new-project-bot-mode'),{target:{value:'full'}});
   fireEvent.change(view.getByRole('textbox', {name: 'Nom du projet'}), {target: {value: 'Mon Depot'}});
   const folder = view.getByRole('textbox', {name: 'Dossier de travail du nouveau projet'});
   assert.match(view.container.textContent, /vérifié sur hermes-box/);
@@ -1281,7 +1283,7 @@ test('a project is created in a chosen existing folder (native picker), a danger
   assert.equal(w.snapshots.get('durable-1').info.cwd, '/home/u/Dev/repo');   // coordinator starts in the chosen folder
   view.unmount();
   // a project created without a folder keeps the managed one
-  await mod.createProject(w.ctx, 'Sans Dossier');
+  await mod.createProject(w.ctx, 'Sans Dossier', '', '', 'full');
   assert.equal(JSON.parse(w.projects['sans-dossier']['project.json'].text).workdir, undefined);
   const p = mod.createProjects(w.h, w.ctx, () => 'k-1', {id: 'sans-dossier', name: 'Sans Dossier'});
   await p.load(); await p.openMain();
@@ -1292,7 +1294,7 @@ test('a project is created in a chosen existing folder (native picker), a danger
 
 test('changing the folder keeps every session and its history; new threads start in the new folder; back to managed', async () => {
   const w = workdirFixture(); Object.assign(sdk.host, w.h);
-  await mod.createProject(w.ctx, 'Chantier');
+  await mod.createProject(w.ctx, 'Chantier', '', '', 'full');
   let n = 0;
   const p = mod.createProjects(w.h, w.ctx, () => 'workdirkey-' + (++n), {id: 'chantier', name: 'Chantier'});
   await p.load(); await p.openMain();
@@ -1330,7 +1332,7 @@ test('changing the folder keeps every session and its history; new threads start
 
 test('Settings → Environment: check, explain, confirm, then change the folder; repository coherence; the original project stays locked', async () => {
   const w = workdirFixture(); Object.assign(sdk.host, w.h);
-  await mod.createProject(w.ctx, 'Atelier');
+  await mod.createProject(w.ctx, 'Atelier', '', '', 'full');
   const pj = JSON.parse(w.projects.atelier['project.json'].text); pj.repo_url = 'https://github.com/owner/autre'; w.projects.atelier['project.json'].text = JSON.stringify(pj);
   const v = render(React.createElement(mod.ProjectsPage, {ctx: w.ctx}));
   await waitFor(() => v.getByRole('button', {name: 'Ouvrir Atelier'}));
@@ -3080,4 +3082,304 @@ test('chat du coordinateur : une délégation = une seule carte (pas de « ⌒ T
   assert.equal(v.getAllByTestId('thread-link').length,1,'the card\'s own link only');
   assert.equal(v.getByTestId('delegation-card').getAttribute('data-thread'),'thread-r1','found by its ref before the chantier is known');
   v.unmount();
+});
+
+test('integration policy: legacy and explicit off/full prompts stay byte-identical',async()=>{
+  const send=async settings=>{
+    const f=fixture();Object.assign(sdk.host,f.h);
+    const doc=JSON.parse(f.files['project.json'].text);
+    if(settings!==undefined)doc.settings=settings;
+    f.files['project.json'].text=JSON.stringify(doc);
+    const p=mod.createProjects(sdk.host,f.ctx);await p.load();await p.openMain();await p.send('main','Salut');
+    const texts=f.calls.filter(c=>c[1]==='prompt.submit').map(c=>c[2].text);
+    assert.equal(texts.length,1);
+    p.dispose();return texts[0];
+  };
+  const legacy=await send();
+  // Captured from origin/main c79afeb before this feature: strict text compatibility.
+  const {createHash}=await import('node:crypto');
+  assert.equal(createHash('sha256').update(legacy).digest('hex'),'051198920574cae8c149e6c3e317750c7102067edcf885b3711050c1267e9de0');
+  assert.equal(await send({kanban_integration:'off',bot_mode:'full'}),legacy);
+  assert.equal(await send({kanban_integration:[],bot_mode:'invalid'}),legacy);
+
+});
+
+
+test('R1 direct chat uses external queue, never a Hermes session, keeps history; thin uses the native coordinator',async()=>{
+  for(const kanban of ['off','tracking']){
+    const f=fixture();Object.assign(sdk.host,f.h);
+    const doc=JSON.parse(f.files['project.json'].text);
+    doc.settings={kanban_integration:kanban,bot_mode:'off'};
+    doc.defaults={harness:'codex'};doc.main={session_id:'historic-main',bot:'default',status:'idle'};
+    f.files['project.json'].text=JSON.stringify(doc);
+    let n=0;const p=mod.createProjects(sdk.host,f.ctx,()=>`direct000${++n}`);await p.load();await p.openMain();
+    await p.send('main','Premier mandat');await p.send('main','Suite');
+    const saved=JSON.parse(f.files['project.json'].text), rec=saved.threads[saved.direct_thread];
+    assert.equal(rec.harness,'codex');assert.equal(rec.session_id,null);assert.equal(rec.report_pending,false);
+    assert.deepEqual(rec.pending_followups.map(x=>x.task),['Premier mandat','Suite']);
+    assert.equal(saved.main.session_id,'historic-main');
+    assert.equal(f.calls.filter(c=>/^(session\.|prompt\.)/.test(c[1])).length,0);
+    await assert.rejects(p.send('main','image',[],[{kind:'image'}]),/texte seulement/);
+    await p.drainReports();await p.drainInbox();await p.catchUpDelegations();
+    assert.equal(f.calls.filter(c=>/^(session\.|prompt\.)/.test(c[1])).length,0);
+    await p.restartMain();await p.send('main','Nouvelle conversation');
+    const restarted=JSON.parse(f.files['project.json'].text);
+    assert.equal(Object.keys(restarted.threads).length,2);
+    assert.ok(restarted.threads[saved.direct_thread]);
+    assert.equal(restarted.main.session_id,'historic-main');
+    p.dispose();
+  }
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const doc=JSON.parse(f.files['project.json'].text);doc.settings={kanban_integration:'full',bot_mode:'thin'};
+  f.files['project.json'].text=JSON.stringify(doc);
+  const p=mod.createProjects(sdk.host,f.ctx);await p.load();
+  const rest=f.ctx.rest;
+  f.ctx.rest=async(path,o)=>path.endsWith('/integration/main/prepare') ? {allowed:true,kanban:{id:'t_12345678'}} : rest(path,o);
+  await p.openMain();await p.send('main','intake');
+  assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,1);
+  assert.equal(p.state.mainError,'');p.dispose();
+});
+
+test('R2 full/full: native coordinator send waits for backend Kanban authorization',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const doc=JSON.parse(f.files['project.json'].text);doc.settings={kanban_integration:'full',bot_mode:'full'};
+  f.files['project.json'].text=JSON.stringify(doc);
+  const rest=f.ctx.rest;let allowed=false,checks=0;
+  f.ctx.rest=async(path,o)=>{if(path.endsWith('/integration/main/prepare')){checks++;return {allowed,kanban:{id:'t_12345678'}};}return rest(path,o);};
+  const p=mod.createProjects(sdk.host,f.ctx);await p.load();await p.openMain();
+  await assert.rejects(p.send('main','mandat'),/t_12345678/);
+  assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,0);
+  allowed=true;await p.send('main','mandat');
+  assert.equal(checks,2);assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,1);p.dispose();
+});
+
+
+test('R1 direct chat without CLI engine refuses instead of falling back to Hermes',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const doc=JSON.parse(f.files['project.json'].text);doc.settings={bot_mode:'off'};
+  f.files['project.json'].text=JSON.stringify(doc);
+  const p=mod.createProjects(sdk.host,f.ctx);await p.load();await p.openMain();
+  await assert.rejects(p.send('main','task'),/exige un moteur externe/);
+  assert.equal(f.calls.filter(c=>/^(session\.|prompt\.)/.test(c[1])).length,0);
+  assert.equal(Object.keys(p.state.project.threads).length,0);p.dispose();
+});
+
+test('R3 full/thin and full/full native delegations wait in the existing supervisor queue', async()=>{
+  for(const bot of ['thin','full']){
+    const f=fixture();Object.assign(sdk.host,f.h);
+    const doc=JSON.parse(f.files['project.json'].text);doc.thread_model='chosen-model';doc.thread_provider='chosen-provider';doc.settings={kanban_integration:'full',bot_mode:bot};
+    f.files['project.json'].text=JSON.stringify(doc);
+    const rest=f.ctx.rest;let checks=0;
+    f.ctx.rest=async(path,o)=>{
+      if(/\/integration\/thread-[^/]+\/prepare$/.test(path)){
+        checks++;return {allowed:false,kanban:{id:'t_12345678'}};
+      }
+      return rest(path,o);
+    };
+    const p=mod.createProjects(sdk.host,f.ctx,()=> 'native00001');await p.load();
+    const key=await p.newThread(p.state.project.bots[0],'Task','Implement',[{folder:'project',path:'CONTEXT.md'}],{fromCoordinator:true});
+    const saved=JSON.parse(f.files['project.json'].text).threads[key];
+    assert.equal(saved.session_id,null);assert.ok(saved.integration_pending.task.endsWith('Implement'));
+    assert.ok(saved.integration_pending.task.includes('CONTEXT.md'));
+    assert.equal(saved.native_model,'chosen-model');assert.equal(saved.native_provider,'chosen-provider');
+    assert.equal(saved.harness,'hermes-native');assert.equal(checks,1);
+    assert.equal(f.calls.filter(c=>/^(session\.create|prompt\.submit)$/.test(c[1])).length,0);
+    await assert.rejects(p.setReview(key,'resolved'),/carte Kanban/);
+    assert.notEqual(p.state.project.threads[key].review,'resolved');
+    p.dispose();
+  }
+});
+
+test('R6 supervisor fence discards late native completion and queued report',async()=>{
+  const f=fixture();Object.assign(sdk.host,f.h);
+  const pending=[];f.ctx.storage.get=(k,d)=>k==='reports:test'?pending:d;
+  const p=mod.createProjects(sdk.host,f.ctx,()=>'fenced00001');await p.load();await p.openMain();
+  const key=await p.newThread('alice','Work','Task',[],[],{fromCoordinator:true});
+  const old=p.record(key).session_id, rt=p.state.views[key].runtime;
+  const doc=JSON.parse(f.files['project.json'].text);
+  doc.settings={kanban_integration:'full',bot_mode:'thin'};
+  doc.threads[key].integration_stop={state:'pending',session_id:old};
+  doc.threads[key].status='blocked';doc.threads[key].review='blocked';
+  doc.threads[key].summary='previous';doc.threads[key].report_pending=false;
+  f.files['project.json'].text=JSON.stringify(doc);
+  // The event arrives before the Desktop's next polling pass.
+  p.state.project.settings=doc.settings;
+  f.emit({type:'message.complete',session_id:rt,profile:'alice',seq:999,payload:{text:'STALE RESULT'}});
+  await until(()=>p.record(key).integration_stop);
+  pending.push({key,bot:'alice',title:'Work',text:'STALE RESULT',status:'done',at:'queued'});
+  await p.drainReports();
+  assert.equal(p.state.reportsPending,0);
+  assert.equal(JSON.parse(f.files['project.json'].text).threads[key].summary,'previous');
+  assert.equal(p.record(key).status,'blocked');
+  assert.equal(p.state.views[key].running,false);
+  assert.equal(p.record(key).session_id,old);
+  assert.equal(f.calls.filter(c=>c[1]==='prompt.submit'&&c[2].text.includes('STALE RESULT')).length,0);
+  p.dispose();
+});
+
+test('R8 native pending stop gates sends even after switching integration off',async()=>{
+  for(const mode of ['off','tracking']){
+    const f=fixture();Object.assign(sdk.host,f.h);
+    const p=mod.createProjects(sdk.host,f.ctx,()=>'fenced00002');await p.load();await p.openMain();
+    const key=await p.newThread('alice','Work','Task');
+    const doc=JSON.parse(f.files['project.json'].text);doc.settings={kanban_integration:mode,bot_mode:'full'};
+    doc.threads[key].integration_stop={state:'pending',session_id:doc.threads[key].session_id};
+    doc.threads[key].status='blocked';f.files['project.json'].text=JSON.stringify(doc);
+    Object.assign(p.state.project,doc);
+    const rest=f.ctx.rest;let checks=0;
+    f.ctx.rest=async(path,o)=>{
+      if(path.endsWith(`/integration/${key}/prepare`)){
+        checks++;const current=JSON.parse(f.files['project.json'].text);
+        const allowed=current.threads[key].integration_stop.state==='stopped';
+        if(allowed){delete current.threads[key].integration_stop;f.files['project.json'].text=JSON.stringify(current);}
+        return {allowed};
+      }
+      return rest(path,o);
+    };
+    const count=f.calls.filter(c=>c[1]==='prompt.submit').length;
+    await assert.rejects(p.send(key,'next'));
+    assert.equal(checks,1);assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,count);
+    f.sessions[p.record(key).session_id].running=true;
+    await assert.rejects(p.instruct(key,'steer while stopping'));
+    assert.equal(f.calls.filter(c=>c[1]==='session.steer').length,0);
+    f.sessions[p.record(key).session_id].running=false;
+    const stopped=JSON.parse(f.files['project.json'].text);stopped.threads[key].integration_stop.state='stopped';
+    f.files['project.json'].text=JSON.stringify(stopped);f.files['project.json'].sha256='stop-confirmed';
+    await p.send(key,'next');
+    assert.equal(checks,2);assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,count+1);
+    assert.equal(p.record(key).integration_stop,undefined);p.dispose();
+  }
+});
+
+test('R9 persistent fence wins over stale Native cache for steer and submit',async()=>{
+  for(const mode of ['off','tracking']) for(const kind of ['steer','submit']){
+    const f=fixture();Object.assign(sdk.host,f.h);
+    const p=mod.createProjects(sdk.host,f.ctx,()=>'r9thread0001');await p.load();await p.openMain();
+    const key=await p.newThread('alice','Work','');
+    const doc=JSON.parse(f.files['project.json'].text);doc.settings={kanban_integration:mode,bot_mode:'full'};
+    f.files['project.json'].text=JSON.stringify(doc);p.state.project.settings=doc.settings;
+    const sid=p.record(key).session_id;f.sessions[sid].running=kind==='steer';
+    const pending=()=>{
+      const disk=JSON.parse(f.files['project.json'].text);
+      disk.threads[key].integration_stop={state:'pending',session_id:sid};
+      disk.threads[key].status='blocked';disk.threads[key].review='blocked';
+      f.files['project.json']={...f.files['project.json'],text:JSON.stringify(disk),sha256:'r9-fence'};
+      assert.equal(p.record(key).integration_stop,undefined,'cache is deliberately stale');
+    };
+    const rest=f.ctx.rest;
+    f.ctx.rest=(path,o)=>path.endsWith('/prepare') ? Promise.resolve({allowed:true}) : rest(path,o);
+    if(kind==='steer') pending();
+    else {
+      // Publish after prepare/refresh/composition, during the last route lookup.
+      const routes=sdk.host.profileRoutes;let armed=true;
+      sdk.host.profileRoutes=async()=>{
+        const out=await routes();
+        if(armed&&p.state.views[key]?.running){armed=false;pending();}
+        return out;
+      };
+    }
+    const before=f.calls.filter(c=>['session.steer','prompt.submit'].includes(c[1])).length;
+    await assert.rejects(kind==='steer'?p.instruct(key,'do more'):p.send(key,'do more'),/arrêt|stop/i);
+    assert.equal(f.calls.filter(c=>['session.steer','prompt.submit'].includes(c[1])).length,before);
+    assert.equal(JSON.parse(f.files['project.json'].text).threads[key].status,'blocked');
+    p.dispose();
+  }
+});
+
+test('R9 Native steer without fence succeeds; cached pending is visibly refused',async()=>{
+  for(const fenced of [false,true]){
+    const f=fixture();Object.assign(sdk.host,f.h);
+    const p=mod.createProjects(sdk.host,f.ctx,()=>'r9thread0002');await p.load();await p.openMain();
+    const key=await p.newThread('alice','Work','');f.sessions[p.record(key).session_id].running=true;
+    if(fenced){
+      const rec={state:'pending'};p.record(key).integration_stop=rec;
+      const doc=JSON.parse(f.files['project.json'].text);doc.threads[key].integration_stop=rec;
+      f.files['project.json'].text=JSON.stringify(doc);
+      await assert.rejects(p.instruct(key,'do more'));
+    }else await p.instruct(key,'do more');
+    assert.equal(f.calls.filter(c=>c[1]==='session.steer').length,fenced?0:1);
+    p.dispose();
+  }
+});
+
+test('R9 attachment compatibility retry rereads the coordinator fence',async()=>{
+  const f=fixture(),up=uploadHost(f);let refused=0;
+  Object.assign(sdk.host,{...up,requestProfile:async(route,method,params)=>{
+    if(method==='prompt.submit'&&params.attachments){
+      refused++;
+      const disk=JSON.parse(f.files['project.json'].text);
+      disk.main.integration_stop={state:'pending'};disk.main.status='blocked';
+      f.files['project.json']={...f.files['project.json'],text:JSON.stringify(disk),sha256:'r9-retry-fence'};
+      throw Error('invalid params for prompt.submit: attachments: Extra inputs are not permitted');
+    }
+    return up.requestProfile(route,method,params);
+  }});
+  const p=mod.createProjects(sdk.host,f.ctx);await p.load();await p.openMain();
+  await assert.rejects(p.send('main','image',[],[{kind:'image',name:'a.png',dataUrl:'data:image/png;base64,AQ=='}]),/arrêt|stop/i);
+  assert.equal(refused,1);
+  assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,0,'no fallback submission after fence');
+  assert.equal(JSON.parse(f.files['project.json'].text).main.status,'blocked');
+  assert.equal(p.state.views.main.uncertain,false);
+  assert.equal(f.calls.filter(c=>c[1]==='image.detach').length,1);
+  p.dispose();
+});
+
+test('R11 creation defaults select a ready CLI, reject blocked engines and never fall back to Native',async()=>{
+  const settings={harnesses:{enabled:['hermes-native','claude-code','codex'],default:'hermes-native'}};
+  const registry={implemented:['claude-code','codex'],engines:{'claude-code':{installed:true,auth:{state:'blocked',reason:'claude_account.unsupported'}},codex:{installed:true,auth:{state:'ok'}}}};
+  mod.applySettings(settings);
+  const v=render(React.createElement(mod.NewProjectEngine,{value:'',onChange(){},registry:mod.normalizeRegistry(registry),botMode:'off'}));
+  assert.equal(v.getByTestId('new-project-engine').value,'codex');
+  assert.ok(![...v.getByTestId('new-project-engine').options].some(o=>o.value==='hermes-native'));
+  v.unmount();
+  const f=fixture(settings);Object.assign(sdk.host,f.h);const rest=f.ctx.rest;let created;
+  f.ctx.rest=async(path,o)=>{
+    if(path==='/harnesses')return registry;
+    if(path==='/projects'&&o?.method==='POST'){created=o.body;const doc=JSON.parse(f.files['project.json'].text);doc.settings={kanban_integration:'off',bot_mode:o.body.bot_mode};doc.defaults={harness:o.body.engine};f.files['project.json'].text=JSON.stringify(doc);return {project:o.body.id};}
+    return rest(path,o);
+  };
+  await mod.createProject(f.ctx,'Ready CLI');assert.equal(created.engine,'codex');assert.equal(created.bot_mode,'off');
+  const p=mod.createProjects(sdk.host,f.ctx,()=> 'r11-direct');await p.load();await p.openMain();await p.send('main','First message');
+  const doc=JSON.parse(f.files['project.json'].text);assert.equal(doc.threads[doc.direct_thread].harness,'codex');assert.equal(doc.threads[doc.direct_thread].pending_followups[0].task,'First message');
+  assert.equal(f.calls.filter(c=>/^(session\.|prompt\.)/.test(c[1])).length,0);p.dispose();
+  await assert.rejects(mod.createProject(f.ctx,'Blocked','','claude-code'),/CLI/);
+  await assert.rejects(mod.createProject(f.ctx,'Native','','hermes-native'),/CLI/);
+});
+
+test('R11 no ready CLI: visible action, no creation or native send until an explicit thin/full choice',async()=>{
+  mod.applySettings({});
+  const v=render(React.createElement(mod.NewProjectEngine,{value:'',onChange(){},registry:mod.normalizeRegistry(null),botMode:'off'}));
+  assert.match(v.getByRole('alert').textContent,/thin.*full|mince.*complet/i);assert.match(v.getByRole('alert').textContent,/CLI/);v.unmount();
+  for(const mode of ['off','thin','full']){
+    const f=fixture();Object.assign(sdk.host,f.h);const rest=f.ctx.rest;let posts=0;
+    f.ctx.rest=async(path,o)=>{if(path==='/harnesses')return {engines:{}};if(path==='/projects'&&o?.method==='POST'){posts++;const doc=JSON.parse(f.files['project.json'].text);doc.settings={kanban_integration:'off',bot_mode:o.body.bot_mode};f.files['project.json'].text=JSON.stringify(doc);return {project:o.body.id};}return rest(path,o);};
+    if(mode==='off'){await assert.rejects(mod.createProject(f.ctx,'No CLI'),/CLI/);assert.equal(posts,0);assert.equal(f.calls.filter(c=>/^(session\.|prompt\.)/.test(c[1])).length,0);continue;}
+    await mod.createProject(f.ctx,'Native','','hermes-native',mode);const p=mod.createProjects(sdk.host,f.ctx);await p.load();await p.openMain();await p.send('main','Hello');assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,1);p.dispose();
+  }
+});
+
+test('R11 gallery form offers explicit coordinator role and submits the displayed engine',async()=>{
+  for(const ready of [true,false]){
+    const posts=[];const registry={implemented:['codex'],engines:{codex:{installed:ready,auth:{state:ready?'ok':'missing'}}}};
+    const ctx={storage:{get:(k,d)=>d,set(){}},rest:async(path,o)=>{
+      if(path==='/status')return {plugin:'hermes-projects',multiproject:true,settings:{harnesses:{enabled:['hermes-native','codex']}}};
+      if(path==='/harnesses')return registry;
+      if(path==='/projects'&&o?.method==='POST'){posts.push(o.body);throw Error('captured POST');}
+      if(path==='/projects')return {projects:[]};throw Error(path);
+    }};
+    const v=render(React.createElement(mod.ProjectsPage,{ctx}));
+    fireEvent.click(await waitFor(()=>v.getByRole('button',{name:'Nouveau projet'})));
+    fireEvent.change(v.getByRole('textbox',{name:'Nom du projet'}),{target:{value:'Proposed values'}});
+    if(ready){await waitFor(()=>assert.equal(v.getByTestId('new-project-engine').value,'codex'));}
+    else {
+      assert.equal(v.getByRole('button',{name:'Créer',exact:true}).disabled,true);
+      assert.match(v.getByRole('alert').textContent,/CLI/);
+      fireEvent.change(v.getByTestId('new-project-bot-mode'),{target:{value:'thin'}});
+      assert.equal(v.getByTestId('new-project-engine').value,'hermes-native');
+    }
+    fireEvent.click(v.getByRole('button',{name:'Créer',exact:true}));
+    await waitFor(()=>assert.equal(posts.length,1));
+    assert.equal(posts[0].engine,ready?'codex':'hermes-native');assert.equal(posts[0].bot_mode,ready?'off':'thin');
+    v.unmount();
+  }
 });

@@ -68,7 +68,7 @@ jobs:
         if: steps.v.outputs.publish == '1'
         run: |
           set -euo pipefail
-          for f in dashboard/plugin_api.py desktop/plugin.js dashboard/manifest.json plugin.yaml scripts/project-inbox.py scripts/project-retour.py scripts/pt_mandates.py scripts/pt_harness.py scripts/pt_harness_claude.py scripts/pt_harness_codex.py scripts/pt_harness_antigravity.py skills/project-threads-mandate/SKILL.md; do
+          for f in dashboard/plugin_api.py desktop/plugin.js dashboard/manifest.json plugin.yaml scripts/project-inbox.py scripts/project-retour.py scripts/pt_mandates.py scripts/pt_integration.py scripts/pt_harness.py scripts/pt_harness_claude.py scripts/pt_harness_codex.py scripts/pt_harness_antigravity.py skills/project-threads-mandate/SKILL.md; do
             test -f "$f" || { echo "::error::Livrable manquant : $f"; exit 1; }
           done
 
@@ -89,6 +89,7 @@ jobs:
             scripts/project-inbox.py \
             scripts/project-retour.py \
             scripts/pt_mandates.py \
+            scripts/pt_integration.py \
             scripts/pt_harness.py \
             scripts/pt_harness_claude.py \
             scripts/pt_harness_codex.py \
@@ -98,5 +99,5 @@ jobs:
             --latest \
             --title "Project Threads $TAG" \
             --notes "Release automatique de Project Threads $TAG (commit $GITHUB_SHA).
-          Livrables : plugin_api.py (backend), plugin.js (Desktop), manifest.json, plugin.yaml, project-inbox.py (boîte d'entrée des bots), project-retour.py (retour des fils Desktop fermé), pt_mandates.py (mandats, requis par les trois précédents), pt_harness.py (contrat des moteurs d'exécution), pt_harness_claude.py (moteur Claude Code), pt_harness_codex.py (moteur Codex CLI), pt_harness_antigravity.py (moteur Antigravity CLI), SKILL.md (compétence « confier à un projet », ajoutée aux bots cochés dans les réglages).
+          Livrables : plugin_api.py (backend), plugin.js (Desktop), manifest.json, plugin.yaml, project-inbox.py (boîte d'entrée des bots), project-retour.py (retour des fils Desktop fermé), pt_mandates.py (mandats, requis par les trois précédents), pt_integration.py (réglages et intégration Kanban, requis par le backend et project-retour.py), pt_harness.py (contrat des moteurs d'exécution), pt_harness_claude.py (moteur Claude Code), pt_harness_codex.py (moteur Codex CLI), pt_harness_antigravity.py (moteur Antigravity CLI), SKILL.md (compétence « confier à un projet », ajoutée aux bots cochés dans les réglages).
           Installer depuis Git dans Hermes. Voir README.md pour le suivi automatique."

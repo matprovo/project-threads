@@ -24,7 +24,9 @@ REPO="${REPO:-matprovo/project-threads}"
 PLUGIN_DIR="${PLUGIN_DIR:-$HOME/.hermes/plugins/hermes-projects}"
 DESKTOP_PLUGIN_DIR="${DESKTOP_PLUGIN_DIR:-$HOME/.hermes/desktop-plugins/hermes-projects}"
 STATUS_URL="${HERMES_STATUS_URL:-http://127.0.0.1:9122/api/plugins/hermes-projects/status}"
-ASSETS="plugin_api.py plugin.js manifest.json plugin.yaml"
+# Importé sans condition par le backend et project-retour : requis même en mode off.
+# Une ancienne Release sans ce module est refusée avant la sauvegarde et toute copie.
+ASSETS="plugin_api.py plugin.js manifest.json plugin.yaml pt_integration.py"
 OPTIONAL_ASSETS="project-inbox.py project-retour.py pt_mandates.py pt_harness.py pt_harness_claude.py pt_harness_codex.py pt_harness_antigravity.py SKILL.md"   # absents des Releases antérieures à 0.6.11 / 0.6.22
 CHECK_ONLY=0
 [ "${1:-}" = "--check" ] && CHECK_ONLY=1
@@ -107,6 +109,8 @@ mkdir -p "$PLUGIN_DIR/dashboard" "$PLUGIN_DIR/desktop" "$DESKTOP_PLUGIN_DIR"
 cp "$tmp/plugin_api.py" "$PLUGIN_DIR/dashboard/plugin_api.py"
 cp "$tmp/manifest.json" "$PLUGIN_DIR/dashboard/manifest.json"
 cp "$tmp/plugin.yaml"  "$PLUGIN_DIR/plugin.yaml"
+mkdir -p "$PLUGIN_DIR/scripts"
+cp "$tmp/pt_integration.py" "$PLUGIN_DIR/scripts/pt_integration.py"
 # Outil des bots (boîte d'entrée) : posé s'il fait partie de la Release.
 if [ -f "$tmp/pt_mandates.py" ]; then mkdir -p "$PLUGIN_DIR/scripts"; cp "$tmp/pt_mandates.py" "$PLUGIN_DIR/scripts/pt_mandates.py"; fi   # module commun (0.8) : backend + scripts
 if [ -f "$tmp/pt_harness.py" ]; then mkdir -p "$PLUGIN_DIR/scripts"; cp "$tmp/pt_harness.py" "$PLUGIN_DIR/scripts/pt_harness.py"; fi   # contrat des moteurs (0.8.1)
