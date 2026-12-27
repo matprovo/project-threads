@@ -363,6 +363,93 @@
     "decision": "run",
     "permission": "read-only"
    }
+  },
+  {
+   "name": "an engine's own ceiling replaces the global one (unset global = workspace-write)",
+   "conf": {
+    "harnesses": {
+     "enabled": [
+      "claude-code"
+     ],
+     "engines": {
+      "claude-code": {
+       "permission": "full"
+      }
+     }
+    }
+   },
+   "project": {
+    "defaults": {
+     "harness": "claude-code"
+    }
+   },
+   "bot": "alpha",
+   "requested": null,
+   "availability": "claude_ok",
+   "expect": {
+    "harness": "claude-code",
+    "decision": "run",
+    "permission": "full"
+   }
+  },
+  {
+   "name": "a project set lower still wins over the engine's own ceiling",
+   "conf": {
+    "harnesses": {
+     "enabled": [
+      "claude-code"
+     ],
+     "engines": {
+      "claude-code": {
+       "permission": "full"
+      }
+     }
+    }
+   },
+   "project": {
+    "defaults": {
+     "harness": "claude-code"
+    },
+    "security": {
+     "permission": "read-only"
+    }
+   },
+   "bot": "alpha",
+   "requested": null,
+   "availability": "claude_ok",
+   "expect": {
+    "harness": "claude-code",
+    "decision": "run",
+    "permission": "read-only"
+   }
+  },
+  {
+   "name": "another engine's ceiling does not apply",
+   "conf": {
+    "harnesses": {
+     "enabled": [
+      "claude-code"
+     ],
+     "engines": {
+      "antigravity": {
+       "permission": "full"
+      }
+     }
+    }
+   },
+   "project": {
+    "defaults": {
+     "harness": "claude-code"
+    }
+   },
+   "bot": "alpha",
+   "requested": null,
+   "availability": "claude_ok",
+   "expect": {
+    "harness": "claude-code",
+    "decision": "run",
+    "permission": "workspace-write"
+   }
   }
  ],
  "availability": {

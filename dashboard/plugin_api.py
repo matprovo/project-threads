@@ -274,6 +274,8 @@ def validate_settings(doc) -> dict:
                 _bad('env_pass')
             if 'max_turns' in e:
                 _int(e['max_turns'], 1, 500, 'engines')
+            if 'permission' in e and e['permission'] not in HARNESS_PERMISSIONS:
+                _bad('engines')
             for k in ('binary', 'model'):
                 if k in e and (not isinstance(e[k], str) or len(e[k]) > 300 or any(ord(c) < 32 for c in e[k])):
                     _bad('engines')

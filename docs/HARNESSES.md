@@ -41,7 +41,18 @@ Le cœur fournit `start()`, `poll()`, `cancel()`, `result_text()` :
    d'appliquer les exigences de sécurité du projet. Sinon : **aucun repli** ; le fil attend la personne
    (`ask`) ou échoue (`fail`). L'ancienne valeur `next` est traitée comme `ask`.
 3. Niveau de permission = **minimum** des plafonds global, projet, agent et de la demande
-   (`read-only` < `workspace-write` < `full`).
+   (`read-only` < `workspace-write` < `full`). Un moteur peut avoir son propre plafond
+   (`harnesses.engines.<id>.permission`, Réglages ▸ Moteurs) qui remplace le plafond global pour lui
+   seul ; le projet et l'agent s'appliquent toujours. Le niveau est recalculé à **chaque tour** : une
+   suite dans un fil existant prend le réglage du moment, pas celui de la création du fil.
+   Ce que « Complet » (`full`) veut dire, par moteur, sans aucun clic humain :
+   - **Claude Code** (runner ACP) : le mode reste `default`, mais le broker approuve d'office chaque
+     demande ordinaire (édition, commande locale, installation) ; push, SSH, SQL, déploiements,
+     redémarrages et releases (`gate`) restent à la personne, la fusion reste refusée (`never`).
+   - **Codex** : `--sandbox danger-full-access` (réseau ouvert), offert **seulement** si
+     `harnesses.engines.codex.permission = full` ; un plafond global seul ne l'ouvre pas. Jamais le
+     contournement d'approbation. Un projet « sans réseau » refuse alors Codex.
+   - **Antigravity** : `agy --mode auto` sans bac à sable.
 4. Le moteur est **figé** à la création du fil. Changer le moteur du projet ne vaut que pour les
    nouveaux fils ; un fil ouvert garde son moteur et sa session.
 5. `harnesses.default` (installation) ne sert qu'à initialiser un **nouveau** projet.
@@ -65,7 +76,8 @@ Hermes du coordinateur n'est jamais modifié.
     "default": "hermes-native",
     "on_unavailable": "ask",
     "permission": "workspace-write",
-    "engines": {"claude-code": {"auth_mode": "subscription", "model": "sonnet", "max_turns": 40}}
+    "engines": {"claude-code": {"auth_mode": "subscription", "model": "sonnet", "max_turns": 40},
+                "antigravity": {"permission": "full"}}
   },
   "agents": {"<profil>": {"harness": "claude-code", "harnesses": ["hermes-native", "claude-code"], "permission": "workspace-write"}}
 }

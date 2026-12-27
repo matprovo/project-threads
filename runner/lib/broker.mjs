@@ -5,9 +5,13 @@
 //   never  -> refused at once, never shown as a choice (a worker never merges: gh pr merge)
 //   gate   -> always asks the person, "Allow once" or "Deny" only (no "always"): git push, SSH, SQL
 //             mutations, deploys, service restarts, releases
-//   ask    -> asks the person: Allow once / Always for this thread / Deny
+//   allow  -> allowed at once: closed list of safe local commands (allow.mjs), read or local git, inside
+//             the thread's folder ; never for a read-only thread
+//   ask    -> asks the person: Allow once / Always for this thread / Deny ; allowed at once when the
+//             thread runs at the "full" level (Complet)
 // No answer within the timeout = deny. Every request and decision is logged (who, when, what).
 import crypto from 'node:crypto';
+import {allowRule} from './allow.mjs';
 import {inputSummary, redact} from './normalize.mjs';
 
 export const DEFAULT_TIMEOUT_MS = 15 * 60 * 1000;
@@ -39,11 +43,12 @@ export function requestText(toolCall) {
   return parts.join('\n');
 }
 
-export function classify(toolCall) {
+export function classify(toolCall, cwd) {
   const text = requestText(toolCall);
   for (const [rule, re] of NEVER) if (re.test(text)) return {policy: 'never', rule};
   for (const [rule, re] of GATE) if (re.test(text)) return {policy: 'gate', rule};
-  return {policy: 'ask', rule: null};
+  const rule = allowRule(toolCall, cwd);
+  return rule ? {policy: 'allow', rule} : {policy: 'ask', rule: null};
 }
 
 const KIND_OF = {allow_once: 'allow_once', allow_always: 'allow_always', deny: 'reject_once'};
@@ -64,13 +69,14 @@ export class ApprovalBroker {
   }
 
   /**
-   * Handle one session/request_permission. `ctx` = {runId, thread, emit(kind, data), setState(state)}.
+   * Handle one session/request_permission. `ctx` = {runId, thread, cwd, permission, emit(kind, data), setState(state)}.
    * Resolves with the ACP RequestPermissionResponse.
    */
   request(params, ctx) {
     const toolCall = params?.toolCall || {};
     const options = Array.isArray(params?.options) ? params.options : [];
-    const {policy, rule} = classify(toolCall);
+    const once = pick(options, 'allow_once');
+    const {policy, rule} = classify(toolCall, once && ctx.permission !== 'read-only' ? ctx.cwd : null);
     const requestId = 'p-' + crypto.randomBytes(6).toString('hex');
     const tool = redact(toolCall.title || toolCall.kind || 'tool', 300);
     const input = inputSummary(toolCall.rawInput);
@@ -83,6 +89,17 @@ export class ApprovalBroker {
       ctx.emit('permission.resolved', {request_id: requestId, tool, input, decision: 'deny', by: 'policy', rule});
       this.log(`approval ${requestId} refused by policy (${rule}): ${input || tool}`);
       return Promise.resolve({outcome: optionId ? {outcome: 'selected', optionId} : {outcome: 'cancelled'}});
+    }
+
+    // "Complet" (permission full, chosen in Settings ▸ Engines or for the project): nobody is asked for
+    // an ordinary request ("ask"). Push, SSH, SQL mutations, deploys, restarts and releases ("gate") still
+    // go to the person, merge stays refused. Answered here, at once, even when several tools ask together.
+    if (policy === 'allow' || (policy === 'ask' && ctx.permission === 'full' && once)) {
+      const why = policy === 'allow' ? `allow:${rule}` : 'full';
+      this.store.decideApproval(logId, 'allow_once', 'policy');
+      ctx.emit('permission.resolved', {request_id: requestId, tool, input, decision: 'allow_once', by: 'policy', rule: why});
+      this.log(`approval ${requestId} allowed by policy (${why}): ${input || tool}`);
+      return Promise.resolve({outcome: {outcome: 'selected', optionId: once}});
     }
 
     const shown = options

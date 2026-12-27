@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Fake `agy` (Antigravity CLI) for tests (never the real tool, never the network). Behaviour from
-$HOME/fake-agy.json: {"version": str|null, "signed_in": bool, "scenario": ok|denied|limit|auth|unknown_model|crash|slow,
+$HOME/fake-agy.json: {"version": str|null, "signed_in": bool, "scenario": ok|denied|denied_empty|streamed|empty|limit|auth|unknown_model|crash|slow,
 "no_sandbox": bool}. Every argv, the environment names and stdin are appended to $HOME/agy-argv.log."""
 import json, os, signal, sys, time, uuid
 home = os.environ.get('HOME', '')
@@ -55,6 +55,25 @@ if sc in ('ok', 'denied'):
     if sc == 'denied':
         print('Permission required for command(git push): soft-denied in headless mode. To allow it, add "command(git push)" to permissions.allow', file=sys.stderr)
     result('SUCCESS', 'Export corrigé (antigravity). ' + content.strip()[-20:])
+elif sc == 'denied_empty':
+    # Shape seen with agy 1.6.2 on the GX10 (2026-12-22): the first shell command is auto-denied, the turn
+    # stops with an empty response, and agy still reports SUCCESS / exit 0.
+    out({'event': 'step_update', 'step_update': {'conversation_id': cid, 'step_index': 1, 'state': 'ACTIVE', 'step_type': 'tool', 'tool_name': 'run_command'}})
+    out({'event': 'step_update', 'step_update': {'conversation_id': cid, 'step_index': 1, 'state': 'ERROR', 'step_type': 'tool', 'tool_name': 'run_command',
+         'tool_info': {'error': 'permission check failed for unsandboxed "git clone https://example.invalid/x.git": user denied permission to run command. Proceed without performing this action'}}})
+    out({'event': 'step_update', 'step_update': {'conversation_id': cid, 'step_index': 2, 'state': 'DONE', 'step_type': 'agent_response', 'duration_seconds': 3.1}})
+    print('jetski: no output produced \u2014 a tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied. '
+          'Add an allow-rule under permissions.allow in settings.json (e.g. command(<target>)).', file=sys.stderr)
+    out({'event': 'result', 'result': {'conversation_id': cid, 'status': 'SUCCESS', 'response': '', 'duration_seconds': 14.1, 'num_turns': 1,
+         'usage': {'input_tokens': 30156, 'output_tokens': 823, 'total_tokens': 30979}, 'denied_actions': [{'action': 'command', 'display_name': 'Bash'}]}})
+    sys.exit(0)
+elif sc == 'streamed':
+    for i, part in enumerate(['Analyse ', 'terminée.']):
+        out({'event': 'step_update', 'step_update': {'conversation_id': cid, 'step_index': 1, 'state': 'ACTIVE', 'step_type': 'agent_response', 'text_delta': part}})
+    out({'event': 'step_update', 'step_update': {'conversation_id': cid, 'step_index': 1, 'state': 'DONE', 'step_type': 'agent_response', 'text_delta': 'Analyse terminée.'}})
+    result('SUCCESS', '')
+elif sc == 'empty':
+    result('SUCCESS', '')
 elif sc == 'limit':
     result('ERROR', error={'message': 'Quota exceeded for the Gemini pool. Resets in 4h.'}, code=1)
 elif sc == 'unknown_model':

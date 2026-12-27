@@ -1166,6 +1166,8 @@ def _ext_record(rec, run, res=None):
     rec['run'] = run['id']
     rec['runs'] = ((rec.get('runs') or []) + [run['id']])[-20:]
     rec['harness_session'] = {'harness': run['harness'], 'session_id': run.get('session_id'), 'version': run.get('harness_version')}
+    if run.get('permission'):
+        rec['permission'] = run['permission']             # the level this turn actually ran at
     rec['status'] = 'error' if run['state'] in HX.TERMINAL and run['state'] not in EXT_RUN_STATUS else 'active'
     rec['report_pending'] = True
     rec['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
@@ -1184,7 +1186,13 @@ def _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, session_id=
     # resumes. HX.start rejects a missing directory instead of silently switching.
     if rec.get('cwd'):
         workdir = rec['cwd']
-    perm = (res or {}).get('permission') or rec.get('permission') or HX.effective_permission(conf, proj, rec.get('bot'))
+    perm = (res or {}).get('permission')
+    if not perm:
+        # A follow-up runs at TODAY's level (settings may have changed since the thread was created),
+        # never at the one recorded on the thread: a lowered ceiling applies at once, a raised one too.
+        perm = HX.engine_permission(HX.effective_permission(conf, proj, rec.get('bot'), harness=harness), st.get('manifest'))
+        if not perm:
+            raise HX.HarnessError('invalid_request', '%s cannot run at the permission level allowed here' % harness)
     # When the turn ends, the wrapper starts this project's pass at once (settle + report), instead of
     # the run waiting minutes, finished, for the next cron pass.
     on_exit = [sys.executable, str(Path(__file__).resolve()), '--once-project', pid, '--wait-lease', str(int(ON_EXIT_WAIT_LEASE))]
