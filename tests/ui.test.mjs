@@ -926,7 +926,9 @@ test('design natif Hermes : kit du SDK détecté, utilisé, et replis honnêtes 
   } else {
     assert.deepEqual(kit.missing, [], 'Desktop récent : tout le kit est natif');
     assert.ok(surface.className.includes('composer-ring'), 'anneau composerSurfaceRing natif');
-    assert.ok(v.getByRole('button', {name: 'Envoyer'}).className.includes('primary-icon-btn'), 'bouton d’envoi rond natif');
+    // Champ vide : le bouton rond principal lance la conversation vocale (comme le natif) ; brouillon : Envoyer.
+    const prim = v.queryByTestId('voice-chat-button') || v.getByRole('button', {name: 'Envoyer'});
+    assert.ok(prim.className.includes('primary-icon-btn'), 'bouton rond natif');
     assert.equal(dialog.getAttribute('data-slot'), 'dialog-content', 'Dialog natif');
     assert.ok(within(dialog).getByRole('tablist', {name: 'Sections des réglages'}).closest('[data-slot="tabs"]'), 'Tabs natifs');
     assert.match(note, /13\/13 composants natifs/);
@@ -1237,6 +1239,9 @@ test('coordinator composer: mic dictates into the field (no auto-send), voice ch
     assert.deepEqual(env.tracks,['stopped'],'le micro est relâché');
     assert.equal(f.calls.filter(c=>c[1]==='prompt.submit').length,submits,'rien envoyé sans clic sur Envoyer');
     // Conversation vocale : pas d'entrée vocale plugin en v0.23.6 → ouvre la MÊME session dans le chat natif.
+    // Le bouton rond principal devient « conversation vocale » quand le champ est vide (comme le natif).
+    assert.equal(within(composer).queryByTestId('voice-chat-button'),null,'brouillon présent : le bouton rond envoie');
+    fireEvent.change(field,{target:{value:''}});
     const vc=within(composer).getByTestId('voice-chat-button');
     assert.match(vc.getAttribute('aria-label'),/chat Hermes/);
     await React.act(async()=>{fireEvent.click(vc);});
@@ -3951,4 +3956,59 @@ test('cartes Kanban du projet : toutes celles du projet (coordinateur + fils), s
   assert.equal(within(box3).queryByTestId('thread-kanban-toggle'),null);
   assert.equal(box3.querySelectorAll('[data-card]').length,1);
   plain.unmount();
+});
+
+test('suggestion « Tab » : règle du gateway (prompt.suggestion ancrée sur le tour terminé)', () => {
+  let tr = mod.trackSuggestion(null, {type: 'message.start', payload: {turn_id: 't1'}});
+  assert.equal(mod.trackSuggestion(tr, {type: 'prompt.suggestion', payload: {text: 'Trop tôt', turn_id: 't1'}}), tr, 'avant message.complete : ignorée');
+  tr = mod.trackSuggestion(tr, {type: 'message.complete', payload: {}});
+  assert.equal(mod.trackSuggestion(tr, {type: 'prompt.suggestion', payload: {text: 'Ancien tour', turn_id: 't0'}}), tr, 'autre tour : ignorée');
+  tr = mod.trackSuggestion(tr, {type: 'prompt.suggestion', payload: {text: '  Ok, relance après 5 jours. ', turn_id: 't1'}});
+  assert.equal(mod.offeredSuggestion(tr, {}), 'Ok, relance après 5 jours.');
+  assert.equal(mod.offeredSuggestion(tr, {hasDraft: true}), null, 'brouillon : rien');
+  assert.equal(mod.offeredSuggestion(tr, {busy: true}), null, 'tour en cours : rien');
+  assert.equal(mod.offeredSuggestion({...tr, dismissed: true}, {}), null, 'Échap : rien');
+  assert.equal(mod.trackSuggestion(tr, {type: 'message.start', payload: {turn_id: 't2'}}).text, null, 'le tour suivant efface');
+});
+
+test('coordinator composer: native next-prompt suggestion painted as ghost text, Tab fills (never sends), Esc hides', async () => {
+  const f = fixture(); Object.assign(sdk.host, chatHost(f));
+  const {v, field, composer} = await openPilot(f);
+  fireEvent.change(field, {target: {value: 'Premier message'}});
+  await React.act(async () => { fireEvent.click(within(composer).getByRole('button', {name: 'Envoyer'})); });
+  const sid = Object.keys(f.sessions)[0], rt = f.sessions[sid].rt;
+  await React.act(async () => {
+    f.emit({type: 'message.start', session_id: rt, payload: {turn_id: 'turn-9'}});
+    f.sessions[sid].messages.push({role: 'assistant', content: 'Demande prête pour Tamara.'});
+    f.emit({type: 'message.complete', session_id: rt, payload: {text: 'Demande prête pour Tamara.'}});
+  });
+  await waitFor(() => assert.ok(!field.disabled));
+  assert.equal(within(composer).queryByTestId('composer-suggestion-tab'), null, 'pas de suggestion sans événement du gateway');
+  const sugg = 'Ok envoie la demande à Tamara, relance après 5 jours par courriel.';
+  await React.act(async () => { f.emit({type: 'prompt.suggestion', session_id: rt, payload: {text: sugg, turn_id: 'turn-9'}}); });
+  await waitFor(() => assert.equal(field.getAttribute('placeholder'), sugg));
+  assert.ok(within(composer).getByTestId('composer-suggestion-tab'), 'badge Tab après le texte fantôme');
+  assert.equal(field.value, '', 'le texte fantôme n’est pas dans le champ');
+  const submits = f.calls.filter(c => c[1] === 'prompt.submit').length;
+  await React.act(async () => { fireEvent.keyDown(field, {key: 'Tab'}); });
+  await waitFor(() => assert.equal(field.value, sugg));
+  assert.equal(f.calls.filter(c => c[1] === 'prompt.submit').length, submits, 'Tab remplit seulement, rien envoyé');
+  assert.equal(within(composer).queryByTestId('composer-suggestion-tab'), null, 'brouillon : le fantôme disparaît');
+  // Champ vidé : la suggestion revient ; Échap la cache jusqu'au prochain tour.
+  fireEvent.change(field, {target: {value: ''}});
+  await waitFor(() => assert.ok(within(composer).getByTestId('composer-suggestion-tab')));
+  await React.act(async () => { fireEvent.keyDown(field, {key: 'Escape'}); });
+  await waitFor(() => assert.equal(within(composer).queryByTestId('composer-suggestion-tab'), null));
+  assert.equal(field.getAttribute('placeholder'), 'Écrire à Agent principal…');
+  // Clic sur le badge = Tab (suggestion du tour suivant).
+  await React.act(async () => {
+    f.emit({type: 'message.start', session_id: rt, payload: {turn_id: 'turn-10'}});
+    f.emit({type: 'message.complete', session_id: rt, payload: {text: 'Fait.'}});
+    f.emit({type: 'prompt.suggestion', session_id: rt, payload: {text: 'Merci !', turn_id: 'turn-10'}});
+  });
+  const tab = await waitFor(() => within(composer).getByTestId('composer-suggestion-tab'));
+  await React.act(async () => { fireEvent.click(tab); });
+  await waitFor(() => assert.equal(field.value, 'Merci !'));
+  assert.ok(within(composer).getByTestId('composer-edge'), 'liseré dégradé du composer natif');
+  v.unmount();
 });
