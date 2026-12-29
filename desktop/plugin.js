@@ -898,7 +898,7 @@ export const MESSAGES = {
     'deleg.followups': '{n} follow-ups',
     'live.kanban': 'Working on the Kanban: card {id} is {col}',
     'live.coordinatorWorking': '{name} is working now',
-    'kb.coordTitle': 'Kanban cards cited by {name}',
+    'kb.projectTitle': 'Project Kanban cards',
     'kb.fold': 'Hide these cards (they stay on the Kanban)', 'kb.unfold': 'Show these cards',
     'kb.thread': 'Open the thread {title}',
     'kb.noThread': 'no thread',
@@ -2136,7 +2136,7 @@ export const MESSAGES = {
     'deleg.followups': '{n} relances',
     'live.kanban': 'Travail sur le Kanban : la carte {id} est {col}',
     'live.coordinatorWorking': '{name} travaille en ce moment',
-    'kb.coordTitle': 'Cartes Kanban citées par {name}',
+    'kb.projectTitle': 'Cartes Kanban du projet',
     'kb.fold': 'Masquer ces cartes (elles restent dans le Kanban)', 'kb.unfold': 'Afficher ces cartes',
     'kb.thread': 'Ouvrir le fil {title}',
     'kb.noThread': 'aucun fil',
@@ -6663,6 +6663,18 @@ export function liveReason(p, key) {
   const c = threadCardIds(p, key).map(id => cards[id]).find(x => KANBAN_BUSY.has(x?.status));
   return c ? t('live.kanban', {id: c.id, col: kanbanColumn(c.status)}) : '';
 }
+// Cartes Kanban DU PROJET : toutes celles liées au projet, par le coordinateur OU par n'importe lequel
+// de ses fils (pas seulement celles que le bot coordinateur a citées). links : carte → fil qui la porte.
+export function projectCardLinks(p) {
+  const coord = coordinatorCardLinks(p?.state?.views?.main, p?.state?.project);
+  const links = {...coord.links}, ids = [];
+  for (const [k, r] of Object.entries(p?.state?.project?.threads || {})) {
+    if (!r) continue;
+    for (const id of threadCardIds(p, k)) { if (!links[id]) links[id] = k; if (!ids.includes(id)) ids.push(id); }
+  }
+  for (const id of coord.cards) if (!ids.includes(id)) ids.push(id);
+  return {cards: ids.slice(0, KANBAN_PROJECT_MAX), links};
+}
 // Lit, pour tout le projet, les cartes citées par le coordinateur et par les fils ouverts ; relit toutes
 // les 30 s tant qu'une carte n'est pas terminée. Lecture seule, rien n'est copié dans project.json.
 export function useProjectKanban(p) {
@@ -8738,6 +8750,8 @@ export function coordinatorCardLinks(mainView, project) {
   }
   return {cards: cards.slice(-60), links};
 }
+// Vue projet : ce qui demande de l'attention d'abord (bloqué, en cours, en revue…), terminé en dernier.
+const sortProjectCards = list => [...list].sort((a, b) => (a.status === 'blocked' ? 0 : KANBAN_ACTIVE.has(a.status) ? 1 : 2) - (b.status === 'blocked' ? 0 : KANBAN_ACTIVE.has(b.status) ? 1 : 2));
 // Colonnes natives du Kanban Hermes (DEFAULT_WORKFLOW v0.23.6) ; un état inconnu s'affiche tel quel.
 export let KANBAN_REFRESH_MS = 30000;
 export const setKanbanRefreshMs = ms => { KANBAN_REFRESH_MS = ms; };
@@ -8826,10 +8840,12 @@ function ThreadSummary({p, k, rec, view}) {
 // n'est pas lisible ou si aucun id cité n'existe : jamais de carte inventée, jamais de copie du tableau.
 // `collapsible` (vue coordinateur) : l'en-tête replie/rouvre la liste sans rien retirer ; l'état est
 // gardé par projet sous ce nom (p.uiPref), donc il survit au changement de projet et au rechargement.
-export function ThreadKanban({p, rec, view, project, ids: given, extra, links, onOpenThread, title, testid = 'thread-kanban', collapsible = ''}) {
+// `known` (vue projet) : cartes déjà lues par useProjectKanban (id → carte) ; pas de 2e lecture.
+export function ThreadKanban({p, rec, view, project, ids: given, extra, links, onOpenThread, title, testid = 'thread-kanban', collapsible = '', known = null}) {
   const ids = given || threadWork(rec, view, project, extra).kanban;
-  const key = ids.join(',');
-  const [cards, setCards] = useState(null);
+  const key = known ? '' : ids.join(',');
+  const [fetched, setCards] = useState(null);
+  const cards = known ? sortProjectCards(ids.map(id => known[id]).filter(c => c && c.status !== 'archived')) : fetched;
   const [folded, setFolded] = useState(() => !!collapsible && typeof p?.uiPref === 'function' && p.uiPref(collapsible, false) === true);
   const fold = () => setFolded(v => { const next = !v; if (collapsible && typeof p?.setUiPref === 'function') p.setUiPref(collapsible, next); return next; });
   const [tick, setTick] = useState(0);
@@ -8841,7 +8857,7 @@ export function ThreadKanban({p, rec, view, project, ids: given, extra, links, o
   }, [key, view?.running, tick]);
   // Une carte encore active change sur le tableau même si le fil reste inactif : relecture périodique
   // (lecture seule) tant qu'au moins une carte liée n'est pas terminée, arrêtée dès qu'elles le sont.
-  const active = !!cards?.some(c => KANBAN_ACTIVE.has(c.status) || c.status === 'blocked');
+  const active = !known && !!cards?.some(c => KANBAN_ACTIVE.has(c.status) || c.status === 'blocked');
   useEffect(() => {
     if (!active) return;
     const id = setInterval(() => setTick(n => n + 1), KANBAN_REFRESH_MS);
@@ -9357,7 +9373,7 @@ function ProjectView({ctx, p, onBack}) {
     jsxs('div', {style: {display: 'flex', flex: 1, minHeight: 0}, children: [
       jsxs('section', {ref: mainPane, tabIndex: -1, 'aria-label': master, style: {...S.col, flex: 1, minWidth: 0, ...(fullThread ? {display: 'none'} : {})}, children: [
         Object.keys(st.project?.threads || {}).length ? jsx(ProjectOverview,{p,onOpen:openThread}) : null,
-        main ? (() => { const w = coordinatorCardLinks(main, st.project); return w.cards.length ? jsx(ThreadKanban, {p, view: main, project: st.project, ids: w.cards.slice(-12), links: w.links, onOpenThread: openThread, title: t('kb.coordTitle', {name: master}), testid: 'coordinator-kanban', collapsible: 'coordinatorKanbanFolded'}) : null; })() : null,
+        (() => { const w = projectCardLinks(p); return w.cards.length ? jsx(ThreadKanban, {p, view: main, project: st.project, ids: w.cards, known: st.kanban || {}, links: w.links, onOpenThread: openThread, title: t('kb.projectTitle'), testid: 'project-kanban', collapsible: 'projectKanbanFolded'}) : null; })(),
         jsx(Transcript, {view: main, name: master, onOpenThread: openThread, project: st.project, empty: main ? t('page.mainEmpty') : st.mainError ? t('page.mainBlocked', {name: master}) : t('page.opening', {name: master}),
           storage: ctx.storage, asides: main ? p.asides('main') : [], onDismissAside: idv => p.dismissAside('main', idv),
           commands: main ? p.commandNotes('main') : [], onDismissCommand: idv => p.dismissCommand('main', idv),
