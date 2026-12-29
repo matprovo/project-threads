@@ -753,7 +753,7 @@ def _append_events(pdir: Path, run: dict, events) -> None:
 
 def start(pdir: Path, ad: Adapter, manifest: dict, *, thread: str, bot: str, prompt: str, cwd: str, permission: str,
           session_id: str | None = None, model: str | None = None, mandate: str | None = None, wrapper=None,
-          effort: str | None = None, git: str = 'none', on_exit=None) -> dict:
+          effort: str | None = None, git: str = 'none', on_exit=None, ref: str | None = None) -> dict:
     """Start one turn, detached. The run record (state 'starting', session id when the tool lets us
     choose it) is written BEFORE the process exists: a crash between the two is reconciled as
     'unknown' by poll() and never relaunched. Returns the run record."""
@@ -774,7 +774,7 @@ def start(pdir: Path, ad: Adapter, manifest: dict, *, thread: str, bot: str, pro
     run = {'id': rid, 'contract': CONTRACT, 'thread': thread, 'bot': bot, 'harness': ad.id,
            'harness_version': ((manifest or {}).get('detected') or {}).get('version'),
            'session_id': sid if (resume or (manifest.get('capabilities') or {}).get('session.preassign_id')) else None,
-           'resumed': resume, 'cwd': str(cwd), 'permission': permission, 'mandate': mandate, 'git': kw.get('git', 'none'),
+           'resumed': resume, 'cwd': str(cwd), 'permission': permission, 'mandate': mandate, 'ref': ref, 'git': kw.get('git', 'none'),
            'model': model if model and MODEL_RE.match(model) else None, 'effort': kw.get('effort'),
            'state': 'starting', 'started_at': now_iso(), 'pid': None, 'last_event_seq': 0, 'out_offset': 0,
            'result': None, 'error': None, 'argv': argv}
