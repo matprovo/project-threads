@@ -3898,3 +3898,41 @@ test('live thread during a turn: Steer joins the running turn, Queue and Interru
   assert.equal(posts.length,2,'nothing steered, nothing queued behind the person\'s back');
   v.unmount();
 });
+
+test('cartes Kanban citées par le coordinateur : section repliable, cartes gardées, état gardé par projet', async () => {
+  const prefs={};
+  const tasks=[{id:'t_8171f55e',title:'Fix login',status:'running'},{id:'t_55c01c3c',title:'Audit',status:'todo'}];
+  let reads=0;
+  const p={kanbanCards:async()=>{reads++;return {available:true,tasks};},openKanban:()=>true,
+    uiPref:(k,d)=>k in prefs?prefs[k]:d,setUiPref:(k,v)=>{prefs[k]=v;}};
+  const props={p,view:{messages:[]},project:{threads:{}},ids:tasks.map(c=>c.id),links:{},title:'Cartes Kanban citées par Julien',testid:'coordinator-kanban',collapsible:'coordinatorKanbanFolded'};
+  const v=render(React.createElement(mod.ThreadKanban,props));
+  const box=await v.findByTestId('coordinator-kanban');
+  const toggle=within(box).getByTestId('coordinator-kanban-toggle');
+  assert.equal(toggle.getAttribute('aria-expanded'),'true');
+  assert.match(toggle.textContent,/Cartes Kanban citées par Julien · 2/);
+  assert.equal(box.querySelectorAll('[data-card]').length,2);
+  fireEvent.click(toggle);
+  assert.equal(toggle.getAttribute('aria-expanded'),'false');
+  assert.equal(box.querySelectorAll('[data-card]').length,0,'replié : les cartes sont masquées');
+  assert.ok(within(box).getByText('Ouvrir le Kanban'),'le lien vers le Kanban reste là');
+  assert.equal(prefs.coordinatorKanbanFolded,true);
+  assert.equal(tasks.length,2,'aucune carte supprimée');
+  v.unmount();
+  // Rouvert plus tard (changement de projet, rechargement) : reste replié, puis se rouvre d'un clic.
+  const again=render(React.createElement(mod.ThreadKanban,props));
+  const box2=await again.findByTestId('coordinator-kanban');
+  const t2=within(box2).getByTestId('coordinator-kanban-toggle');
+  assert.equal(t2.getAttribute('aria-expanded'),'false');
+  assert.equal(box2.querySelectorAll('[data-card]').length,0);
+  fireEvent.click(t2);
+  assert.equal(box2.querySelectorAll('[data-card]').length,2);
+  assert.equal(prefs.coordinatorKanbanFolded,false);
+  again.unmount();
+  // Vue d'un fil (sans `collapsible`) : inchangée, pas de bouton de repli.
+  const plain=render(React.createElement(mod.ThreadKanban,{p,view:{messages:[]},project:{},ids:tasks.map(c=>c.id),testid:'thread-kanban'}));
+  const box3=await plain.findByTestId('thread-kanban');
+  assert.equal(within(box3).queryByTestId('thread-kanban-toggle'),null);
+  assert.equal(box3.querySelectorAll('[data-card]').length,2);
+  plain.unmount();
+});

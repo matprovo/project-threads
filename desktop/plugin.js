@@ -16,7 +16,7 @@ const KICK_DEBOUNCE_MS = 1000, KICK_RETRY_MS = [6000, 15000, 40000];
 // While an external thread starts or runs, project.json is reread this often (the supervisor writes the
 // run, its end and the result there; the Desktop used to see them only at its next own write).
 export const EXTERNAL_POLL_MS = 3000;
-export const VERSION = '0.10.10';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.10.11';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -899,6 +899,7 @@ export const MESSAGES = {
     'live.kanban': 'Working on the Kanban: card {id} is {col}',
     'live.coordinatorWorking': '{name} is working now',
     'kb.coordTitle': 'Kanban cards cited by {name}',
+    'kb.fold': 'Hide these cards (they stay on the Kanban)', 'kb.unfold': 'Show these cards',
     'kb.thread': 'Open the thread {title}',
     'kb.noThread': 'no thread',
     'kb.noThreadTitle': 'No thread of this project carries this card: the coordinator handles it, or a Kanban worker runs it on the board.',
@@ -2136,6 +2137,7 @@ export const MESSAGES = {
     'live.kanban': 'Travail sur le Kanban : la carte {id} est {col}',
     'live.coordinatorWorking': '{name} travaille en ce moment',
     'kb.coordTitle': 'Cartes Kanban citées par {name}',
+    'kb.fold': 'Masquer ces cartes (elles restent dans le Kanban)', 'kb.unfold': 'Afficher ces cartes',
     'kb.thread': 'Ouvrir le fil {title}',
     'kb.noThread': 'aucun fil',
     'kb.noThreadTitle': 'Aucun fil de ce projet ne porte cette carte : le coordinateur s’en occupe, ou un agent du Kanban l’exécute sur le tableau.',
@@ -4420,6 +4422,10 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     setKanban: tasks => { const next = {}; for (const c of tasks || []) if (c?.id) next[c.id] = c; state.kanban = next; emit(); },
     // Ouvre la page Kanban native (la route /kanban n'accepte pas d'id de carte en v0.23.6).
     openKanban: () => { if (typeof h?.navigate !== 'function') return false; h.navigate('/kanban'); return true; },
+    // Small per-project display preferences (e.g. a section the person folded), kept by the plugin's
+    // storage so they survive switching projects and reloading Desktop. Never touches project.json.
+    uiPref: (name, fallback) => { const v = ctx.storage?.get?.('ui:' + projectId + ':' + name, fallback); return v === undefined ? fallback : v; },
+    setUiPref: (name, value) => { ctx.storage?.set?.('ui:' + projectId + ':' + name, value); },
     // External engine run of a thread: read-only state, and a stop request the supervisor applies.
     runInfo: async key => { const r = record(key); return r?.run ? rest('/projects/' + projectId + '/runs/' + r.run) : null; },
     // While the supervisor owns a relaunch or an external run: reread project.json only (never CONTEXT/MEMORY, which an
@@ -8818,10 +8824,14 @@ function ThreadSummary({p, k, rec, view}) {
 
 // Cartes Kanban natives liées au fil (id exact cité dans le fil). Rien n'est affiché si le Kanban
 // n'est pas lisible ou si aucun id cité n'existe : jamais de carte inventée, jamais de copie du tableau.
-export function ThreadKanban({p, rec, view, project, ids: given, extra, links, onOpenThread, title, testid = 'thread-kanban'}) {
+// `collapsible` (vue coordinateur) : l'en-tête replie/rouvre la liste sans rien retirer ; l'état est
+// gardé par projet sous ce nom (p.uiPref), donc il survit au changement de projet et au rechargement.
+export function ThreadKanban({p, rec, view, project, ids: given, extra, links, onOpenThread, title, testid = 'thread-kanban', collapsible = ''}) {
   const ids = given || threadWork(rec, view, project, extra).kanban;
   const key = ids.join(',');
   const [cards, setCards] = useState(null);
+  const [folded, setFolded] = useState(() => !!collapsible && typeof p?.uiPref === 'function' && p.uiPref(collapsible, false) === true);
+  const fold = () => setFolded(v => { const next = !v; if (collapsible && typeof p?.setUiPref === 'function') p.setUiPref(collapsible, next); return next; });
   const [tick, setTick] = useState(0);
   useEffect(() => {
     let off = false;
@@ -8841,11 +8851,17 @@ export function ThreadKanban({p, rec, view, project, ids: given, extra, links, o
   const elsewhere = !view?.running && cards.some(c => KANBAN_ACTIVE.has(c.status));
   return jsxs('div', {'data-testid': testid, 'data-selectable-text': 'true', [TEXT_SCOPE]: '', style: {...SELECTABLE, ...S.col, gap: 4, padding: '4px 12px 6px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
     jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 6, ...S.small, ...S.muted}, children: [
-      jsx(Icon, {name: 'project', size: 12}), jsx('span', {style: {flex: 1}, children: title || t('kb.title')}),
+      ...(collapsible
+        ? [jsxs('button', {type: 'button', 'data-testid': testid + '-toggle', 'aria-expanded': !folded, title: t(folded ? 'kb.unfold' : 'kb.fold'), onClick: fold, ...ND,
+            style: {...NO_DRAG, flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 6, background: 'none', border: 0, padding: 0, font: 'inherit', color: 'inherit', textAlign: 'left', cursor: 'pointer'}, children: [
+            jsx(Icon, {name: folded ? 'chevron-right' : 'chevron-down', size: 12}),
+            jsx(Icon, {name: 'project', size: 12}),
+            jsx('span', {style: {flex: 1, minWidth: 0, ...ELLIPSIS}, children: (title || t('kb.title')) + ' · ' + cards.length})]}, 'toggle')]
+        : [jsx(Icon, {name: 'project', size: 12}, 'icon'), jsx('span', {style: {flex: 1}, children: title || t('kb.title')}, 'title')]),
       typeof p?.openKanban === 'function' ? jsx(Ghost, {icon: 'link-external', label: t('kb.open'), title: t('kb.openTitle'), onClick: () => p.openKanban(), children: t('kb.open')}) : null
     ]}),
-    elsewhere && !links ? jsx('div', {'data-testid': 'thread-kanban-elsewhere', style: {...S.small, color: 'var(--ui-text-secondary)'}, children: t('kb.elsewhere')}) : null,
-    ...cards.map(c => jsxs('div', {'data-card': c.id, role: 'listitem', style: {display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, ...S.small}, children: [
+    folded ? null : elsewhere && !links ? jsx('div', {'data-testid': 'thread-kanban-elsewhere', style: {...S.small, color: 'var(--ui-text-secondary)'}, children: t('kb.elsewhere')}) : null,
+    ...(folded ? [] : cards).map(c => jsxs('div', {'data-card': c.id, role: 'listitem', style: {display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, ...S.small}, children: [
       jsx(Dot, {tone: kanbanTone(c.status), title: kanbanColumn(c.status)}),
       jsx('span', {style: {...MONO, color: 'var(--ui-text-secondary)'}, children: c.id}),
       jsx('span', {title: c.title || '', style: {flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: c.title || ''}),
@@ -9341,7 +9357,7 @@ function ProjectView({ctx, p, onBack}) {
     jsxs('div', {style: {display: 'flex', flex: 1, minHeight: 0}, children: [
       jsxs('section', {ref: mainPane, tabIndex: -1, 'aria-label': master, style: {...S.col, flex: 1, minWidth: 0, ...(fullThread ? {display: 'none'} : {})}, children: [
         Object.keys(st.project?.threads || {}).length ? jsx(ProjectOverview,{p,onOpen:openThread}) : null,
-        main ? (() => { const w = coordinatorCardLinks(main, st.project); return w.cards.length ? jsx(ThreadKanban, {p, view: main, project: st.project, ids: w.cards.slice(-12), links: w.links, onOpenThread: openThread, title: t('kb.coordTitle', {name: master}), testid: 'coordinator-kanban'}) : null; })() : null,
+        main ? (() => { const w = coordinatorCardLinks(main, st.project); return w.cards.length ? jsx(ThreadKanban, {p, view: main, project: st.project, ids: w.cards.slice(-12), links: w.links, onOpenThread: openThread, title: t('kb.coordTitle', {name: master}), testid: 'coordinator-kanban', collapsible: 'coordinatorKanbanFolded'}) : null; })() : null,
         jsx(Transcript, {view: main, name: master, onOpenThread: openThread, project: st.project, empty: main ? t('page.mainEmpty') : st.mainError ? t('page.mainBlocked', {name: master}) : t('page.opening', {name: master}),
           storage: ctx.storage, asides: main ? p.asides('main') : [], onDismissAside: idv => p.dismissAside('main', idv),
           commands: main ? p.commandNotes('main') : [], onDismissCommand: idv => p.dismissCommand('main', idv),
