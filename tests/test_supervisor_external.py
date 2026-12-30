@@ -367,6 +367,35 @@ class Interchangeable(External):
         self.assertEqual(agy[-1]['argv'][agy[-1]['argv'].index('--mode') + 1], 'plan')
 
 
+    def test_antigravity_person_follow_up_new_model_same_conversation(self):
+        """Recette GX10 2026-12-30: the person changes the thread's model and writes to it. The next turn is
+        `--model <new> --conversation <same>`, and the thread card shows this turn's outcome."""
+        self.settings({'harnesses': {'enabled': ['antigravity'], 'default': 'antigravity',
+                                     'engines': {'antigravity': {'binary': FAKE_AGY}}}})
+        self.directive()
+        self.run_script()
+        self.wait_run()
+        self.run_script()
+        (key, rec), = self.proj()['threads'].items()
+        sid = rec['harness_session']['session_id']
+        pj = self.root / 'projects' / 'demo' / 'project.json'
+        p = json.loads(pj.read_text())
+        p['threads'][key].update(harness_model='gemini-4-neon-low', pending_followups=[
+            {'ref': 'person-1', 'task': 'Vérifie encore SUITE42', 'from': 'person', 'at': '2026-12-30T00:00:00Z'}])
+        pj.write_text(json.dumps(p))
+        self.run_script()
+        self.wait_run(2)
+        self.run_script()
+        agy = [json.loads(l) for l in (self.tmp / 'agy-argv.log').read_text().splitlines() if '"-p"' in l]
+        argv = agy[-1]['argv']
+        self.assertEqual(argv[argv.index('--model') + 1], 'gemini-4-neon-low')
+        self.assertEqual(argv[argv.index('--conversation') + 1], sid)
+        rec = self.proj()['threads'][key]
+        self.assertEqual(rec['harness_session']['session_id'], sid, 'same thread, same conversation')
+        self.assertEqual(len(self.proj()['threads']), 1, 'never a new thread')
+        self.assertIn('SUITE42', rec['summary'], 'the card shows the latest turn, not the first one')
+
+
 class NativeUntouched(TS.Supervisor):
     locals().update({n: None for n in dir(TS.Supervisor) if n.startswith('test')})
     def test_without_harness_settings_nothing_changes(self):
