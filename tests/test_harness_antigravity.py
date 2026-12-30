@@ -225,6 +225,28 @@ class Runs(AgyBase):
         self.assertEqual(end['state'], 'canceled')
 
 
+class PlanFile(AgyBase):
+    """agy 1.6.5 --mode plan answers 'Le plan est prêt dans [implementation_plan.md](file://…/brain/<conv>/…)'
+    (seen on the GX10, 2026-12-30): the plan reaches the coordinator inline, never another folder."""
+    def test_plan_file_inlined_for_this_conversation_only(self):
+        sid = 'f0c11963-dc53-47da-9426-d2af0703e50f'
+        brain = self.home / '.gemini' / 'antigravity-cli' / 'brain'
+        (brain / sid).mkdir(parents=True)
+        (brain / sid / 'implementation_plan.md').write_text('# Plan\n1. lire README')
+        (brain / 'other').mkdir()
+        (brain / 'other' / 'secret.md').write_text('NOPE')
+        (brain / sid / 'link.md').symlink_to(brain / 'other' / 'secret.md')
+        base = 'file://%s' % brain
+        text = ('Le plan est prêt dans [implementation_plan.md](%s/%s/implementation_plan.md), voir aussi '
+                '[s](%s/other/secret.md) et [l](%s/%s/link.md).' % (base, sid, base, base, sid))
+        run = {'session_id': sid, 'exit_code': 0, 'result': {'status': 'SUCCESS', 'result': text}}
+        self.assertEqual(self.ad().final_state(run), ('completed', None))
+        out = run['result']['result']
+        self.assertTrue(out.startswith(text))
+        self.assertIn('**implementation_plan.md**\n\n# Plan\n1. lire README', out)
+        self.assertNotIn('NOPE', out, 'another conversation or a symlink is never read')
+
+
 class Resolution(AgyBase):
     def test_default_switch_and_security(self):
         conf = {'harnesses': {'enabled': ['antigravity'], 'default': 'antigravity', 'engines': {'antigravity': {'binary': FAKE}}}}

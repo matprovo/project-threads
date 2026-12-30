@@ -1282,6 +1282,10 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                     t['harness_block'] = {'state': r['state'], 'category': r['error'].get('category')}
                 else:
                     t.pop('harness_block', None)
+                if r['state'] == 'completed' and t.get('report_pending') is False:
+                    # The person wrote to this thread directly: nothing goes to the coordinator, but the
+                    # thread card shows this turn's outcome, not the previous one.
+                    t['summary'] = summarize(HX.result_text(r, lang)) or t.get('summary') or ''
                 t['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
             write_project(pj, settle)
             log('%s/%s: run %s terminé (%s)' % (pid, key, run['id'], run['state']))

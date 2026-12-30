@@ -252,7 +252,29 @@ class Antigravity(H.Adapter):
                                                               for d in (r.get('denied_actions') or []) if isinstance(d, dict)][:10]}))
         return out
 
+    def inline_brain(self, run):
+        """agy (1.6.5, --mode plan) writes its plan to ~/.gemini/antigravity-cli/brain/<conversation>/*.md and
+        answers only with a file:// link the coordinator cannot open: append those files (this run's own
+        conversation folder only, capped) to the result text."""
+        done, sid = run.get('result') or {}, str(run.get('session_id') or '')
+        text, home = done.get('result') or '', self.base_env.get('HOME') or ''
+        if not text or not home or not CONV_ID.match(sid):
+            return
+        folder = (Path(home) / '.gemini' / 'antigravity-cli' / 'brain' / sid).resolve()
+        added = []
+        for name in dict.fromkeys(re.findall(r'file://[^\s)]*/brain/' + re.escape(sid) + r'/([\w.-]{1,80}\.md)\b', text)):
+            f = folder / name
+            try:
+                if f.is_symlink() or not f.is_file() or f.resolve().parent != folder:
+                    continue
+                added.append('\n\n---\n**%s**\n\n%s' % (name, f.read_text(encoding='utf-8', errors='replace')[:H.TEXT_MAX]))
+            except OSError:
+                continue
+        if added:
+            done['result'] = H.redact(text + ''.join(added), 3 * H.TEXT_MAX)
+
     def final_state(self, run):
+        self.inline_brain(run)
         done = run.get('result') or {}
         code = run.get('exit_code')
         status = done.get('status')

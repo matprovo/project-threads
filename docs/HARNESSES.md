@@ -67,6 +67,21 @@ Antigravity le niveau fait partie de l'identifiant du modèle). Catalogue lu aup
 Les modèles Orchestrator d'Antigravity n'exposent pas de niveau de raisonnement côté CLI. Le modèle
 Hermes du coordinateur n'est jamais modifié.
 
+**Changer le modèle d'un fil Antigravity ouvert (0.10.14).** Vue du fil ▸ « Modèle de ce fil » écrit
+`threads.<clé>.harness_model` ; le **prochain** tour lance `agy --model <nouveau> --conversation <même id>`
+(même session, même historique, aucun nouveau fil). Vérifié sur le GX10 (agy 1.6.5, 30 déc.) : la
+conversation garde son identifiant et se souvient du tour précédent. Offert seulement pour Antigravity
+(voie un processus par tour) : la reprise avec un autre modèle n'est pas vérifiée pour Codex, et Claude
+Code passe par le runner.
+
+**Mode lecture seule (`--mode plan`).** agy 1.6.5 écrit son plan dans
+`~/.gemini/antigravity-cli/brain/<conversation>/*.md` et répond seulement par un lien `file://` : l'adaptateur
+recopie ces fichiers (dossier de CETTE conversation, pas de lien symbolique, plafonnés) dans le résultat,
+pour que le coordinateur lise le plan.
+
+**Consigne écrite directement dans un fil externe.** Rien n'est envoyé au coordinateur (inchangé), mais la
+carte du fil montre maintenant le résultat de ce tour au lieu de celui du tour précédent.
+
 ## Réglages (`settings.json`, tous facultatifs)
 
 ```json

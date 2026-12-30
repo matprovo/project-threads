@@ -16,7 +16,7 @@ const KICK_DEBOUNCE_MS = 1000, KICK_RETRY_MS = [6000, 15000, 40000];
 // While an external thread starts or runs, project.json is reread this often (the supervisor writes the
 // run, its end and the result there; the Desktop used to see them only at its next own write).
 export const EXTERNAL_POLL_MS = 3000;
-export const VERSION = '0.10.13';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.10.14';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -67,6 +67,8 @@ export function preferredHarness(conf, project) { return projectEngine(project);
 // A thread run by an external engine (Claude Code, Codex, …): no Hermes session, its provider session
 // lives in harness_session and its turns are run by the supervisor (scripts/project-retour.py).
 export const isExternal = rec => !!rec && typeof rec.harness === 'string' && rec.harness !== NATIVE_HARNESS;
+// Seul moteur dont la reprise avec un autre modèle est vérifiée (même conversation, même historique).
+export const externalModelEditable = rec => isExternal(rec) && rec.harness === 'antigravity' && rec.transport !== 'acp' && !!rec.harness_session?.session_id;
 const ENGINE_LABELS = {'hermes-native': 'Hermes', 'claude-code': 'Claude Code', codex: 'Codex', antigravity: 'Antigravity'};
 export const engineLabel = id => ENGINE_LABELS[id] || String(id || '');
 // Conversation names follow the thread's own engine, even after a project changes engines.
@@ -542,6 +544,8 @@ export const MESSAGES = {
     'ext.notExternal': 'This thread does not run on an external engine.',
     'ext.noSessionYet': 'The engine has not started this thread yet: write to the coordinator for now.',
     'ext.followUp': 'To continue, write to the coordinator: the same workstream resumes this same session.',
+    'ext.model.title': 'Model of this thread', 'ext.model.note': 'The next turn resumes this same {engine} conversation (same session, same history) with this model. The running turn keeps its model.',
+    'ext.model.save': 'Use for the next turn', 'ext.model.saved': 'Saved: the next turn uses {model}.',
     'live.tool': 'Tool', 'live.you': 'You', 'live.coordinator': 'Coordinator', 'live.thought': 'Reasoning',
     'live.plan': 'Plan', 'live.progress': 'Progress: {summary}', 'live.question': 'Question for the coordinator', 'live.result': 'Result',
     'live.modeForced': 'The engine tried another permission mode; set back to "{mode}".',
@@ -1785,6 +1789,8 @@ export const MESSAGES = {
     'ext.notExternal': 'Ce fil ne tourne pas sur un moteur externe.',
     'ext.noSessionYet': 'Le moteur n’a pas encore démarré ce fil : écris au coordinateur pour l’instant.',
     'ext.followUp': 'Pour continuer, écris au coordinateur : le même chantier reprend cette même session.',
+    'ext.model.title': 'Modèle de ce fil', 'ext.model.note': 'Le prochain tour reprend cette même conversation {engine} (même session, même historique) avec ce modèle. Le tour en cours garde le sien.',
+    'ext.model.save': 'Utiliser au prochain tour', 'ext.model.saved': 'Enregistré : le prochain tour utilise {model}.',
     'live.tool': 'Outil', 'live.you': 'Toi', 'live.coordinator': 'Coordinateur', 'live.thought': 'Raisonnement',
     'live.plan': 'Plan', 'live.progress': 'Avancement : {summary}', 'live.question': 'Question au coordinateur', 'live.result': 'Résultat',
     'live.modeForced': 'Le moteur a tenté un autre mode de permissions ; remis sur « {mode} ».',
@@ -4527,6 +4533,21 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       });
       kickSupervisor();
       return ref;
+    },
+    // Modèle d'un fil Antigravity (un processus par tour) : pris au PROCHAIN tour, qui reprend la même
+    // conversation (`agy --model <m> --conversation <id>`, vérifié sur le GX10 avec agy 1.6.5). '' = défaut.
+    setExternalModel: async (key, model) => {
+      const m = String(model || '').trim();
+      if (m && !ENGINE_MODEL_RE.test(m)) throw Error(t('pe.err.badModel'));
+      const rec0 = record(key);
+      if (!externalModelEditable(rec0)) throw Error(t('ext.notExternal'));
+      await update(p => {
+        const r = p.threads?.[key];
+        if (!externalModelEditable(r)) return;
+        if (m) r.harness_model = m; else delete r.harness_model;
+        r.updated_at = now();
+      });
+      return m;
     },
     // Live thread (transport "acp"): direct chat through the backend, which goes to the runner.
     liveEvents: async (key, since) => rest('/projects/' + projectId + '/threads/' + encodeURIComponent(key) + '/events', {method: 'POST', body: {since: since || {}}}),
@@ -8236,7 +8257,19 @@ export function CoordinatorBotPicker({p, setNotice}) {
 // supervisor keeps. Follow-ups go through the coordinator (same chantier → same provider session).
 const RUN_STATES = ['queued', 'starting', 'running', 'finishing', 'completed', 'failed', 'canceled', 'interrupted', 'blocked_auth', 'blocked_quota', 'harness_unavailable', 'unknown'];
 const DECLARED_TONE = {done: 'muted', waiting: 'warn', blocked: 'bad', review: 'good'};
-export function ExternalThreadView({p, k, onBack, setNotice}) {
+function ExternalModel({ctx, p, k, rec, setNotice}) {
+  const [cur, setCur] = useState({model: rec.harness_model || '', effort: ''});
+  const [ok, setOk] = useState('');
+  const engine = engineLabel(rec.harness);
+  const save = () => p.setExternalModel(k, cur.model).then(m => setOk(t('ext.model.saved', {model: m || t('pe.model.cliDefault')}))).catch(e => setNotice(e.message || String(e)));
+  return jsxs('section', {'aria-label': t('ext.model.title'), 'data-testid': 'ext-model', style: {...S.col, gap: 6, padding: '8px 16px', borderTop: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))'}, children: [
+    jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('ext.model.note', {engine})}),
+    jsx(EngineModel, {ctx, harness: rec.harness, value: cur, onChange: v => { setOk(''); setCur(c => ({...c, ...v, effort: ''})); }}),
+    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [
+      jsx(Button, {size: 'sm', ...ND, style: NO_DRAG, 'data-testid': 'ext-model-save', disabled: cur.model === (rec.harness_model || ''), onClick: save, children: t('ext.model.save')}),
+      ok ? jsx('span', {role: 'status', style: {...S.small, ...S.muted}, children: ok}) : null]})]});
+}
+export function ExternalThreadView({ctx, p, k, onBack, setNotice}) {
   const rec = p.record(k);
   const [run, setRun] = useState(null);
   const [tick, setTick] = useState(0);
@@ -8286,6 +8319,7 @@ export function ExternalThreadView({p, k, onBack, setNotice}) {
           jsx('div', {style: S.caption, children: x.from === 'person' ? t('ext.queuedYou') : t('ext.queuedCoord')}), x.task]}, x.ref || i)),
       rec?.harness_session?.session_id || rec?.status === 'creating' ? null : jsx('div', {style: S.muted, children: t('ext.followUp')})
     ]}),
+    ctx?.rest && externalModelEditable(rec) ? jsx(ExternalModel, {ctx, p, k, rec, setNotice}, k + ':' + (rec.harness_model || '')) : null,
     rec?.harness === 'claude-code' ? jsx(Note, {tone: 'warn', children: t('cc.binding')}) : rec?.harness_session?.session_id ? jsx(ExternalInput, {p, k, engine: engineLabel(rec?.harness), busy: rec?.status === 'active', setNotice}) : null
   ]});
 }
@@ -9554,7 +9588,7 @@ function ProjectView({ctx, p, onBack}) {
         knownTab === 'context' ? jsx(ContextPanel, {ctx, p, attachments, onAttach: toggleAttach, setNotice, onOpenThread: openThread}) :
           currentView?.kind === 'schedules' ? jsx(SchedulesPanel, {p, setNotice}, currentView.id) :
             open && isExternal(p.record(open)) && p.record(open)?.transport === 'acp' ? jsx(LiveThreadView, {p, k: open, setNotice, onBack: closeThread}, open) :
-            open && isExternal(p.record(open)) ? jsx(ExternalThreadView, {p, k: open, setNotice, onBack: closeThread}, open) :
+            open && isExternal(p.record(open)) ? jsx(ExternalThreadView, {ctx, p, k: open, setNotice, onBack: closeThread}, open) :
             open ? jsx(ThreadView, {p, k: open, onMain: returnToMain, attachments, onDrop: drop, setNotice, onBack: closeThread}, open) :
               jsx(ThreadList, {p, onOpen: openThread, view: currentView, setNotice})
       ]}) : null

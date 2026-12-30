@@ -194,6 +194,35 @@ test('external thread: the person writes directly; queued for the SAME engine se
   p.dispose();cleanup();
 });
 
+test('Antigravity thread: the model changes for the next turn on the SAME conversation; other engines are not offered', async () => {
+  const sid='f58b9276-983a-475a-85a9-61977e7ef767';
+  const f=fixture({labels:{},default_bots:['alice']},{bots:['alice'],defaults:{harness:'antigravity'},threads:{
+    'thread-x':{bot:'default',harness:'antigravity',transport:'print',status:'idle',title:'Recette',harness_model:'gemini-pro-orchestrator-neon',harness_session:{harness:'antigravity',session_id:sid}},
+    'thread-c':{bot:'default',harness:'codex',transport:'print',status:'idle',title:'C',harness_session:{session_id:sid}},
+    'thread-n':{bot:'default',harness:'antigravity',transport:'print',status:'creating',title:'N'}}});
+  Object.assign(sdk.host,f.h);
+  const p=mod.createProjects(sdk.host,f.ctx);await p.load();
+  const ctx={rest:async path=>{assert.equal(path,'/harnesses/antigravity/models');return {source:'cli',models:[{id:'gemini-pro-orchestrator-neon',label:'Orchestrator (Neon)'},{id:'gemini-4-neon-low',label:'Gemini Neon (Low)'}]};}};
+  const pp={...p,record:k=>p.record(k),state:p.state,setExternalModel:(k,m)=>p.setExternalModel(k,m),runInfo:async()=>({state:'completed',result:'ok',cancelable:false})};
+  const v=render(React.createElement(mod.ExternalThreadView,{ctx,p:pp,k:'thread-x',onBack(){},setNotice(){}}));
+  const sel=await waitFor(()=>{const s=v.getByTestId('pe-model-select');assert.ok(s.querySelector('option[value="gemini-4-neon-low"]'));return s;});
+  fireEvent.change(sel,{target:{value:'gemini-4-neon-low'}});
+  fireEvent.click(v.getByTestId('ext-model-save'));
+  await waitFor(()=>assert.equal(JSON.parse(f.files['project.json'].text).threads['thread-x'].harness_model,'gemini-4-neon-low'));
+  const r=JSON.parse(f.files['project.json'].text).threads['thread-x'];
+  assert.equal(r.harness_session.session_id,sid,'same conversation: the thread is not recreated');
+  cleanup();
+  for(const k of ['thread-c','thread-n']){
+    const w=render(React.createElement(mod.ExternalThreadView,{ctx,p:pp,k,onBack(){},setNotice(){}}));
+    await waitFor(()=>w.getByTestId('run-state'));
+    assert.equal(w.queryByTestId('ext-model'),null,k+': no model change offered');
+    cleanup();
+    await assert.rejects(p.setExternalModel(k,'gemini-4-neon-low'));
+  }
+  await assert.rejects(p.setExternalModel('thread-x','bad model;rm'));
+  p.dispose();
+});
+
 test('live thread (acp): streamed text, tool diff, approval buttons, queue, interrupt and send', async () => {
   const rec={bot:'alice',harness:'fixture',transport:'acp',status:'active',title:'Export',run:'r-000000000002',worktree:{branch:'threads/x-export'}};
   let state='waiting_approval';
