@@ -131,3 +131,24 @@ ou est prêt pour revue, et où le coordinateur garde la vue d'ensemble :
   Chantier exact seulement (aucune correspondance par titre). `resolve` = « Clos » ; `stop` = interruption
   native du tour en cours (`session.interrupt`). Desktop ouvert seulement pour ces deux actions ; Desktop
   fermé, l'état déclaré et la vue d'ensemble passent par `project-retour.py`.
+
+## Retour Hermes natif dû tant qu'il n'est pas livré (0.10.13)
+
+Constat (Académie Sophie, 2026-12-29, lu en lecture seule sur la machine des bots) : un fil Hermes natif
+délégué qui finit pendant que la fenêtre Desktop est ouverte voyait son `report_pending` effacé tout de
+suite ; le retour ne vivait plus que dans la file locale de CETTE fenêtre (`reports:<projet>`, stockage
+du plugin, 10 entrées). Si le coordinateur était occupé puis que la fenêtre se fermait, se rechargeait
+ou tournait sur un autre poste, le retour ne partait jamais, et `project-retour.py` ne pouvait plus le
+voir. Les moteurs externes (Claude Code, Codex, Antigravity) n'avaient pas ce trou : leur
+`report_pending` reste dans project.json jusqu'à l'envoi par le superviseur.
+
+Correctif : à la fin d'un tour délégué, Desktop écrit aussi le retour dans project.json, sous
+`threads.<clé>.reports_owed` (`{ref, turn, status, text, at}`, 3 au plus par fil, texte borné à
+1 200 caractères ; `ref` = celui de l'enveloppe complète). Desktop l'envoie d'abord ; il le retire de
+`reports_owed` une fois livré. Après `--settle` (90 s), le superviseur envoie un retour encore dû
+(réponse complète relue dans la session si c'est toujours ce tour, sinon l'extrait) puis le retire. Le
+même `ref=` dans l'enveloppe empêche tout doublon des deux côtés. Une autre fenêtre qui ouvre le projet
+reprend aussi les retours dus.
+
+Inchangé, et voulu : un tour que la personne tape directement dans un fil (Desktop, CLI ou mobile) reste
+privé et n'est pas rapporté au coordinateur, pour les deux familles de moteurs.

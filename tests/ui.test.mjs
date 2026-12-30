@@ -2084,6 +2084,7 @@ test('thread report: a delegated thread that ends reports back to the coordinato
   const parts=mod.splitPrompt(sent);
   assert.deepEqual(parts.report,{key,bot:'alice',status:'done',title:'Export CSV',answer:'Export corrigé, 3 tests verts.\n\nDétails…'});
   await until(()=>!p.record(key).report_pending&&p.record(key).status==='idle');
+  await until(()=>!JSON.parse(f.files['project.json'].text).threads[key].reports_owed);   // delivered: no longer owed
   assert.match(p.record(key).summary,/Export corrigé/);
   // a turn the person types in the thread is NOT reported
   await p.send(key,'Merci, ajoute un test');
@@ -2103,6 +2104,43 @@ test('thread report: a delegated thread that ends reports back to the coordinato
   await until(()=>mainSess.messages.length===before+2);
   assert.match(mainSess.messages.at(-1).content,/status=error/);assert.match(mainSess.messages.at(-1).content,/provider crashed/);
   p.dispose();
+});
+
+test('thread report (Hermes Native): a delegated report the window could not deliver stays owed in project.json and another window sends it once',async()=>{
+  // Académie Sophie, 2026-12-29: the Desktop cleared report_pending at the end of a delegated Sophie turn
+  // and kept the report only in its own storage; it never reached the coordinator and the
+  // Desktop-closed job could not see it any more.
+  const f=fixture();Object.assign(sdk.host,f.h);
+  let n=0;const p=mod.createProjects(sdk.host,f.ctx,()=>'owedkey-'+(++n));
+  await p.load();await p.openMain();
+  await p.send('main','Atelier 01');
+  const mainRt=p.state.views.main.runtime;const mainSess=f.sessions[p.record('main').session_id];
+  f.emit({type:'message.complete',session_id:mainRt,profile:'default',seq:10,payload:{text:'Je confie.\n```hermes-delegate\n{"bot":"alice","chantier":"atelier-01","title":"Atelier 01","task":"Prends ta décision."}\n```'}});
+  const key=await until(()=>{const t=Object.keys(p.state.project.threads);return t.length===1&&p.record(t[0]).session_id&&t[0];});
+  await until(()=>!p.state.busy.main&&!p.state.views.main.running);
+  const before=mainSess.messages.length;
+  // the coordinator is busy when the thread ends: the report cannot go now
+  mainSess.running=true;p.state.views.main.running=true;
+  f.emit({type:'message.complete',session_id:p.state.views[key].runtime,profile:'alice',seq:1,payload:{text:'Ma décision : plan en 3 étapes.'}});
+  await until(()=>!p.record(key).report_pending&&p.record(key).status==='idle');
+  await new Promise(z=>setTimeout(z,50));
+  assert.equal(mainSess.messages.length,before,'not delivered yet');
+  const owed=JSON.parse(f.files['project.json'].text).threads[key].reports_owed;
+  assert.equal(owed?.length,1,'owed in project.json, not only in this window');
+  assert.equal(owed[0].status,'done');assert.match(owed[0].text,/Ma décision/);
+  assert.deepEqual(mod.owedReports({reports_owed:owed}),owed);
+  // this window goes away with its local queue (reload, closed, another computer)
+  p.dispose();mainSess.running=false;
+  const p2=mod.createProjects(sdk.host,f.ctx,()=>'owedkey2-'+(++n));
+  await p2.load();await p2.openMain();await p2.drainReports();
+  await until(()=>mainSess.messages.length===before+1);
+  const sent=mainSess.messages.at(-1).content;
+  assert.match(sent,new RegExp('^\\[THREAD REPORT thread='+key+' bot=alice status=done ref='+owed[0].ref+' '));
+  assert.match(sent,/Ma décision : plan en 3 étapes\./);
+  await until(()=>!JSON.parse(f.files['project.json'].text).threads[key].reports_owed);
+  await p2.drainReports();await new Promise(z=>setTimeout(z,50));
+  assert.equal(mainSess.messages.length,before+1,'sent once');
+  p2.dispose();
 });
 
 test('thread report: request the missing result once on receipt, without re-running the thread',async()=>{

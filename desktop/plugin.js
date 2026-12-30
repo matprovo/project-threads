@@ -16,7 +16,7 @@ const KICK_DEBOUNCE_MS = 1000, KICK_RETRY_MS = [6000, 15000, 40000];
 // While an external thread starts or runs, project.json is reread this often (the supervisor writes the
 // run, its end and the result there; the Desktop used to see them only at its next own write).
 export const EXTERNAL_POLL_MS = 3000;
-export const VERSION = '0.10.12';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.10.13';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -2974,6 +2974,28 @@ export function wrapThreadReport({key, bot, title, status, text, overview, turn,
   return '[THREAD REPORT thread=' + k + ' bot=' + b + ' status=' + st + ' ref=' + reportIdentity(text, turn) + ' title=' + name + ']\n' + body + '\n[/THREAD REPORT]' + (st === 'done' ? '\n\n' + t('report.replyHere') : '');
 }
 const REPORT_MAX = 4000;
+// Hermes Native: a delegated turn that ended owes its report until the coordinator really has it.
+// Kept in project.json (reports_owed), never only in this window's storage: another window or the
+// Desktop-closed job (project-retour.py, owed_reports) sends it when this one cannot.
+// project.json is capped (64 KB): the owed text is a bounded excerpt. The ref is the one of the full
+// report, so the job can still read the full answer from the session and nothing is sent twice.
+const OWED_MAX = 3, OWED_TEXT = 1200, OWED_BUDGET = 20000;
+export function owedReport({turn, status, text}) {
+  const body = String(text || '').slice(0, REPORT_MAX + 200);
+  const tn = typeof turn === 'string' && turn ? turn : null;
+  return {ref: reportIdentity(body, tn), turn: tn, status: status === 'error' ? 'error' : 'done', text: body.slice(0, OWED_TEXT), at: now()};
+}
+export function owedReports(rec) {
+  return (Array.isArray(rec?.reports_owed) ? rec.reports_owed : []).slice(0, OWED_MAX).filter(x => x && ['done', 'error'].includes(x.status)
+    && typeof x.text === 'string' && /^[0-9a-f]{8}$/.test(String(x.ref)) && (x.turn == null || typeof x.turn === 'string'));
+}
+function oweReport(p, r, entry) {
+  const item = owedReport(entry);
+  const used = Object.values(p?.threads || {}).reduce((n, t) => n + (t && t !== r ? JSON.stringify(owedReports(t)).length : 0), 0);
+  if (used > OWED_BUDGET) item.text = '';
+  r.reports_owed = [...owedReports(r).filter(x => x.ref !== item.ref), item].slice(-OWED_MAX);
+  return item;
+}
 const CONTEXT_EVERY = 12;   // coordinator turns between two re-sends of the project context + rules
 // The thread's own answer inside a report (both languages: the Desktop-closed script may write either).
 const REPORT_EMPTY = /^\((?:aucun texte dans la réponse finale|no text in the final answer)\)$/;
@@ -3863,6 +3885,13 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     return reportsMem.slice();
   };
   const saveReports = list => { reportsMem = list.slice(-10); ctx.storage?.set?.(reportsKey(), reportsMem); };
+  // The coordinator has this report: it is no longer owed (best effort; the ref also stops a resend).
+  const settleOwed = (key, ref) => update(p => {
+    const r = p.threads?.[key];
+    if (!r || !Array.isArray(r.reports_owed)) return;
+    const rest = r.reports_owed.filter(x => x?.ref !== ref);
+    if (rest.length) r.reports_owed = rest; else delete r.reports_owed;
+  }).catch(() => {});
   function queueReport(entry) {
     saveReports([...loadReports().filter(r => !(r.key === entry.key && (entry.turn ? r.turn === entry.turn : !r.turn && r.text === entry.text))), {...entry, text: String(entry.text || '').slice(0, REPORT_MAX + 200), at: now()}]);
     state.reportsPending = loadReports().length;
@@ -3871,6 +3900,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   // while this project was not on screen — Desktop closed, another page — gets its real final state
   // and, if the coordinator delegated that turn, its report. Read-only on the sessions.
   async function reconcileThreads() {
+    for (const [key, r] of Object.entries(state.project?.threads || {}))
+      for (const o of owedReports(r)) queueReport({key, turn: o.turn || undefined, bot: r.bot || '', title: r.title || '', status: o.status, text: o.text, owed: o.ref});
     const keys = Object.entries(state.project?.threads || {}).filter(([, r]) => r && r.session_id && !supervisorTurn(r) && (r.report_pending || ['creating', 'active'].includes(r.status))).map(([k]) => k);
     for (const key of keys) {
       if (disposed) return;
@@ -3893,12 +3924,14 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         const rv = reviewAfterTurn(r.review, finalText);
         if (rv) r.review = rv; else delete r.review;
         r.updated_at = now(); r.unread = !v.focused;
+        if (delegated && (rec?.report_pending || ['creating', 'active'].includes(rec?.status)) && finalText)
+          oweReport(p, r, {turn: rec.report_turn, status: 'done', text: finalText});
         delete r.report_pending;
         settled = true;
       }).catch(() => { settled = false; });
       if (!settled) continue;
       if (delegated) { const ops = parseMemoryOps(finalText); if (ops.length) await applyMemory(ops).catch(() => {}); }
-      if (delegated && (rec?.report_pending || ['creating', 'active'].includes(rec?.status)) && finalText) queueReport({key, turn: rec.report_turn, bot: rec.bot || '', title: rec.title || '', status: 'done', text: finalText});
+      if (delegated && (rec?.report_pending || ['creating', 'active'].includes(rec?.status)) && finalText) queueReport({key, turn: rec.report_turn, bot: rec.bot || '', title: rec.title || '', status: 'done', text: finalText, owed: owedReport({turn: rec.report_turn, text: finalText}).ref});
     }
     emit();
   }
@@ -4237,6 +4270,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         }
         if (limited) { const tries = t.limit?.tries || 0; if (tries < LIMIT_TRIES) t.limit = {at: now(), tries, reason: String(p.error || '').slice(0, 200)}; else delete t.limit; }
         else if (!failed && !interrupted) delete t.limit;
+        if (key !== 'main' && t.report_pending && !interrupted && !(limited && t.limit))
+          oweReport(r, t, {turn: rec?.report_turn, status: failed ? 'error' : 'done', text: failed ? (v.error || finalText) : finalText});
         if (!interrupted && !(limited && t.limit)) delete t.report_pending; })
         .then(emit) // The session refresh can finish before the waiting decision is persisted.
         .catch(e => { state.error = t('err.statusNotSaved', {reason: e.message || e}); emit(); });
@@ -4270,7 +4305,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       // A delegated turn that ended (or failed) goes back to the coordinator, which summarizes it in
       // the main chat. A turn the person stopped is not reported.
       if (key !== 'main' && rec?.report_pending && !interrupted && !(limited && (rec.limit?.tries || 0) < LIMIT_TRIES))
-        queueReport({key, turn: rec.report_turn, bot: rec.bot || '', title: rec.title || '', status: failed ? 'error' : 'done', text: failed ? (v.error || finalText) : finalText});
+        queueReport({key, turn: rec.report_turn, bot: rec.bot || '', title: rec.title || '', status: failed ? 'error' : 'done', text: failed ? (v.error || finalText) : finalText,
+          owed: owedReport({turn: rec.report_turn, status: failed ? 'error' : 'done', text: failed ? (v.error || finalText) : finalText}).ref});
       if (key === 'main' && (failed || interrupted) && sentReport) consumeReceipt();
       refresh(key).then(async () => {
         v.live = ''; emit();
@@ -5061,9 +5097,13 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       if (!item) return 0;
       // Already posted (by the Desktop-closed job, or before a reload)? Same thread + same ref → drop it.
       const marker = '[THREAD REPORT thread=' + item.key + ' ', ref = ' ref=' + reportIdentity(item.text, item.turn) + ' ';
-      if ((main.messages || []).some(m => m.role === 'user' && textOf(m).includes(marker) && textOf(m).includes(ref))) {
+      // Owed in project.json and no longer there: another window or the Desktop-closed job delivered it.
+      const gone = item.owed && !owedReports(record(item.key)).some(o => o.ref === item.owed);
+      if (gone || (main.messages || []).some(m => m.role === 'user' && textOf(m).includes(marker) && textOf(m).includes(ref))) {
         saveReports(loadReports().filter(r => !(r.key === item.key && r.at === item.at && r.turn === item.turn)));
-        state.reportsPending = loadReports().length; emit();
+        state.reportsPending = loadReports().length;
+        if (!gone && item.owed) await settleOwed(item.key, item.owed);
+        emit();
         return 0;
       }
       const envelope = wrapThreadReport({...item, relay:state.project?.security?.escalation_bot, chantier: threadTarget(state.project, item.key), overview: threadsOverview(state.project?.threads, item.key)});
@@ -5072,6 +5112,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       catch (e) { state.error = t('err.reportSend', {reason: e.message || e}); emit(); return 0; }
       saveReports(loadReports().filter(r => !(r.key === item.key && r.at === item.at && r.turn === item.turn)));
       state.reportsPending = loadReports().length;
+      if (item.owed) await settleOwed(item.key, item.owed);
       emit();
       return 1;
     },
