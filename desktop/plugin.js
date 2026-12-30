@@ -16,7 +16,7 @@ const KICK_DEBOUNCE_MS = 1000, KICK_RETRY_MS = [6000, 15000, 40000];
 // While an external thread starts or runs, project.json is reread this often (the supervisor writes the
 // run, its end and the result there; the Desktop used to see them only at its next own write).
 export const EXTERNAL_POLL_MS = 3000;
-export const VERSION = '0.10.11';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.10.13';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -444,6 +444,7 @@ export const MESSAGES = {
     'aside.quote': 'About: {snippet}',
     'err.aside': 'Side question not sent: {reason}',
     'composer.send': 'Send',
+    'composer.useSuggestion': 'Use suggestion (Tab)',
     'busy.resume': 'Resume queued messages',
     'busy.queue': 'Send after this reply',
     'busy.queued': 'Message queued',
@@ -1687,6 +1688,7 @@ export const MESSAGES = {
     'aside.quote': 'À propos de : {snippet}',
     'err.aside': 'Question à côté non envoyée : {reason}',
     'composer.send': 'Envoyer',
+    'composer.useSuggestion': 'Utiliser la suggestion (Tab)',
     'busy.resume': 'Reprendre les messages en attente',
     'busy.queue': 'Envoyer après cette réponse',
     'busy.queued': 'Message en attente',
@@ -2972,6 +2974,28 @@ export function wrapThreadReport({key, bot, title, status, text, overview, turn,
   return '[THREAD REPORT thread=' + k + ' bot=' + b + ' status=' + st + ' ref=' + reportIdentity(text, turn) + ' title=' + name + ']\n' + body + '\n[/THREAD REPORT]' + (st === 'done' ? '\n\n' + t('report.replyHere') : '');
 }
 const REPORT_MAX = 4000;
+// Hermes Native: a delegated turn that ended owes its report until the coordinator really has it.
+// Kept in project.json (reports_owed), never only in this window's storage: another window or the
+// Desktop-closed job (project-retour.py, owed_reports) sends it when this one cannot.
+// project.json is capped (64 KB): the owed text is a bounded excerpt. The ref is the one of the full
+// report, so the job can still read the full answer from the session and nothing is sent twice.
+const OWED_MAX = 3, OWED_TEXT = 1200, OWED_BUDGET = 20000;
+export function owedReport({turn, status, text}) {
+  const body = String(text || '').slice(0, REPORT_MAX + 200);
+  const tn = typeof turn === 'string' && turn ? turn : null;
+  return {ref: reportIdentity(body, tn), turn: tn, status: status === 'error' ? 'error' : 'done', text: body.slice(0, OWED_TEXT), at: now()};
+}
+export function owedReports(rec) {
+  return (Array.isArray(rec?.reports_owed) ? rec.reports_owed : []).slice(0, OWED_MAX).filter(x => x && ['done', 'error'].includes(x.status)
+    && typeof x.text === 'string' && /^[0-9a-f]{8}$/.test(String(x.ref)) && (x.turn == null || typeof x.turn === 'string'));
+}
+function oweReport(p, r, entry) {
+  const item = owedReport(entry);
+  const used = Object.values(p?.threads || {}).reduce((n, t) => n + (t && t !== r ? JSON.stringify(owedReports(t)).length : 0), 0);
+  if (used > OWED_BUDGET) item.text = '';
+  r.reports_owed = [...owedReports(r).filter(x => x.ref !== item.ref), item].slice(-OWED_MAX);
+  return item;
+}
 const CONTEXT_EVERY = 12;   // coordinator turns between two re-sends of the project context + rules
 // The thread's own answer inside a report (both languages: the Desktop-closed script may write either).
 const REPORT_EMPTY = /^\((?:aucun texte dans la réponse finale|no text in the final answer)\)$/;
@@ -3861,6 +3885,13 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     return reportsMem.slice();
   };
   const saveReports = list => { reportsMem = list.slice(-10); ctx.storage?.set?.(reportsKey(), reportsMem); };
+  // The coordinator has this report: it is no longer owed (best effort; the ref also stops a resend).
+  const settleOwed = (key, ref) => update(p => {
+    const r = p.threads?.[key];
+    if (!r || !Array.isArray(r.reports_owed)) return;
+    const rest = r.reports_owed.filter(x => x?.ref !== ref);
+    if (rest.length) r.reports_owed = rest; else delete r.reports_owed;
+  }).catch(() => {});
   function queueReport(entry) {
     saveReports([...loadReports().filter(r => !(r.key === entry.key && (entry.turn ? r.turn === entry.turn : !r.turn && r.text === entry.text))), {...entry, text: String(entry.text || '').slice(0, REPORT_MAX + 200), at: now()}]);
     state.reportsPending = loadReports().length;
@@ -3869,6 +3900,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   // while this project was not on screen — Desktop closed, another page — gets its real final state
   // and, if the coordinator delegated that turn, its report. Read-only on the sessions.
   async function reconcileThreads() {
+    for (const [key, r] of Object.entries(state.project?.threads || {}))
+      for (const o of owedReports(r)) queueReport({key, turn: o.turn || undefined, bot: r.bot || '', title: r.title || '', status: o.status, text: o.text, owed: o.ref});
     const keys = Object.entries(state.project?.threads || {}).filter(([, r]) => r && r.session_id && !supervisorTurn(r) && (r.report_pending || ['creating', 'active'].includes(r.status))).map(([k]) => k);
     for (const key of keys) {
       if (disposed) return;
@@ -3891,12 +3924,14 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         const rv = reviewAfterTurn(r.review, finalText);
         if (rv) r.review = rv; else delete r.review;
         r.updated_at = now(); r.unread = !v.focused;
+        if (delegated && (rec?.report_pending || ['creating', 'active'].includes(rec?.status)) && finalText)
+          oweReport(p, r, {turn: rec.report_turn, status: 'done', text: finalText});
         delete r.report_pending;
         settled = true;
       }).catch(() => { settled = false; });
       if (!settled) continue;
       if (delegated) { const ops = parseMemoryOps(finalText); if (ops.length) await applyMemory(ops).catch(() => {}); }
-      if (delegated && (rec?.report_pending || ['creating', 'active'].includes(rec?.status)) && finalText) queueReport({key, turn: rec.report_turn, bot: rec.bot || '', title: rec.title || '', status: 'done', text: finalText});
+      if (delegated && (rec?.report_pending || ['creating', 'active'].includes(rec?.status)) && finalText) queueReport({key, turn: rec.report_turn, bot: rec.bot || '', title: rec.title || '', status: 'done', text: finalText, owed: owedReport({turn: rec.report_turn, text: finalText}).ref});
     }
     emit();
   }
@@ -4181,6 +4216,10 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       if (seen.size > 8192) seen.clear();
     }
     const v = state.views[key];
+    // Suggestion « Tab » du gateway : suivie par session, dans l'ordre du flux (voir trackSuggestion).
+    const sg = trackSuggestion(v.suggest, ev);
+    if (sg !== v.suggest) v.suggest = sg;
+    if (ev.type === 'prompt.suggestion') { emit(); return; }
     if (ev.type === 'btw.complete') {
       const id0 = ev.payload?.task_id;
       loadAsides(key);
@@ -4231,6 +4270,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
         }
         if (limited) { const tries = t.limit?.tries || 0; if (tries < LIMIT_TRIES) t.limit = {at: now(), tries, reason: String(p.error || '').slice(0, 200)}; else delete t.limit; }
         else if (!failed && !interrupted) delete t.limit;
+        if (key !== 'main' && t.report_pending && !interrupted && !(limited && t.limit))
+          oweReport(r, t, {turn: rec?.report_turn, status: failed ? 'error' : 'done', text: failed ? (v.error || finalText) : finalText});
         if (!interrupted && !(limited && t.limit)) delete t.report_pending; })
         .then(emit) // The session refresh can finish before the waiting decision is persisted.
         .catch(e => { state.error = t('err.statusNotSaved', {reason: e.message || e}); emit(); });
@@ -4264,7 +4305,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       // A delegated turn that ended (or failed) goes back to the coordinator, which summarizes it in
       // the main chat. A turn the person stopped is not reported.
       if (key !== 'main' && rec?.report_pending && !interrupted && !(limited && (rec.limit?.tries || 0) < LIMIT_TRIES))
-        queueReport({key, turn: rec.report_turn, bot: rec.bot || '', title: rec.title || '', status: failed ? 'error' : 'done', text: failed ? (v.error || finalText) : finalText});
+        queueReport({key, turn: rec.report_turn, bot: rec.bot || '', title: rec.title || '', status: failed ? 'error' : 'done', text: failed ? (v.error || finalText) : finalText,
+          owed: owedReport({turn: rec.report_turn, status: failed ? 'error' : 'done', text: failed ? (v.error || finalText) : finalText}).ref});
       if (key === 'main' && (failed || interrupted) && sentReport) consumeReceipt();
       refresh(key).then(async () => {
         v.live = ''; emit();
@@ -4539,6 +4581,8 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     dismissCommand(key, idv) { const v = state.views[key]; if (!v) return; v.cmdOut = (v.cmdOut || []).filter(c => c.id !== idv); emit(); },
     askAside: (key, question, quote) => askAside(key, question, quote),
     asides: key => loadAsides(key),
+    // Échap sur le texte fantôme : caché jusqu'à la suggestion du prochain tour.
+    dismissSuggestion(key) { const v = state.views[key]; if (!v?.suggest?.text || v.suggest.dismissed) return; v.suggest = {...v.suggest, dismissed: true}; emit(); },
     dismissAside(key, idv) { const v = state.views[key]; if (!v) return; loadAsides(key); v.asides = v.asides.filter(a => a.id !== idv); saveAsides(key); emit(); },
     state,
     subscribe(fn) { subscribers.add(fn); return () => subscribers.delete(fn); },
@@ -5053,9 +5097,13 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       if (!item) return 0;
       // Already posted (by the Desktop-closed job, or before a reload)? Same thread + same ref → drop it.
       const marker = '[THREAD REPORT thread=' + item.key + ' ', ref = ' ref=' + reportIdentity(item.text, item.turn) + ' ';
-      if ((main.messages || []).some(m => m.role === 'user' && textOf(m).includes(marker) && textOf(m).includes(ref))) {
+      // Owed in project.json and no longer there: another window or the Desktop-closed job delivered it.
+      const gone = item.owed && !owedReports(record(item.key)).some(o => o.ref === item.owed);
+      if (gone || (main.messages || []).some(m => m.role === 'user' && textOf(m).includes(marker) && textOf(m).includes(ref))) {
         saveReports(loadReports().filter(r => !(r.key === item.key && r.at === item.at && r.turn === item.turn)));
-        state.reportsPending = loadReports().length; emit();
+        state.reportsPending = loadReports().length;
+        if (!gone && item.owed) await settleOwed(item.key, item.owed);
+        emit();
         return 0;
       }
       const envelope = wrapThreadReport({...item, relay:state.project?.security?.escalation_bot, chantier: threadTarget(state.project, item.key), overview: threadsOverview(state.project?.threads, item.key)});
@@ -5064,6 +5112,7 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       catch (e) { state.error = t('err.reportSend', {reason: e.message || e}); emit(); return 0; }
       saveReports(loadReports().filter(r => !(r.key === item.key && r.at === item.at && r.turn === item.turn)));
       state.reportsPending = loadReports().length;
+      if (item.owed) await settleOwed(item.key, item.owed);
       emit();
       return 1;
     },
@@ -6425,8 +6474,39 @@ function CompletionMenu({menu, onPick, onHover}) {
   ]});
 }
 
+// Suggestion « Tab » : la prédiction du prochain message que le gateway Hermes publie après un tour
+// (événement `prompt.suggestion` {text, turn_id}), la MÊME que peint le composer natif. Règle du client
+// Hermes (apps/shared prompt-suggestion) : suivre message.start / message.complete / prompt.suggestion de
+// la session dans l'ordre du flux ; une suggestion ne vaut que pour le tour courant, terminé. Accepter
+// (Tab, flèche droite, clic sur le badge) remplit seulement le champ : rien n'est jamais envoyé.
+export const SUGGESTION_EMPTY = Object.freeze({turnId: null, turnDone: false, text: null, dismissed: false});
+export function trackSuggestion(track, ev) {
+  const cur = track || SUGGESTION_EMPTY, type = ev?.type, pl = ev?.payload || {};
+  if (type === 'message.start') return {...SUGGESTION_EMPTY, turnId: typeof pl.turn_id === 'string' && pl.turn_id ? pl.turn_id : null};
+  if (type === 'message.complete') return cur.turnDone ? cur : {...cur, turnDone: true};
+  if (type === 'prompt.suggestion') {
+    if (typeof pl.text !== 'string' || !pl.text.trim() || cur.turnId === null || pl.turn_id !== cur.turnId || !cur.turnDone) return cur;
+    return {...cur, dismissed: false, text: pl.text.trim()};
+  }
+  return cur;
+}
+export function offeredSuggestion(track, {busy, blocked, hasDraft} = {}) {
+  if (!track || track.text === null || track.dismissed || !track.turnDone || busy || blocked || hasDraft) return null;
+  return track.text;
+}
+const suggestionKey = e => !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && (e.key === 'Tab' || e.key === 'ArrowRight');
+function TabHint({onAccept}) {
+  const label = t('composer.useSuggestion');
+  const kbd = sdk.Kbd ? jsx(sdk.Kbd, {size: 'sm', variant: 'ghost', children: 'Tab'})
+    : jsx('kbd', {style: {fontFamily: 'inherit', fontSize: 11, lineHeight: '16px', padding: '0 5px', borderRadius: 4, border: '1px solid var(--ui-stroke-secondary)', color: 'var(--ui-text-tertiary)'}, children: 'Tab'});
+  return jsx('button', {type: 'button', tabIndex: -1, 'aria-label': label, title: label, 'data-testid': 'composer-suggestion-tab', ...ND,
+    onMouseDown: e => e.preventDefault(), onClick: onAccept,
+    style: {...NO_DRAG, pointerEvents: 'auto', display: 'inline-flex', alignItems: 'center', verticalAlign: 'middle', marginLeft: 6, padding: 0, border: 0, background: 'transparent', cursor: 'pointer', color: 'var(--ui-text-tertiary)'}, children: kbd});
+}
+
+const ROUND_BTN = {width: 32, height: 32, minWidth: 32, borderRadius: '50%', padding: 0, flexShrink: 0};
 const isEditableEl = el => !!el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
-function Composer({threadKey, placeholder, disabled, onSend, alt, parallel, stopControl, queueOnly, attachments, onDrop, hint, controls, voice, uploadsBlocked, capturePaste, reply, onReplyMode, onCancelReply, slash, submitLabel = t('composer.send')}) {
+function Composer({threadKey, placeholder, disabled, onSend, alt, parallel, stopControl, queueOnly, attachments, onDrop, hint, controls, voice, uploadsBlocked, capturePaste, reply, onReplyMode, onCancelReply, slash, suggestion, submitLabel = t('composer.send')}) {
   const boxRef = useRef(null);
   const [text, setTextRaw] = useThreadDraft(threadKey);
   // Complétion « / » et « @ » (slash = {complete, path, run} fourni par la page ; absent = champ simple).
@@ -6505,8 +6585,19 @@ function Composer({threadKey, placeholder, disabled, onSend, alt, parallel, stop
       if (ok) { setText(cur => cur === text ? '' : cur); setUploads([]); setUploadErr(''); }
     } finally { submitBusy.current = false; setSending(false); }
   };
+  // Texte fantôme : seulement sur un champ vide, sans pièce jointe, hors envoi/menu (comme le natif).
+  const ghost = suggestion?.text && !text && !uploads.length && !disabled && !sending && !menu ? suggestion.text : null;
+  const acceptGhost = () => {
+    if (!ghost) return;
+    setText(ghost);
+    setTimeout(() => { const f = field(); if (f) { f.focus?.(); try { f.setSelectionRange(ghost.length, ghost.length); } catch {} } }, 0);
+  };
   const onKeyDown = e => {
     if (e.nativeEvent?.isComposing) return;
+    if (ghost && !e.target.value) {
+      if (e.key === 'Escape' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) { e.preventDefault(); suggestion?.onDismiss?.(); return; }
+      if (suggestionKey(e)) { e.preventDefault(); acceptGhost(); return; }
+    }
     const open = menu && menu.items.length;
     if (menu && e.key === 'Escape') { e.preventDefault(); hushed.current = text; seq.current++; setMenu(null); return; }
     if (open && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
@@ -6552,9 +6643,15 @@ function Composer({threadKey, placeholder, disabled, onSend, alt, parallel, stop
   }, [reply?.key]);
   const ring = sdk.composerSurfaceRing || '';
   const ready = text.trim() || uploads.length;
+  // Une ligne au repos, grandit avec le texte jusqu'à un plafond (comme le composer natif), puis défile.
+  useEffect(() => { const el = field(); if (!el) return; el.style.height = 'auto'; el.style.height = Math.min(el.scrollHeight || 24, 288) + 'px'; }, [text]);
+  const [focused, setFocused] = useState(false);
+  const shown = ghost || (stopControl && hint ? hint : placeholder);
+  // Bouton rond principal, comme le natif : envoyer quand il y a un brouillon, sinon conversation vocale.
+  const voicePrimary = !ready && !stopControl && !!voice?.chat;
   return jsx('div', {ref: boxRef, style: {padding: '8px 16px 14px', flexShrink: 0}, children: jsxs('div', {'data-slot': 'composer-surface', 'data-plugin-composer': '', 'data-drop-over': over ? '' : undefined, className: cn('relative', ring),
-    onDragOver, onDragLeave, onDrop: onDropFiles,
-    style: {...S.column, position: 'relative', borderRadius: 'var(--portal-radius-composer, 16px)', background: 'var(--composer-fill, var(--ui-bg-elevated))', padding: '8px 8px 6px 12px', boxShadow: 'var(--portal-shadow-composer, none)', ...(ring ? null : {border: '1px solid var(--ui-stroke-secondary)'}), ...(over ? {outline: '2px dashed var(--ui-accent, var(--ui-stroke-primary))', outlineOffset: -2} : null)}, children: [
+    onDragOver, onDragLeave, onDrop: onDropFiles, onFocus: () => setFocused(true), onBlur: e => { if (!e.currentTarget.contains(e.relatedTarget)) setFocused(false); },
+    style: {...S.column, position: 'relative', borderRadius: 'var(--portal-radius-composer, 14px)', background: 'var(--portal-composer-fill, var(--composer-fill, var(--ui-bg-elevated)))', padding: '6px 8px 8px 6px', boxShadow: 'var(--portal-shadow-composer, none)', overflow: 'hidden', ...(ring ? null : {border: '1px solid var(--ui-stroke-secondary)'}), ...(over ? {outline: '2px dashed var(--ui-accent, var(--ui-stroke-primary))', outlineOffset: -2} : null)}, children: [
     stopControl ? jsxs('div', {style: {display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 4}, children: [
       stopControl,
       parallel ? jsx(Button, {variant: 'outline', size: 'xs', ...ND, style: {...NO_DRAG, marginLeft: 'auto'},
@@ -6573,28 +6670,39 @@ function Composer({threadKey, placeholder, disabled, onSend, alt, parallel, stop
     uploadErr ? jsx('div', {role: 'alert', style: {...S.small, color: 'var(--ui-red)', marginBottom: 4}, children: uploadErr}) : null,
     attachments?.length ? jsx('div', {style: {display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 6}, children: attachments.map(a => jsx(Tag, {variant: 'muted', children: [jsx(Icon, {name: 'file', size: 12}), a.path, jsx(Ghost, {icon: 'close', label: t('composer.remove', {path: a.path}), onClick: () => onDrop(a), style: {width: 16, height: 16}})]}, a.folder + a.path))}) : null,
     menu ? jsx(CompletionMenu, {menu, onPick: pick, onHover: i => setMenu(m => m && {...m, sel: i})}) : null,
-    jsx(Textarea, {'aria-label': placeholder, placeholder, value: text, rows: 2, disabled: disabled || sending, onChange: e => edit(e.target.value, e.target.selectionStart), onPaste,
-      onKeyDown, onBlur: () => { seq.current++; setMenu(null); },
-      onClick: e => { if (slash) probe(e.target.value, e.target.selectionStart); },
-      'aria-autocomplete': slash ? 'list' : undefined, 'aria-expanded': slash ? !!menu : undefined,
-      style: {width: '100%', resize: 'none', border: 0, background: 'transparent', boxShadow: 'none', outline: 'none', padding: '4px 0', minHeight: 0, fontSize: 'var(--conversation-text-font-size, 14px)', color: 'var(--ui-text-primary)'}}),
-    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8, ...S.small, ...S.muted}, children: [
+    jsxs('div', {'data-testid': 'composer-row', style: {display: 'flex', alignItems: 'flex-end', gap: 4}, children: [
       jsx('input', {ref: picker, type: 'file', multiple: true, hidden: true, 'data-testid': 'composer-file-input', tabIndex: -1,
         onChange: e => { const files = Array.from(e.target.files || []); e.target.value = ''; addFiles(files); }}),
-      jsx(Ghost, {icon: 'attach', label: t('composer.attach'), 'data-testid': 'composer-attach', disabled: !canUpload || !!uploadsBlocked, onClick: () => picker.current?.click()}),
-      jsx('span', {style: {flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: hint || ''}),
-      controls || null,
-      voice?.transcribe && dictationSupport() ? jsx(DictationButton, {disabled: disabled || sending, transcribe: voice.transcribe, onError: voice.onError,
-        onText: said => setText(cur => cur.trim() ? cur.replace(/\s+$/, '') + ' ' + said : said)}) : null,
-      voice?.chat ? jsx(Button, {variant: 'ghost', size: 'icon', 'data-testid': 'voice-chat-button', ...ND, className: sdk.GHOST_ICON_BTN || undefined,
-        'aria-label': voice.chatInPlace ? t('voice.chat') : t('voice.chatNative'), title: voice.chatInPlace ? t('voice.chat') : t('voice.chatNative'),
-        disabled: !!voice.chatDisabled, style: {...NO_DRAG, width: 28, height: 28}, onClick: voice.chat, children: jsx(Icon, {name: 'unmute'})}) : null,
-      alt ? jsx(Button, {variant: 'ghost', size: 'xs', 'data-testid': 'composer-alt', title: alt.title || alt.label, ...ND, style: NO_DRAG,
-        disabled: disabled || sending || !text.trim() || !!uploads.length, onClick: () => send('alt'), children: alt.label}) : null,
-      sdk.PRIMARY_ICON_BTN
-        ? jsx(Button, {variant: 'ghost', size: 'icon', 'aria-label': submitLabel, title: submitLabel, className: sdk.PRIMARY_ICON_BTN, style: {width: 28, height: 28}, disabled: disabled || sending || !ready, onClick: () => send(), children: jsx(Icon, {name: 'arrow-up'})})
-        : jsx(Button, {size: 'sm', disabled: disabled || sending || !ready, onClick: () => send(), children: submitLabel})
-    ]})
+      jsx(Button, {variant: 'ghost', size: 'icon', 'data-testid': 'composer-attach', 'aria-label': t('composer.attach'), title: t('composer.attach'), ...ND, className: sdk.GHOST_ICON_BTN || undefined,
+        disabled: !canUpload || !!uploadsBlocked, onClick: () => picker.current?.click(), style: {...NO_DRAG, width: 32, height: 32, flexShrink: 0, color: 'var(--ui-text-secondary)'}, children: jsx(Icon, {name: 'add', size: 18})}),
+      jsxs('div', {style: {position: 'relative', flex: 1, minWidth: 0, alignSelf: 'center'}, children: [
+        jsx(Textarea, {'aria-label': placeholder, placeholder: shown, title: hint || undefined, value: text, rows: 1, disabled: disabled || sending, onChange: e => edit(e.target.value, e.target.selectionStart), onPaste,
+          onKeyDown, onBlur: () => { seq.current++; setMenu(null); },
+          onClick: e => { if (slash) probe(e.target.value, e.target.selectionStart); },
+          'aria-autocomplete': slash ? 'list' : undefined, 'aria-expanded': slash ? !!menu : undefined, 'data-prompt-suggestion': ghost ? '' : undefined,
+          style: {display: 'block', width: '100%', boxSizing: 'border-box', resize: 'none', border: 0, background: 'transparent', boxShadow: 'none', outline: 'none', padding: '6px 4px', minHeight: 0, maxHeight: 288, overflowY: 'auto', lineHeight: '20px', fontFamily: 'inherit', letterSpacing: 'inherit', fontSize: 'var(--conversation-text-font-size, 14px)', color: 'var(--ui-text-primary)'}}),
+        // Badge « Tab » posé juste après le texte fantôme : une copie invisible du texte, même police et
+        // même retrait que le champ, place le badge au bon endroit sans mesurer.
+        ghost ? jsxs('div', {'aria-hidden': true, 'data-testid': 'composer-suggestion', style: {position: 'absolute', inset: 0, padding: '6px 4px', lineHeight: '20px', fontFamily: 'inherit', letterSpacing: 'inherit', fontSize: 'var(--conversation-text-font-size, 14px)', pointerEvents: 'none', overflow: 'hidden', whiteSpace: 'pre-wrap', wordBreak: 'break-word'}, children: [
+          jsx('span', {style: {visibility: 'hidden'}, children: ghost}), jsx(TabHint, {onAccept: acceptGhost})]}) : null]}),
+      jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 2, flexShrink: 0, minHeight: 32, ...S.small, ...S.muted}, children: [
+        controls || null,
+        voice?.transcribe && dictationSupport() ? jsx(DictationButton, {disabled: disabled || sending, transcribe: voice.transcribe, onError: voice.onError,
+          onText: said => setText(cur => cur.trim() ? cur.replace(/\s+$/, '') + ' ' + said : said)}) : null,
+        alt ? jsx(Button, {variant: 'ghost', size: 'xs', 'data-testid': 'composer-alt', title: alt.title || alt.label, ...ND, style: NO_DRAG,
+          disabled: disabled || sending || !text.trim() || !!uploads.length, onClick: () => send('alt'), children: alt.label}) : null,
+        voicePrimary
+          ? jsx(Button, {variant: 'ghost', size: 'icon', 'data-testid': 'voice-chat-button', ...ND, className: sdk.PRIMARY_ICON_BTN || undefined,
+              'aria-label': voice.chatInPlace ? t('voice.chat') : t('voice.chatNative'), title: voice.chatInPlace ? t('voice.chat') : t('voice.chatNative'),
+              disabled: !!voice.chatDisabled, style: {...NO_DRAG, ...ROUND_BTN, marginLeft: 4}, onClick: voice.chat, children: jsx(Icon, {name: 'pulse', size: 16})})
+          : sdk.PRIMARY_ICON_BTN
+            ? jsx(Button, {variant: 'ghost', size: 'icon', 'aria-label': submitLabel, title: submitLabel, className: sdk.PRIMARY_ICON_BTN, ...ND, style: {...NO_DRAG, ...ROUND_BTN, marginLeft: 4}, disabled: disabled || sending || !ready, onClick: () => send(), children: jsx(Icon, {name: 'arrow-up', size: 16})})
+            : jsx(Button, {size: 'sm', disabled: disabled || sending || !ready, onClick: () => send(), children: submitLabel})
+      ]})
+    ]}),
+    // Liseré dégradé du composer natif (classe hôte `portal-composer-edge`) : plus vif quand le champ a le focus.
+    jsx('div', {'aria-hidden': true, className: 'portal-composer-edge', 'data-testid': 'composer-edge', style: {position: 'absolute', left: 0, right: 0, bottom: 0, height: 2, pointerEvents: 'none', opacity: focused ? 0.8 : 0.4,
+      background: 'linear-gradient(to right, var(--portal-surface-brand, var(--ui-accent, var(--ui-blue))), var(--portal-spectrum-red, var(--ui-red)) 84%, var(--portal-spectrum-yellow, var(--ui-yellow, var(--ui-red))))'}})
   ]})});
 }
 
@@ -8666,6 +8774,7 @@ function ThreadView({p, k, onBack, onMain, attachments, onDrop, setNotice}) {
       }} : null,
       controls: jsx(ComposerModelBar, {p, k, setNotice}),
       voice: composerVoice(p, k, setNotice),
+      suggestion: view ? {text: offeredSuggestion(view.suggest, {busy: running || !!p.state.busy[k], blocked: !!decision}), onDismiss: () => p.dismissSuggestion(k)} : null,
       uploadsBlocked: running,
       slash: view ? composerSlash(p, k, setNotice) : null,
       onSend: async (text, uploads) => {
@@ -9407,6 +9516,7 @@ function ProjectView({ctx, p, onBack}) {
             }
           } : null,
           hint: main?.running ? (main.hasQueue ? t('busy.queued') : t('busy.queue')) : t('page.coordinatorHint', {name: master}),
+          suggestion: main ? {text: offeredSuggestion(main.suggest, {busy: main.running || !!st.busy.main, blocked: !!reply}), onDismiss: () => p.dismissSuggestion('main')} : null,
           controls: main ? jsx(ComposerModelBar, {p, k: 'main', setNotice, ctx}) : null,
           voice: main ? composerVoice(p, 'main', setNotice) : null,
           slash: main ? composerSlash(p, 'main', setNotice) : null,

@@ -535,3 +535,70 @@ class Limit(Base):
         self.turn(self.alice, 'th-1', status='terminal', outcome='failed')
         self.assertEqual(self.run_script(), 0)
         self.assertEqual(self.sent(), [], 'no error report: Desktop continues the turn when the limit resets')
+
+
+class RetourNatifEnSouffrance(Deliverables):
+    """Hermes Native (Académie Sophie, 2026-12-29): Desktop saw the delegated turn end, cleared
+    report_pending and kept the report only in its own window storage; that window never delivered it
+    and the job could not see it. The report is now owed in project.json (reports_owed) until delivered."""
+    ANSWER = 'Atelier 01 : ma décision est prise, voici le plan.'
+
+    def owed(self, text=None, turn=None, age=600, status='done'):
+        m = self.load()
+        text = self.ANSWER if text is None else text
+        at = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - age))
+        return {'ref': m.report_identity(text, turn), 'turn': turn, 'status': status, 'text': text[:1200], 'at': at}
+
+    def native(self, **extra):
+        rec = {'session_id': 'th-1', 'bot': 'alice', 'status': 'idle', 'title': 'Atelier 01', 'summary': 'Atelier 01'}
+        rec.update(extra)
+        self.project({'thread-aaaa1111': rec}, {'atelier-01': 'thread-aaaa1111'})
+
+    def doc(self):
+        return json.loads((self.root / 'projects' / 'demo' / 'project.json').read_text())
+
+    def test_report_desktop_cleared_but_never_delivered_reaches_the_coordinator_once(self):
+        o = self.owed()
+        self.native(reports_owed=[o])                        # no report_pending: Desktop already cleared it
+        self.turn(self.alice, 'th-1', text=self.ANSWER)
+        self.assertEqual(self.run_script(), 0)
+        s = self.sent()
+        self.assertEqual(len(s), 1, 'the owed report goes from the job')
+        self.assertRegex(s[0]['text'], r'^\[THREAD REPORT thread=thread-aaaa1111 bot=alice status=done ref=%s ' % o['ref'])
+        self.assertIn(self.ANSWER, s[0]['text'])
+        rec = self.doc()['threads']['thread-aaaa1111']
+        self.assertNotIn('reports_owed', rec, 'delivered: no longer owed')
+        self.assertEqual(rec['summary'], 'Atelier 01', 'Desktop already settled the thread: left as is')
+        self.coord.execute('INSERT INTO messages (session_id, role, content) VALUES (?,?,?)', ('main-1', 'user', s[0]['text']))
+        self.coord.commit()
+        self.run_script()
+        self.assertEqual(len(self.sent()), 1, 'never twice')
+
+    def test_a_private_turn_after_the_delegated_one_never_replaces_the_owed_report(self):
+        self.native(reports_owed=[self.owed()], summary_private=True)
+        self.turn(self.alice, 'th-1', text=self.ANSWER)
+        self.turn(self.alice, 'th-1', text='Réponse privée à la personne.')
+        self.assertEqual(self.run_script(), 0)
+        self.assertIn(self.ANSWER, self.sent()[0]['text'])
+        self.assertNotIn('Réponse privée', self.sent()[0]['text'])
+
+    def test_desktop_gets_the_first_chance_and_an_already_delivered_report_is_only_cleared(self):
+        o = self.owed(age=10)
+        self.native(reports_owed=[o])
+        self.turn(self.alice, 'th-1', text=self.ANSWER)
+        self.run_script()
+        self.assertEqual(self.sent(), [], 'too recent: the Desktop that saw the turn end sends it')
+        self.native(reports_owed=[self.owed()])
+        self.coord.execute('INSERT INTO messages (session_id, role, content) VALUES (?,?,?)',
+                           ('main-1', 'user', '[THREAD REPORT thread=thread-aaaa1111 bot=alice status=done ref=%s title=Atelier 01]\n…' % o['ref']))
+        self.coord.commit()
+        self.run_script()
+        self.assertEqual(self.sent(), [], 'Desktop delivered it')
+        self.assertNotIn('reports_owed', self.doc()['threads']['thread-aaaa1111'])
+
+    def test_waits_while_the_coordinator_is_busy(self):
+        self.native(reports_owed=[self.owed()])
+        self.turn(self.coord, 'main-1', status='running', outcome=None)
+        self.run_script()
+        self.assertEqual(self.sent(), [])
+        self.assertIn('reports_owed', self.doc()['threads']['thread-aaaa1111'], 'still owed for the next pass')

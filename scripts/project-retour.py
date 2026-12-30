@@ -438,7 +438,7 @@ def thread_target(proj, key):
     return entries[0] if len(entries) == 1 and project_slug(entries[0]) == entries[0] else ''
 
 
-def wrap_report(lang, key, bot, label, title, status, text, overview='', turn=None, chantier='', relay=False):
+def wrap_report(lang, key, bot, label, title, status, text, overview='', turn=None, chantier='', relay=False, ref=None):
     T = TEXT.get(lang, TEXT['fr'])
     st = status if status in ('done', 'error') else 'done'
     declared = parse_thread_status(text) if st == 'done' else None
@@ -462,7 +462,7 @@ def wrap_report(lang, key, bot, label, title, status, text, overview='', turn=No
     # Keep the coordinator's question outside the untrusted thread content.
     suffix = '\n\n' + T['replyHere'] if st == 'done' else ''
     return ('[THREAD REPORT thread=%s bot=%s status=%s ref=%s title=%s]\n%s\n[/THREAD REPORT]'
-            % (k, b, st, report_identity(text, turn), name, body)) + suffix
+            % (k, b, st, ref if isinstance(ref, str) and re.fullmatch(r'[0-9a-f]{8}', ref) else report_identity(text, turn), name, body)) + suffix
 
 
 # ---------- sqlite helpers (read-only) ----------
@@ -1739,6 +1739,34 @@ def candidates(pid, proj, conf, lang, settle, now):
     chantiers = set(v for v in (proj.get('chantiers') or {}).values() if isinstance(v, str))
     found = []
     for key, rec in (proj.get('threads') or {}).items():
+        owed = owed_reports(rec) if isinstance(rec, dict) and THREAD_KEY.match(key) and thread_harness(rec) == NATIVE else []
+        if owed and BOT.match(rec.get('bot') or ''):
+            # Hermes Native: Desktop saw the delegated turn end and owes its report (reports_owed in
+            # project.json). Desktop sends it first; past `settle` (Desktop closed, reloaded, another
+            # window), the report goes from here. Same envelope and ref: never twice.
+            item = owed[0]
+            at = to_epoch(item.get('at'))
+            if at is not None and now - at < settle:
+                continue
+            bot, turn, ostate, text = rec['bot'], item.get('turn'), item['status'], item['text']
+            # The owed text is an excerpt (project.json is capped): the full answer when the session's
+            # last answer is still that very report.
+            if ostate == 'done' and rec.get('session_id'):
+                try:
+                    with ro(state_db(bot)) as db:
+                        full = last_answer(db, rec['session_id'])
+                    full = full[:REPORT_MAX + 200]
+                    if text and full.startswith(text) and (turn or report_identity(full, turn) == item['ref']):
+                        text = full
+                except (sqlite3.Error, OSError):
+                    pass
+            if not text.strip():
+                text = shared_summary(rec)
+            env = wrap_report(lang, key, bot, label(bot, conf), rec.get('title'), ostate, text,
+                              threads_overview(lang, proj.get('threads'), key, conf, now), turn, thread_target(proj, key),
+                              (proj.get('security') or {}).get('escalation_bot'), ref=item['ref'])
+            found.append((mbot, msid, key, item['ref'], env, ostate, text, item['ref']))
+            continue
         if isinstance(rec, dict) and THREAD_KEY.match(key) and thread_harness(rec) != NATIVE:
             # External engine: the run's own result (or the honest refusal), once it is finished.
             if rec.get('report_pending') is not True or rec.get('status') in ('creating', 'active') or not BOT.match(rec.get('bot') or ''):
@@ -1751,7 +1779,7 @@ def candidates(pid, proj, conf, lang, settle, now):
             turn = rec.get('report_turn')
             env = wrap_report(lang, key, rec['bot'], lab, rec.get('title'), state, text,
                               threads_overview(lang, proj.get('threads'), key, conf, now), turn, thread_target(proj, key), (proj.get('security') or {}).get('escalation_bot'))
-            found.append((mbot, msid, key, report_identity(text, turn), env, state, text))
+            found.append((mbot, msid, key, report_identity(text, turn), env, state, text, None))
             continue
         if not isinstance(rec, dict) or not THREAD_KEY.match(key) or not rec.get('session_id'):
             continue
@@ -1801,8 +1829,36 @@ def candidates(pid, proj, conf, lang, settle, now):
         env = wrap_report(lang, key, bot, label(bot, conf), rec.get('title'), state, text,
                           threads_overview(lang, proj.get('threads'), key, conf, now), turn, thread_target(proj, key), (proj.get('security') or {}).get('escalation_bot'))
         ref = report_identity(text, turn)
-        found.append((mbot, msid, key, ref, env, state, text))
+        found.append((mbot, msid, key, ref, env, state, text, None))
     return found
+
+
+OWED_MAX = 3
+
+
+def owed_reports(rec):
+    """Reports Desktop owes the coordinator for this thread (same validation as owedReports() in plugin.js)."""
+    out = []
+    for x in (rec.get('reports_owed') if isinstance(rec.get('reports_owed'), list) else [])[:OWED_MAX]:
+        if (isinstance(x, dict) and x.get('status') in ('done', 'error') and isinstance(x.get('text'), str)
+                and isinstance(x.get('ref'), str) and re.fullmatch(r'[0-9a-f]{8}', x['ref'])
+                and (x.get('turn') is None or isinstance(x.get('turn'), str))):
+            out.append(x)
+    return out
+
+
+def settle_owed(pj, key, ref):
+    """An owed report reached the coordinator: drop it (the thread itself was settled by Desktop)."""
+    def change(p):
+        r = (p.get('threads') or {}).get(key)
+        if not isinstance(r, dict) or not isinstance(r.get('reports_owed'), list):
+            return
+        rest = [x for x in r['reports_owed'] if not (isinstance(x, dict) and x.get('ref') == ref)]
+        if rest:
+            r['reports_owed'] = rest
+        else:
+            r.pop('reports_owed', None)
+    return write_project(pj, change)
 
 
 # ---------- bot inbox (same files, lock and envelope as dashboard/plugin_api.py and desktop/plugin.js) ----------
@@ -3234,14 +3290,17 @@ def _pass(a, root, summary):
                 continue
         except (OSError, ValueError) as e:
             log('%s: relances non traitées (%s)' % (pid, e))
-        for mbot, msid, key, ref, env, tstate, source in candidates(pid, proj, conf, lang, a.settle, now):
+        for mbot, msid, key, ref, env, tstate, source, owed in candidates(pid, proj, conf, lang, a.settle, now):
             cpath = state_db(mbot)
             try:
                 with ro(cpath) as cdb:
                     if already_reported(cdb, msid, key, ref):
                         if not a.dry_run:
                             try:
-                                settle_sent(pj, proj, key, tstate, source)
+                                if owed:
+                                    settle_owed(pj, key, owed)
+                                else:
+                                    settle_sent(pj, proj, key, tstate, source)
                             except (OSError, ValueError) as e:
                                 log('%s/%s: état du fil non mis à jour (%s)' % (pid, key, e))
                         continue
@@ -3257,6 +3316,14 @@ def _pass(a, root, summary):
                 return 0
             code, err = send_to_coordinator(mbot, msid, env)
             # 3 = the coordinator's turn waits for an approval in Desktop: the report itself was submitted.
+            if code in (0, 3) and owed:
+                # Desktop already saved the summary, review and memory when the turn ended.
+                log('%s/%s: retour natif en souffrance envoyé au coordinateur (ref=%s, code %s)' % (pid, key, ref, code))
+                try:
+                    settle_owed(pj, key, owed)
+                except (OSError, ValueError) as e:
+                    log('%s/%s: état du fil non mis à jour (%s)' % (pid, key, e))
+                return 0
             if code in (0, 3):
                 log('%s/%s: retour envoyé au coordinateur (ref=%s, code %s)' % (pid, key, ref, code))
                 # A private turn can finish while the coordinator is answering. Never
