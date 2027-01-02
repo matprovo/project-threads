@@ -16,7 +16,7 @@ const KICK_DEBOUNCE_MS = 1000, KICK_RETRY_MS = [6000, 15000, 40000];
 // While an external thread starts or runs, project.json is reread this often (the supervisor writes the
 // run, its end and the result there; the Desktop used to see them only at its next own write).
 export const EXTERNAL_POLL_MS = 3000;
-export const VERSION = '0.10.15';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.10.16';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -909,6 +909,37 @@ export const MESSAGES = {
     'wt.remove': 'Remove worktree',
     'wt.confirmRemove': 'Confirm removal',
     'wt.removed': 'Worktree removed ({branch}).',
+    'wt.diff': 'Diff',
+    'wt.hideDiff': 'Hide diff',
+    'wt.commits': '{n} commit(s)',
+    'wt.files': '{n} file(s)',
+    'wt.noChanges': 'No changes yet on this branch.',
+    'wt.diffTruncated': 'Diff truncated (showing first 64 KB).',
+    'wt.pr.open': 'Push & open PR',
+    'wt.pr.create': 'Create PR',
+    'wt.pr.draft': 'Draft pull request',
+    'wt.pr.titleLabel': 'Pull request title',
+    'wt.pr.created': 'Pull request opened ({url}).',
+    'wt.pr.pushed': 'Branch pushed to existing pull request.',
+    'wt.pr.dirtyHint': 'Commit changes before opening a PR.',
+    'wt.pr.state.OPEN': 'Open',
+    'wt.pr.state.DRAFT': 'Draft',
+    'wt.pr.state.MERGED': 'Merged',
+    'wt.pr.state.CLOSED': 'Closed',
+    'wt.pr.review.APPROVED': 'Approved',
+    'wt.pr.review.CHANGES_REQUESTED': 'Changes requested',
+    'wt.pr.review.REVIEW_REQUIRED': 'Review required',
+    'wt.pr.checksPass': 'CI {passed}/{total}',
+    'wt.pr.checksFail': 'CI {failed} failed',
+    'wt.pr.checksPending': 'CI {pending} running',
+    'wt.pr.landing': 'Landing',
+    'wt.pr.fix': 'Ask thread to fix',
+    'wt.pr.fixSent': 'Fix request sent to thread for PR #{num}.',
+    'wt.pr.fixPrompt': 'PR #{num} on branch {branch} needs attention ({details}). Inspect the failures/review, fix them, run tests, and commit on this branch.',
+    'wt.pr.cleanup': 'Resolve & remove worktree',
+    'wt.pr.cleanupConfirm': 'Confirm resolve & remove',
+    'wt.pr.cleaned': 'Thread resolved and worktree removed ({branch}).',
+    'wt.pr.ghUnavailable': 'GitHub PR status unavailable ({reason}).',
     // thread view
     'eng.pill': 'Threads: {engine} · {model}',
     'eng.default': 'default',
@@ -2194,6 +2225,37 @@ export const MESSAGES = {
     'wt.remove': 'Supprimer le worktree',
     'wt.confirmRemove': 'Confirmer la suppression',
     'wt.removed': 'Worktree supprimé ({branch}).',
+    'wt.diff': 'Diff',
+    'wt.hideDiff': 'Masquer le diff',
+    'wt.commits': '{n} commit(s)',
+    'wt.files': '{n} fichier(s)',
+    'wt.noChanges': 'Aucun changement sur cette branche pour l’instant.',
+    'wt.diffTruncated': 'Diff tronqué (64 Ko affichés).',
+    'wt.pr.open': 'Pousser et ouvrir une PR',
+    'wt.pr.create': 'Créer la PR',
+    'wt.pr.draft': 'Pull request en brouillon',
+    'wt.pr.titleLabel': 'Titre de la pull request',
+    'wt.pr.created': 'Pull request ouverte ({url}).',
+    'wt.pr.pushed': 'Branche poussée sur la pull request existante.',
+    'wt.pr.dirtyHint': 'Commite les modifications avant d’ouvrir une PR.',
+    'wt.pr.state.OPEN': 'Ouverte',
+    'wt.pr.state.DRAFT': 'Brouillon',
+    'wt.pr.state.MERGED': 'Fusionnée',
+    'wt.pr.state.CLOSED': 'Fermée',
+    'wt.pr.review.APPROVED': 'Approuvée',
+    'wt.pr.review.CHANGES_REQUESTED': 'Modifications demandées',
+    'wt.pr.review.REVIEW_REQUIRED': 'Revue attendue',
+    'wt.pr.checksPass': 'CI {passed}/{total}',
+    'wt.pr.checksFail': 'CI {failed} en échec',
+    'wt.pr.checksPending': 'CI {pending} en cours',
+    'wt.pr.landing': 'Prête à fusionner',
+    'wt.pr.fix': 'Demander au fil de corriger',
+    'wt.pr.fixSent': 'Demande de correction envoyée au fil pour la PR #{num}.',
+    'wt.pr.fixPrompt': 'La PR #{num} sur la branche {branch} demande une correction ({details}). Examine les échecs ou retours, corrige, relance les tests et commite sur cette branche.',
+    'wt.pr.cleanup': 'Résoudre et supprimer le worktree',
+    'wt.pr.cleanupConfirm': 'Confirmer résolution et suppression',
+    'wt.pr.cleaned': 'Fil résolu et worktree supprimé ({branch}).',
+    'wt.pr.ghUnavailable': 'Statut PR GitHub indisponible ({reason}).',
     'eng.pill': 'Fils : {engine} · {model}',
     'eng.default': 'défaut',
     'eng.aria': 'Modèle des nouveaux fils sur {engine}',
@@ -4795,6 +4857,13 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     saveWorktreesEnabled: async on => {
       await update(p => { p.security = {...(p.security || {}), worktrees: on ? 'on' : 'off'}; });
       emit();
+    },
+    worktreeDiff: key => rest('/projects/' + projectId + '/threads/' + encodeURIComponent(key) + '/worktree/diff'),
+    threadPr: key => rest('/projects/' + projectId + '/threads/' + encodeURIComponent(key) + '/pr'),
+    createThreadPr: async (key, {title, body, draft = true} = {}) => {
+      const out = await rest('/projects/' + projectId + '/threads/' + encodeURIComponent(key) + '/pr', {method: 'POST', body: {title: String(title || ''), body: String(body || ''), draft: !!draft}});
+      await reloadFiles(); state.project = normalize(parseProject()); emit();
+      return out;
     },
     cancelRun: async key => {
       const r = record(key);
@@ -8607,17 +8676,172 @@ function WorktreeCleanupButton({p, k, rec, busy, setNotice}) {
         jsx(Ghost, {disabled: working, onClick: () => setConfirm(false), children: t('cancel')})]})
     : jsx(Ghost, {icon: 'trash', 'data-testid': 'worktree-cleanup', label: t('wt.remove'), onClick: () => setConfirm(true), children: t('wt.remove')});
 }
+export function WorktreePrBar({p, k, rec, busy, setNotice}) {
+  const branch = rec?.worktree?.branch;
+  const [diff, setDiff] = useState(null);
+  const [prInfo, setPrInfo] = useState(null);
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [prForm, setPrForm] = useState(false);
+  const [prTitle, setPrTitle] = useState('');
+  const [prDraft, setPrDraft] = useState(true);
+  const [working, setWorking] = useState('');
+  const [cleanConfirm, setCleanConfirm] = useState(false);
+  const [tick, setTick] = useState(0);
+  const canDiff = !!branch && typeof p?.worktreeDiff === 'function';
+  useEffect(() => {
+    if (!canDiff) return;
+    let alive = true;
+    p.worktreeDiff(k).then(d => { if (alive) setDiff(d); }).catch(() => {});
+    if (typeof p.threadPr === 'function') p.threadPr(k).then(r => { if (alive) setPrInfo(r); }).catch(() => {});
+    return () => { alive = false; };
+  }, [canDiff, k, rec?.run, rec?.status, branch, tick]);
+  if (!canDiff) return null;
+  const pr = prInfo?.pr || null;
+  const hasOpenPr = pr && ['OPEN', 'DRAFT'].includes(pr.state);
+  const checks = pr?.checks || null;
+  const needsFix = pr?.state === 'OPEN' && ((checks?.failed || 0) > 0 || pr?.reviewDecision === 'CHANGES_REQUESTED');
+  const sendFix = async () => {
+    const parts = [];
+    if (checks?.failed > 0) parts.push((checks.failed_names || []).length ? checks.failed_names.join(', ') : t('wt.pr.checksFail', {failed: checks.failed}));
+    if (pr.reviewDecision === 'CHANGES_REQUESTED') parts.push(t('wt.pr.review.CHANGES_REQUESTED'));
+    const msg = t('wt.pr.fixPrompt', {num: pr.number, branch, details: parts.join(' ; ') || pr.state});
+    setWorking('fix');
+    try {
+      if (rec?.transport === 'acp' && typeof p.liveSend === 'function') await p.liveSend(k, msg, false);
+      else await p.queueExternal(k, msg);
+      setNotice?.(t('wt.pr.fixSent', {num: pr.number}));
+    } catch (e) { setNotice?.(e?.message || String(e)); }
+    finally { setWorking(''); }
+  };
+  const submitPr = async () => {
+    setWorking('pr');
+    try {
+      const out = await p.createThreadPr(k, {title: prTitle || rec?.title || diff?.commits?.[0]?.subject || branch, draft: prDraft});
+      setPrForm(false);
+      if (out?.pr) setPrInfo({available: true, branch, pr: out.pr});
+      setNotice?.(out?.created === false ? t('wt.pr.pushed') : t('wt.pr.created', {url: out?.pr?.url || branch}));
+      setTick(x => x + 1);
+    } catch (e) { setNotice?.(e?.message || String(e)); }
+    finally { setWorking(''); }
+  };
+  const cleanupMerged = async () => {
+    setWorking('clean');
+    try {
+      await p.removeWorktree(k);
+      if (typeof p.setReview === 'function') await p.setReview(k, 'resolved');
+      setCleanConfirm(false);
+      setNotice?.(t('wt.pr.cleaned', {branch}));
+    } catch (e) { setNotice?.(e?.message || String(e)); }
+    finally { setWorking(''); }
+  };
+  const prStateKey = pr ? (pr.draft && pr.state === 'OPEN' ? 'DRAFT' : pr.state) : '';
+  const prStateLabel = prStateKey ? (t('wt.pr.state.' + prStateKey) === 'wt.pr.state.' + prStateKey ? prStateKey : t('wt.pr.state.' + prStateKey)) : '';
+  const reviewLabel = pr?.reviewDecision ? (t('wt.pr.review.' + pr.reviewDecision) === 'wt.pr.review.' + pr.reviewDecision ? pr.reviewDecision : t('wt.pr.review.' + pr.reviewDecision)) : '';
+  const files = Array.isArray(diff?.files) ? diff.files : [];
+  const commits = Array.isArray(diff?.commits) ? diff.commits : [];
+  const canOpenPr = !hasOpenPr && !busy && (diff?.commits_ahead || 0) > 0 && !diff?.dirty && prInfo?.available !== false && typeof p.createThreadPr === 'function';
+  const canFix = needsFix && !busy && (typeof p.liveSend === 'function' || typeof p.queueExternal === 'function');
+  const canClean = pr?.state === 'MERGED' && rec?.review !== 'resolved' && !busy && typeof p.removeWorktree === 'function';
+  return jsxs('div', {'data-testid': 'wt-pr-bar', style: {padding: '6px 12px', borderBottom: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', display: 'flex', flexDirection: 'column', gap: 6, ...S.small}, children: [
+    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap'}, children: [
+      diff ? jsx(Tag, {size: 'xs', children: t('wt.commits', {n: diff.commits_ahead || 0})}) : null,
+      diff ? jsx(Tag, {size: 'xs', children: t('wt.files', {n: files.length})}) : null,
+      diff?.dirty ? jsx(Tag, {size: 'xs', children: t('wt.dirty', {n: diff.dirty_files})}) : null,
+      jsx(Ghost, {icon: diffOpen ? 'chevron-down' : 'diff', 'data-testid': 'wt-diff-toggle', onClick: () => setDiffOpen(v => !v), children: t(diffOpen ? 'wt.hideDiff' : 'wt.diff')}),
+      pr ? jsxs('span', {'data-testid': 'wt-pr-badge', style: {display: 'inline-flex', alignItems: 'center', gap: 4, flexWrap: 'wrap'}, children: [
+        pr.url ? jsx('a', {href: pr.url, target: '_blank', rel: 'noreferrer', style: {fontWeight: 600, color: 'var(--ui-accent)'}, children: 'PR #' + (pr.number || '')}) : jsx('strong', {children: 'PR #' + (pr.number || '')}),
+        prStateLabel ? jsx(Tag, {size: 'xs', children: prStateLabel}) : null,
+        reviewLabel ? jsx(Tag, {size: 'xs', children: reviewLabel}) : null,
+        checks && checks.failed > 0 ? jsx(Tag, {size: 'xs', children: t('wt.pr.checksFail', {failed: checks.failed})})
+          : checks && checks.pending > 0 ? jsx(Tag, {size: 'xs', children: t('wt.pr.checksPending', {pending: checks.pending})})
+          : checks && checks.total > 0 ? jsx(Tag, {size: 'xs', children: t('wt.pr.checksPass', {passed: checks.passed, total: checks.total})}) : null,
+        pr.landing ? jsx(Tag, {size: 'xs', variant: 'solid', children: t('wt.pr.landing')}) : null
+      ]}) : null,
+      prInfo && prInfo.available === false && prInfo.reason ? jsx('span', {style: {...S.caption, ...S.muted}, children: t('wt.pr.ghUnavailable', {reason: prInfo.reason})}) : null,
+      canFix ? jsx(Button, {size: 'xs', variant: 'outline', ...ND, style: NO_DRAG, 'data-testid': 'wt-pr-fix', disabled: !!working, onClick: sendFix, children: t('wt.pr.fix')}) : null,
+      canClean ? (cleanConfirm
+        ? jsxs('span', {style: {display: 'inline-flex', alignItems: 'center', gap: 4}, children: [
+            jsx(Button, {size: 'xs', variant: 'destructive', ...ND, style: NO_DRAG, 'data-testid': 'wt-pr-cleanup-confirm', disabled: !!working, onClick: cleanupMerged, children: t('wt.pr.cleanupConfirm')}),
+            jsx(Ghost, {disabled: !!working, onClick: () => setCleanConfirm(false), children: t('cancel')})]})
+        : jsx(Button, {size: 'xs', variant: 'outline', ...ND, style: NO_DRAG, 'data-testid': 'wt-pr-cleanup', disabled: !!working, onClick: () => setCleanConfirm(true), children: t('wt.pr.cleanup')})) : null,
+      canOpenPr && !prForm ? jsx(Button, {size: 'xs', variant: 'outline', ...ND, style: NO_DRAG, 'data-testid': 'wt-pr-open', disabled: !!working, onClick: () => { setPrTitle(rec?.title || commits[0]?.subject || branch); setPrForm(true); }, children: t('wt.pr.open')}) : null,
+      !hasOpenPr && !busy && diff?.dirty ? jsx('span', {style: {...S.caption, ...S.muted}, children: t('wt.pr.dirtyHint')}) : null,
+      jsx('span', {style: {flex: 1}}),
+      jsx(Ghost, {icon: 'refresh', label: t('wt.refresh'), 'data-testid': 'wt-pr-refresh', disabled: !!working, onClick: () => setTick(x => x + 1)})
+    ]}),
+    prForm ? jsxs('div', {'data-testid': 'wt-pr-form', style: {display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', padding: '6px 8px', border: '1px solid var(--ui-stroke-secondary)', borderRadius: 6}, children: [
+      jsx('input', {type: 'text', 'aria-label': t('wt.pr.titleLabel'), value: prTitle, onChange: e => setPrTitle(e.target.value), style: {...S.input, flex: 1, minWidth: 180}}),
+      jsxs('label', {style: {display: 'inline-flex', alignItems: 'center', gap: 4, ...S.caption}, children: [
+        jsx(Check, {label: t('wt.pr.draft'), checked: prDraft, disabled: !!working, onChange: () => setPrDraft(v => !v)}),
+        t('wt.pr.draft')]}),
+      jsx(Button, {size: 'xs', ...ND, style: NO_DRAG, 'data-testid': 'wt-pr-submit', disabled: !!working, onClick: submitPr, children: t('wt.pr.create')}),
+      jsx(Ghost, {disabled: !!working, onClick: () => setPrForm(false), children: t('cancel')})
+    ]}) : null,
+    diffOpen ? jsxs('div', {'data-testid': 'wt-diff-panel', style: {...S.col, gap: 6, padding: '6px 8px', border: '1px solid var(--ui-stroke-secondary)', borderRadius: 6, background: 'var(--ui-bg-secondary, transparent)'}, children: [
+      commits.length ? jsxs('div', {style: {...S.col, gap: 2}, children: commits.map(c =>
+        jsxs('div', {style: {display: 'flex', gap: 6, ...S.caption}, children: [
+          jsx('code', {style: MONO, children: c.short}),
+          jsx('span', {children: c.subject})]}, c.sha))}) : null,
+      files.length ? jsxs('div', {style: {display: 'flex', gap: 8, flexWrap: 'wrap', ...S.caption}, children: files.map(f =>
+        jsx('code', {style: MONO, children: f.status === 'untracked' ? f.path + ' (untracked)' : f.path + ' +' + (f.added ?? '?') + ' -' + (f.removed ?? '?')}, f.path))}) : null,
+      diff?.truncated ? jsx('div', {style: {...S.caption, color: 'var(--ui-yellow)'}, children: t('wt.diffTruncated')}) : null,
+      diff?.diff
+        ? jsx('pre', {'data-testid': 'wt-diff-pre', style: {margin: 0, padding: 6, maxHeight: 280, overflow: 'auto', whiteSpace: 'pre-wrap', ...S.caption, ...MONO}, children: diff.diff})
+        : jsx('span', {style: {...S.caption, ...S.muted}, children: t('wt.noChanges')})
+    ]}) : null
+  ]});
+}
 export function ExternalThreadView({ctx, p, k, onBack, setNotice, direct = false}) {
   const rec = p.record(k);
   const [run, setRun] = useState(null);
   const [tick, setTick] = useState(0);
+  const [streamRuns, setStreamRuns] = useState([]);
+  const seen = useRef({}), runsRef = useRef({}), order = useRef([]);
+  const pRef = useRef(p); pRef.current = p;
+  const isBusy = rec?.status === 'creating' || rec?.status === 'active';
   useEffect(() => {
     let off = false;
     p.runInfo(k).then(r => { if (!off) setRun(r); }).catch(e => { if (!off) setRun({error: {message: e.message || String(e)}}); });
-    const busy = rec?.status === 'creating' || rec?.status === 'active';
-    const timer = setTimeout(() => setTick(x => x + 1), busy ? 2000 : 5000);
+    const timer = setTimeout(() => setTick(x => x + 1), isBusy ? 2000 : 5000);
     return () => { off = true; clearTimeout(timer); };
   }, [k, rec?.run, rec?.status, tick]);
+  useEffect(() => {
+    if (typeof pRef.current.liveEvents !== 'function') { setStreamRuns([]); return; }
+    let alive = true, timer = null, inflight = false;
+    seen.current = {}; runsRef.current = {}; order.current = [];
+    setStreamRuns([]);
+    const read = async () => {
+      if (!alive || inflight) return;
+      inflight = true; clearTimeout(timer);
+      try {
+        const out = await pRef.current.liveEvents(k, {...seen.current});
+        if (!alive) return;
+        for (const r of out?.runs || []) {
+          const id = r.run?.id;
+          if (!id) continue;
+          const prev = runsRef.current[id] || {run: r.run, events: []};
+          const maxSeen = seen.current[id] || 0;
+          if (r.replace) {
+            runsRef.current[id] = {run: r.run, events: (r.events || []).slice(-4000)};
+            if (typeof r.durable_seq === 'number') seen.current[id] = r.durable_seq;
+          } else {
+            const fresh = (r.events || []).filter(e => (e.seq || 0) > maxSeen);
+            runsRef.current[id] = {run: r.run, events: prev.events.concat(fresh).slice(-4000)};
+            seen.current[id] = Math.max(maxSeen, ...fresh.map(e => e.seq || 0));
+          }
+          if (!order.current.includes(id)) order.current.push(id);
+        }
+        if (out) setStreamRuns(order.current.map(id => runsRef.current[id]));
+      } catch { /* fallback to runInfo */ }
+      finally { inflight = false; }
+      if (!alive) return;
+      const last = order.current.length ? runsRef.current[order.current[order.current.length - 1]]?.run : null;
+      const active = isBusy || (last && LIVE_BUSY.includes(last.state));
+      timer = setTimeout(read, active ? 1500 : 5000);
+    };
+    read();
+    return () => { alive = false; clearTimeout(timer); };
+  }, [k, rec?.run, rec?.status]);
   // The run record may be older than the thread (a settled earlier turn while a new one is queued).
   const state = run?.state || (rec?.harness_block ? rec.harness_block.state : '') || (rec?.status === 'creating' ? 'starting' : '');
   // Seconds since this turn was handed over, while it starts or runs: the person sees it move.
@@ -8631,6 +8855,8 @@ export function ExternalThreadView({ctx, p, k, onBack, setNotice, direct = false
   // its state and note become one readable line.
   const raw = run?.result || run?.error?.message || rec?.summary || '';
   const declared = parseThreadStatus(raw), shown = stripDelegations(raw);
+  const streamRows = liveRows(streamRuns);
+  const lastRun = streamRuns.length ? streamRuns[streamRuns.length - 1]?.run : null;
   return jsxs('div', {'data-testid': 'external-thread', style: {...S.col, flex: 1, overflow: 'auto'}, children: [
     jsxs('div', {style: {...S.bar, padding: '6px 8px'}, children: [
       direct ? null : jsx(Ghost, {icon: 'arrow-left', label: t('thread.back'), onClick: onBack}),
@@ -8638,9 +8864,10 @@ export function ExternalThreadView({ctx, p, k, onBack, setNotice, direct = false
         jsx('strong', {style: {fontSize: 13, fontWeight: 600}, children: rec?.title || t('row.thread')}),
         jsx('span', {'data-testid': 'ext-meta', style: {...S.small, ...S.muted}, children: [botLabel(rec?.bot), engineLabel(rec?.harness), run?.model, rec?.worktree?.branch, statusLabel(rec?.review || rec?.status)].filter(Boolean).join(' · ')})
       ]}),
-      jsx(WorktreeCleanupButton, {p, k, rec, busy: rec?.status === 'active' || rec?.status === 'creating', setNotice}),
+      jsx(WorktreeCleanupButton, {p, k, rec, busy: isBusy, setNotice}),
       run?.cancelable && !run?.cancel_marked ? jsx(Ghost, {icon: 'debug-stop', onClick: () => p.cancelRun(k).then(() => setTick(x => x + 1)).catch(e => setNotice(e.message)), children: t('thread.stop')}) : null
     ]}),
+    jsx(WorktreePrBar, {p, k, rec, busy: isBusy, setNotice}),
     jsxs('div', {style: {padding: '8px 16px', display: 'flex', flexDirection: 'column', gap: 6, ...S.small}, children: [
       jsx('div', {role: 'status', 'data-testid': 'run-state', children: t('ext.state', {engine: engineLabel(rec?.harness), state: elapsed == null ? stateText : t('ext.elapsed', {state: stateText, s: elapsed})})}),
       cronOnly ? jsx('div', {'data-testid': 'run-cron-only', style: S.muted, children: t('ext.cronOnly')}) : null,
@@ -8652,9 +8879,14 @@ export function ExternalThreadView({ctx, p, k, onBack, setNotice, direct = false
         jsx('span', {children: declared.note ? t('ext.declared', {state: t('ext.decl.' + declared.state), note: declared.note}) : t('ext.decl.' + declared.state)})]}) : null,
       rec?.integration_error ? jsx('div', {role: 'alert', children: rec.integration_error}) : null,
       rec?.kanban?.id ? jsx('div', {children: t('integration.waitCard', {id: rec.kanban.id})}) : null,
-      shown ? jsxs('div', {children: [
-        jsx('div', {style: {...S.caption, ...S.muted}, children: speakerName(rec?.harness)}),
-        jsx('div', {'data-testid': 'run-result', children: jsx(Markdown, {text: shown})})]}) : null,
+      streamRows.length > 0
+        ? jsxs('div', {'data-testid': 'ext-stream', style: {...S.column, fontSize: 'var(--conversation-text-font-size, 0.8125rem)', lineHeight: 'var(--conversation-line-height, 1.125rem)'}, children: [
+            ...conversationRows(streamRows).map(row => jsx(LiveRow, {row, speaker: speakerName(rec?.harness), coordinator: p.coordinatorLabel,
+              streaming: isBusy && lastRun?.id === row.run}, row.key)),
+            isBusy && lastRun ? jsx(LiveProgress, {p, run: lastRun, events: streamRuns.at(-1)?.events}) : null]})
+        : shown ? jsxs('div', {children: [
+            jsx('div', {style: {...S.caption, ...S.muted}, children: speakerName(rec?.harness)}),
+            jsx('div', {'data-testid': 'run-result', children: jsx(Markdown, {text: shown})})]}) : null,
       ...(rec?.pending_followups || []).filter(x => x && typeof x.task === 'string').map((x, i) =>
         jsxs('div', {'data-testid': 'ext-queued', style: {...S.muted, whiteSpace: 'pre-wrap', borderLeft: '2px solid var(--ui-stroke-secondary)', paddingLeft: 8}, children: [
           jsx('div', {style: S.caption, children: x.from === 'person' ? t('ext.queuedYou') : t('ext.queuedCoord')}), x.task]}, x.ref || i)),
@@ -8941,10 +9173,15 @@ export function LiveThreadView({p, k, onBack, setNotice}) {
           if (!id) continue;
           const prev = runsRef.current[id] || {run: r.run, events: []};
           const maxSeen = seen.current[id] || 0;
-          const fresh = (r.events || []).filter(e => (e.seq || 0) > maxSeen);
-          runsRef.current[id] = {run: r.run, events: prev.events.concat(fresh).slice(-4000)};
+          if (r.replace) {
+            runsRef.current[id] = {run: r.run, events: (r.events || []).slice(-4000)};
+            if (typeof r.durable_seq === 'number') seen.current[id] = r.durable_seq;
+          } else {
+            const fresh = (r.events || []).filter(e => (e.seq || 0) > maxSeen);
+            runsRef.current[id] = {run: r.run, events: prev.events.concat(fresh).slice(-4000)};
+            seen.current[id] = Math.max(maxSeen, ...fresh.map(e => e.seq || 0));
+          }
           if (!order.current.includes(id)) order.current.push(id);
-          seen.current[id] = Math.max(maxSeen, ...fresh.map(e => e.seq || 0));
         }
         if (out) setData({runs: order.current.map(id => runsRef.current[id]), queue: out.queue || [], thread: out.thread || null});
       } catch (e) {
@@ -8998,6 +9235,7 @@ export function LiveThreadView({p, k, onBack, setNotice}) {
         jsx('span', {'data-testid': 'live-meta', title: metaText, style: {...S.small, ...S.muted, ...ELLIPSIS}, children: metaText})]}),
       jsx(WorktreeCleanupButton, {p, k, rec, busy, setNotice}),
       busy ? jsx(Ghost, {icon: 'debug-stop', onClick: () => p.liveInterrupt(k).then(refresh).catch(e => setNotice(e.message)), children: t('thread.stop')}) : null]}),
+    jsx(WorktreePrBar, {p, k, rec, busy, setNotice}),
     jsxs('div', {style: {position: 'relative', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column'}, children: [
     jsx('div', {ref: scroller, onScroll, 'data-testid': 'live-scroll', 'data-selectable-text': 'true', [TEXT_SCOPE]: '', style: {flex: 1, overflowY: 'auto', overflowX: 'hidden', minHeight: 0, ...SELECTABLE, ...CONVERSATION_SCOPE}, children:
       jsxs('div', {style: {...S.column, boxSizing: 'border-box', padding: '8px 20px 24px', fontSize: 'var(--conversation-text-font-size, 0.8125rem)', lineHeight: 'var(--conversation-line-height, 1.125rem)'}, children: [

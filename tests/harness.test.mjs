@@ -660,3 +660,146 @@ test('ExternalThreadView shows worktree branch and removes it in two clicks when
   assert.match(notices[0], /threads\/thread-c1-codex-wt/);
   cleanup();
 });
+
+test('ExternalThreadView streams multi-turn print events (user, tools, delta) via liveEvents and updates on replace', async () => {
+  mod.setLocale('en');
+  const rec = {bot: 'default', harness: 'codex', transport: 'print', status: 'active', title: 'Live Print', run: 'r-2', harness_session: {session_id: 'th-1'}};
+  let poll = 0;
+  const p = {
+    record: () => rec,
+    state: {project: {id: 'demo'}},
+    kickState: () => null,
+    runInfo: async () => ({state: 'running', session_id: 'th-1', cancelable: false}),
+    liveEvents: async (k, since) => {
+      poll++;
+      if (poll === 1) {
+        return {
+          runs: [
+            {run: {id: 'r-1', state: 'completed', last_event_seq: 3}, replace: true, durable_seq: 3, events: [
+              {seq: 0, kind: 'user.message', data: {text: 'First turn ask', from: 'coordinator'}},
+              {seq: 1, kind: 'message.delta', data: {text: 'First turn reply'}},
+            ]},
+            {run: {id: 'r-2', state: 'running', last_event_seq: 2}, replace: true, durable_seq: 0, events: [
+              {seq: 0, kind: 'user.message', data: {text: 'Second turn ask', from: 'person'}},
+              {seq: 1, kind: 'tool', data: {id: 't1', title: 'command', kind: 'command', status: 'in_progress'}},
+              {seq: 2, kind: 'message.delta', data: {text: 'Working '}},
+            ]},
+          ],
+          queue: [],
+        };
+      }
+      assert.equal(since['r-1'], 3, 'completed print run uses durable_seq cursor');
+      return {
+        runs: [
+          {run: {id: 'r-2', state: 'running', last_event_seq: 3}, replace: true, durable_seq: 0, events: [
+            {seq: 0, kind: 'user.message', data: {text: 'Second turn ask', from: 'person'}},
+            {seq: 1, kind: 'tool', data: {id: 't1', title: 'command', kind: 'command', status: 'completed'}},
+            {seq: 2, kind: 'message.delta', data: {text: 'Working on it!'}},
+          ]},
+        ],
+        queue: [],
+      };
+    },
+  };
+  const v = render(React.createElement(mod.ExternalThreadView, {p, k: 'thread-p1', onBack() {}, setNotice() {}}));
+  await waitFor(() => assert.ok(v.getByTestId('ext-stream')));
+  assert.equal(v.queryByTestId('run-result'), null, 'stream replaces duplicate run-result block');
+  assert.equal(v.getAllByTestId('live-user').length, 2);
+  assert.equal(v.getAllByTestId('live-tool').length, 1);
+  assert.match(v.getAllByTestId('live-text')[0].textContent, /First turn reply/);
+  assert.match(v.getAllByTestId('live-text')[1].textContent, /Working/);
+  await waitFor(() => assert.match(v.getAllByTestId('live-text')[1].textContent, /Working on it!/), {timeout: 3000});
+  assert.equal(v.getAllByTestId('live-text')[1].textContent, 'Working on it!', 'replace does not duplicate deltas');
+  assert.equal(v.getAllByTestId('live-tool').length, 1);
+  cleanup();
+});
+
+test('WorktreePrBar: diff drawer, push & open PR form, failing CI ask-to-fix, merged PR resolve & cleanup', async () => {
+  mod.setLocale('en');
+  const branch = 'threads/thread-pr1-feat';
+  const notices = [];
+  const created = [];
+  const fixed = [];
+  let removed = '';
+  let resolved = '';
+  const diffPayload = {
+    exists: true, dirty: false, dirty_files: 0, commits_ahead: 1, branch, base_ref: 'origin/main', base_sha: 'abc1234',
+    commits: [{sha: '1111111111111111', short: '1111111', subject: 'Add PR bar', at: '2027-01-01T00:00:00Z'}],
+    files: [{path: 'src/app.js', status: 'modified', added: 5, removed: 1}],
+    diff: 'diff --git a/src/app.js b/src/app.js\n+console.log(1);',
+    truncated: false,
+  };
+  // 1) No PR yet -> open diff drawer + submit draft PR form
+  const rec1 = {bot: 'alice', harness: 'codex', transport: 'print', status: 'idle', title: 'Feat PR', worktree: {branch, path: '/wt/1'}};
+  const p1 = {
+    record: () => rec1,
+    state: {project: {id: 'demo'}},
+    runInfo: async () => ({state: 'completed', result: 'ok'}),
+    worktreeDiff: async () => diffPayload,
+    threadPr: async () => ({available: true, branch, pr: null}),
+    createThreadPr: async (k, body) => {
+      created.push({k, ...body});
+      return {pushed: true, created: true, pr: {number: 42, url: 'https://github.com/org/repo/pull/42', state: 'OPEN', draft: true, checks: {total: 0, passed: 0, failed: 0, pending: 0}}};
+    },
+  };
+  const v1 = render(React.createElement(mod.ExternalThreadView, {p: p1, k: 'thread-pr1', onBack() {}, setNotice: m => notices.push(m)}));
+  await waitFor(() => assert.ok(v1.getByTestId('wt-pr-open')));
+  fireEvent.click(v1.getByTestId('wt-diff-toggle'));
+  await waitFor(() => assert.match(v1.getByTestId('wt-diff-pre').textContent, /\+console\.log\(1\);/));
+  assert.match(v1.getByTestId('wt-diff-panel').textContent, /1111111/);
+  assert.match(v1.getByTestId('wt-diff-panel').textContent, /src\/app\.js \+5 -1/);
+  fireEvent.click(v1.getByTestId('wt-pr-open'));
+  const form = await waitFor(() => v1.getByTestId('wt-pr-form'));
+  assert.ok(form.querySelector('input[type="checkbox"]').checked, 'draft checked by default');
+  fireEvent.change(v1.getByRole('textbox', {name: 'Pull request title'}), {target: {value: 'Feat: PR bar'}});
+  fireEvent.click(v1.getByTestId('wt-pr-submit'));
+  await waitFor(() => assert.deepEqual(created, [{k: 'thread-pr1', title: 'Feat: PR bar', draft: true}]));
+  assert.match(v1.getByTestId('wt-pr-badge').textContent, /PR #42/);
+  assert.match(v1.getByTestId('wt-pr-badge').textContent, /Draft/);
+  cleanup();
+
+  // 2) Open PR with failing CI & CHANGES_REQUESTED -> Ask thread to fix (LiveThreadView / ACP uses liveSend)
+  const rec2 = {bot: 'alice', harness: 'claude-code', transport: 'acp', status: 'idle', title: 'Live PR', worktree: {branch, path: '/wt/2'}};
+  const p2 = {
+    record: () => rec2,
+    state: {project: {id: 'demo'}},
+    liveEvents: async () => ({runs: [], queue: [], thread: {branch}}),
+    worktreeDiff: async () => diffPayload,
+    threadPr: async () => ({
+      available: true, branch,
+      pr: {number: 77, url: 'https://github.com/org/repo/pull/77', state: 'OPEN', draft: false, reviewDecision: 'CHANGES_REQUESTED',
+           landing: false, checks: {total: 2, passed: 1, failed: 1, pending: 0, failed_names: ['tests'], pending_names: []}},
+    }),
+    liveSend: async (k, msg, interrupt) => { fixed.push({k, msg, interrupt}); return {queued: false}; },
+  };
+  const v2 = render(React.createElement(mod.LiveThreadView, {p: p2, k: 'thread-pr2', onBack() {}, setNotice: m => notices.push(m)}));
+  await waitFor(() => assert.ok(v2.getByTestId('wt-pr-fix')));
+  assert.match(v2.getByTestId('wt-pr-badge').textContent, /CI 1 failed/);
+  assert.match(v2.getByTestId('wt-pr-badge').textContent, /Changes requested/);
+  fireEvent.click(v2.getByTestId('wt-pr-fix'));
+  await waitFor(() => assert.equal(fixed.length, 1));
+  assert.match(fixed[0].msg, /PR #77/);
+  assert.match(fixed[0].msg, /tests/);
+  cleanup();
+
+  // 3) Merged PR -> two-click resolve & remove worktree
+  const p3 = {
+    ...p1,
+    threadPr: async () => ({
+      available: true, branch,
+      pr: {number: 88, url: 'https://github.com/org/repo/pull/88', state: 'MERGED', draft: false, reviewDecision: 'APPROVED',
+           landing: false, checks: {total: 1, passed: 1, failed: 0, pending: 0}},
+    }),
+    removeWorktree: async k => { removed = k; return {removed: true, branch}; },
+    setReview: async (k, state) => { resolved = k + ':' + state; },
+  };
+  const v3 = render(React.createElement(mod.ExternalThreadView, {p: p3, k: 'thread-pr3', onBack() {}, setNotice: m => notices.push(m)}));
+  await waitFor(() => assert.ok(v3.getByTestId('wt-pr-cleanup')));
+  assert.match(v3.getByTestId('wt-pr-badge').textContent, /Merged/);
+  fireEvent.click(v3.getByTestId('wt-pr-cleanup'));
+  assert.equal(removed, '', 'requires explicit second click');
+  fireEvent.click(v3.getByTestId('wt-pr-cleanup-confirm'));
+  await waitFor(() => assert.equal(removed, 'thread-pr3'));
+  assert.equal(resolved, 'thread-pr3:resolved');
+  cleanup();
+});

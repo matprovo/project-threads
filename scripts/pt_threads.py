@@ -267,16 +267,103 @@ def drain(pdir: Path, key: str, conf: dict | None = None) -> dict:
         return {'sent': True, 'run': run['id']}
 
 
+def print_events_to_live(run: dict, raw_events: list[dict]) -> list[dict]:
+    """Convert print-mode run events (Codex / Antigravity / Claude print) into the unified liveRows schema."""
+    out = []
+    has_user = any(isinstance(e, dict) and e.get('kind') == 'user.message' for e in (raw_events or []))
+    if not has_user and isinstance(run.get('user_text'), str) and run['user_text']:
+        out.append({'seq': 0, 'at': run.get('started_at') or '', 'kind': 'user.message',
+                    'data': {'text': run['user_text'], 'from': run.get('sender') or 'coordinator'}})
+    emitted_text = False
+    acc = ''
+    acc_step = None
+    last_seq = 0
+    for e in raw_events or []:
+        if not isinstance(e, dict):
+            continue
+        seq = int(e.get('seq') or 0)
+        last_seq = max(last_seq, seq)
+        at = e.get('at') or ''
+        kind = e.get('kind')
+        d = e.get('data') if isinstance(e.get('data'), dict) else {}
+        if kind == 'user.message':
+            out.append({'seq': seq, 'at': at, 'kind': 'user.message', 'data': d})
+        elif kind == 'tool.started':
+            tid = str(d.get('id') or f'p-{seq}')
+            tool_name = str(d.get('tool') or 'tool')
+            out.append({'seq': seq, 'at': at, 'kind': 'tool',
+                        'data': {'id': tid, 'title': tool_name, 'kind': tool_name, 'status': 'in_progress'}})
+        elif kind == 'tool.completed':
+            tid = str(d.get('id') or f'p-{seq}')
+            out.append({'seq': seq, 'at': at, 'kind': 'tool',
+                        'data': {'id': tid, 'status': 'failed' if d.get('error') else 'completed'}})
+        elif kind == 'message':
+            text = str(d.get('text') or '')
+            if not text:
+                continue
+            if d.get('delta'):
+                step = d.get('step')
+                if acc_step != step:
+                    acc = ''
+                    acc_step = step
+                if acc and text.startswith(acc):
+                    chunk = text[len(acc):]
+                    acc = text
+                else:
+                    chunk = text
+                    acc = acc + text
+                if chunk:
+                    emitted_text = True
+                    out.append({'seq': seq, 'at': at, 'kind': 'message.delta', 'data': {'text': chunk}})
+            else:
+                if text == acc:
+                    continue
+                chunk = ('\n\n' + text) if emitted_text else text
+                acc = text
+                acc_step = None
+                emitted_text = True
+                out.append({'seq': seq, 'at': at, 'kind': 'message.delta', 'data': {'text': chunk}})
+        elif kind == 'error':
+            out.append({'seq': seq, 'at': at, 'kind': 'error', 'data': {'message': str(d.get('message') or '')}})
+        elif kind == 'approval.denied':
+            out.append({'seq': seq, 'at': at, 'kind': 'error',
+                        'data': {'message': 'Permission denied: ' + str(d.get('tool') or ''), 'category': 'permission'}})
+        elif kind == 'usage':
+            out.append({'seq': seq, 'at': at, 'kind': 'usage', 'data': d})
+        elif kind == 'turn.completed':
+            res_text = str(d.get('result') or '')
+            if res_text and not emitted_text:
+                emitted_text = True
+                out.append({'seq': seq, 'at': at, 'kind': 'message.delta', 'data': {'text': res_text}})
+    final_res = str((run.get('result') or {}).get('result') or '') if isinstance(run.get('result'), dict) else ''
+    if not emitted_text and run.get('state') in HX.TERMINAL and final_res:
+        out.append({'seq': last_seq + 1, 'at': run.get('ended_at') or run.get('updated_at') or '',
+                    'kind': 'message.delta', 'data': {'text': final_res}})
+    return out
+
+
 def thread_events(pdir: Path, rec: dict, since: dict | None = None, limit_runs: int = 50) -> dict:
     """The thread's chat: normalized events of its runs, oldest first. `since` = {run_id: last seq seen}
     returns only what is new (the Desktop polls it while the thread is open)."""
     since = since or {}
     out = []
-    for rid in (rec.get('runs') or [])[-limit_runs:]:
+    rids = (rec.get('runs') or ([rec['run']] if rec.get('run') else []))[-limit_runs:]
+    for rid in rids:
         run = HX.load_run(pdir, rid)
         if not run:
             continue
         seen = int(since.get(rid) or 0)
+        if run.get('transport') != 'acp':
+            is_term = run.get('state') in HX.TERMINAL
+            durable = max(int(run.get('last_event_seq') or 0), 1)
+            if is_term and seen >= durable:
+                continue
+            raw, live_st = HX.live_events(pdir, run)
+            evs = print_events_to_live(run, raw)
+            pub = HX.public_run({**run, 'state': live_st or run.get('state')})
+            out.append({'run': pub, 'events': evs[-3000:], 'replace': True,
+                        'durable_seq': durable if is_term else 0})
+            continue
         if seen and seen >= int(run.get('last_event_seq') or 0) and run.get('state') in HX.TERMINAL:
             continue
         evs = []

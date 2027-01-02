@@ -430,6 +430,226 @@ class Worktrees(unittest.TestCase):
         # Second removal returns 404 worktree.none
         self.assertEqual(c.post('/projects/demo/threads/thread-eeeeeeee/worktree/remove').status_code, 404)
 
+    def _make_fake_gh(self, state_file: Path) -> str:
+        script = state_file.parent / 'fake_gh.py'
+        script.write_text(
+            '#!/usr/bin/env python3\n'
+            'import json, sys\n'
+            'from pathlib import Path\n'
+            'sf = Path(%r)\n'
+            'args = sys.argv[1:]\n'
+            'st = json.loads(sf.read_text()) if sf.exists() else {"prs": []}\n'
+            'if args[:2] == ["pr", "list"]:\n'
+            '    head = args[args.index("--head") + 1] if "--head" in args else ""\n'
+            '    found = [p for p in st["prs"] if p.get("headRefName") == head]\n'
+            '    print(json.dumps(found[:1]))\n'
+            '    sys.exit(0)\n'
+            'if args[:2] == ["pr", "create"]:\n'
+            '    head = args[args.index("--head") + 1]\n'
+            '    title = args[args.index("--title") + 1]\n'
+            '    base = args[args.index("--base") + 1] if "--base" in args else "main"\n'
+            '    draft = "--draft" in args\n'
+            '    num = len(st["prs"]) + 1\n'
+            '    pr = {"number": num, "url": f"https://github.com/org/repo/pull/{num}", "title": title,\n'
+            '          "state": "OPEN", "isDraft": draft, "reviewDecision": "", "mergeStateStatus": "CLEAN",\n'
+            '          "autoMergeRequest": None, "statusCheckRollup": [], "headRefName": head, "baseRefName": base}\n'
+            '    st["prs"].append(pr)\n'
+            '    sf.write_text(json.dumps(st))\n'
+            '    print(pr["url"])\n'
+            '    sys.exit(0)\n'
+            'sys.stderr.write("unexpected args: " + repr(args))\n'
+            'sys.exit(2)\n' % str(state_file),
+            encoding='utf-8',
+        )
+        script.chmod(0o755)
+        return str(script)
+
+    def _setup_origin_remote(self):
+        bare = Path(tempfile.mkdtemp())
+        subprocess.run(['git', 'init', '--bare', '-q', '-b', 'main', str(bare)], check=True, capture_output=True)
+        subprocess.run(['git', '-C', str(self.repo), 'remote', 'add', 'origin', str(bare)], check=True, capture_output=True)
+        subprocess.run(['git', '-C', str(self.repo), 'push', '-q', '-u', 'origin', 'main'], check=True, capture_output=True)
+        return bare
+
+    def test_worktree_diff_redacts_secrets_and_checks_root(self):
+        wt = WT.create(self.repo / 'app', self.root, 'demo', 'thread-diff0001', 'Diff check')
+        wpath = Path(wt['path'])
+        secret = 'ghp_' + 'A1b2C3d4E5f6G7h8I9j0K1l2'
+        (wpath / 'tracked.txt').write_text('hello\nTOKEN=' + secret + '\n', encoding='utf-8')
+        subprocess.run(['git', '-C', wt['path'], 'add', 'tracked.txt'], check=True, capture_output=True)
+        subprocess.run(['git', '-C', wt['path'], '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'Add tracked file'], check=True, capture_output=True)
+        (wpath / 'untracked.txt').write_text('wip\n', encoding='utf-8')
+        d = WT.diff(wt, root=self.root)
+        self.assertTrue(d['exists'])
+        self.assertTrue(d['dirty'])
+        self.assertEqual(d['commits_ahead'], 1)
+        self.assertEqual(d['commits'][0]['subject'], 'Add tracked file')
+        self.assertIn({'path': 'tracked.txt', 'status': 'modified', 'added': 2, 'removed': 0}, d['files'])
+        self.assertIn({'path': 'untracked.txt', 'status': 'untracked', 'added': None, 'removed': None}, d['files'])
+        self.assertNotIn(secret, d['diff'])
+        self.assertIn('[redacted]', d['diff'])
+        self.assertFalse(d['truncated'])
+        dt = WT.diff(wt, root=self.root, max_diff_bytes=20)
+        self.assertTrue(dt['truncated'])
+        self.assertLessEqual(len(dt['diff'].encode('utf-8')), 20)
+        outside = Path(tempfile.mkdtemp())
+        with self.assertRaises(WT.WorktreeError):
+            WT.diff({'repo': str(self.repo), 'path': str(outside), 'branch': 'threads/evil'}, root=self.root)
+
+    def test_worktree_pr_status_and_push_create_with_fake_gh(self):
+        bare = self._setup_origin_remote()
+        wt = WT.create(self.repo / 'app', self.root, 'demo', 'thread-pr000001', 'PR loop')
+        state_file = Path(tempfile.mkdtemp()) / 'gh_state.json'
+        gh = self._make_fake_gh(state_file)
+        # Missing gh -> available False
+        self.assertEqual(WT.pr_status(wt, root=self.root, gh_bin='')['available'], False)
+        # No PR yet
+        st0 = WT.pr_status(wt, root=self.root, gh_bin=gh)
+        self.assertEqual(st0, {'available': True, 'branch': wt['branch'], 'pr': None})
+        # 0 commits ahead -> refused
+        with self.assertRaises(WT.WorktreeError) as e0:
+            WT.push_and_create_pr(wt, title='Empty', root=self.root, gh_bin=gh)
+        self.assertEqual(str(e0.exception), 'pr.noCommits')
+        # Dirty -> refused
+        (Path(wt['path']) / 'feature.txt').write_text('ok\n', encoding='utf-8')
+        with self.assertRaises(WT.WorktreeError) as e1:
+            WT.push_and_create_pr(wt, title='Dirty', root=self.root, gh_bin=gh)
+        self.assertEqual(str(e1.exception), 'pr.dirty')
+        # Commit -> push + create draft PR
+        subprocess.run(['git', '-C', wt['path'], 'add', 'feature.txt'], check=True, capture_output=True)
+        subprocess.run(['git', '-C', wt['path'], '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'Add feature'], check=True, capture_output=True)
+        created = WT.push_and_create_pr(wt, title='Add feature', body='desc', draft=True, root=self.root, gh_bin=gh)
+        self.assertTrue(created['pushed'])
+        self.assertTrue(created['created'])
+        self.assertEqual((created['pr']['number'], created['pr']['draft'], created['pr']['state']), (1, True, 'OPEN'))
+        refs = subprocess.run(['git', '-C', str(bare), 'branch', '--list', wt['branch']], capture_output=True, text=True, check=True).stdout
+        self.assertIn(wt['branch'], refs)
+        # Re-run reuses open PR instead of duplicating
+        reused = WT.push_and_create_pr(wt, title='Add feature again', root=self.root, gh_bin=gh)
+        self.assertTrue(reused['pushed'])
+        self.assertFalse(reused['created'])
+        self.assertEqual(reused['pr']['number'], 1)
+        # Simulate CheckRun + StatusContext rollup and landing state
+        st = json.loads(state_file.read_text())
+        st['prs'][0].update(isDraft=False, reviewDecision='APPROVED', autoMergeRequest={'enabled': True}, statusCheckRollup=[
+            {'name': 'tests', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'},
+            {'context': 'lint', 'state': 'FAILURE'},
+            {'name': 'build', 'status': 'IN_PROGRESS', 'conclusion': ''},
+        ])
+        state_file.write_text(json.dumps(st))
+        polled = WT.pr_status(wt, root=self.root, gh_bin=gh)['pr']
+        self.assertTrue(polled['landing'])
+        self.assertEqual(polled['checks'], {
+            'total': 3, 'passed': 1, 'failed': 1, 'pending': 1, 'failed_names': ['lint'], 'pending_names': ['build'],
+        })
+
+    def test_worktree_diff_and_pr_api_endpoints(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from dashboard.plugin_api import make_router
+        self._setup_origin_remote()
+        projects_dir = self.root / 'projects'
+        pdir = projects_dir / 'demo'
+        pdir.mkdir(parents=True)
+        wt = WT.create(self.repo / 'app', self.root, 'demo', 'thread-api00001', 'API PR')
+        (Path(wt['path']) / 'api.txt').write_text('api\n', encoding='utf-8')
+        subprocess.run(['git', '-C', wt['path'], 'add', 'api.txt'], check=True, capture_output=True)
+        subprocess.run(['git', '-C', wt['path'], '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'Add api'], check=True, capture_output=True)
+        doc = {'id': 'demo', 'name': 'Demo', 'version': '0.10.16', 'threads': {
+            'thread-api00001': {'title': 'API PR', 'harness': 'codex', 'bot': 'alice', 'status': 'active', 'cwd': wt['cwd'], 'worktree': wt},
+            'thread-nowt0001': {'title': 'No WT', 'harness': 'hermes-native', 'bot': 'alice', 'status': 'idle'},
+        }}
+        (pdir / 'project.json').write_text(json.dumps(doc), encoding='utf-8')
+        gh = self._make_fake_gh(Path(tempfile.mkdtemp()) / 'gh_api.json')
+        app = FastAPI()
+        app.include_router(make_router(projects_dir))
+        c = TestClient(app)
+        old_gh = os.environ.get('PT_GH_BIN')
+        os.environ['PT_GH_BIN'] = gh
+        try:
+            self.assertEqual(c.get('/projects/demo/threads/thread-nowt0001/worktree/diff').status_code, 404)
+            self.assertEqual(c.get('/projects/demo/threads/thread-nowt0001/pr').status_code, 404)
+            rd = c.get('/projects/demo/threads/thread-api00001/worktree/diff')
+            self.assertEqual(rd.status_code, 200, rd.text)
+            self.assertEqual(rd.json()['commits_ahead'], 1)
+            rp0 = c.get('/projects/demo/threads/thread-api00001/pr')
+            self.assertEqual(rp0.status_code, 200, rp0.text)
+            self.assertIsNone(rp0.json()['pr'])
+            # Active thread refused with 409 worktree.running
+            r_busy = c.post('/projects/demo/threads/thread-api00001/pr', json={'title': 'API PR', 'draft': True})
+            self.assertEqual(r_busy.status_code, 409)
+            self.assertEqual(r_busy.json()['detail'], 'worktree.running')
+            # Idle thread pushes, creates draft PR, persists deliverables and rec.pr
+            doc['threads']['thread-api00001']['status'] = 'idle'
+            (pdir / 'project.json').write_text(json.dumps(doc), encoding='utf-8')
+            r_ok = c.post('/projects/demo/threads/thread-api00001/pr', json={'title': 'API PR', 'body': 'body', 'draft': True})
+            self.assertEqual(r_ok.status_code, 200, r_ok.text)
+            pr_url = r_ok.json()['pr']['url']
+            self.assertIn('/pull/1', pr_url)
+            after = json.loads((pdir / 'project.json').read_text(encoding='utf-8'))['threads']['thread-api00001']
+            self.assertIn({'kind': 'pr', 'ref': pr_url}, after['deliverables'])
+            self.assertEqual(after['pr']['url'], pr_url)
+        finally:
+            if old_gh is None:
+                os.environ.pop('PT_GH_BIN', None)
+            else:
+                os.environ['PT_GH_BIN'] = old_gh
+
+    def test_print_live_events_and_multi_turn_thread_events(self):
+        import pt_threads as PT
+        pdir = self.root / 'projects' / 'demo-stream'
+        pdir.mkdir(parents=True)
+        rdir = H.runs_dir(pdir)
+        # Turn 1: completed Codex print run with persisted events
+        r1 = {'id': 'r-000000000001', 'contract': H.CONTRACT, 'thread': 'thread-s1', 'bot': 'default', 'harness': 'codex',
+              'transport': 'print', 'state': 'completed', 'started_at': '2027-01-01T00:00:00Z', 'ended_at': '2027-01-01T00:00:05Z',
+              'updated_at': '2027-01-01T00:00:05Z', 'last_event_seq': 2, 'user_text': 'First ask', 'sender': 'coordinator',
+              'result': {'result': 'First done'}}
+        H.save_run(pdir, r1)
+        (rdir / 'r-000000000001.events.jsonl').write_text(
+            json.dumps({'seq': 1, 'at': '2027-01-01T00:00:01Z', 'kind': 'message', 'data': {'text': 'First done'}}) + '\n'
+            + json.dumps({'seq': 2, 'at': '2027-01-01T00:00:05Z', 'kind': 'turn.completed', 'data': {'result': 'First done'}}) + '\n',
+            encoding='utf-8',
+        )
+        # Turn 2: active Antigravity print run with un-polled JSONL lines in .out (including cumulative deltas)
+        r2 = {'id': 'r-000000000002', 'contract': H.CONTRACT, 'thread': 'thread-s1', 'bot': 'default', 'harness': 'antigravity',
+              'transport': 'print', 'state': 'starting', 'started_at': '2027-01-01T00:01:00Z',
+              'updated_at': '2027-01-01T00:01:01Z', 'last_event_seq': 0, 'out_offset': 0, 'user_text': 'Second ask', 'sender': 'person'}
+        H.save_run(pdir, r2)
+        (rdir / 'r-000000000002.pid').write_text('999999', encoding='utf-8')
+        out2 = (
+            json.dumps({'event': 'step_update', 'step_update': {'step_index': 1, 'step_type': 'tool', 'tool_name': 'read_file', 'state': 'ACTIVE'}}) + '\n'
+            + json.dumps({'event': 'step_update', 'step_update': {'step_index': 1, 'step_type': 'tool', 'tool_name': 'read_file', 'state': 'DONE'}}) + '\n'
+            + json.dumps({'event': 'step_update', 'step_update': {'step_index': 2, 'step_type': 'agent_response', 'text_delta': 'Hel'}}) + '\n'
+            + json.dumps({'event': 'step_update', 'step_update': {'step_index': 2, 'step_type': 'agent_response', 'text_delta': 'Hello world'}}) + '\n'
+        )
+        (rdir / 'r-000000000002.out').write_text(out2, encoding='utf-8')
+        before_json = (rdir / 'r-000000000002.json').read_text(encoding='utf-8')
+        ev_file = rdir / 'r-000000000002.events.jsonl'
+        self.assertFalse(ev_file.exists())
+
+        rec = {'harness': 'antigravity', 'transport': 'print', 'runs': ['r-000000000001', 'r-000000000002']}
+        res = PT.thread_events(pdir, rec, {})
+        self.assertEqual(len(res['runs']), 2)
+        # Strict read-only: run.json and .events.jsonl untouched
+        self.assertEqual((rdir / 'r-000000000002.json').read_text(encoding='utf-8'), before_json)
+        self.assertFalse(ev_file.exists())
+        # Turn 2 reflects pid -> running, user.message, tool transitions, deduplicated text deltas, replace=True
+        t2 = res['runs'][1]
+        self.assertTrue(t2['replace'])
+        self.assertEqual(t2['durable_seq'], 0)
+        self.assertEqual(t2['run']['state'], 'running')
+        kinds2 = [e['kind'] for e in t2['events']]
+        self.assertEqual(kinds2, ['user.message', 'tool', 'tool', 'message.delta', 'message.delta'])
+        self.assertEqual(t2['events'][0]['data'], {'text': 'Second ask', 'from': 'person'})
+        self.assertEqual(t2['events'][1]['data']['status'], 'in_progress')
+        self.assertEqual(t2['events'][2]['data']['status'], 'completed')
+        self.assertEqual(''.join(e['data']['text'] for e in t2['events'] if e['kind'] == 'message.delta'), 'Hello world')
+        # Completed turn 1 is skipped once since cursor meets durable_seq
+        self.assertEqual(res['runs'][0]['durable_seq'], 2)
+        res2 = PT.thread_events(pdir, rec, {'r-000000000001': 2})
+        self.assertEqual([x['run']['id'] for x in res2['runs']], ['r-000000000002'])
+
 
 if __name__ == '__main__':
     unittest.main()
