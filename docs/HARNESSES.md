@@ -293,3 +293,23 @@ il n'apparaît jamais sur la ligne de commande.
     en cas d'échec CI ou `CHANGES_REQUESTED`, dédupliquée par signature `(PR, HEAD, checks, review)` et
     plafonnée à 2 tentatives (`PR_AUTOFIX_MAX = 2`). **Aucune fusion automatique.**
   - `threadWork` et `threadMeta` exposent l'URL de `rec.pr` ainsi que les puces `landing` et `ci` en échec.
+
+## Découverte complète des modèles moteurs et erreurs Codex lisibles (0.10.19)
+
+- **Codex** (`scripts/pt_harness_codex.py`) :
+  - `list_models()` fusionne en lecture seule le catalogue live du compte (`$CODEX_HOME/models_cache.json`,
+    prioritaire, jamais `auth.json`) avec `codex debug models`, trié par `priority` et tolérant aux
+    lignes d'avertissement précédant le JSON (`_extract_json`).
+  - `_format_codex_error()` convertit les enveloppes JSON d'erreur en message lisible (et `final_state()`
+    reconnaît les formes lisibles et JSON de `model_not_found` / `model_not_in_accessible_catalog`).
+- **Antigravity** (`scripts/pt_harness_antigravity.py`) :
+  - `parse_agy_models()` nettoie les séquences ANSI, accepte JSON, marqueurs actifs (`*`, `•`, `▸`, `>`, `✓`)
+    et identifiants en majuscules, déduplique et expose `--effort` en option s'il figure dans `agy --help`.
+- **Claude Code** : suggestions élargies dans `desktop/plugin.js` (`opus`, `sonnet`, `haiku`, `opusplan`,
+  `fable`, `opus[1m]`, `sonnet[1m]`, et versions 5.5/5.6/5.2).
+- **UI & cache** :
+  - Sélecteur de modèle alimenté par le catalogue dans **Réglages ▸ Moteurs** (`EngineCardModel`) avec
+    rafraîchissement et saisie libre.
+  - `GET /harnesses/<id>/models` ne met plus en cache (10 min) les catalogues vides ou en erreur.
+  - `print_events_to_live()` ne duplique plus un événement `error` en bulle assistant sur un tour en échec.
+  - `externalModelEditable` permet aussi de corriger le modèle d'un fil externe non démarré / échoué sans session.

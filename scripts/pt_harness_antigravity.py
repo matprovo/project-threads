@@ -38,16 +38,71 @@ CONV_ID = re.compile(r'^[0-9A-Za-z][0-9A-Za-z_-]{7,63}$')
 API_PROVIDERS = {'gemini', 'gemini-api-key', 'agent-platform', 'vertex', 'vertex-ai', 'google-cloud'}
 
 
+ANSI_RE = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
+AGY_SKIP_IDS = {'id', 'model', 'models', 'name', 'available', 'default', 'slug', 'provider', 'tier', 'status'}
+
+
 def parse_agy_models(text) -> list:
-    """`agy models` plain text: `<id>   <display name>` per line (headers and blank lines skipped)."""
+    """`agy models` parser supporting JSON, ANSI sequences, bullet/default markers and plain-text tables."""
+    clean = ANSI_RE.sub('', text or '').strip()
     out = []
-    for line in (text or '').splitlines()[:300]:
-        m = re.match(r'^\s*([A-Za-z0-9][A-Za-z0-9._:/-]{1,99})(?:\s{2,}|\t+)(\S.*?)\s*$', line) or re.match(r'^\s*([a-z0-9][a-z0-9._:/-]{1,99})\s*$', line)
-        if not m or not H.MODEL_RE.match(m.group(1)) or m.group(1).lower() in ('id', 'model', 'models', 'name'):
+    seen = set()
+
+    def add(mid, label='', default=False):
+        mid = str(mid or '').strip()
+        if not mid or mid in seen or not H.MODEL_RE.match(mid) or mid.lower() in AGY_SKIP_IDS:
+            return
+        seen.add(mid)
+        lbl = (str(label or '').strip() or mid)[:80]
+        entry = {'id': mid, 'label': lbl, 'efforts': None, 'orchestrator': 'orchestrator' in (mid + ' ' + lbl).lower()}
+        if default:
+            entry['default'] = True
+        out.append(entry)
+
+    if clean.startswith(('{', '[')):
+        try:
+            data = json.loads(clean)
+            items = data.get('models') if isinstance(data, dict) else data
+            if isinstance(items, list):
+                for item in items[:300]:
+                    if isinstance(item, str):
+                        add(item)
+                    elif isinstance(item, dict):
+                        mid = next((item[k] for k in ('id', 'slug', 'model') if isinstance(item.get(k), str)), '')
+                        lbl = next((item[k] for k in ('name', 'display_name', 'displayName', 'label') if isinstance(item.get(k), str)), mid)
+                        add(mid, lbl, bool(item.get('default') or item.get('isDefault') or item.get('is_default')))
+                return out
+        except ValueError:
+            pass
+
+    for line in clean.splitlines()[:300]:
+        s = line.strip()
+        if not s or set(s) <= set('-=_|* '):
             continue
-        mid = m.group(1)
-        label = (m.group(2) if m.lastindex and m.lastindex >= 2 else mid)[:80]
-        out.append({'id': mid, 'label': label, 'efforts': None, 'orchestrator': 'orchestrator' in (mid + ' ' + label).lower()})
+        marker = bool(re.match(r'^[*•▸>✓]\s+', s))
+        s = re.sub(r'^[*•▸>✓-]\s+', '', s).strip()
+        is_default = marker or bool(re.search(r'\(default\)', s, re.I))
+        m_tab = re.match(r'^([A-Za-z0-9][A-Za-z0-9._:/\[\]-]{1,99})(?:\s{2,}|\t+)(\S.*?)\s*$', s)
+        m_sep = re.match(r'^([A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,98}[A-Za-z0-9_\]])(?:\s*:\s+|\s+[|—–-]\s+)(\S.*?)\s*$', s)
+        m_one = re.match(r'^([A-Za-z0-9][A-Za-z0-9._:/\[\]-]{1,99})\s*$', s)
+        m_sp = re.match(r'^([A-Za-z0-9][A-Za-z0-9._:/\[\]-]{1,99})\s+(\S.*?)\s*$', s)
+        if m_tab:
+            mid, lbl = m_tab.group(1), m_tab.group(2)
+        elif m_sep:
+            mid, lbl = m_sep.group(1), m_sep.group(2)
+        elif m_one:
+            mid, lbl = m_one.group(1), m_one.group(1)
+        elif m_sp:
+            cand, rest = m_sp.group(1), m_sp.group(2)
+            # Skip plain prose lines like "Available models for your account:"
+            if re.fullmatch(r'[A-Za-z]+', cand) and ' ' in rest:
+                continue
+            mid, lbl = cand, rest
+        else:
+            continue
+        if mid.startswith(('-', '=')):
+            continue
+        add(mid, lbl, is_default)
     return out
 
 
@@ -58,7 +113,7 @@ class Antigravity(H.Adapter):
     LOGIN = 'agy'
     MIN_VERSION = (1, 5, 7)            # `agy -p` in auto-or-pinned mode, stream-json in/out
     MODES = {'read-only': 'plan', 'workspace-write': 'accept-edits', 'full': 'auto'}
-    FLAGS = ('--print', '--output-format', '--input-format', '--mode', '--sandbox', '--model', '--conversation',
+    FLAGS = ('--print', '--output-format', '--input-format', '--mode', '--sandbox', '--model', '--effort', '--conversation',
              '--dangerously-skip-permissions')
     AUTH_TEXT = re.compile(r'authentication required|not (?:signed|logged) in|unauthori[sz]ed|\b401\b|'
                            r'please (?:sign|log) ?in|credentials? (?:have )?expired|-32000', re.I)
@@ -170,8 +225,7 @@ class Antigravity(H.Adapter):
 
     def list_models(self):
         """`agy models` lists the ids the signed-in account may use (one per line: id, then display name).
-        A reasoning level is part of the id (separate variants), and an Orchestrator model plans and
-        delegates by itself and exposes no level to the CLI: no separate effort setting here."""
+        When `agy --help` advertises `--effort` with explicit choices, expose them; otherwise keep no separate effort."""
         out = {'source': 'none', 'command': 'agy models', 'models': [], 'efforts': None, 'effort_flag': False}
         b = self.binary()
         if not b:
@@ -182,6 +236,12 @@ class Antigravity(H.Adapter):
             return out
         out['models'] = parse_agy_models(txt)
         out['source'] = 'cli' if out['models'] else 'none'
+        help_txt = self.help_text()[1]
+        if re.search(r'(?<![\w-])--effort(?![\w-])', help_txt):
+            levels = H.effort_choices(help_txt, '--effort')
+            if levels is not None:
+                out['effort_flag'] = True
+                out['efforts'] = levels or None
         return out
 
     def command(self, manifest, *, session_id, resume, permission, model=None, effort=None, **_):
@@ -199,6 +259,8 @@ class Antigravity(H.Adapter):
         m = model or self.options.get('model')
         if m and H.MODEL_RE.match(m):
             argv += ['--model', m]
+        if effort and H.EFFORT_RE.match(effort) and '--effort' in ((manifest or {}).get('flags') or []):
+            argv += ['--effort', effort]
         if resume:
             if not caps.get('session.resume') or not CONV_ID.match(str(session_id or '')):
                 raise H.HarnessError('invalid_request', 'cannot resume this Antigravity conversation')

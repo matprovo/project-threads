@@ -655,6 +655,18 @@ class Worktrees(unittest.TestCase):
         res2 = PT.thread_events(pdir, rec, {'r-000000000001': 2})
         self.assertEqual([x['run']['id'] for x in res2['runs']], ['r-000000000002'])
 
+    def test_print_events_dedup_error_message(self):
+        msg = "The 'bad-model' model is not supported (model_not_found)"
+        run = {'id': 'r-err1', 'state': 'failed', 'started_at': '2027-01-01T00:00:00Z',
+               'ended_at': '2027-01-01T00:00:01Z', 'result': {'is_error': True, 'result': msg}}
+        raw = [
+            {'seq': 1, 'at': '2027-01-01T00:00:00Z', 'kind': 'error', 'data': {'message': msg}},
+            {'seq': 2, 'at': '2027-01-01T00:00:01Z', 'kind': 'turn.completed', 'data': {'is_error': True, 'result': msg}},
+        ]
+        live = PT.print_events_to_live(run, raw)
+        self.assertEqual([e['kind'] for e in live], ['error'])
+        self.assertEqual(live[0]['data']['message'], msg)
+
 
 @unittest.skipUnless(shutil.which('git'), 'git missing')
 class PrWatchTests(unittest.TestCase):
