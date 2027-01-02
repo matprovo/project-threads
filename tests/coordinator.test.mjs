@@ -147,3 +147,57 @@ test('moteur externe : consigne sans agent (pas de "bot", pas de liste d’agent
   assert.equal(d.length, 1); assert.equal(d[0].bot, '');
   assert.equal(mod.parseDelegations('```hermes-delegate\n{"bot":3,"task":"X"}\n```').length, 0, 'a non-string bot is still refused');
 });
+
+test('external and ACP threads: threadsOverview, threadsSnapshot, threadMeta, setPaused, and stop action', async () => {
+  mod.setLocale('fr');
+  const now = new Date().toISOString();
+  const threads = {
+    'thread-acp': {harness: 'claude-code', transport: 'acp', bot: 'alice', title: 'Live CC', status: 'active', run: 'r-1', run_state: 'running', worktree: {branch: 'threads/thread-acp-live'}, harness_session: {session_id: 'cc-sess-123456'}, updated_at: now},
+    'thread-ext': {harness: 'codex', transport: 'print', bot: '', title: 'Codex Direct', status: 'active', run: 'r-2', run_state: 'running', updated_at: now},
+  };
+  const ov = mod.threadsOverview(threads, 'thread-other');
+  assert.match(ov, /Live CC \(Alice\)/);
+  assert.match(ov, /Codex Direct \(Codex\)/);
+  const meta = mod.threadMeta(threads['thread-acp'], null, {});
+  assert.equal(meta.find(x => x.id === 'session')?.copy, 'cc-sess-123456');
+  assert.equal(meta.find(x => x.id === 'worktree')?.label, 'threads/thread-acp-live');
+
+  // Snapshot, setPaused, and hermes-thread stop on external/ACP threads
+  const f = fixture(); Object.assign(sdk.host, f.h);
+  const doc = JSON.parse(f.files['project.json'].text);
+  doc.threads = {
+    'thread-acp': {...threads['thread-acp'], chantier: 'live-cc'},
+    'thread-ext': {...threads['thread-ext'], chantier: 'codex-dir'},
+  };
+  doc.chantiers = {'live-cc': 'thread-acp', 'codex-dir': 'thread-ext'};
+  f.files['project.json'].text = JSON.stringify(doc);
+  const apiCalls = [];
+  const baseRest = f.ctx.rest;
+  f.ctx.rest = async (path, o) => {
+    if (path.endsWith('/threads/thread-acp/interrupt')) { apiCalls.push('acp-interrupt'); return {canceled: true}; }
+    if (path.endsWith('/runs/r-2/cancel')) { apiCalls.push('print-cancel'); return {canceled: true}; }
+    if (path.endsWith('/schedules')) return {available: false, jobs: []};
+    return baseRest(path, o);
+  };
+  const p = mod.createProjects(sdk.host, f.ctx, () => 'k-ext');
+  await p.load();
+  await p.openMain();
+  await p.send('main', 'Bilan');
+  const mainSess = f.sessions[p.record('main').session_id];
+  assert.match(mainSess.messages[0].content, /Live CC.*threads\/thread-acp-live/);
+  assert.match(mainSess.messages[0].content, /Codex Direct/);
+
+  // Coordinator stop action routes to liveInterrupt / cancelRun (never native session.interrupt)
+  const mainRt = p.state.views.main.runtime;
+  f.emit({type: 'message.complete', session_id: mainRt, profile: 'default', seq: 99,
+    payload: {text: '```hermes-thread\n{"chantier":"live-cc","action":"stop"}\n```\n```hermes-thread\n{"chantier":"codex-dir","action":"stop"}\n```'}});
+  await until(() => apiCalls.includes('acp-interrupt') && apiCalls.includes('print-cancel'));
+  assert.equal(f.calls.filter(c => c[1] === 'session.interrupt').length, 0);
+
+  // setPaused(true) stops both external threads and counts them
+  apiCalls.length = 0;
+  const paused = await p.setPaused(true);
+  assert.equal(paused.stopped, 2);
+  assert.deepEqual(apiCalls.sort(), ['acp-interrupt', 'print-cancel']);
+  p.dispose();
+});

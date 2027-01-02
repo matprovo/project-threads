@@ -226,3 +226,24 @@ il n'apparaît jamais sur la ligne de commande.
 3. `agy --version` (non documenté) ; sinon la détection passe par `agy --help`.
 4. Le texte exact des notices de refus sur stderr et du message de quota épuisé.
 5. SIGINT pendant un outil : statut `INTERRUPTED` et conversation reprenable.
+
+## Worktrees multi-moteurs et parité des fils externes (0.10.15)
+
+- **Worktrees Git pour tous les moteurs externes** : la création d'un worktree isolé
+  (`<data>/worktrees/<projet>/<fil>`, branche `threads/<fil>-<slug>`) n'est plus réservée au
+  runner ACP (`claude-code`). **Codex** et **Antigravity** (mode un processus par tour), ainsi que
+  le premier tour d'un fil `direct_chat`, reçoivent chacun leur propre worktree lorsque le dossier
+  du projet est un dépôt Git et que `security.worktrees` vaut `'on'` (défaut).
+- **Nettoyage dans l'UI** :
+  - `GET /projects/<projet>/worktrees` expose l'état Git (`exists`, `dirty`, `dirty_files`,
+    `commits_ahead`) et les dossiers orphelins.
+  - `POST /projects/<projet>/threads/<clé>/worktree/remove` refuse `409 worktree.running` sur un
+    fil actif, vérifie que le chemin reste sous `<data>/worktrees/`, supprime worktree et branche
+    `threads/...`, retire `worktree` de `project.json` en gardant `cwd` intact et trace
+    `worktree_removed`.
+  - Section **Worktrees des fils** dans Réglages ▸ Environnement (toggle `security.worktrees`,
+    badges d'état, suppression en deux clics) et bouton de suppression dans l'en-tête de
+    `ExternalThreadView` et `LiveThreadView`.
+- **Parité des fils externes / ACP** : `threadsOverview`, `threads_overview`, `threadsSnapshot`,
+  `setPaused`, `runThreadActions` (`stop`), `threadMeta` et `project_sessions` incluent désormais
+  les fils externes (sans `session_id` racine).

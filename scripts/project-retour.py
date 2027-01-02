@@ -419,12 +419,12 @@ def threads_overview(lang, threads, except_key, conf, now=None):
     """Same lines as threadsOverview in plugin.js: every OTHER open thread and where it stands."""
     T = TEXT.get(lang, TEXT['fr'])
     rows = [(k, r) for k, r in (threads or {}).items()
-            if k != except_key and isinstance(r, dict) and r.get('session_id') and thread_bucket(r, now) not in ('closed', 'archived')]
+            if k != except_key and isinstance(r, dict) and (r.get('session_id') or thread_harness(r) != NATIVE) and thread_bucket(r, now) not in ('closed', 'archived')]
     rows.sort(key=lambda kr: str(kr[1].get('updated_at') or ''), reverse=True)
     if not rows:
         return T['overviewNone']
     return T['overview'] + '\n' + '\n'.join(
-        '- %s (%s) · %s' % (re.sub(r'[\r\n]', ' ', str(r.get('title') or ''))[:80], label(str(r.get('bot') or ''), conf), T['b.' + thread_bucket(r, now)])
+        '- %s (%s) · %s' % (re.sub(r'[\r\n]', ' ', str(r.get('title') or ''))[:80], label(str(r.get('bot') or ''), conf) or thread_harness(r), T['b.' + thread_bucket(r, now)])
         for _, r in rows[:12])
 
 
@@ -1472,6 +1472,20 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                 if not sid and not rec.get('direct_chat'):
                     name = getattr(HX.adapter(thread_harness(rec), conf), 'label', '') or thread_harness(rec)
                     prompt = T['identity'].format(bot=label(rec.get('bot') or '', conf), engine=name) + prompt
+            if (not run and rec.get('direct_chat') and not sid and not rec.get('worktree') and not rec.get('worktree_removed')
+                    and WT is not None and (proj.get('security') or {}).get('worktrees', 'on') != 'off'):
+                base_dir = rec.get('cwd') or (proj.get('workdir') if isinstance(proj.get('workdir'), str) and proj.get('workdir') else str(pj.parent))
+                try:
+                    wt = WT.create(base_dir, data_root(), pid, key, rec.get('title') or q[0]['task'][:60])
+                except WT.WorktreeError as e:
+                    wt = None
+                    log('%s/%s: worktree non créé, le fil travaille dans le dossier du projet (%s)' % (pid, key, e))
+                if wt:
+                    def set_wt(p, k=key, w=wt):
+                        p['threads'][k]['worktree'] = w
+                        p['threads'][k]['cwd'] = w['cwd']
+                    write_project(pj, set_wt)
+                    proj = json.loads(pj.read_text(encoding='utf-8'))
             run = run or _ext_start(pid, pj, proj, conf, lang, key, thread_harness(rec), resolved, prompt, session_id=sid, task=q[0]['task'], ref=q[0].get('ref'))
             if run is None:
                 continue
@@ -1654,9 +1668,9 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                 rec['integration_task'] = d['task']
             if old_key:
                 rec['continues_from'] = old_key
-            # Live thread on the runner (ACP) when it serves this engine: chat, approvals, its own worktree.
+            # Live thread on the runner (ACP) when it serves this engine; git worktree for EVERY external engine.
             rec['transport'] = HX.transport_for(harness, conf, data_root())
-            if res['decision'] == 'run' and rec['transport'] == 'acp' and WT is not None and (proj.get('security') or {}).get('worktrees', 'on') != 'off':
+            if res['decision'] == 'run' and WT is not None and (proj.get('security') or {}).get('worktrees', 'on') != 'off':
                 try:
                     wt = WT.create(workdir, data_root(), pid, key, title)
                 except WT.WorktreeError as e:

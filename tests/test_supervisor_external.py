@@ -468,3 +468,63 @@ class SeveralAtOnce(External):
         self.assertEqual(len(self.runs()), 3, 'each launched exactly once')
         self.run_script()
         self.assertEqual(len(self.runs()), 3, 'never launched twice')
+
+
+class ExternalParityAndWorktrees(External):
+    locals().update({n: None for n in dir(External) if n.startswith('test')})
+
+    def _init_git_workdir(self):
+        repo = self.tmp / 'repo'
+        repo.mkdir(exist_ok=True)
+        g = lambda *a: subprocess.run(['git', '-C', str(repo), *a], check=True, capture_output=True)
+        g('init', '-q', '-b', 'main')
+        g('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init')
+        pj = self.root / 'projects' / 'demo' / 'project.json'
+        p = json.loads(pj.read_text())
+        p['workdir'] = str(repo)
+        pj.write_text(json.dumps(p))
+        return repo
+
+    def test_threads_overview_includes_external_threads_without_top_level_session_id(self):
+        from importlib import util
+        spec = util.spec_from_file_location('retour_ov', TS.SCRIPT)
+        m = util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        threads = {
+            'thread-native': {'session_id': 's1', 'bot': 'alice', 'title': 'Native', 'status': 'active', 'updated_at': '2026-12-01T00:00:02Z'},
+            'thread-codex': {'session_id': None, 'harness': 'codex', 'bot': 'alice', 'title': 'Codex WT', 'status': 'active', 'updated_at': '2026-12-01T00:00:03Z'},
+            'thread-direct': {'session_id': None, 'harness': 'antigravity', 'bot': '', 'title': 'Direct AGY', 'status': 'idle', 'updated_at': '2026-12-01T00:00:01Z'},
+        }
+        ov = m.threads_overview('fr', threads, 'thread-native', {'labels': {'alice': 'Alice'}}, now=m.to_epoch('2026-12-01T00:05:00Z'))
+        self.assertIn('Codex WT (Alice)', ov)
+        self.assertIn('Direct AGY (antigravity)', ov)
+        self.assertNotIn('Native', ov)
+
+    def test_codex_and_antigravity_print_threads_get_worktrees_unless_disabled(self):
+        repo = self._init_git_workdir()
+        for engine, binary, chantier in [('codex', FAKE_CODEX, 'Wt Codex'), ('antigravity', FAKE_AGY, 'Wt Agy')]:
+            self.settings({'harnesses': {'enabled': [engine], 'default': engine,
+                                         'engines': {engine: {'binary': binary}}}})
+            self.directive(text='```hermes-delegate\n{"bot":"alice","chantier":"%s","title":"%s","task":"Fais un test."}\n```' % (chantier, chantier))
+            self.run_script()
+            self.wait_run()
+            self.run_script()
+        threads = list(self.proj()['threads'].values())
+        self.assertEqual(len(threads), 2)
+        for rec in threads:
+            self.assertEqual(rec['transport'], 'print')
+            self.assertIn('worktree', rec, rec['harness'])
+            self.assertTrue(rec['worktree']['branch'].startswith('threads/'))
+            self.assertEqual(rec['cwd'], rec['worktree']['cwd'])
+            self.assertTrue(Path(rec['worktree']['path']).is_dir())
+        # Disabled per project: new thread works directly in workdir without worktree
+        pj = self.root / 'projects' / 'demo' / 'project.json'
+        p = json.loads(pj.read_text())
+        p['security'] = {**(p.get('security') or {}), 'worktrees': 'off'}
+        pj.write_text(json.dumps(p))
+        self.directive(text='```hermes-delegate\n{"bot":"alice","chantier":"No Wt","title":"No Wt","task":"Sans worktree."}\n```')
+        self.run_script()
+        self.wait_run()
+        nowt = next(r for r in self.proj()['threads'].values() if r.get('chantier') == 'no-wt')
+        self.assertNotIn('worktree', nowt)
+        self.assertEqual(nowt['cwd'], str(repo))

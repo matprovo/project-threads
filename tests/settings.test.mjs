@@ -1195,3 +1195,40 @@ test('integration settings stay absent when saving an unchanged legacy project',
   assert.equal('settings' in f.project(),false);
   v.unmount();p.dispose();
 });
+
+test('SettingsEnv WorktreesSection: shows dirty/ahead status, toggles security.worktrees, removes in two clicks', async () => {
+  mod.setLocale('en');
+  let listed = [
+    {thread: 'thread-wt1', title: 'Fix CSV', harness: 'codex', status: 'idle', branch: 'threads/thread-wt1-fix-csv', path: '/wt/1', exists: true, dirty: true, dirty_files: 2, commits_ahead: 1},
+  ];
+  const calls = [];
+  const f = projectFixture();
+  const baseRest = f.ctx.rest;
+  f.ctx.rest = async (path, o) => {
+    if (path.endsWith('/worktrees')) return {project: 'demo', enabled: true, worktrees: listed, orphans: []};
+    if (path.endsWith('/threads/thread-wt1/worktree/remove')) {
+      calls.push('remove');
+      const branch = listed[0].branch;
+      listed = [];
+      return {removed: true, thread: 'thread-wt1', branch};
+    }
+    return baseRest(path, o);
+  };
+  const p = mod.createProjects(sdk.host, f.ctx);
+  await p.load();
+  const notices = [];
+  const v = render(React.createElement(mod.SettingsEnv, {ctx: f.ctx, p, setNotice: m => notices.push(m)}));
+  await waitFor(() => assert.ok(v.getByTestId('worktree-row')));
+  assert.match(v.getByTestId('worktree-row').textContent, /threads\/thread-wt1-fix-csv/);
+  assert.match(v.getByTestId('worktree-row').textContent, /2 uncommitted/);
+  assert.match(v.getByTestId('worktree-row').textContent, /1 ahead/);
+  fireEvent.click(v.getByTestId('worktrees-toggle'));
+  await waitFor(() => assert.equal(f.project().security?.worktrees, 'off'));
+  fireEvent.click(v.getByTestId('worktree-remove'));
+  assert.deepEqual(calls, [], 'requires explicit second click');
+  fireEvent.click(v.getByTestId('worktree-remove-confirm'));
+  await waitFor(() => assert.deepEqual(calls, ['remove']));
+  await waitFor(() => assert.match(v.getByTestId('worktrees-section').textContent, /No thread worktree/));
+  assert.match(notices[0], /threads\/thread-wt1-fix-csv/);
+  v.unmount(); p.dispose();
+});

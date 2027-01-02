@@ -16,7 +16,7 @@ const KICK_DEBOUNCE_MS = 1000, KICK_RETRY_MS = [6000, 15000, 40000];
 // While an external thread starts or runs, project.json is reread this often (the supervisor writes the
 // run, its end and the result there; the Desktop used to see them only at its next own write).
 export const EXTERNAL_POLL_MS = 3000;
-export const VERSION = '0.10.14';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.10.15';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -893,7 +893,22 @@ export const MESSAGES = {
     'env.saveRepo': 'Save repository',
     'env.detach': 'Detach repository',
     'env.repoHint': 'The URL and branch are saved with the project and attached to the coordinator’s context ({name} sees them). Leaving the URL empty detaches the repository.',
-    'env.limit': 'Current limit: Hermes does not clone the repository per thread like Claude cloud. A thread works in the project folder above — point it at the folder where you already cloned the repository. (Native per-project worktree: coming later.)',
+    'env.limit': 'External engine threads (Claude Code, Codex, Antigravity) each run in an isolated Git worktree (threads/<thread>-<slug>) when the project folder is a Git repository. Native Hermes threads share the project folder above.',
+    'tm.worktree': 'Dedicated Git worktree branch',
+    'wt.title': 'Thread worktrees',
+    'wt.toggle': 'Create an isolated Git worktree per external thread',
+    'wt.toggleHint': 'Applies to new Claude Code, Codex and Antigravity threads when the project folder is a Git repository. Existing threads are unaffected.',
+    'wt.refresh': 'Refresh',
+    'wt.loading': 'Reading worktrees…',
+    'wt.unavailable': 'Could not read worktrees ({reason}).',
+    'wt.empty': 'No thread worktree for this project.',
+    'wt.dirty': '{n} uncommitted',
+    'wt.ahead': '{n} ahead',
+    'wt.missing': 'Folder missing',
+    'wt.orphans': '{n} orphan folder(s) under worktrees/ not linked to any thread.',
+    'wt.remove': 'Remove worktree',
+    'wt.confirmRemove': 'Confirm removal',
+    'wt.removed': 'Worktree removed ({branch}).',
     // thread view
     'eng.pill': 'Threads: {engine} · {model}',
     'eng.default': 'default',
@@ -2163,7 +2178,22 @@ export const MESSAGES = {
     'env.saveRepo': 'Enregistrer le dépôt',
     'env.detach': 'Détacher le dépôt',
     'env.repoHint': 'L’URL et la branche sont enregistrées avec le projet et jointes au contexte du coordonnateur ({name} les voit). Laisser l’URL vide détache le dépôt.',
-    'env.limit': 'Limite actuelle : Hermes ne clone pas le dépôt par fil comme Claude cloud. Un fil travaille dans le dossier du projet ci-dessus — fais-le pointer vers le dossier où tu as déjà cloné le dépôt. (Worktree natif par projet : câblage à venir.)',
+    'env.limit': 'Chaque fil sur moteur externe (Claude Code, Codex, Antigravity) travaille dans son propre worktree Git isolé (threads/<fil>-<slug>) quand le dossier du projet est un dépôt Git. Les fils Hermes natifs partagent le dossier du projet ci-dessus.',
+    'tm.worktree': 'Branche du worktree Git dédié',
+    'wt.title': 'Worktrees des fils',
+    'wt.toggle': 'Créer un worktree Git isolé pour chaque fil externe',
+    'wt.toggleHint': 'S’applique aux nouveaux fils Claude Code, Codex et Antigravity lorsque le dossier du projet est un dépôt Git. Les fils existants ne sont pas touchés.',
+    'wt.refresh': 'Actualiser',
+    'wt.loading': 'Lecture des worktrees…',
+    'wt.unavailable': 'Impossible de lire les worktrees ({reason}).',
+    'wt.empty': 'Aucun worktree de fil pour ce projet.',
+    'wt.dirty': '{n} non commité(s)',
+    'wt.ahead': '{n} commit(s) local(aux)',
+    'wt.missing': 'Dossier absent',
+    'wt.orphans': '{n} dossier(s) orphelin(s) sous worktrees/ non rattaché(s) à un fil.',
+    'wt.remove': 'Supprimer le worktree',
+    'wt.confirmRemove': 'Confirmer la suppression',
+    'wt.removed': 'Worktree supprimé ({branch}).',
     'eng.pill': 'Fils : {engine} · {model}',
     'eng.default': 'défaut',
     'eng.aria': 'Modèle des nouveaux fils sur {engine}',
@@ -3021,10 +3051,10 @@ const CAS_RETRIES = 4;
 // The coordinator's overview of the project, given with every report (Claude Projects: the coordinator
 // tracks the state of every thread). One line per OTHER open thread; same format in project-retour.py.
 export function threadsOverview(threads, exceptKey, nowMs = Date.now()) {
-  const rows = Object.entries(threads || {}).filter(([k, r]) => k !== exceptKey && r && r.session_id && !['closed', 'archived'].includes(threadBucket(r, nowMs)))
+  const rows = Object.entries(threads || {}).filter(([k, r]) => k !== exceptKey && r && (r.session_id || isExternal(r)) && !['closed', 'archived'].includes(threadBucket(r, nowMs)))
     .sort((a, b) => String(b[1].updated_at || '').localeCompare(String(a[1].updated_at || ''))).slice(0, 12);
   if (!rows.length) return t('report.overviewNone');
-  return t('report.overview') + '\n' + rows.map(([, r]) => '- ' + String(r.title || '').replace(/[\r\n]/g, ' ').slice(0, 80) + ' (' + botLabel(r.bot) + ') · ' + t('report.state.' + threadBucket(r, nowMs))).join('\n');
+  return t('report.overview') + '\n' + rows.map(([, r]) => '- ' + String(r.title || '').replace(/[\r\n]/g, ' ').slice(0, 80) + ' (' + (botLabel(r.bot) || engineLabel(r.harness)) + ') · ' + t('report.state.' + threadBucket(r, nowMs))).join('\n');
 }
 // A retry of one turn is a duplicate. A new turn with the same answer is not.
 const reportIdentity = (text, turn) => reportRef(typeof turn === 'string' && turn ? 'turn:' + turn : text);
@@ -3736,14 +3766,17 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   // coordinator conversation picks the work up from here. Not part of the context hash: a thread
   // changing state does not re-send the whole context.
   function threadsSnapshot() {
-    const rows = Object.entries(state.project?.threads || {}).filter(([, r]) => r && r.session_id && !r.archived)
+    const rows = Object.entries(state.project?.threads || {}).filter(([, r]) => r && (r.session_id || isExternal(r)) && !r.archived)
       .sort((a, b) => String(b[1].updated_at || '').localeCompare(String(a[1].updated_at || ''))).slice(0, 20);
     if (!rows.length) return '';
     const chantiers = Object.entries(state.project?.chantiers || {});
     return t('prompt.threadsOpen') + '\n' + rows.map(([k, r]) => {
       const summary = r.summary_private ? r.delegated_summary : r.summary;
       const slug = (chantiers.find(([, key]) => key === k) || [])[0];
-      return '- ' + [(r.title || k), botLabel(r.bot), slug ? t('prompt.chantier', {slug}) : '', bucketLabel(threadBucket(r))].filter(Boolean).join(' · ') + (summary ? ' — ' + summary : '');
+      const who = botLabel(r.bot) || engineLabel(r.harness);
+      const eng = isExternal(r) && engineLabel(r.harness) !== who ? engineLabel(r.harness) : '';
+      const branch = r.worktree?.branch || '';
+      return '- ' + [(r.title || k), who, eng, branch, slug ? t('prompt.chantier', {slug}) : '', bucketLabel(threadBucket(r))].filter(Boolean).join(' · ') + (summary ? ' — ' + summary : '');
     }).join('\n') + '\n' + t('prompt.threadsClose') + '\n\n';
   }
   async function compose(key, text, attachments) {
@@ -4291,11 +4324,24 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
   function runDelegations(text) { runDelegationItems(parseDelegations(text)); }
   // hermes-thread from the coordinator: close or stop ONE thread, found by its exact chantier. A thread
   // the coordinator does not know by chantier is left alone (no match by title).
+  async function stopThread(key) {
+    const rec = record(key);
+    if (key !== 'main' && isExternal(rec)) {
+      if (rec.transport === 'acp') {
+        const res = await api.liveInterrupt(key);
+        return res?.canceled !== false;
+      }
+      if (!rec.run) return false;
+      await api.cancelRun(key);
+      return true;
+    }
+    return api.interrupt(key);
+  }
   function runThreadActions(text) {
     for (const a of parseThreadActions(text)) {
       const key = state.project?.chantiers?.[projectSlug(a.chantier)];
       if (!key || !record(key)) continue;
-      const run = a.action === 'resolve' ? api.setReview(key, 'resolved') : api.interrupt(key);
+      const run = a.action === 'resolve' ? api.setReview(key, 'resolved') : stopThread(key);
       Promise.resolve(run).catch(e => { state.error = e.message || String(e); emit(); });
     }
   }
@@ -4740,6 +4786,16 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     },
     liveApprove: async (key, run, request_id, decision) => rest('/projects/' + projectId + '/threads/' + encodeURIComponent(key) + '/approvals', {method: 'POST', body: {run, request_id, decision}}),
     liveInterrupt: async key => rest('/projects/' + projectId + '/threads/' + encodeURIComponent(key) + '/interrupt', {method: 'POST', body: {}}),
+    listWorktrees: () => rest('/projects/' + projectId + '/worktrees'),
+    removeWorktree: async key => {
+      const out = await rest('/projects/' + projectId + '/threads/' + encodeURIComponent(key) + '/worktree/remove', {method: 'POST', body: {}});
+      await reloadFiles(); state.project = normalize(parseProject()); emit();
+      return out;
+    },
+    saveWorktreesEnabled: async on => {
+      await update(p => { p.security = {...(p.security || {}), worktrees: on ? 'on' : 'off'}; });
+      emit();
+    },
     cancelRun: async key => {
       const r = record(key);
       if (!r?.run) throw Error(t('ext.noRun'));
@@ -5485,12 +5541,15 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
       if (on) {
         await update(p => { p.paused = true; p.paused_at = now(); });
         emit();
-        const running = ['main', ...Object.entries(state.project?.threads || {}).filter(([, r]) => r && r.session_id && ['creating', 'active'].includes(r.status)).map(([k]) => k)];
+        const running = ['main', ...Object.entries(state.project?.threads || {}).filter(([, r]) => r && (
+          (r.session_id && ['creating', 'active'].includes(r.status)) ||
+          (isExternal(r) && (['creating', 'active'].includes(r.status) || LIVE_BUSY.includes(r.run_state)))
+        )).map(([k]) => k)];
         let stopped = 0;
         for (const k of running) {
           if (k === 'main' && !state.project?.main?.session_id) continue;
           for (let i = 0; state.busy[k] && i < 30; i++) await new Promise(r => setTimeout(r, 100)); // a resume/send on this key ends first
-          try { if (await api.interrupt(k)) stopped++; } catch { /* already ended, or unreachable: nothing to stop */ }
+          try { if (await stopThread(k)) stopped++; } catch { /* already ended, or unreachable: nothing to stop */ }
         }
         const jobs = [];
         try {
@@ -5803,9 +5862,9 @@ function Choice({children, value, onChange, disabled, style, ...rest}) {
   return jsx('select', {...ND, ...rest, value, onChange, disabled, 'data-scheme': appScheme(), style: {...S.input, colorScheme: appScheme(), ...style},
     children: options.map(o => jsx('option', {value: o.value, disabled: o.disabled, style: OPTION_STYLE, children: o.label}, o.value))});
 }
-function Check({label, checked, onChange, disabled}) {
-  if (sdk.Checkbox) return jsx(sdk.Checkbox, {'aria-label': label, checked: !!checked, disabled, onCheckedChange: () => onChange()});
-  return jsx('input', {type: 'checkbox', 'aria-label': label, checked: !!checked, disabled, onChange});
+function Check({label, checked, onChange, disabled, ...rest}) {
+  if (sdk.Checkbox) return jsx(sdk.Checkbox, {...rest, 'aria-label': label, checked: !!checked, disabled, onCheckedChange: () => onChange()});
+  return jsx('input', {...rest, type: 'checkbox', 'aria-label': label, checked: !!checked, disabled, onChange});
 }
 function Tag({children, variant = 'outline', ...rest}) {
   if (sdk.Badge) return jsx(sdk.Badge, {variant, ...rest, children});
@@ -8184,7 +8243,7 @@ function WorkdirSection({ctx, p, setNotice}) {
   ]});
 }
 
-function SettingsEnv({ctx, p, setNotice}) {
+export function SettingsEnv({ctx, p, setNotice}) {
   const project = p.state.project || {};
   const [url, setUrl] = useState(project.repo_url || '');
   const [branch, setBranch] = useState(project.repo_branch || '');
@@ -8202,7 +8261,71 @@ function SettingsEnv({ctx, p, setNotice}) {
       jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('env.repoHint', {name: p.coordinatorLabel})}),
       jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('env.limit')})
     ]}),
+    jsx(WorktreesSection, {p, setNotice}),
     jsx(InboxSection, {p, setNotice})
+  ]});
+}
+
+function WorktreesSection({p, setNotice}) {
+  const project = p.state.project || {};
+  const enabled = project.security?.worktrees !== 'off';
+  const [data, setData] = useState(null);
+  const [busy, setBusy] = useState('');
+  const [confirm, setConfirm] = useState('');
+  const load = async () => {
+    if (typeof p.listWorktrees !== 'function') return;
+    try { setData(await p.listWorktrees()); }
+    catch (e) { setData({error: e?.message || String(e), worktrees: [], orphans: []}); }
+  };
+  useEffect(() => { load(); }, [p.projectId]);
+  const toggle = async () => {
+    setBusy('toggle');
+    try { await p.saveWorktreesEnabled(!enabled); }
+    catch (e) { setNotice?.(isConflict(e) ? t('conflict') : (e?.message || String(e))); }
+    finally { setBusy(''); }
+  };
+  const remove = async (thread, branch) => {
+    setBusy(thread);
+    try {
+      const out = await p.removeWorktree(thread);
+      setConfirm('');
+      setNotice?.(t('wt.removed', {branch: out?.branch || branch || thread}));
+      await load();
+    } catch (e) { setNotice?.(e?.message || String(e)); }
+    finally { setBusy(''); }
+  };
+  const rows = data?.worktrees || [];
+  const orphans = data?.orphans || [];
+  return jsxs('section', {'aria-label': t('wt.title'), 'data-testid': 'worktrees-section', style: {...S.col, gap: 8, marginTop: 4, borderTop: '1px solid var(--ui-stroke-secondary)', paddingTop: 10}, children: [
+    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8}, children: [
+      jsx('h2', {style: {...S.h2, flex: 1}, children: t('wt.title')}),
+      jsx(Ghost, {icon: 'refresh', label: t('wt.refresh'), disabled: !!busy, onClick: load, children: t('wt.refresh')})]}),
+    jsxs('label', {style: {display: 'flex', alignItems: 'center', gap: 8, ...S.small}, children: [
+      jsx(Check, {'data-testid': 'worktrees-toggle', label: t('wt.toggle'), checked: enabled, disabled: !!busy, onChange: toggle}),
+      t('wt.toggle')]}),
+    jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('wt.toggleHint')}),
+    !data ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('wt.loading')})
+      : data.error ? jsx('p', {role: 'alert', style: {...S.small, color: 'var(--ui-yellow)', margin: 0}, children: t('wt.unavailable', {reason: data.error})})
+      : !rows.length ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('wt.empty')})
+      : jsxs('div', {style: {...S.col, gap: 6}, children: rows.map(w => {
+          const active = ['creating', 'active'].includes(w.status);
+          return jsxs('div', {'data-testid': 'worktree-row', 'data-thread': w.thread, style: {display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '6px 8px', border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', borderRadius: 8, ...S.small}, children: [
+            jsxs('div', {style: {...S.col, flex: 1, minWidth: 160, gap: 2}, children: [
+              jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 6}, children: [
+                jsx('strong', {style: {fontSize: 12}, children: w.title || w.thread}),
+                w.harness ? jsx(Tag, {size: 'xs', children: engineLabel(w.harness)}) : null]}),
+              jsx('span', {style: {...S.caption, ...S.muted, ...MONO}, children: w.branch || w.path})]}),
+            !w.exists ? jsx(Tag, {size: 'xs', children: t('wt.missing')}) : null,
+            w.dirty ? jsx(Tag, {size: 'xs', children: t('wt.dirty', {n: w.dirty_files})}) : null,
+            w.commits_ahead > 0 ? jsx(Tag, {size: 'xs', children: t('wt.ahead', {n: w.commits_ahead})}) : null,
+            confirm === w.thread
+              ? jsxs('span', {style: {display: 'flex', gap: 6}, children: [
+                  jsx(Button, {size: 'sm', variant: 'destructive', ...ND, style: NO_DRAG, 'data-testid': 'worktree-remove-confirm', disabled: !!busy || active, onClick: () => remove(w.thread, w.branch), children: t('wt.confirmRemove')}),
+                  jsx(Ghost, {disabled: !!busy, onClick: () => setConfirm(''), children: t('cancel')})]} )
+              : jsx(Ghost, {icon: 'trash', 'data-testid': 'worktree-remove', disabled: !!busy || active, label: t('wt.remove'), onClick: () => setConfirm(w.thread), children: t('wt.remove')})
+          ]}, w.thread);
+        })}),
+    orphans.length ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('wt.orphans', {n: orphans.length})}) : null
   ]});
 }
 
@@ -8464,6 +8587,26 @@ function ExternalModel({ctx, p, k, rec, setNotice}) {
       jsx(Button, {size: 'sm', ...ND, style: NO_DRAG, 'data-testid': 'ext-model-save', disabled: cur.model === (rec.harness_model || ''), onClick: save, children: t('ext.model.save')}),
       ok ? jsx('span', {role: 'status', style: {...S.small, ...S.muted}, children: ok}) : null]})]});
 }
+function WorktreeCleanupButton({p, k, rec, busy, setNotice}) {
+  const [confirm, setConfirm] = useState(false);
+  const [working, setWorking] = useState(false);
+  const branch = rec?.worktree?.branch;
+  if (!branch || busy || ['creating', 'active'].includes(rec?.status) || p.state.project?.paused || typeof p.removeWorktree !== 'function') return null;
+  const go = async () => {
+    setWorking(true);
+    try {
+      const out = await p.removeWorktree(k);
+      setConfirm(false);
+      setNotice?.(t('wt.removed', {branch: out?.branch || branch}));
+    } catch (e) { setNotice?.(e?.message || String(e)); }
+    finally { setWorking(false); }
+  };
+  return confirm
+    ? jsxs('span', {style: {display: 'inline-flex', alignItems: 'center', gap: 4}, children: [
+        jsx(Button, {size: 'xs', variant: 'destructive', ...ND, style: NO_DRAG, 'data-testid': 'worktree-cleanup-confirm', disabled: working, onClick: go, children: t('wt.confirmRemove')}),
+        jsx(Ghost, {disabled: working, onClick: () => setConfirm(false), children: t('cancel')})]})
+    : jsx(Ghost, {icon: 'trash', 'data-testid': 'worktree-cleanup', label: t('wt.remove'), onClick: () => setConfirm(true), children: t('wt.remove')});
+}
 export function ExternalThreadView({ctx, p, k, onBack, setNotice, direct = false}) {
   const rec = p.record(k);
   const [run, setRun] = useState(null);
@@ -8493,8 +8636,9 @@ export function ExternalThreadView({ctx, p, k, onBack, setNotice, direct = false
       direct ? null : jsx(Ghost, {icon: 'arrow-left', label: t('thread.back'), onClick: onBack}),
       jsxs('div', {style: {...S.col, flex: 1}, children: [
         jsx('strong', {style: {fontSize: 13, fontWeight: 600}, children: rec?.title || t('row.thread')}),
-        jsx('span', {style: {...S.small, ...S.muted}, children: [botLabel(rec?.bot), engineLabel(rec?.harness), run?.model, statusLabel(rec?.review || rec?.status)].filter(Boolean).join(' · ')})
+        jsx('span', {'data-testid': 'ext-meta', style: {...S.small, ...S.muted}, children: [botLabel(rec?.bot), engineLabel(rec?.harness), run?.model, rec?.worktree?.branch, statusLabel(rec?.review || rec?.status)].filter(Boolean).join(' · ')})
       ]}),
+      jsx(WorktreeCleanupButton, {p, k, rec, busy: rec?.status === 'active' || rec?.status === 'creating', setNotice}),
       run?.cancelable && !run?.cancel_marked ? jsx(Ghost, {icon: 'debug-stop', onClick: () => p.cancelRun(k).then(() => setTick(x => x + 1)).catch(e => setNotice(e.message)), children: t('thread.stop')}) : null
     ]}),
     jsxs('div', {style: {padding: '8px 16px', display: 'flex', flexDirection: 'column', gap: 6, ...S.small}, children: [
@@ -8852,6 +8996,7 @@ export function LiveThreadView({p, k, onBack, setNotice}) {
       jsxs('div', {style: {...S.col, flex: 1, minWidth: 0}, children: [
         jsx('strong', {title: rec?.title || '', style: {fontSize: 13, fontWeight: 600, ...ELLIPSIS}, children: rec?.title || t('row.thread')}),
         jsx('span', {'data-testid': 'live-meta', title: metaText, style: {...S.small, ...S.muted, ...ELLIPSIS}, children: metaText})]}),
+      jsx(WorktreeCleanupButton, {p, k, rec, busy, setNotice}),
       busy ? jsx(Ghost, {icon: 'debug-stop', onClick: () => p.liveInterrupt(k).then(refresh).catch(e => setNotice(e.message)), children: t('thread.stop')}) : null]}),
     jsxs('div', {style: {position: 'relative', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column'}, children: [
     jsx('div', {ref: scroller, onScroll, 'data-testid': 'live-scroll', 'data-selectable-text': 'true', [TEXT_SCOPE]: '', style: {flex: 1, overflowY: 'auto', overflowX: 'hidden', minHeight: 0, ...SELECTABLE, ...CONVERSATION_SCOPE}, children:
@@ -9115,7 +9260,9 @@ export function threadMeta(rec, view, project, liveWhy = '') {
   const live = (!!view?.running || !!liveWhy) && !rec.review && threadBucket(rec) === 'done' || (!!view?.running && !rec.review);
   out.push({id: 'state', tone: live ? 'warn' : st.tone, label: bucketLabel(live ? 'running' : threadBucket(rec)), title: live ? (liveWhy || t('tm.liveTurn')) : (st.label || t('tm.state'))});
   if (rec.updated_at && Number.isFinite(Date.parse(rec.updated_at))) out.push({id: 'activity', icon: 'history', label: ago(rec.updated_at), title: t('tm.activity', {at: new Date(rec.updated_at).toLocaleString()})});
-  if (rec.session_id) out.push({id: 'session', icon: 'comment-discussion', label: String(rec.session_id).slice(0, 12), title: t('tm.session'), copy: String(rec.session_id)});
+  const sid = rec.session_id || rec.harness_session?.session_id;
+  if (sid) out.push({id: 'session', icon: 'comment-discussion', label: String(sid).slice(0, 12), title: t('tm.session'), copy: String(sid)});
+  if (rec.worktree?.branch) out.push({id: 'worktree', icon: 'git-branch', label: rec.worktree.branch, title: t('tm.worktree'), copy: rec.worktree.branch});
   if (project?.repo_url) out.push({id: 'repo', icon: 'github', label: shortRepo(project.repo_url) + (project.repo_branch ? ' · ' + project.repo_branch : ''), title: t('tm.repo', {repo: project.repo_url})});
   else if (project?.repo_branch) out.push({id: 'repo', icon: 'git-branch', label: project.repo_branch, title: t('tm.branch')});
   const work = threadWork(rec, view, project);

@@ -1170,7 +1170,8 @@ def project_sessions(doc: dict) -> list[dict]:
     threads = doc.get('threads') if isinstance(doc.get('threads'), dict) else {}
     for key, rec in threads.items():
         if isinstance(rec, dict):
-            out.append({'key': str(key)[:100], 'session_id': str(rec.get('session_id') or '')[:200], 'bot': str(rec.get('bot') or '')[:64],
+            sid = rec.get('session_id') or ((rec.get('harness_session') or {}).get('session_id') if isinstance(rec.get('harness_session'), dict) else '')
+            out.append({'key': str(key)[:100], 'session_id': str(sid or '')[:200], 'bot': str(rec.get('bot') or '')[:64],
                         'title': str(rec.get('title') or '')[:200], 'status': str(rec.get('status') or '')[:40]})
     return out
 
@@ -1262,6 +1263,30 @@ def _load_threads():
         spec.loader.exec_module(mod)
     except Exception:
         _sys.modules.pop('pt_threads', None)
+        return None
+    return mod
+
+
+def _load_worktree():
+    """scripts/pt_worktree.py (per-thread git worktrees), re-imported when its file changes."""
+    import sys as _sys
+    path = Path(__file__).resolve().parent.parent / 'scripts' / 'pt_worktree.py'
+    if not path.is_file():
+        return None
+    st = path.stat()
+    sig = (str(path), st.st_size, st.st_mtime_ns)
+    cached = _sys.modules.get('pt_worktree')
+    if cached is not None and getattr(cached, '_WT_SIG', None) == sig:
+        return cached
+    _sys.modules.pop('pt_worktree', None)
+    spec = _ilu.spec_from_file_location('pt_worktree', path)
+    mod = _ilu.module_from_spec(spec)
+    mod._WT_SIG = sig
+    _sys.modules['pt_worktree'] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        _sys.modules.pop('pt_worktree', None)
         return None
     return mod
 
@@ -2396,6 +2421,68 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
         if not rec.get('run'):
             return {'canceled': False, 'why': 'idle'}
         return {'canceled': True, 'result': PT.HX.cancel(pdir, rec['run'])}
+
+    @router.get('/projects/{project}/worktrees')
+    def project_worktrees(project: str):
+        WT = _load_worktree()
+        if WT is None:
+            raise HTTPException(404, 'worktree.unsupported')
+        pid = _pid(project)
+        with lock:
+            fd = open_data()
+            try:
+                pfd = _open_project(fd, pid)
+                try:
+                    _, doc = read_doc(pfd)
+                finally:
+                    os.close(pfd)
+            finally:
+                os.close(fd)
+        try:
+            data = WT.project_worktrees(base.parent, pid, doc)
+        except WT.WorktreeError as e:
+            raise HTTPException(409, 'worktree.listFailed: ' + str(e)[:200]) from None
+        enabled = ((doc.get('security') or {}).get('worktrees', 'on') != 'off')
+        return {'project': pid, 'enabled': enabled, **data}
+
+    @router.post('/projects/{project}/threads/{key}/worktree/remove')
+    def remove_thread_worktree(project: str, key: str):
+        WT = _load_worktree()
+        if WT is None:
+            raise HTTPException(404, 'worktree.unsupported')
+        pid = _pid(project)
+        if not re.fullmatch(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$', key):
+            raise HTTPException(422, 'worktree.invalidThread')
+        active_states = ('queued', 'starting', 'running', 'waiting_approval')
+        with lock:
+            fd = open_data()
+            try:
+                pfd = _open_project(fd, pid)
+                try:
+                    cur, doc = read_doc(pfd)
+                    rec = (doc.get('threads') or {}).get(key)
+                    wt = rec.get('worktree') if isinstance(rec, dict) else None
+                    if not isinstance(wt, dict) or not wt.get('path'):
+                        raise HTTPException(404, 'worktree.none')
+                    if rec.get('status') in ('creating', 'active') or rec.get('run_state') in active_states:
+                        raise HTTPException(409, 'worktree.running')
+                    if rec.get('run') and HX is not None:
+                        run = HX.load_run(base / pid, rec['run'])
+                        if run and run.get('state') in active_states:
+                            raise HTTPException(409, 'worktree.running')
+                    try:
+                        WT.remove(wt, root=base.parent)
+                    except WT.WorktreeError as e:
+                        raise HTTPException(409, 'worktree.removeFailed: ' + str(e)[:200]) from None
+                    rec.pop('worktree', None)
+                    rec['worktree_removed'] = {'branch': wt.get('branch'),
+                                               'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
+                    _write(pfd, 'project.json', json.dumps(doc, ensure_ascii=False, indent=2), cur['sha256'])
+                    return {'removed': True, 'thread': key, 'branch': wt.get('branch'), 'path': wt.get('path')}
+                finally:
+                    os.close(pfd)
+            finally:
+                os.close(fd)
 
     @router.get('/runner')
     def runner_status():

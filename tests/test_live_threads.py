@@ -352,6 +352,84 @@ class Worktrees(unittest.TestCase):
     def test_not_a_repository(self):
         self.assertIsNone(WT.create(Path(tempfile.mkdtemp()), self.root, 'demo', 'thread-cccccccc'))
 
+    def test_status_dirty_ahead_and_root_checked_remove(self):
+        wt = WT.create(self.repo / 'app', self.root, 'demo', 'thread-dddddddd', 'Status check')
+        st0 = WT.status(wt)
+        self.assertEqual(st0, {'exists': True, 'dirty': False, 'dirty_files': 0, 'commits_ahead': 0})
+        (Path(wt['path']) / 'draft.txt').write_text('wip\n', encoding='utf-8')
+        st1 = WT.status(wt)
+        self.assertEqual((st1['dirty'], st1['dirty_files'], st1['commits_ahead']), (True, 1, 0))
+        subprocess.run(['git', '-C', wt['path'], 'add', 'draft.txt'], check=True, capture_output=True)
+        subprocess.run(['git', '-C', wt['path'], '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'wip'], check=True, capture_output=True)
+        st2 = WT.status(wt)
+        self.assertEqual((st2['dirty'], st2['dirty_files'], st2['commits_ahead']), (False, 0, 1))
+        # Outside managed root: strictly refused
+        outside = Path(tempfile.mkdtemp())
+        with self.assertRaises(WT.WorktreeError):
+            WT.remove({'repo': str(self.repo), 'path': str(outside), 'branch': 'threads/evil'}, root=self.root)
+        self.assertTrue(outside.is_dir())
+        # project_worktrees includes enriched status + orphan folders
+        orphan = self.root / 'worktrees' / 'demo' / 'thread-orphan01'
+        orphan.mkdir(parents=True)
+        doc = {'id': 'demo', 'threads': {'thread-dddddddd': {'title': 'Status check', 'harness': 'codex', 'status': 'idle', 'worktree': wt}}}
+        listed = WT.project_worktrees(self.root, 'demo', doc)
+        self.assertEqual(len(listed['worktrees']), 1)
+        self.assertEqual(listed['worktrees'][0]['commits_ahead'], 1)
+        self.assertEqual(listed['worktrees'][0]['harness'], 'codex')
+        self.assertEqual([o['thread'] for o in listed['orphans']], ['thread-orphan01'])
+        # Clean removal works with managed root and prunes missing folder cleanly
+        WT.remove(wt, root=self.root)
+        self.assertFalse(Path(wt['path']).exists())
+        self.assertFalse(WT.status(wt)['exists'])
+        WT.remove(wt, root=self.root)  # idempotent prune when already removed
+
+    def test_worktree_api_list_and_remove_endpoints(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from dashboard.plugin_api import make_router, project_sessions
+        projects_dir = self.root / 'projects'
+        pdir = projects_dir / 'demo'
+        pdir.mkdir(parents=True)
+        wt = WT.create(self.repo / 'app', self.root, 'demo', 'thread-eeeeeeee', 'API test')
+        doc = {'id': 'demo', 'name': 'Demo', 'version': '0.10.15', 'threads': {
+            'thread-eeeeeeee': {
+                'title': 'API test', 'harness': 'antigravity', 'bot': 'alice',
+                'status': 'active', 'run_state': 'running', 'cwd': wt['cwd'], 'worktree': wt,
+                'harness_session': {'harness': 'antigravity', 'session_id': 'conv-xyz123'},
+            },
+        }}
+        (pdir / 'project.json').write_text(json.dumps(doc), encoding='utf-8')
+        # project_sessions exposes harness_session.session_id when top-level session_id is absent
+        sess = project_sessions(doc)
+        self.assertEqual(sess[0]['session_id'], 'conv-xyz123')
+        app = FastAPI()
+        app.include_router(make_router(projects_dir))
+        c = TestClient(app)
+        res = c.get('/projects/demo/worktrees')
+        self.assertEqual(res.status_code, 200, res.text)
+        body = res.json()
+        self.assertTrue(body['enabled'])
+        self.assertEqual(body['worktrees'][0]['branch'], wt['branch'])
+        self.assertEqual(body['worktrees'][0]['harness'], 'antigravity')
+        # Active thread: refused with 409 worktree.running
+        r_busy = c.post('/projects/demo/threads/thread-eeeeeeee/worktree/remove')
+        self.assertEqual(r_busy.status_code, 409)
+        self.assertEqual(r_busy.json()['detail'], 'worktree.running')
+        self.assertTrue(Path(wt['path']).exists())
+        # Settle thread to idle -> removal succeeds, clears worktree, keeps cwd intact
+        doc['threads']['thread-eeeeeeee'].update(status='idle', run_state='completed')
+        (pdir / 'project.json').write_text(json.dumps(doc), encoding='utf-8')
+        r_ok = c.post('/projects/demo/threads/thread-eeeeeeee/worktree/remove')
+        self.assertEqual(r_ok.status_code, 200, r_ok.text)
+        self.assertEqual(r_ok.json()['branch'], wt['branch'])
+        self.assertFalse(Path(wt['path']).exists())
+        after = json.loads((pdir / 'project.json').read_text(encoding='utf-8'))['threads']['thread-eeeeeeee']
+        self.assertNotIn('worktree', after)
+        self.assertEqual(after['cwd'], wt['cwd'])
+        self.assertEqual(after['worktree_removed']['branch'], wt['branch'])
+        # Second removal returns 404 worktree.none
+        self.assertEqual(c.post('/projects/demo/threads/thread-eeeeeeee/worktree/remove').status_code, 404)
+
 
 if __name__ == '__main__':
     unittest.main()
