@@ -16,7 +16,7 @@ const KICK_DEBOUNCE_MS = 1000, KICK_RETRY_MS = [6000, 15000, 40000];
 // While an external thread starts or runs, project.json is reread this often (the supervisor writes the
 // run, its end and the result there; the Desktop used to see them only at its next own write).
 export const EXTERNAL_POLL_MS = 3000;
-export const VERSION = '0.10.18';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.10.19';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -68,7 +68,10 @@ export function preferredHarness(conf, project) { return projectEngine(project);
 // lives in harness_session and its turns are run by the supervisor (scripts/project-retour.py).
 export const isExternal = rec => !!rec && typeof rec.harness === 'string' && rec.harness !== NATIVE_HARNESS;
 // Seul moteur dont la reprise avec un autre modèle est vérifiée (même conversation, même historique).
-export const externalModelEditable = rec => isExternal(rec) && rec.harness === 'antigravity' && rec.transport !== 'acp' && !!rec.harness_session?.session_id;
+export const externalModelEditable = rec => isExternal(rec) && rec.transport !== 'acp' && (
+  (rec.harness === 'antigravity' && !!rec.harness_session?.session_id)
+  || (!rec.harness_session?.session_id && !['creating', 'active'].includes(rec.status))
+);
 const ENGINE_LABELS = {'hermes-native': 'Hermes', 'claude-code': 'Claude Code', codex: 'Codex', antigravity: 'Antigravity'};
 export const engineLabel = id => ENGINE_LABELS[id] || String(id || '');
 // Conversation names follow the thread's own engine, even after a project changes engines.
@@ -7905,6 +7908,15 @@ function DeleteProjectDialog({ctx, p, name, onClose, onDeleted}) {
 export const isOldBackend404 = e => (e?.status === 404 || /\b404\b/.test(String(e?.message || e))) && /Not Found/i.test(String(e?.message || e)) && !/harness/i.test(String(e?.message || e));
 // Suggestions only. Never infer account access or replace a catalog returned by the engine.
 const CLAUDE_SUGGESTIONS = [
+  {id: 'opus', label: 'Opus (latest alias)'},
+  {id: 'sonnet', label: 'Sonnet (latest alias)'},
+  {id: 'haiku', label: 'Haiku (latest alias)'},
+  {id: 'opusplan', label: 'OpusPlan (Opus plan + Sonnet code)'},
+  {id: 'fable', label: 'Fable (latest alias)'},
+  {id: 'opus[1m]', label: 'Opus 1M context'},
+  {id: 'sonnet[1m]', label: 'Sonnet 1M context'},
+  {id: 'claude-opus-5-6', label: 'Claude Opus 5.6'},
+  {id: 'claude-sonnet-5-6', label: 'Claude Sonnet 5.6'},
   {id: 'claude-opus-5-5', label: 'Claude Opus 5.5'},
   {id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5'},
   {id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5'},
@@ -10961,11 +10973,56 @@ export function DetectedEngines({ctx, onEnabled}) {
 
 const engineConfHost = store => { const v = store.get().doc?.harnesses?.claude_binding; return typeof v === 'string' && /^[a-f0-9]{64}$/.test(v) ? v : ''; };
 // Harnesses — moteurs, défaut global, détection, connexion, capacités, options propres.
-function EngineCard({e, conf, st, store}) {
+function EngineCardModel({ctx, e, value, disabled, onSave}) {
+  const [cat, setCat] = useState(null);
+  const [custom, setCustom] = useState(false);
+  const [draft, setDraft] = useState(null);
+  const [bad, setBad] = useState(false);
+  const load = refresh => {
+    if (!e.implemented || !ctx?.rest) return;
+    Promise.resolve(ctx.rest('/harnesses/' + e.id + '/models' + (refresh ? '?refresh=true' : '')))
+      .then(r => setCat(r && typeof r === 'object' ? r : {source: 'none', models: []}))
+      .catch(() => setCat({source: 'none', models: []}));
+  };
+  useEffect(() => { setCat(null); setCustom(false); setDraft(null); setBad(false); load(false); }, [e.id, e.implemented]);
+  const catalog = Array.isArray(cat?.models) ? cat.models.filter(m => m && ENGINE_MODEL_RE.test(String(m.id))) : [];
+  const models = catalog.length ? catalog : (e.id === 'claude-code' ? CLAUDE_SUGGESTIONS : []);
+  const known = models.find(m => m.id === value);
+  const showTyped = custom || (!!value && !known && (cat !== null || e.id !== 'claude-code'));
+  const commitTyped = () => {
+    if (draft === null) return;
+    const v = draft.trim();
+    if (v && !ENGINE_MODEL_RE.test(v)) { setBad(true); return; }
+    setBad(false);
+    if (v !== (value || '')) onSave(v || undefined);
+    setDraft(null);
+  };
+  return jsxs('div', {style: {display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-end'}, children: [
+    jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 4}, children: [
+      jsx(Choice, {'aria-label': t('ps.h.model') + ' — ' + e.label, 'data-testid': 'ps-engine-model-select-' + e.id,
+        disabled, value: showTyped ? '__custom__' : (value || ''), style: {maxWidth: 240},
+        onChange: ev => {
+          const v = ev.target.value;
+          setBad(false); setDraft(null);
+          if (v === '__custom__') { setCustom(true); }
+          else { setCustom(false); onSave(v || undefined); }
+        },
+        children: [
+          jsx('option', {value: '', children: t('pe.model.cliDefault')}, ''),
+          ...models.map(m => jsx('option', {value: m.id, children: (m.label && m.label !== m.id ? m.label + ' · ' + m.id : m.id) + (m.default ? ' ' + t('pe.model.isDefault') : '')}, m.id)),
+          jsx('option', {value: '__custom__', children: t('pe.model.other')}, '__custom__')
+        ]}),
+      e.implemented ? jsx(Ghost, {icon: 'refresh', label: t('pe.model.refresh'), 'data-testid': 'ps-engine-model-refresh-' + e.id, disabled, onClick: () => load(true)}) : null
+    ]}),
+    showTyped ? jsx(Field, {'aria-label': t('pe.model.typed') + ' — ' + e.label, 'data-testid': 'ps-engine-model-typed-' + e.id, maxLength: 120, disabled,
+      placeholder: t('pe.model.typedHint'), value: draft ?? (value || ''), onChange: ev => { setBad(false); setDraft(ev.target.value); }, onBlur: commitTyped, style: {maxWidth: 240}}) : null,
+    bad ? jsx('span', {role: 'alert', style: {...S.small, color: 'var(--ui-red)'}, children: t('pe.err.badModel')}) : null
+  ]});
+}
+function EngineCard({ctx, e, conf, st, store}) {
   const enabled = conf.enabled.includes(e.id);
   const engineConf = conf.engines[e.id] && typeof conf.engines[e.id] === 'object' ? conf.engines[e.id] : {};
   const save = f => store.save(f).catch(() => {});
-  const [model, setModel] = useState(null);
   const installed = e.installed === true ? t('ps.h.installed', {version: e.version || t('ps.h.versionUnknown')}) : e.installed === false ? t('ps.h.notInstalled') : e.probed ? t('ps.h.notDetected') : t('ps.h.notProbed');
   const set = (k, v) => save(d => setPath(d, ['harnesses', 'engines', e.id, k], v));
   return jsxs('section', {'data-testid': 'ps-engine-' + e.id, 'aria-label': e.label, style: {border: '1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary))', borderRadius: 8, padding: '10px 12px', margin: '8px 0', display: 'flex', flexDirection: 'column', gap: 6}, children: [
@@ -10992,9 +11049,8 @@ function EngineCard({e, conf, st, store}) {
     e.native ? jsx(Note, {children: t('ps.h.nativeNote')}) : enabled ? jsxs('div', {style: {display: 'flex', flexDirection: 'column', gap: 0}, children: [
       e.id === 'claude-code' ? null : jsx(Row, {title: t('ps.h.authMode'), description: t('ps.h.authModeHint'), action: jsx(Segmented, {label: t('ps.h.authMode'), value: engineConf.auth_mode || 'subscription', disabled: !st.meta,
         onChange: v => set('auth_mode', v === 'subscription' ? undefined : v), options: [{id: 'subscription', label: t('ps.h.subscription')}, {id: 'api', label: t('ps.h.api')}]})}),
-      jsx(Row, {title: t('ps.h.model'), description: t('ps.h.modelHint'), action: jsx(Field, {'aria-label': t('ps.h.model') + ' — ' + e.label, maxLength: 120, disabled: !st.meta, placeholder: t('ps.default'),
-        value: model ?? (engineConf.model || ''), onChange: ev => setModel(ev.target.value), onBlur: () => { if (model !== null && model.trim() !== (engineConf.model || '')) set('model', model.trim()); setModel(null); }})}),
-      // Plafond propre à ce moteur, à la place du plafond global (projet et agent s'appliquent toujours).
+      jsx(Row, {testid: 'ps-engine-model-' + e.id, title: t('ps.h.model'), description: t('ps.h.modelHint'), action: jsx(EngineCardModel, {ctx, e, value: engineConf.model || '', disabled: !st.meta, onSave: v => set('model', v)})}),
+      // Plafond propre a ce moteur, a la place du plafond global (projet et agent s'appliquent toujours).
       jsx(Row, {testid: 'ps-engine-permission-' + e.id, title: t('ps.h.enginePerm'), description: t('ps.h.enginePermHint') + (MESSAGES.fr['ps.h.enginePermFull.' + e.id] ? ' ' + t('ps.h.enginePermFull.' + e.id) : ''), action: jsx(Segmented, {label: t('ps.h.enginePerm') + ' — ' + e.label,
         value: PERMISSIONS.includes(engineConf.permission) ? engineConf.permission : '', disabled: !st.meta, onChange: v => set('permission', v || undefined),
         options: [{id: '', label: t('ps.h.enginePermGlobal')}, ...PERMISSIONS.map(id => ({id, label: t('ps.perm.' + id)}))]})}),
@@ -11084,7 +11140,7 @@ function PSHarnesses({ctx}) {
     jsxs('div', {style: {display: 'flex', alignItems: 'center', gap: 8, marginTop: 10}, children: [
       jsx(Heading, {children: t('ps.h.engines')}), jsx('span', {style: {flex: 1}}),
       reg.missing ? null : jsx(Ghost, {icon: 'refresh', disabled: probing, onClick: redetect, children: probing ? t('ps.h.testing') : t('ps.h.test')})]}),
-    ...reg.engines.map(e => jsx(EngineCard, {e, conf, st, store}, e.id)),
+    ...reg.engines.map(e => jsx(EngineCard, {ctx, e, conf, st, store}, e.id)),
     jsx(Heading, {children: t('ps.sec.engines')}),
     jsx('div', {'data-testid': 'ps-security-banner', role: 'note', style: {padding: '8px 10px', borderRadius: 6, background: 'var(--ui-bg-tertiary, var(--ui-control-active-background))', ...S.small, color: 'var(--ui-text-secondary)'}, children: t('ps.sec.banner')}),
     jsx(Row, {testid: 'ps-permission', title: t('ps.sec.permission'), description: t('ps.sec.permissionHint'), action: jsx(Segmented, {label: t('ps.sec.permission'), value: conf.permission, disabled: !st.meta,

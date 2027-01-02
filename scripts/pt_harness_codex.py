@@ -17,6 +17,7 @@ never used (`codex exec` does not ask anyway: what the sandbox refuses fails, no
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import re
 import shutil
 import sys
@@ -24,21 +25,80 @@ import sys
 H = sys.modules.get('pt_harness')
 if H is None:
     import importlib.util as _ilu
-    from pathlib import Path as _P
-    _spec = _ilu.spec_from_file_location('pt_harness', _P(__file__).resolve().parent / 'pt_harness.py')
+    _spec = _ilu.spec_from_file_location('pt_harness', Path(__file__).resolve().parent / 'pt_harness.py')
     H = _ilu.module_from_spec(_spec)
     sys.modules['pt_harness'] = H
     _spec.loader.exec_module(H)
 
 THREAD_ID = re.compile(r'^[0-9A-Za-z][0-9A-Za-z-]{7,63}$')
+MODELS_CACHE_MAX = 5 * 1024 * 1024
+
+
+def _extract_json(text: str):
+    """Parse JSON even when a CLI prints warning lines before/after the payload."""
+    s = (text or '').strip()
+    if not s:
+        return None
+    try:
+        return json.loads(s)
+    except ValueError:
+        pass
+    starts = [(s.find(ch), ch, end) for ch, end in (('{', '}'), ('[', ']')) if s.find(ch) >= 0]
+    for start, _, end in sorted(starts):
+        stop = s.rfind(end)
+        if stop > start:
+            try:
+                return json.loads(s[start:stop + 1])
+            except ValueError:
+                continue
+    return None
+
+
+def _read_models_cache(env: dict):
+    """Read-only lookup of Codex's live account catalog ($CODEX_HOME/models_cache.json). Never reads auth.json."""
+    try:
+        home = Path(env.get('HOME') or Path.home())
+        codex_home = Path(env.get('CODEX_HOME')) if env.get('CODEX_HOME') else home / '.codex'
+        cache = codex_home / 'models_cache.json'
+        if not cache.is_file() or cache.is_symlink() or cache.stat().st_size > MODELS_CACHE_MAX:
+            return None
+        return _extract_json(cache.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+
+
+def _format_codex_error(raw, limit: int = 600) -> str:
+    """Turn Codex JSON error envelopes into a readable single-line message."""
+    obj = raw if isinstance(raw, dict) else None
+    if obj is None and isinstance(raw, str):
+        s = raw.strip()
+        if s.startswith('{'):
+            parsed = _extract_json(s)
+            if isinstance(parsed, dict):
+                obj = parsed
+        if obj is None:
+            return H.redact(raw, limit)
+    if isinstance(obj, dict):
+        inner = obj.get('error') if isinstance(obj.get('error'), dict) else obj
+        msg = inner.get('message') if isinstance(inner.get('message'), str) else ''
+        code = inner.get('code') if isinstance(inner.get('code'), str) else ''
+        sub = inner.get('subreason') if isinstance(inner.get('subreason'), str) else ''
+        detail = sub or code
+        if msg:
+            text = f'{msg} ({detail})' if detail else msg
+            return H.redact(text, limit)
+        if isinstance(obj.get('message'), str):
+            return H.redact(obj['message'], limit)
+        return H.redact(json.dumps(obj, ensure_ascii=False), limit)
+    return H.redact(str(raw or ''), limit)
 
 
 def parse_codex_catalog(data) -> list:
     """Models from Codex's JSON catalog, whatever the exact envelope ({models:[…]} or […]) and key case."""
     items = data.get('models') if isinstance(data, dict) else data
-    out = []
-    for m in (items if isinstance(items, list) else [])[:200]:
-        if not isinstance(m, dict) or m.get('hidden') is True or m.get('visibility') in ('hide', 'hidden'):
+    rows = []
+    for idx, m in enumerate((items if isinstance(items, list) else [])[:200]):
+        if not isinstance(m, dict) or m.get('hidden') is True or m.get('visibility') in ('hide', 'hidden', 'none'):
             continue
         mid = next((m[k] for k in ('slug', 'id', 'model') if isinstance(m.get(k), str) and H.MODEL_RE.match(m[k])), None)
         if not mid:
@@ -52,9 +112,12 @@ def parse_codex_catalog(data) -> list:
         dflt = next((m[k] for k in ('default_reasoning_level', 'defaultReasoningEffort', 'default_reasoning_effort')
                      if isinstance(m.get(k), str) and H.EFFORT_RE.match(m[k])), None)
         label = next((m[k] for k in ('display_name', 'displayName') if isinstance(m.get(k), str)), mid)
-        out.append({'id': mid, 'label': label[:80], 'efforts': levels or None, 'default_effort': dflt,
-                    'default': bool(m.get('isDefault') or m.get('is_default'))})
-    return out
+        prio = m.get('priority')
+        sort_prio = prio if isinstance(prio, (int, float)) and not isinstance(prio, bool) else 9999
+        rows.append((sort_prio, idx, {'id': mid, 'label': label[:80], 'efforts': levels or None, 'default_effort': dflt,
+                                      'default': bool(m.get('isDefault') or m.get('is_default'))}))
+    rows.sort(key=lambda x: (x[0], x[1]))
+    return [entry for _, _, entry in rows]
 
 
 class Codex(H.Adapter):
@@ -152,23 +215,35 @@ class Codex(H.Adapter):
         return m
 
     def list_models(self):
-        """Codex's own catalog: `codex debug models` prints it as JSON (id, display name, the reasoning
-        levels each model supports and its default). Read as given, nothing kept in the plugin."""
+        """Codex's own catalog: merges live $CODEX_HOME/models_cache.json (priority) with `codex debug models`."""
         out = {'source': 'none', 'command': 'codex debug models', 'models': [], 'efforts': None, 'effort_flag': True}
+        env = self.env()
+        cache_models = parse_codex_catalog(_read_models_cache(env))
+        cli_models = []
+        cli_err = None
         b = self.binary()
-        if not b:
-            return out
-        code, txt, err = H._run([b, 'debug', 'models'], self.env(), 20)
-        if code != 0:
-            out['error'] = H.redact((err or txt or 'exit %s' % code).strip(), 200)
-            return out
-        try:
-            data = json.loads(txt)
-        except ValueError:
-            out['error'] = 'unreadable catalog'
-            return out
-        out['models'] = parse_codex_catalog(data)
-        out['source'] = 'cli' if out['models'] else 'none'
+        if b:
+            code, txt, err = H._run([b, 'debug', 'models'], env, 20)
+            if code != 0:
+                cli_err = H.redact((err or txt or 'exit %s' % code).strip(), 200)
+            else:
+                data = _extract_json(txt)
+                if data is None:
+                    cli_err = 'unreadable catalog'
+                else:
+                    cli_models = parse_codex_catalog(data)
+        merged = []
+        seen = set()
+        for entry in cache_models + cli_models:
+            if entry['id'] not in seen:
+                seen.add(entry['id'])
+                merged.append(entry)
+        if cache_models:
+            out['command'] = 'codex debug models + models_cache.json'
+        out['models'] = merged
+        out['source'] = 'cli' if merged else 'none'
+        if not merged and cli_err:
+            out['error'] = cli_err
         return out
 
     def command(self, manifest, *, session_id, resume, permission, model=None, effort=None, **_):
@@ -209,16 +284,16 @@ class Codex(H.Adapter):
                 else:
                     out.append(('tool.completed', {'id': str(item.get('id') or '')[:80], 'error': item.get('status') == 'failed'}))
             elif t == 'item.completed' and it == 'error':
-                out.append(('error', {'message': H.redact(item.get('message') or '', 600)}))
+                out.append(('error', {'message': _format_codex_error(item.get('message') or '', 600)}))
         elif t == 'turn.completed':
             u = line.get('usage') or {}
             out.append(('usage', {'input_tokens': u.get('input_tokens'), 'output_tokens': u.get('output_tokens')}))
             out.append(('turn.completed', {'subtype': 'success', 'is_error': False, 'result': ''}))
         elif t == 'turn.failed':
             err = line.get('error') or {}
-            out.append(('turn.completed', {'subtype': 'error', 'is_error': True, 'result': H.redact(err.get('message') or '', H.TEXT_MAX)}))
+            out.append(('turn.completed', {'subtype': 'error', 'is_error': True, 'result': _format_codex_error(err, H.TEXT_MAX)}))
         elif t == 'error':
-            out.append(('error', {'message': H.redact(line.get('message') or '', 600)}))
+            out.append(('error', {'message': _format_codex_error(line.get('message') or '', 600)}))
         return out
 
     def final_state(self, run):
@@ -231,7 +306,8 @@ class Codex(H.Adapter):
         text = ' '.join(filter(None, [(done or {}).get('result'), run.get('last_error'), run.get('stderr_tail')]))
         # Codex can authenticate successfully and still reject a configured
         # model. Keep that distinct from an expired login or a CLI crash.
-        if re.search(r'"(?:code|subreason)"\s*:\s*"(?:model_not_found|model_not_in_accessible_catalog)"', text):
+        if (re.search(r'"(?:code|subreason)"\s*:\s*"(?:model_not_found|model_not_in_accessible_catalog)"', text)
+                or re.search(r'\b(?:model_not_found|model_not_in_accessible_catalog)\b|not supported when using Codex', text, re.I)):
             return 'failed', 'model_not_found'
         if self.AUTH_TEXT.search(text):
             return 'blocked_auth', 'auth'

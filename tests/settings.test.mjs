@@ -31,7 +31,7 @@ const REGISTRY={contract:1,updated_at:'2026-12-13T20:00:00Z',implemented:['claud
   'claude-code':{installed:true,version:'2.1.0',auth:{state:'ok',method:'claude.ai',mode:'subscription'},capabilities:{'run.headless':true,'session.resume':true,'turn.cancel':'signal','models.list':false,'network.restrict':'unknown'},unknowns:['usage.quota'],probed_at:'2026-12-13T20:00:00Z'},
   codex:{installed:false,auth:{state:'unknown',login:'codex login'},capabilities:{}}}};
 
-function backend({settings={}, sha='s0', harnesses=REGISTRY, conflictOnce=false, updates=null}={}){
+function backend({settings={}, sha='s0', harnesses=REGISTRY, conflictOnce=false, updates=null, models={}}={}){
   const calls=[];let doc=JSON.parse(JSON.stringify(settings)), rev=sha, n=0, clash=conflictOnce, inbox=false, skill=new Set();
   const meta=()=>({settings:JSON.parse(JSON.stringify(doc)),sha256:rev,exists:true,valid:true,schema_version:doc.schema_version||1,latest_schema:2,backups:{v1:true,previous:false}});
   const store={};
@@ -48,6 +48,8 @@ function backend({settings={}, sha='s0', harnesses=REGISTRY, conflictOnce=false,
       if(path==='/settings/export')return {plugin:'hermes-projects',settings:{nested:{password:'[redacted]'}}};
       if(path==='/harnesses'){if(!harnesses){const e=Error('404 Not Found');e.status=404;throw e;}return harnesses;}
       if(path==='/harnesses/probe')return harnesses;
+      const hm=path.match(/^\/harnesses\/([a-z-]+)\/models/);
+      if(hm)return models[hm[1]]||{source:'none',models:[],efforts:null,effort_flag:false};
       if(path.startsWith('/bots/skill?'))return {skill:'project-threads-mandate',available:true,profiles:['default','ops','scout'].map(x=>({profile:x,available:true,installed:skill.has(x)}))};
       if(path==='/bots/skill'){if(o.body.enabled)skill.add(o.body.profile);else skill.delete(o.body.profile);return {profile:o.body.profile,available:true,installed:skill.has(o.body.profile)};}
       if(path==='/inbox/enabled'){inbox=!!o.body.enabled;return {enabled:inbox,source:'file'};}
@@ -998,7 +1000,7 @@ test('engine model and reasoning: catalog from the engine, typed id validated, s
   fireEvent.click(v.getAllByRole('radio').find(r=>r.value==='claude-code'));
   await waitFor(()=>assert.match(v.getByTestId('pe-model-source').textContent,/Suggested Claude/));
   const claudeSelect = v.getByTestId('pe-model-select');
-  assert.deepEqual(optVals(claudeSelect), ['', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2', '__custom__']);
+  assert.deepEqual(optVals(claudeSelect), ['', 'opus', 'sonnet', 'haiku', 'opusplan', 'fable', 'opus[1m]', 'sonnet[1m]', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2', '__custom__']);
   assert.equal(claudeSelect.value, '');
   fireEvent.change(claudeSelect,{target:{value:'claude-opus-5-5'}});
   fireEvent.change(v.getByTestId('pe-effort-select'),{target:{value:'beta'}});
@@ -1270,3 +1272,35 @@ test('Harnesses: Antigravity and Codex expose an opt-in ACP transport toggle (de
   }
   v.unmount();
 });
+
+test('Harnesses: EngineCard model selector loads engine catalog/suggestions and saves on change', async () => {
+  const reg = {contract: 1, updated_at: '2026-12-13T20:00:00Z', implemented: ['claude-code', 'codex', 'hermes-native'], load_errors: {}, engines: {
+    'claude-code': {installed: true, version: '2.1.0', auth: {state: 'ok'}, capabilities: {}, probed_at: '2026-12-13T20:00:00Z'},
+    codex: {installed: true, version: '0.169.0', auth: {state: 'ok'}, capabilities: {}, probed_at: '2026-12-13T20:00:00Z'},
+  }};
+  const b = backend({
+    settings: {harnesses: {enabled: ['hermes-native', 'claude-code', 'codex']}},
+    harnesses: reg,
+    models: {
+      codex: {source: 'cli', command: 'codex debug models + models_cache.json', models: [{id: 'gpt-6.1-sol', label: 'GPT-6.1 Sol', default: true}, {id: 'gpt-6-sol', label: 'GPT-6 Sol'}]},
+      'claude-code': {source: 'none', models: []},
+    },
+  });
+  const v = render(React.createElement(mod.SettingsPage, {ctx: b.ctx, page: 'harnesses'}));
+  const codexSel = await waitFor(() => {
+    const s = v.getByTestId('ps-engine-model-select-codex');
+    assert.ok(s.querySelector('option[value="gpt-6.1-sol"]'));
+    return s;
+  });
+  fireEvent.change(codexSel, {target: {value: 'gpt-6-sol'}});
+  await waitFor(() => assert.equal(b.doc().harnesses.engines.codex.model, 'gpt-6-sol'));
+  const claudeSel = await waitFor(() => {
+    const s = v.getByTestId('ps-engine-model-select-claude-code');
+    assert.ok(s.querySelector('option[value="opusplan"]'));
+    return s;
+  });
+  fireEvent.change(claudeSel, {target: {value: 'opusplan'}});
+  await waitFor(() => assert.equal(b.doc().harnesses.engines['claude-code'].model, 'opusplan'));
+  v.unmount();
+});
+

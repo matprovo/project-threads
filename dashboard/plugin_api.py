@@ -1711,7 +1711,10 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
         if harness not in HX.KNOWN or harness == HX.NATIVE:
             raise HTTPException(422, 'harness.unknown')
         hit = models_cache.get(harness)
-        if hit and not refresh and time.time() - hit[0] < 600:
+        if refresh:
+            models_cache.pop(harness, None)
+            hit = None
+        if hit and time.time() - hit[0] < 600:
             return hit[1]
         try:
             raw = json.loads((base.parent / SETTINGS_FILE).read_text(encoding='utf-8'))
@@ -1722,7 +1725,8 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
         except HX.HarnessError as e:
             out = {'source': 'none', 'command': None, 'models': [], 'efforts': None, 'effort_flag': False, 'error': str(e)[:200]}
         out['harness'] = harness
-        models_cache[harness] = (time.time(), out)
+        if out.get('models') and not out.get('error'):
+            models_cache[harness] = (time.time(), out)
         return out
 
     @router.post('/harnesses/check-binary')

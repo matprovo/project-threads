@@ -74,6 +74,63 @@ class Catalogs(unittest.TestCase):
         self.assertNotIn('high', argv, 'no effort flag for agy')
         self.assertEqual(H.project_engine_options({'defaults': {'harness_options': {'codex': {'model': 'bad id!', 'effort': 'high'}}}}, 'codex'), {'effort': 'high'})
 
+    def test_codex_merges_live_cache_priority_and_formats_errors(self):
+        codex_home = self.tmp / 'codex-home'
+        codex_home.mkdir()
+        (codex_home / 'models_cache.json').write_text(json.dumps({'models': [
+            {'slug': 'live-low-prio', 'display_name': 'Live Second', 'priority': 5, 'visibility': 'list', 'supported_reasoning_levels': [{'effort': 'low'}]},
+            {'slug': 'live-top', 'display_name': 'Live Top', 'priority': 1, 'visibility': 'list', 'supported_reasoning_levels': [{'effort': 'high'}]},
+            {'slug': 'live-none', 'visibility': 'none'},
+            {'slug': 'synthetic-a', 'display_name': 'Live Override A', 'priority': 2, 'visibility': 'list', 'supported_reasoning_levels': [{'effort': 'medium'}]},
+        ]}), encoding='utf-8')
+        # Also verify leading warning lines before JSON in `codex debug models`
+        wrapper = self.tmp / 'codex-warn.py'
+        wrapper.write_text(
+            '#!/usr/bin/env python3\nimport json, sys\n'
+            'if sys.argv[1:3] == ["debug", "models"]:\n'
+            '    print("warning: cache stale")\n'
+            '    print(json.dumps({"models": [{"slug": "synthetic-a", "display_name": "CLI A"}, {"slug": "cli-only", "display_name": "CLI Only"}]}))\n'
+            '    sys.exit(0)\n'
+            'sys.exit(0)\n',
+            encoding='utf-8',
+        )
+        wrapper.chmod(0o755)
+        r = X.Codex({'binary': str(wrapper)}, {**self.env, 'CODEX_HOME': str(codex_home)}).list_models()
+        self.assertEqual(r['source'], 'cli')
+        self.assertIn('codex debug models', r['command'])
+        self.assertEqual([m['id'] for m in r['models']], ['live-top', 'synthetic-a', 'live-low-prio', 'cli-only'])
+        self.assertEqual(r['models'][1]['label'], 'Live Override A', 'live cache entry wins over bundled CLI entry')
+
+        # Error formatting turns raw JSON envelopes into readable text, still classified as model_not_found
+        raw = json.dumps({'type': 'error', 'status': 400, 'error': {
+            'type': 'invalid_request_error',
+            'message': "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account.",
+            'code': 'model_not_found',
+            'subreason': 'model_not_in_accessible_catalog',
+        }})
+        evs = X.Codex.normalize({'type': 'error', 'message': raw})
+        self.assertEqual(evs[0][0], 'error')
+        self.assertNotIn('{"type"', evs[0][1]['message'])
+        self.assertIn('model_not_in_accessible_catalog', evs[0][1]['message'])
+        self.assertEqual(X.Codex().final_state({'exit_code': 1, 'result': {'is_error': True, 'result': evs[0][1]['message']}}), ('failed', 'model_not_found'))
+
+    def test_agy_models_parser_handles_ansi_markers_json_and_uppercase(self):
+        noisy = (
+            '\x1b[1mAvailable models for your account:\x1b[0m\n'
+            '-----------------------------------\n'
+            'ID                 NAME\n'
+            '* gemini-4-neon-high   Gemini 4 Neon High (default)\n'
+            '• Gemini-Pro-Custom: Custom Pro\n'
+            '▸ gemini-4-neon-high   Duplicate ignored\n'
+            'claude-opus-5-5\n'
+        )
+        parsed = A.parse_agy_models(noisy)
+        self.assertEqual([m['id'] for m in parsed], ['gemini-4-neon-high', 'Gemini-Pro-Custom', 'claude-opus-5-5'])
+        self.assertTrue(parsed[0].get('default'))
+        as_json = A.parse_agy_models(json.dumps({'models': [{'slug': 'agy-json-1', 'display_name': 'JSON One', 'isDefault': True}, 'agy-json-2']}))
+        self.assertEqual([m['id'] for m in as_json], ['agy-json-1', 'agy-json-2'])
+        self.assertTrue(as_json[0].get('default'))
+
 
 class PerThread(TE.External):
     """New threads take the project's model and level; a later change touches no existing thread."""

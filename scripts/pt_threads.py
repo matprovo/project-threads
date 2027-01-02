@@ -275,6 +275,7 @@ def print_events_to_live(run: dict, raw_events: list[dict]) -> list[dict]:
         out.append({'seq': 0, 'at': run.get('started_at') or '', 'kind': 'user.message',
                     'data': {'text': run['user_text'], 'from': run.get('sender') or 'coordinator'}})
     emitted_text = False
+    emitted_errors = set()
     acc = ''
     acc_step = None
     last_seq = 0
@@ -324,7 +325,10 @@ def print_events_to_live(run: dict, raw_events: list[dict]) -> list[dict]:
                 emitted_text = True
                 out.append({'seq': seq, 'at': at, 'kind': 'message.delta', 'data': {'text': chunk}})
         elif kind == 'error':
-            out.append({'seq': seq, 'at': at, 'kind': 'error', 'data': {'message': str(d.get('message') or '')}})
+            msg = str(d.get('message') or '')
+            if msg.strip():
+                emitted_errors.add(msg.strip())
+            out.append({'seq': seq, 'at': at, 'kind': 'error', 'data': {'message': msg}})
         elif kind == 'approval.denied':
             out.append({'seq': seq, 'at': at, 'kind': 'error',
                         'data': {'message': 'Permission denied: ' + str(d.get('tool') or ''), 'category': 'permission'}})
@@ -332,11 +336,12 @@ def print_events_to_live(run: dict, raw_events: list[dict]) -> list[dict]:
             out.append({'seq': seq, 'at': at, 'kind': 'usage', 'data': d})
         elif kind == 'turn.completed':
             res_text = str(d.get('result') or '')
-            if res_text and not emitted_text:
+            if res_text and not emitted_text and not (d.get('is_error') and res_text.strip() in emitted_errors):
                 emitted_text = True
                 out.append({'seq': seq, 'at': at, 'kind': 'message.delta', 'data': {'text': res_text}})
     final_res = str((run.get('result') or {}).get('result') or '') if isinstance(run.get('result'), dict) else ''
-    if not emitted_text and run.get('state') in HX.TERMINAL and final_res:
+    if (not emitted_text and run.get('state') in HX.TERMINAL and final_res
+            and not (run.get('state') == 'failed' and final_res.strip() in emitted_errors)):
         out.append({'seq': last_seq + 1, 'at': run.get('ended_at') or run.get('updated_at') or '',
                     'kind': 'message.delta', 'data': {'text': final_res}})
     return out
