@@ -97,14 +97,86 @@ def create(workdir, root, pid: str, key: str, title: str = '') -> dict | None:
     return {'path': str(dest), 'cwd': str(cwd), 'branch': branch, 'base_ref': ref, 'base_sha': sha, 'repo': top}
 
 
-def remove(info: dict) -> None:
+def status(info: dict) -> dict:
+    """Read-only git status for one thread worktree: exists, dirty, dirty_files, commits_ahead."""
+    path = (info or {}).get('path') or ''
+    base_sha = (info or {}).get('base_sha') or ''
+    exists = bool(path and Path(path).is_dir())
+    if not exists:
+        return {'exists': False, 'dirty': False, 'dirty_files': 0, 'commits_ahead': 0}
+    dirty_out = git(path, 'status', '--porcelain', check=False)
+    dirty_files = len([ln for ln in dirty_out.splitlines() if ln.strip()])
+    ahead = 0
+    if base_sha:
+        raw = git(path, 'rev-list', '--count', '%s..HEAD' % base_sha, check=False)
+        try:
+            ahead = max(0, int(raw))
+        except ValueError:
+            ahead = 0
+    return {'exists': True, 'dirty': dirty_files > 0, 'dirty_files': dirty_files, 'commits_ahead': ahead}
+
+
+def remove(info: dict, *, root=None) -> None:
     """Removes the worktree and deletes its branch (explicit action only; never automatic)."""
-    repo, path, branch = info.get('repo'), info.get('path'), info.get('branch')
+    repo, path, branch = (info or {}).get('repo'), (info or {}).get('path'), (info or {}).get('branch')
     if not repo or not path:
         raise WorktreeError('nothing to remove')
-    git(repo, 'worktree', 'remove', '--force', path)
+    if root is not None:
+        base_real = os.path.realpath(str(Path(root) / 'worktrees'))
+        target_real = os.path.realpath(path)
+        if not target_real.startswith(base_real + os.sep):
+            raise WorktreeError('worktree outside managed root')
+    if Path(path).exists():
+        git(repo, 'worktree', 'remove', '--force', path)
+    else:
+        git(repo, 'worktree', 'prune', check=False)
     if branch and branch.startswith('threads/'):
         git(repo, 'branch', '-D', branch, check=False)
+    if root is not None:
+        parent = Path(path).parent
+        base_real = os.path.realpath(str(Path(root) / 'worktrees'))
+        try:
+            if parent.is_dir() and os.path.realpath(str(parent)).startswith(base_real + os.sep):
+                parent.rmdir()
+        except OSError:
+            pass
+
+
+def project_worktrees(root, pid: str, doc: dict) -> dict:
+    """List worktrees belonging to one project, enriched with git status, plus unowned folders."""
+    root = Path(root)
+    if not PID_RE.match(pid or ''):
+        raise WorktreeError('invalid project id')
+    rows = []
+    owned = set()
+    for key, rec in sorted((doc.get('threads') or {}).items()):
+        wt = rec.get('worktree') if isinstance(rec, dict) else None
+        if not isinstance(wt, dict) or not wt.get('path'):
+            continue
+        st = status(wt)
+        owned.add(os.path.realpath(wt['path']))
+        rows.append({
+            'thread': key,
+            'title': str(rec.get('title') or key)[:120],
+            'harness': str(rec.get('harness') or ''),
+            'status': str(rec.get('status') or ''),
+            'review': str(rec.get('review') or ''),
+            'archived': bool(rec.get('archived')),
+            'path': wt.get('path'),
+            'branch': wt.get('branch'),
+            'base_ref': wt.get('base_ref'),
+            'base_sha': wt.get('base_sha'),
+            'repo': wt.get('repo'),
+            **st,
+        })
+    orphans = []
+    pdir = root / 'worktrees' / pid
+    if pdir.is_dir():
+        for child in sorted(pdir.iterdir()):
+            rp = os.path.realpath(str(child))
+            if child.is_dir() and rp not in owned:
+                orphans.append({'thread': child.name, 'path': str(child)})
+    return {'worktrees': rows, 'orphans': orphans}
 
 
 def listing(root) -> dict:

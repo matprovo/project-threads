@@ -4,6 +4,7 @@ coordinator once, and an unavailable engine is stated, never replaced in silence
 import json
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -176,6 +177,48 @@ class External(TS.Supervisor):
         p.setdefault('threads', {})['thread-desk0001'] = {'session_id': None, 'bot': 'alice', 'harness': 'claude-code', 'status': 'creating',
                                                          'title': 'Export', 'summary': 'D\u00e9marrage', 'created_by': 'desktop', 'ref': ref, 'chantier': 'export-csv'}
         pj.write_text(json.dumps(p))
+
+    def killed_pass(self, before):
+        """One pass whose supervisor gets SIGKILL inside HX.start(), just before the given line."""
+        self.directive()
+        stage = self.tmp / 'killed'
+        shutil.copytree(self.script.parent, stage)
+        src = (stage / 'pt_harness.py').read_text(encoding='utf-8')
+        self.assertEqual(src.count(before), 1)
+        (stage / 'pt_harness.py').write_text(src.replace(before, '    os.kill(os.getpid(), signal.SIGKILL)\n' + before), encoding='utf-8')
+        killed = subprocess.run([sys.executable, '-I', str(stage / TS.SCRIPT.name)], env=self.env, capture_output=True, timeout=60)
+        self.assertEqual(killed.returncode, -signal.SIGKILL)
+        (key, t), = self.proj()['threads'].items()
+        self.assertEqual((t['status'], t.get('run')), ('creating', None))
+        rec, = (self.root / 'projects' / 'demo' / 'runs').glob('r-*.json')
+        return key, rec
+
+    def assert_settled_once(self, key, rec, status, state, launches):
+        self.run_script()                                    # one pass is enough
+        t = self.proj()['threads'][key]
+        self.assertEqual((t['status'], t.get('run_state'), t.get('run'), t.get('runs')), (status, state, rec.stem, [rec.stem]))
+        self.run_script()
+        self.run_script()
+        self.assertEqual(len(self.proj()['threads']), 1)
+        self.assertEqual(len(self.runs()), launches, 'never relaunched')
+        self.assertEqual(len(list(rec.parent.glob('r-*.json'))), 1)
+        self.assertEqual(len([s for s in self.sent() if '[THREAD REPORT' in s['text']]), 1, 'reported once')
+
+    def test_supervisor_killed_before_the_engine_started(self):
+        key, rec = self.killed_pass("    pfile = d / ('%s.prompt' % rid)\n")
+        # Supervisor back long after: past poll()'s 5 s grace and past INFLIGHT_SECONDS.
+        run = {**json.loads(rec.read_text()), 'started_at': '2026-01-01T00:00:00Z'}
+        rec.write_text(json.dumps(run))
+        pj = self.root / 'projects' / 'demo' / 'project.json'
+        p = self.proj()
+        p['threads'][key]['created_at'] = run['started_at']
+        pj.write_text(json.dumps(p))
+        self.assert_settled_once(key, rec, 'error', 'unknown', 0)
+
+    def test_supervisor_killed_after_the_engine_started(self):
+        key, rec = self.killed_pass("    run['wrapper_pid'] = p.pid\n")
+        self.wait_run()
+        self.assert_settled_once(key, rec, 'idle', 'completed', 1)
 
     def test_the_thread_the_desktop_already_shows_is_the_one_started(self):
         self.directive()
@@ -425,3 +468,63 @@ class SeveralAtOnce(External):
         self.assertEqual(len(self.runs()), 3, 'each launched exactly once')
         self.run_script()
         self.assertEqual(len(self.runs()), 3, 'never launched twice')
+
+
+class ExternalParityAndWorktrees(External):
+    locals().update({n: None for n in dir(External) if n.startswith('test')})
+
+    def _init_git_workdir(self):
+        repo = self.tmp / 'repo'
+        repo.mkdir(exist_ok=True)
+        g = lambda *a: subprocess.run(['git', '-C', str(repo), *a], check=True, capture_output=True)
+        g('init', '-q', '-b', 'main')
+        g('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init')
+        pj = self.root / 'projects' / 'demo' / 'project.json'
+        p = json.loads(pj.read_text())
+        p['workdir'] = str(repo)
+        pj.write_text(json.dumps(p))
+        return repo
+
+    def test_threads_overview_includes_external_threads_without_top_level_session_id(self):
+        from importlib import util
+        spec = util.spec_from_file_location('retour_ov', TS.SCRIPT)
+        m = util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        threads = {
+            'thread-native': {'session_id': 's1', 'bot': 'alice', 'title': 'Native', 'status': 'active', 'updated_at': '2026-12-01T00:00:02Z'},
+            'thread-codex': {'session_id': None, 'harness': 'codex', 'bot': 'alice', 'title': 'Codex WT', 'status': 'active', 'updated_at': '2026-12-01T00:00:03Z'},
+            'thread-direct': {'session_id': None, 'harness': 'antigravity', 'bot': '', 'title': 'Direct AGY', 'status': 'idle', 'updated_at': '2026-12-01T00:00:01Z'},
+        }
+        ov = m.threads_overview('fr', threads, 'thread-native', {'labels': {'alice': 'Alice'}}, now=m.to_epoch('2026-12-01T00:05:00Z'))
+        self.assertIn('Codex WT (Alice)', ov)
+        self.assertIn('Direct AGY (antigravity)', ov)
+        self.assertNotIn('Native', ov)
+
+    def test_codex_and_antigravity_print_threads_get_worktrees_unless_disabled(self):
+        repo = self._init_git_workdir()
+        for engine, binary, chantier in [('codex', FAKE_CODEX, 'Wt Codex'), ('antigravity', FAKE_AGY, 'Wt Agy')]:
+            self.settings({'harnesses': {'enabled': [engine], 'default': engine,
+                                         'engines': {engine: {'binary': binary}}}})
+            self.directive(text='```hermes-delegate\n{"bot":"alice","chantier":"%s","title":"%s","task":"Fais un test."}\n```' % (chantier, chantier))
+            self.run_script()
+            self.wait_run()
+            self.run_script()
+        threads = list(self.proj()['threads'].values())
+        self.assertEqual(len(threads), 2)
+        for rec in threads:
+            self.assertEqual(rec['transport'], 'print')
+            self.assertIn('worktree', rec, rec['harness'])
+            self.assertTrue(rec['worktree']['branch'].startswith('threads/'))
+            self.assertEqual(rec['cwd'], rec['worktree']['cwd'])
+            self.assertTrue(Path(rec['worktree']['path']).is_dir())
+        # Disabled per project: new thread works directly in workdir without worktree
+        pj = self.root / 'projects' / 'demo' / 'project.json'
+        p = json.loads(pj.read_text())
+        p['security'] = {**(p.get('security') or {}), 'worktrees': 'off'}
+        pj.write_text(json.dumps(p))
+        self.directive(text='```hermes-delegate\n{"bot":"alice","chantier":"No Wt","title":"No Wt","task":"Sans worktree."}\n```')
+        self.run_script()
+        self.wait_run()
+        nowt = next(r for r in self.proj()['threads'].values() if r.get('chantier') == 'no-wt')
+        self.assertNotIn('worktree', nowt)
+        self.assertEqual(nowt['cwd'], str(repo))

@@ -474,13 +474,13 @@ test('project data, settings and creation use one explicit route, independently 
   const scoped=mod.projectContext(ctx,h,()=>({api:async req=>{calls.push(req);return req.path.endsWith("/settings") ? {valid:true,settings:{}} : {project:req.body?.id};}}));
   mod.applySettings({default_coordinator_bot:'coord-x'});
   try{
-    await mod.createProject(scoped,'Example');
+    await mod.createProject(scoped, 'Example', '', '', 'full');
     owner.profile='scout';
     await scoped.rest('/projects/example/files/project.json');
     await scoped.rest('/settings',{method:'PUT',body:{x:1}});
     assert.deepEqual(calls.map(r=>[r.profile,r.connectionId,r.method]),[
       ['desktop-alias','local','GET'],['desktop-alias','local','POST'],['desktop-alias','local','GET'],['desktop-alias','local','PUT']]);
-    assert.deepEqual(calls[1].body,{id:'example',name:'Example'});
+    assert.deepEqual(calls[1].body,{id:'example',name:'Example',bot_mode:'full',engine:'hermes-native'});
     assert.equal(calls[2].path,'/api/plugins/hermes-projects/projects/example/files/project.json');
     assert.deepEqual(calls[3].body,{x:1});
     assert.equal(owner.profile,'scout');
@@ -855,6 +855,20 @@ test('thread Kanban: linked native cards read-only by exact id; hidden when the 
   assert.equal(none.length,0);
 });
 
+test('coordinator Kanban: keeps its height above the chat (no shrink, bounded, scrolls, opaque) and hides archived cards',async()=>{
+  const tasks=[{id:'t_8171f55e',title:'Live',status:'todo'},{id:'t_05291fc5',title:'Old',status:'archived'}];
+  const v=render(React.createElement(mod.ThreadKanban,{p:{kanbanCards:async()=>({available:true,tasks})},view:{},project:{},ids:['t_8171f55e','t_05291fc5'],links:{},testid:'coordinator-kanban'}));
+  const box=await v.findByTestId('coordinator-kanban');
+  assert.equal(box.style.flexShrink,'0'); assert.equal(box.style.maxHeight,'40vh'); assert.equal(box.style.overflowY,'auto');
+  assert.ok(box.style.background,'opaque background');
+  assert.ok(box.querySelector('[data-card="t_8171f55e"]')); assert.equal(box.querySelector('[data-card="t_05291fc5"]'),null);
+  cleanup();
+  // only archived cards → nothing rendered
+  const only=render(React.createElement(mod.ThreadKanban,{p:{kanbanCards:async()=>({available:true,tasks:[tasks[1]]})},view:{},project:{},ids:['t_05291fc5'],testid:'coordinator-kanban'}));
+  await new Promise(r=>setTimeout(r,20));
+  assert.equal(only.queryByTestId('coordinator-kanban'),null);
+});
+
 test('thread work: a plain word after "branche" is not a branch unless quoted or branch-shaped',()=>{
   const w=mod.threadWork({},{messages:[{role:'assistant',content:'Sur la branche principale, puis branche `main` et branch: hotfix_2.'}]},{});
   assert.deepEqual(w.branches,['main','hotfix_2']);
@@ -961,7 +975,14 @@ test('engine model and reasoning: catalog from the engine, typed id validated, s
   // Claude Code: no catalog, typed id checked, levels from its help
   fireEvent.click(v.getAllByRole('radio').find(r=>r.value==='claude-code'));
   await waitFor(()=>assert.match(v.getByTestId('pe-model-source').textContent,/Suggested Claude/));
-  assert.ok([...v.getByTestId('pe-model-select').options].some(o=>o.value==='claude-opus-5-5'),'suggested Claude models');
+  const claudeSelect = v.getByTestId('pe-model-select');
+  assert.deepEqual(optVals(claudeSelect), ['', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2', '__custom__']);
+  assert.equal(claudeSelect.value, '');
+  fireEvent.change(claudeSelect,{target:{value:'claude-opus-5-5'}});
+  fireEvent.change(v.getByTestId('pe-effort-select'),{target:{value:'beta'}});
+  fireEvent.click(v.getByTestId('pe-save'));
+  await waitFor(()=>assert.deepEqual(f.project().defaults.harness_options['claude-code'],{model:'claude-opus-5-5',effort:'beta'}));
+  assert.equal(JSON.stringify(f.project().threads),before);
   fireEvent.change(v.getByTestId('pe-model-select'),{target:{value:'__custom__'}});
   fireEvent.change(v.getByTestId('pe-model-typed'),{target:{value:'bad id!'}});
   assert.ok(v.getByText(/Model id not valid/));
@@ -1057,7 +1078,7 @@ test('Project settings: ticking « Can hand tasks to projects » adds the skill 
 test('création de projet : le moteur se choisit dans le formulaire (Native + moteurs activés), envoyé au serveur', async () => {
   mod.applySettings({harnesses: {enabled: ['hermes-native', 'claude-code'], default: 'hermes-native'}});
   let got = null;
-  const v = render(React.createElement(() => { const [val, setVal] = React.useState(''); got = val; return React.createElement(mod.NewProjectEngine, {value: val, onChange: setVal}); }));
+  const v = render(React.createElement(() => { const [val, setVal] = React.useState(''); got = val; return React.createElement(mod.NewProjectEngine, {value: val, onChange: setVal, botMode: 'full'}); }));
   const sel = v.getByTestId('new-project-engine');
   assert.deepEqual([...sel.options].map(o => o.value), ['hermes-native', 'claude-code']);
   assert.equal(sel.value, 'hermes-native');
@@ -1069,10 +1090,10 @@ test('création de projet : le moteur se choisit dans le formulaire (Native + mo
   v.unmount();
   const bodies = [];
   const ctx = {rest: async (path, o) => { bodies.push(o.body); return {project: o.body.id}; }};
-  await mod.createProject(ctx, 'CRM deux', '', 'claude-code');
+  await mod.createProject(ctx, 'CRM deux', '', 'claude-code', 'full');
   assert.equal(bodies[0].engine, 'claude-code');
-  await mod.createProject(ctx, 'Autre', '');
-  assert.equal('engine' in bodies[1], false, 'empty = install default');
+  await mod.createProject(ctx, 'Autre', '', '', 'full');
+  assert.equal(bodies[1].engine, 'hermes-native', 'explicit coordinator choice defaults to Native');
   mod.applySettings({});
 });
 
@@ -1112,7 +1133,7 @@ test('gateway workspace is created and checked on the catalogue route before the
       assert.equal(req.body.workdir,mode==='explicit'?'/existing':path);
       return {project:req.body.id};
     }}));
-    const create=()=>mod.createProject(scoped,'Atelier Été',mode==='explicit'?'/existing':'','',mode==='changed'?'/old':base);
+    const create=()=>mod.createProject(scoped,'Atelier Été',mode==='explicit'?'/existing':'','','full',mode==='changed'?'/old':base);
     if(mode==='new'||mode==='explicit'){
       await create();
       assert.equal(created,mode==='new');
@@ -1123,4 +1144,91 @@ test('gateway workspace is created and checked on the catalogue route before the
       assert.ok(!calls.some(p=>p.endsWith('/projects')));
     }
   }
+});
+
+test('project integration: defaults, malformed settings and all requested combinations',()=>{
+  const defaults={kanban_integration:'off',bot_mode:'full'};
+  for(const settings of [undefined,null,[],false,'bad',{}, {kanban_integration:[],bot_mode:{}}, {kanban_integration:'FULL',bot_mode:'bad'}]){
+    assert.deepEqual(mod.projectSettings({settings}),defaults);
+    assert.equal(mod.projectIntegrationPolicy({settings}),'');
+  }
+  for(const [kanban_integration,bot_mode] of [['off','off'],['tracking','off'],['full','thin'],['full','full']]){
+    const settings={kanban_integration,bot_mode};
+    assert.deepEqual(mod.projectSettings({settings}),settings);
+    const policy=mod.projectIntegrationPolicy({settings});
+    assert.ok(policy);
+    if(kanban_integration==='tracking')assert.match(policy,/never dispatch work/);
+    if(kanban_integration==='full')assert.match(policy,/Kanban owns acceptance/);
+    if(bot_mode==='thin')assert.match(policy,/never writes code itself/);
+    if(bot_mode==='off')assert.match(policy,/without a Hermes coordinator session/);
+  }
+});
+
+test('project integration: selectors save through project CAS, preserve sessions and unknown keys, reopen',async()=>{
+  const f=projectFixture({settings:{future:7}});
+  const p=mod.createProjects(sdk.host,f.ctx);await p.load();
+  const threads=JSON.stringify(f.project().threads);
+  for(const [kanban,bot] of [['off','off'],['tracking','off'],['full','thin'],['full','full']]){
+    const v=render(React.createElement(mod.SettingsEngines,{ctx:f.ctx,p,setNotice(){}}));
+    fireEvent.change(v.getByLabelText('Kanban integration'),{target:{value:kanban}});
+    fireEvent.change(v.getByLabelText('Coordinator role'),{target:{value:bot}});
+    if(bot==='off')assert.match(v.getByTestId('integration-off-note').textContent,/external engine/);
+    fireEvent.click(v.getByTestId('pe-save'));
+    await waitFor(()=>assert.deepEqual(f.project().settings,{future:7,kanban_integration:kanban,bot_mode:bot}));
+    assert.equal(JSON.stringify(f.project().threads),threads);
+    v.unmount();
+  }
+  const v=render(React.createElement(mod.SettingsEngines,{ctx:f.ctx,p,setNotice(){}}));
+  assert.equal(v.getByLabelText('Kanban integration').value,'full');
+  assert.equal(v.getByLabelText('Coordinator role').value,'full');
+  v.unmount();p.dispose();
+});
+
+
+test('integration settings stay absent when saving an unchanged legacy project',async()=>{
+  const f=projectFixture();const p=mod.createProjects(sdk.host,f.ctx);await p.load();
+  const v=render(React.createElement(mod.SettingsEngines,{ctx:f.ctx,p,setNotice(){}}));
+  assert.equal(v.getByLabelText('Kanban integration').value,'off');
+  assert.equal(v.getByLabelText('Coordinator role').value,'full');
+  fireEvent.click(v.getByTestId('pe-save'));
+  await waitFor(()=>assert.ok(f.calls.some(c=>c[0]==='PUT')));
+  assert.equal('settings' in f.project(),false);
+  v.unmount();p.dispose();
+});
+
+test('SettingsEnv WorktreesSection: shows dirty/ahead status, toggles security.worktrees, removes in two clicks', async () => {
+  mod.setLocale('en');
+  let listed = [
+    {thread: 'thread-wt1', title: 'Fix CSV', harness: 'codex', status: 'idle', branch: 'threads/thread-wt1-fix-csv', path: '/wt/1', exists: true, dirty: true, dirty_files: 2, commits_ahead: 1},
+  ];
+  const calls = [];
+  const f = projectFixture();
+  const baseRest = f.ctx.rest;
+  f.ctx.rest = async (path, o) => {
+    if (path.endsWith('/worktrees')) return {project: 'demo', enabled: true, worktrees: listed, orphans: []};
+    if (path.endsWith('/threads/thread-wt1/worktree/remove')) {
+      calls.push('remove');
+      const branch = listed[0].branch;
+      listed = [];
+      return {removed: true, thread: 'thread-wt1', branch};
+    }
+    return baseRest(path, o);
+  };
+  const p = mod.createProjects(sdk.host, f.ctx);
+  await p.load();
+  const notices = [];
+  const v = render(React.createElement(mod.SettingsEnv, {ctx: f.ctx, p, setNotice: m => notices.push(m)}));
+  await waitFor(() => assert.ok(v.getByTestId('worktree-row')));
+  assert.match(v.getByTestId('worktree-row').textContent, /threads\/thread-wt1-fix-csv/);
+  assert.match(v.getByTestId('worktree-row').textContent, /2 uncommitted/);
+  assert.match(v.getByTestId('worktree-row').textContent, /1 ahead/);
+  fireEvent.click(v.getByTestId('worktrees-toggle'));
+  await waitFor(() => assert.equal(f.project().security?.worktrees, 'off'));
+  fireEvent.click(v.getByTestId('worktree-remove'));
+  assert.deepEqual(calls, [], 'requires explicit second click');
+  fireEvent.click(v.getByTestId('worktree-remove-confirm'));
+  await waitFor(() => assert.deepEqual(calls, ['remove']));
+  await waitFor(() => assert.match(v.getByTestId('worktrees-section').textContent, /No thread worktree/));
+  assert.match(notices[0], /threads\/thread-wt1-fix-csv/);
+  v.unmount(); p.dispose();
 });

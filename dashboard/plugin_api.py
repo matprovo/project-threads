@@ -603,6 +603,10 @@ class WriteFile(BaseModel):
 WORKDIR_LIMIT = 1024
 
 
+class IntegrationPrepare(BaseModel):
+    text: str = Field(default='', max_length=8000)
+
+
 class NewProject(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     id: str = Field(min_length=1, max_length=63)
@@ -613,6 +617,7 @@ class NewProject(BaseModel):
     # The project's ONE engine, chosen at creation (empty = the install default). Must be Hermes
     # Native or an engine enabled in Settings ▸ Harnesses; changed later in the project settings.
     engine: str = Field(default='', max_length=40)
+    bot_mode: str = Field(default='off', pattern=r'^(off|thin|full)$')
 
 
 class CheckFolder(BaseModel):
@@ -798,6 +803,12 @@ def _read(dir_fd: int, name: str) -> dict:
     except UnicodeDecodeError:
         raise HTTPException(422, 'UTF-8 required') from None
     return {'name': name, 'text': text, 'sha256': hashlib.sha256(data).hexdigest()}
+
+
+_integration_spec = _ilu.spec_from_file_location('pt_integration', Path(__file__).resolve().parent.parent / 'scripts' / 'pt_integration.py')
+I = _ilu.module_from_spec(_integration_spec)
+_integration_spec.loader.exec_module(I)
+project_settings = I.project_settings
 
 
 def _validate(name: str, text: str, pid: str) -> None:
@@ -1159,7 +1170,8 @@ def project_sessions(doc: dict) -> list[dict]:
     threads = doc.get('threads') if isinstance(doc.get('threads'), dict) else {}
     for key, rec in threads.items():
         if isinstance(rec, dict):
-            out.append({'key': str(key)[:100], 'session_id': str(rec.get('session_id') or '')[:200], 'bot': str(rec.get('bot') or '')[:64],
+            sid = rec.get('session_id') or ((rec.get('harness_session') or {}).get('session_id') if isinstance(rec.get('harness_session'), dict) else '')
+            out.append({'key': str(key)[:100], 'session_id': str(sid or '')[:200], 'bot': str(rec.get('bot') or '')[:64],
                         'title': str(rec.get('title') or '')[:200], 'status': str(rec.get('status') or '')[:40]})
     return out
 
@@ -1251,6 +1263,30 @@ def _load_threads():
         spec.loader.exec_module(mod)
     except Exception:
         _sys.modules.pop('pt_threads', None)
+        return None
+    return mod
+
+
+def _load_worktree():
+    """scripts/pt_worktree.py (per-thread git worktrees), re-imported when its file changes."""
+    import sys as _sys
+    path = Path(__file__).resolve().parent.parent / 'scripts' / 'pt_worktree.py'
+    if not path.is_file():
+        return None
+    st = path.stat()
+    sig = (str(path), st.st_size, st.st_mtime_ns)
+    cached = _sys.modules.get('pt_worktree')
+    if cached is not None and getattr(cached, '_WT_SIG', None) == sig:
+        return cached
+    _sys.modules.pop('pt_worktree', None)
+    spec = _ilu.spec_from_file_location('pt_worktree', path)
+    mod = _ilu.module_from_spec(spec)
+    mod._WT_SIG = sig
+    _sys.modules['pt_worktree'] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        _sys.modules.pop('pt_worktree', None)
         return None
     return mod
 
@@ -1787,7 +1823,8 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                     bots = [b for b in cfg['default_bots'] if b != coord and b not in cfg['hidden_bots']]
                     seed = {'id': pid, 'name': name, 'version': PLUGIN_VERSION,
                             'bots': bots, 'default_bot': bots[0] if bots else '',
-                            'coordinator_bot': coord, 'threads': {}, 'main': None}
+                            'coordinator_bot': coord, 'threads': {}, 'main': None,
+                            'settings': {'kanban_integration': 'off', 'bot_mode': body.bot_mode}}
                     if workdir:
                         seed['workdir'] = workdir
                     # One engine per project: a new project starts on the install's default engine
@@ -1885,7 +1922,49 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                         guard_workdir(pid, pfd, doc.get('workdir'))
                         if pid == 'test' and doc.get('archived'):
                             raise HTTPException(403, 'project.pilot')
-                    return _write(pfd, nm, body.text, body.expected_sha256)
+                    text = body.text
+                    if nm == 'project.json' and 'settings' in doc:
+                        # Keep unknown extension keys; never add settings to a legacy document.
+                        raw = doc['settings'] if isinstance(doc['settings'], dict) else {}
+                        doc['settings'] = {**raw, **project_settings(doc)}
+                        text = json.dumps(doc, ensure_ascii=False, indent=2)
+                    return _write(pfd, nm, text, body.expected_sha256)
+                finally:
+                    os.close(pfd)
+            finally:
+                os.close(fd)
+
+    @router.post('/projects/{project}/integration/{key}/prepare')
+    def integration_prepare(project: str, key: str, body: IntegrationPrepare):
+        pid = _pid(project)
+        if key != 'main' and not re.fullmatch(r'thread-[a-zA-Z0-9-]{8,80}', key):
+            raise HTTPException(422, 'integration.invalid_thread')
+        with lock:
+            fd = open_data()
+            try:
+                pfd = open_project(fd, pid)
+                try:
+                    current = _read(pfd, 'project.json')
+                    doc = json.loads(current['text'])
+                    rec = doc.get('main') if key == 'main' else (doc.get('threads') or {}).get(key)
+                    if not isinstance(rec, dict):
+                        raise HTTPException(409, 'integration.missing_session')
+                    rec['integration_task'] = body.text
+                    mode = project_settings(doc)['kanban_integration']
+                    if I.stop_pending(rec):
+                        return {'allowed': False, 'kanban': rec.get('kanban'), 'error': rec.get('integration_error')}
+                    if mode == 'off' and not rec.get('integration_stop'):
+                        return {'allowed': True}
+                    try:
+                        if mode == 'full' and rec.get('status') == 'idle' and (rec.get('kanban') or {}).get('seen_active'):
+                            I.observe(pid, str(base / pid), doc, key, rec)
+                        allowed = I.before_start(pid, str(base / pid), doc, key, rec)
+                        rec.pop('integration_error', None)
+                    except Exception as e:
+                        rec['integration_error'] = 'kanban: ' + str(e)[:200]
+                        allowed = mode == 'tracking'
+                    _write(pfd, 'project.json', json.dumps(doc, ensure_ascii=False, indent=2), current['sha256'])
+                    return {'allowed': allowed, 'kanban': rec.get('kanban'), 'error': rec.get('integration_error')}
                 finally:
                     os.close(pfd)
             finally:
@@ -2342,6 +2421,68 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
         if not rec.get('run'):
             return {'canceled': False, 'why': 'idle'}
         return {'canceled': True, 'result': PT.HX.cancel(pdir, rec['run'])}
+
+    @router.get('/projects/{project}/worktrees')
+    def project_worktrees(project: str):
+        WT = _load_worktree()
+        if WT is None:
+            raise HTTPException(404, 'worktree.unsupported')
+        pid = _pid(project)
+        with lock:
+            fd = open_data()
+            try:
+                pfd = _open_project(fd, pid)
+                try:
+                    _, doc = read_doc(pfd)
+                finally:
+                    os.close(pfd)
+            finally:
+                os.close(fd)
+        try:
+            data = WT.project_worktrees(base.parent, pid, doc)
+        except WT.WorktreeError as e:
+            raise HTTPException(409, 'worktree.listFailed: ' + str(e)[:200]) from None
+        enabled = ((doc.get('security') or {}).get('worktrees', 'on') != 'off')
+        return {'project': pid, 'enabled': enabled, **data}
+
+    @router.post('/projects/{project}/threads/{key}/worktree/remove')
+    def remove_thread_worktree(project: str, key: str):
+        WT = _load_worktree()
+        if WT is None:
+            raise HTTPException(404, 'worktree.unsupported')
+        pid = _pid(project)
+        if not re.fullmatch(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$', key):
+            raise HTTPException(422, 'worktree.invalidThread')
+        active_states = ('queued', 'starting', 'running', 'waiting_approval')
+        with lock:
+            fd = open_data()
+            try:
+                pfd = _open_project(fd, pid)
+                try:
+                    cur, doc = read_doc(pfd)
+                    rec = (doc.get('threads') or {}).get(key)
+                    wt = rec.get('worktree') if isinstance(rec, dict) else None
+                    if not isinstance(wt, dict) or not wt.get('path'):
+                        raise HTTPException(404, 'worktree.none')
+                    if rec.get('status') in ('creating', 'active') or rec.get('run_state') in active_states:
+                        raise HTTPException(409, 'worktree.running')
+                    if rec.get('run') and HX is not None:
+                        run = HX.load_run(base / pid, rec['run'])
+                        if run and run.get('state') in active_states:
+                            raise HTTPException(409, 'worktree.running')
+                    try:
+                        WT.remove(wt, root=base.parent)
+                    except WT.WorktreeError as e:
+                        raise HTTPException(409, 'worktree.removeFailed: ' + str(e)[:200]) from None
+                    rec.pop('worktree', None)
+                    rec['worktree_removed'] = {'branch': wt.get('branch'),
+                                               'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
+                    _write(pfd, 'project.json', json.dumps(doc, ensure_ascii=False, indent=2), cur['sha256'])
+                    return {'removed': True, 'thread': key, 'branch': wt.get('branch'), 'path': wt.get('path')}
+                finally:
+                    os.close(pfd)
+            finally:
+                os.close(fd)
 
     @router.get('/runner')
     def runner_status():

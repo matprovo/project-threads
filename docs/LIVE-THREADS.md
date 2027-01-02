@@ -1,5 +1,9 @@
 # Live threads (runner, ACP) — 0.10.0
 
+> **0.10.15** : les worktrees Git isolés s'appliquent désormais aussi aux moteurs hors runner
+> (Codex, Antigravity, `direct_chat`) avec suivi et suppression depuis l'UI (Réglages ▸
+> Environnement et vue du fil). Voir [HARNESSES.md](HARNESSES.md).
+
 ## Claude Code on Hermes stable 1.0.4
 
 **Claude Code is blocked by default.** A host can explicitly opt into the primary

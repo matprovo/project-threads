@@ -63,7 +63,9 @@ Le cœur fournit `start()`, `poll()`, `cancel()`, `result_text()` :
 (`--model`, puis `--effort` pour Claude Code, `--config model_reasoning_effort=` pour Codex ; pour
 Antigravity le niveau fait partie de l'identifiant du modèle). Catalogue lu auprès du moteur :
 `GET /harnesses/<moteur>/models` (`codex debug models`, `agy models`, choix de `--effort` dans
-`claude --help` ; Claude Code n'a pas de commande de liste : défaut du CLI ou identifiant saisi).
+`claude --help` ; Claude Code ne fournit pas de catalogue. Le menu propose alors des versions de
+Claude sans présumer de leur disponibilité sur le compte. Le défaut du CLI et la saisie libre
+restent disponibles).
 Les modèles Orchestrator d'Antigravity n'exposent pas de niveau de raisonnement côté CLI. Le modèle
 Hermes du coordinateur n'est jamais modifié.
 
@@ -224,3 +226,24 @@ il n'apparaît jamais sur la ligne de commande.
 3. `agy --version` (non documenté) ; sinon la détection passe par `agy --help`.
 4. Le texte exact des notices de refus sur stderr et du message de quota épuisé.
 5. SIGINT pendant un outil : statut `INTERRUPTED` et conversation reprenable.
+
+## Worktrees multi-moteurs et parité des fils externes (0.10.15)
+
+- **Worktrees Git pour tous les moteurs externes** : la création d'un worktree isolé
+  (`<data>/worktrees/<projet>/<fil>`, branche `threads/<fil>-<slug>`) n'est plus réservée au
+  runner ACP (`claude-code`). **Codex** et **Antigravity** (mode un processus par tour), ainsi que
+  le premier tour d'un fil `direct_chat`, reçoivent chacun leur propre worktree lorsque le dossier
+  du projet est un dépôt Git et que `security.worktrees` vaut `'on'` (défaut).
+- **Nettoyage dans l'UI** :
+  - `GET /projects/<projet>/worktrees` expose l'état Git (`exists`, `dirty`, `dirty_files`,
+    `commits_ahead`) et les dossiers orphelins.
+  - `POST /projects/<projet>/threads/<clé>/worktree/remove` refuse `409 worktree.running` sur un
+    fil actif, vérifie que le chemin reste sous `<data>/worktrees/`, supprime worktree et branche
+    `threads/...`, retire `worktree` de `project.json` en gardant `cwd` intact et trace
+    `worktree_removed`.
+  - Section **Worktrees des fils** dans Réglages ▸ Environnement (toggle `security.worktrees`,
+    badges d'état, suppression en deux clics) et bouton de suppression dans l'en-tête de
+    `ExternalThreadView` et `LiveThreadView`.
+- **Parité des fils externes / ACP** : `threadsOverview`, `threads_overview`, `threadsSnapshot`,
+  `setPaused`, `runThreadActions` (`stop`), `threadMeta` et `project_sessions` incluent désormais
+  les fils externes (sans `session_id` racine).

@@ -641,3 +641,22 @@ test('live thread: a queued turn says it waits for a slot and who holds it, not 
   assert.equal(v.queryByText(/travaille…/),null);
   cleanup();
 });
+
+test('ExternalThreadView shows worktree branch and removes it in two clicks when idle', async () => {
+  mod.setLocale('en');
+  let removed = '';
+  const notices = [];
+  const rec = {bot: 'alice', harness: 'codex', transport: 'print', status: 'idle', title: 'Codex WT',
+    worktree: {branch: 'threads/thread-c1-codex-wt', path: '/wt/c1'}, harness_session: {session_id: 'cs-1'}};
+  const p = {record: () => rec, state: {project: {id: 'demo'}}, kickState: () => null,
+    runInfo: async () => ({state: 'completed', result: 'Done'}),
+    removeWorktree: async k => { removed = k; return {removed: true, branch: rec.worktree.branch}; }};
+  const v = render(React.createElement(mod.ExternalThreadView, {p, k: 'thread-c1', onBack() {}, setNotice: m => notices.push(m)}));
+  assert.match(v.getByTestId('ext-meta').textContent, /threads\/thread-c1-codex-wt/);
+  fireEvent.click(v.getByTestId('worktree-cleanup'));
+  assert.equal(removed, '', 'needs explicit confirmation click');
+  fireEvent.click(v.getByTestId('worktree-cleanup-confirm'));
+  await waitFor(() => assert.equal(removed, 'thread-c1'));
+  assert.match(notices[0], /threads\/thread-c1-codex-wt/);
+  cleanup();
+});
