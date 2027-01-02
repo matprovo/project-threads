@@ -1295,7 +1295,7 @@ def _launched_run(pdir, key, ref):
     return next((r for r in runs if r and r.get('thread') == key and r.get('ref') == ref and r.get('state') == 'starting'), None)
 
 
-def _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, session_id=None, mandate=None, task=None, user_text=None, ref=None):
+def _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, session_id=None, mandate=None, task=None, user_text=None, sender=None, ref=None):
     allowed = True
     def gate(p):
         nonlocal allowed
@@ -1342,7 +1342,7 @@ def _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, session_id=
     return HX.start(pj.parent, ad, st.get('manifest') or {}, thread=key, bot=rec.get('bot') or '', prompt=prompt, on_exit=on_exit,
                     cwd=workdir, permission=perm, session_id=session_id, mandate=mandate,
                     model=rec.get('harness_model'), effort=rec.get('harness_effort'), git=HX.project_git(proj),
-                    transport=rec.get('transport') or 'print', user_text=user_text, ref=ref)
+                    transport=rec.get('transport') or 'print', user_text=user_text, sender=sender, ref=ref)
 
 
 def desktop_directive(proj, key, rec):
@@ -1486,7 +1486,8 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
                         p['threads'][k]['cwd'] = w['cwd']
                     write_project(pj, set_wt)
                     proj = json.loads(pj.read_text(encoding='utf-8'))
-            run = run or _ext_start(pid, pj, proj, conf, lang, key, thread_harness(rec), resolved, prompt, session_id=sid, task=q[0]['task'], ref=q[0].get('ref'))
+            run = run or _ext_start(pid, pj, proj, conf, lang, key, thread_harness(rec), resolved, prompt, session_id=sid, task=q[0]['task'],
+                                    user_text=q[0]['task'], sender=('person' if q[0].get('from') == 'person' else 'coordinator'), ref=q[0].get('ref'))
             if run is None:
                 continue
         except HX.HarnessError as e:
@@ -1727,7 +1728,7 @@ def external_threads(pid, pj, proj, conf, lang, now, dry):
             proj = json.loads(pj.read_text(encoding='utf-8'))
             try:
                 run = _ext_start(pid, pj, proj, conf, lang, key, harness, res, prompt, mandate=d.get('mandate'),
-                                 task=d['task'], user_text=d['task'], ref=ref)
+                                 task=d['task'], user_text=d['task'], sender='coordinator', ref=ref)
             except HX.HarnessError as e:
                 write_project(pj, lambda p, k=key, m=str(e): p['threads'][k].update(status='error', summary=m[:300],
                                                                                   harness_block={'state': 'harness_unavailable', 'category': 'invalid_request'}))

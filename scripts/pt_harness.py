@@ -1010,6 +1010,10 @@ def start(pdir: Path, ad: Adapter, manifest: dict, *, thread: str, bot: str, pro
            'result': None, 'error': None, 'argv': argv}
     if isinstance(on_exit, list) and on_exit and all(isinstance(x, str) for x in on_exit):
         run['on_exit'] = on_exit                         # the supervisor's own pass for this project (never shown)
+    if isinstance(user_text, str) and user_text.strip():
+        run['user_text'] = redact(user_text, TEXT_MAX)
+    if isinstance(sender, str) and sender.strip():
+        run['sender'] = sender.strip()[:32]
     save_run(pdir, run)
     pfile = d / ('%s.prompt' % rid)
     fd = os.open(str(pfile), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -1209,6 +1213,56 @@ def poll(pdir: Path, rid: str, ad: Adapter) -> dict | None:
     return run
 
 
+def live_events(pdir: Path, run: dict, ad: Adapter | None = None) -> tuple[list[dict], str | None]:
+    """Read-only snapshot of a run's events and derived state, including un-polled lines in `.out`
+    for active print-mode turns. Never modifies `run.json` or `.events.jsonl`."""
+    d = runs_dir(pdir)
+    rid = run['id']
+    events = []
+    last_seq = int(run.get('last_event_seq') or 0)
+    evp = d / ('%s.events.jsonl' % rid)
+    if evp.exists():
+        try:
+            for line in evp.read_text(encoding='utf-8', errors='replace').splitlines():
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(e, dict):
+                    events.append(e)
+                    last_seq = max(last_seq, int(e.get('seq') or 0))
+        except OSError:
+            pass
+    st = live_state(run, (d / ('%s.pid' % rid)).exists(), (d / ('%s.exit' % rid)).exists())
+    if run.get('transport') != 'acp' and run.get('state') not in TERMINAL:
+        if ad is None:
+            try:
+                ad = adapter(run.get('harness'), {})
+            except HarnessError:
+                ad = None
+        outp = d / ('%s.out' % rid)
+        if ad is not None and outp.exists():
+            try:
+                with open(outp, 'rb') as f:
+                    f.seek(int(run.get('out_offset') or 0))
+                    chunk = f.read(OUT_MAX)
+                last_nl = chunk.rfind(b'\n')
+                if last_nl >= 0:
+                    at = run.get('updated_at') or now_iso()
+                    for raw in chunk[:last_nl].splitlines():
+                        try:
+                            line = json.loads(raw)
+                        except ValueError:
+                            continue
+                        if isinstance(line, dict):
+                            for kind, data in ad.normalize(line):
+                                last_seq += 1
+                                events.append({'seq': last_seq, 'at': at, 'kind': kind, 'data': data, 'live': True})
+            except OSError:
+                pass
+    return events[-EVENTS_MAX:], st
+
+
 ACP_STALE_S = 120.0
 
 
@@ -1258,7 +1312,7 @@ def public_run(run: dict, events: list | None = None) -> dict:
     """What the Desktop may show of a run: state, provider session id, result or error, usage. Never argv/env."""
     keys = ('id', 'thread', 'bot', 'harness', 'harness_version', 'session_id', 'resumed', 'permission', 'state', 'model',
             'started_at', 'ended_at', 'updated_at', 'usage', 'denials', 'denied_tools', 'error', 'cancel_requested', 'exit_code',
-            'transport', 'mode', 'steering', 'progress', 'question', 'submitted', 'last_event_seq')
+            'transport', 'mode', 'steering', 'progress', 'question', 'submitted', 'last_event_seq', 'user_text', 'sender')
     out = {k: run.get(k) for k in keys if run.get(k) is not None}
     res = run.get('result') or {}
     if res.get('result'):

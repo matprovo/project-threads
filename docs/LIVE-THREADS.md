@@ -3,6 +3,11 @@
 > **0.10.15** : les worktrees Git isolés s'appliquent désormais aussi aux moteurs hors runner
 > (Codex, Antigravity, `direct_chat`) avec suivi et suppression depuis l'UI (Réglages ▸
 > Environnement et vue du fil). Voir [HARNESSES.md](HARNESSES.md).
+>
+> **0.10.16** : les fils `print` (Codex, Antigravity) exposent un historique multi-tours et le
+> streaming en direct via `thread_events` ; les fils avec worktree affichent le diff, le statut
+> PR/CI GitHub et les actions explicites (pousser/ouvrir une PR, demander une correction CI,
+> résoudre et nettoyer après fusion). Voir [HARNESSES.md](HARNESSES.md).
 
 ## Claude Code on Hermes stable 1.0.4
 

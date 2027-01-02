@@ -451,6 +451,13 @@ class ThreadApproval(BaseModel):
     decision: str = Field(pattern=r'^(allow_once|allow_always|deny)$')
 
 
+class ThreadPrCreate(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    title: str = Field(default='', max_length=200)
+    body: str = Field(default='', max_length=16000)
+    draft: bool = True
+
+
 # Native Hermes Kanban, READ-ONLY. A thread links to a card only by the card's exact id (t_ + 8 hex,
 # as hermes_cli.kanban_db mints them) found in the thread's own messages; nothing is matched by title.
 # The board databases are opened `mode=ro` (no init, no migration, no write); boards come from the
@@ -2479,6 +2486,105 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                                                'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
                     _write(pfd, 'project.json', json.dumps(doc, ensure_ascii=False, indent=2), cur['sha256'])
                     return {'removed': True, 'thread': key, 'branch': wt.get('branch'), 'path': wt.get('path')}
+                finally:
+                    os.close(pfd)
+            finally:
+                os.close(fd)
+
+    @router.get('/projects/{project}/threads/{key}/worktree/diff')
+    def thread_worktree_diff(project: str, key: str):
+        WT = _load_worktree()
+        if WT is None:
+            raise HTTPException(404, 'worktree.unsupported')
+        pid = _pid(project)
+        if not re.fullmatch(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$', key):
+            raise HTTPException(422, 'worktree.invalidThread')
+        with lock:
+            fd = open_data()
+            try:
+                pfd = _open_project(fd, pid)
+                try:
+                    _, doc = read_doc(pfd)
+                finally:
+                    os.close(pfd)
+            finally:
+                os.close(fd)
+        rec = (doc.get('threads') or {}).get(key)
+        wt = rec.get('worktree') if isinstance(rec, dict) else None
+        if not isinstance(wt, dict) or not wt.get('path'):
+            raise HTTPException(404, 'worktree.none')
+        try:
+            return WT.diff(wt, root=base.parent)
+        except WT.WorktreeError as e:
+            raise HTTPException(409, str(e)[:200]) from None
+
+    @router.get('/projects/{project}/threads/{key}/pr')
+    def thread_pr_status(project: str, key: str):
+        WT = _load_worktree()
+        if WT is None:
+            raise HTTPException(404, 'worktree.unsupported')
+        pid = _pid(project)
+        if not re.fullmatch(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$', key):
+            raise HTTPException(422, 'worktree.invalidThread')
+        with lock:
+            fd = open_data()
+            try:
+                pfd = _open_project(fd, pid)
+                try:
+                    _, doc = read_doc(pfd)
+                finally:
+                    os.close(pfd)
+            finally:
+                os.close(fd)
+        rec = (doc.get('threads') or {}).get(key)
+        wt = rec.get('worktree') if isinstance(rec, dict) else None
+        if not isinstance(wt, dict) or not wt.get('path'):
+            raise HTTPException(404, 'worktree.none')
+        try:
+            return WT.pr_status(wt, root=base.parent)
+        except WT.WorktreeError as e:
+            raise HTTPException(409, str(e)[:200]) from None
+
+    @router.post('/projects/{project}/threads/{key}/pr')
+    def thread_pr_create(project: str, key: str, body: ThreadPrCreate):
+        WT = _load_worktree()
+        if WT is None:
+            raise HTTPException(404, 'worktree.unsupported')
+        pid = _pid(project)
+        if not re.fullmatch(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$', key):
+            raise HTTPException(422, 'worktree.invalidThread')
+        active_states = ('queued', 'starting', 'running', 'waiting_approval')
+        with lock:
+            fd = open_data()
+            try:
+                pfd = _open_project(fd, pid)
+                try:
+                    cur, doc = read_doc(pfd)
+                    rec = (doc.get('threads') or {}).get(key)
+                    wt = rec.get('worktree') if isinstance(rec, dict) else None
+                    if not isinstance(wt, dict) or not wt.get('path'):
+                        raise HTTPException(404, 'worktree.none')
+                    if rec.get('status') in ('creating', 'active') or rec.get('run_state') in active_states:
+                        raise HTTPException(409, 'worktree.running')
+                    if rec.get('run') and HX is not None:
+                        run = HX.load_run(base / pid, rec['run'])
+                        if run and run.get('state') in active_states:
+                            raise HTTPException(409, 'worktree.running')
+                    pr_title = (body.title.strip() or str(rec.get('title') or wt.get('branch') or key))[:200]
+                    try:
+                        out = WT.push_and_create_pr(wt, title=pr_title, body=body.body, draft=body.draft, root=base.parent)
+                    except WT.WorktreeError as e:
+                        raise HTTPException(409, str(e)[:200]) from None
+                    pr = out.get('pr') if isinstance(out, dict) else None
+                    if isinstance(pr, dict) and pr.get('url'):
+                        delivs = rec.get('deliverables') if isinstance(rec.get('deliverables'), list) else []
+                        if not any(isinstance(x, dict) and x.get('kind') == 'pr' and x.get('ref') == pr['url'] for x in delivs):
+                            delivs.append({'kind': 'pr', 'ref': pr['url']})
+                        rec['deliverables'] = delivs
+                        rec['pr'] = {'number': pr.get('number'), 'url': pr.get('url'), 'state': pr.get('state'),
+                                     'draft': bool(pr.get('draft')), 'updated_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
+                        _write(pfd, 'project.json', json.dumps(doc, ensure_ascii=False, indent=2), cur['sha256'])
+                    return out
                 finally:
                     os.close(pfd)
             finally:

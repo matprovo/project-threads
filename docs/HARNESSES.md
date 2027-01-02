@@ -247,3 +247,27 @@ il n'apparaît jamais sur la ligne de commande.
 - **Parité des fils externes / ACP** : `threadsOverview`, `threads_overview`, `threadsSnapshot`,
   `setPaused`, `runThreadActions` (`stop`), `threadMeta` et `project_sessions` incluent désormais
   les fils externes (sans `session_id` racine).
+
+## Streaming multi-tours et boucle PR/CI GitHub (0.10.16)
+
+- **Streaming en direct et historique multi-tours (`Codex`, `Antigravity`, mode `print`)** :
+  - `pt_harness.live_events()` relit en lecture seule les lignes JSONL déjà écrites dans
+    `runs/<rid>.out` avant même la passe `poll()`, sans muter `run.json` ni `.events.jsonl`.
+  - `pt_threads.print_events_to_live()` et `pt_threads.thread_events()` convertissent les tours
+    `print` (consigne utilisateur synthétisée depuis `run.user_text`, outils `in_progress`/`completed`,
+    deltas dédupliqués par `step`, erreurs, refus) vers le schéma unifié `liveRows` avec
+    `replace: true`.
+  - `ExternalThreadView` affiche l'historique multi-tours et le flux en cours dans `ext-stream`
+    lorsque le backend renvoie des événements, tout en gardant le repli `run-result`.
+- **Diff worktree, statut PR/CI GitHub et actions explicites** :
+  - `GET /projects/<projet>/threads/<clé>/worktree/diff` : commits locaux, `--numstat`, fichiers
+    non suivis et diff unifié masqué (secrets expurgés, plafond 64 Ko).
+  - `GET /projects/<projet>/threads/<clé>/pr` : état GitHub via `gh` (lecture seule : PR
+    `DRAFT`/`OPEN`/`MERGED`/`CLOSED`, `reviewDecision`, `CheckRun` + `StatusContext`, `landing`).
+  - `POST /projects/<projet>/threads/<clé>/pr` : action explicite qui pousse la branche
+    (`git push -u origin <branch>`, jamais `--force`) et ouvre une PR (brouillon par défaut),
+    puis enregistre la PR dans `deliverables` et `rec.pr`.
+  - Barre `WorktreePrBar` montée dans `ExternalThreadView` et `LiveThreadView` : diff repliable,
+    badges PR/CI/Landing, « Demander au fil de corriger » (en cas d'échec CI ou `CHANGES_REQUESTED`),
+    et « Résoudre et supprimer le worktree » en deux clics après fusion.
+
