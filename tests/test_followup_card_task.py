@@ -62,7 +62,7 @@ class FollowupCardTask(unittest.TestCase):
                     pj.write_text(json.dumps(doc))
                     run = {'id': 'run-2', 'harness': 'codex', 'session_id': 'sess-1', 'state': 'running'}
                     with patch.object(r.I, '_module', return_value=kb), patch.object(r.HX, 'adapter'), \
-                            patch.object(r.HX, 'availability', return_value={}), patch.object(r.HX, 'start', return_value=run) as start:
+                            patch.object(r.HX, 'availability', return_value={'codex': {'manifest': {'capabilities': {'permission.levels': ['read-only', 'workspace-write']}}}}), patch.object(r.HX, 'start', return_value=run) as start:
                         self.assertEqual(r.external_threads('demo', pj, doc, {}, 'en', time.time(), False), 1)
                     self.assertEqual(start.call_args.kwargs['prompt'], 'TACHE_B')
                     self._check_new_card(kb, json.loads(pj.read_text()), key, old, oldcard, oldcomments)
@@ -99,7 +99,7 @@ class FollowupCardTask(unittest.TestCase):
                 pj.write_text(json.dumps(doc))
                 run = {'id': 'run-2', 'harness': 'codex', 'session_id': 'sess-1', 'state': 'running'}
                 with patch.object(r.I, '_module', side_effect=AssertionError('Kanban I/O')) as module, patch.object(r.HX, 'adapter'), \
-                        patch.object(r.HX, 'availability', return_value={}), patch.object(r.HX, 'start', return_value=run):
+                        patch.object(r.HX, 'availability', return_value={'codex': {'manifest': {'capabilities': {'permission.levels': ['read-only', 'workspace-write']}}}}), patch.object(r.HX, 'start', return_value=run):
                     self.assertEqual(r.external_threads('demo', pj, doc, {}, 'en', time.time(), False), 1)
                 module.assert_not_called()
                 rec = json.loads(pj.read_text())['threads'][key]

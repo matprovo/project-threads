@@ -19,16 +19,43 @@ DIRECTIVE = 'Je confie ça.\n```hermes-delegate\n{"bot":"alice","chantier":"Expo
 FOLLOW = 'Suite.\n```hermes-delegate\n{"bot":"alice","chantier":"Export CSV","title":"Export","task":"Ajoute un test."}\n```'
 
 
+def plugin_copy_without_account_rule(dest: Path) -> Path:
+    """A copy of the plugin's scripts whose account rule (scripts/pt_claude_account.py) lets Claude Code run.
+    The supervisor's own behaviour with an external engine is tested on it; the rule itself (every Claude Code
+    turn refused while Hermes cannot hand over the chosen account) is tested on the real scripts in
+    tests/test_claude_account.py."""
+    root = Path(__file__).resolve().parent.parent
+    shutil.copytree(root / 'scripts', dest / 'scripts', ignore=shutil.ignore_patterns('__pycache__'))
+    shutil.copy(root / 'plugin.yaml', dest / 'plugin.yaml')
+    ca = dest / 'scripts' / 'pt_claude_account.py'
+    text = ca.read_text(encoding='utf-8')
+    assert "ENGINES = ('claude-code',)" in text
+    ca.write_text(text.replace("ENGINES = ('claude-code',)", "ENGINES = ()"), encoding='utf-8')
+    return dest / 'scripts' / 'project-retour.py'
+
+
 class External(TS.Supervisor):
     locals().update({n: None for n in dir(TS.Supervisor) if n.startswith('test')})   # only this file's tests run here
     def setUp(self):
         super().setUp()
+        self.script = plugin_copy_without_account_rule(self.tmp / 'plugin')
         self.env['HOME'] = str(self.tmp)
         self.settings({'harnesses': {'enabled': ['claude-code'], 'default': 'claude-code',
                                      'engines': {'claude-code': {'binary': FAKE_CLAUDE}}}})
         self.fake({})
 
+    def run_script(self, *args, code=0):
+        r = subprocess.run([sys.executable, '-I', str(self.script), *args], env={**self.env, 'FAKE_CODE': str(code)},
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.stdout, '', 'a no-agent cron job delivers stdout: it must stay empty')
+        return r.returncode
+
     def settings(self, extra):
+        # These tests drive the one-process-per-turn path, chosen explicitly: with no explicit choice a Claude
+        # Code thread is live (runner) and never falls back to this path when the runner is absent.
+        eng = ((extra.get('harnesses') or {}).get('engines') or {}).get('claude-code')
+        if isinstance(eng, dict):
+            eng.setdefault('transport', 'print')
         (self.root / 'settings.json').write_text(json.dumps({'labels': {'alice': 'Alice', 'default': 'Coordo'}, 'language': 'fr', **extra}))
         # One engine per project: these tests choose it in the project's settings (the install default
         # only seeds new projects). Changing it here = the person changing the project's engine.
@@ -60,6 +87,36 @@ class External(TS.Supervisor):
                 return
             time.sleep(0.1)
         self.fail('run did not finish')
+
+    def desktop_request(self, session='main-1'):
+        key = 'thread-parallel-123'
+        task = 'Prépare une synthèse.'
+        h = 0x811c9dc5
+        for byte in (key + '\n' + task).encode():
+            h = ((h ^ byte) * 0x01000193) & 0xffffffff
+        doc = self.proj()
+        doc['threads'][key] = dict(chantier=key, bot='default', harness='claude-code', created_by='desktop',
+                                   ref='%08x' % h, status='creating', desktop_request=dict(
+                                       task=task, session=session, workdir='', binding=''))
+        (self.root / 'projects/demo/project.json').write_text(json.dumps(doc))
+        return key
+
+    def test_parallel_desktop_thread_without_coordinator_reply(self):
+        key = self.desktop_request()
+        self.assertEqual(self.run_script(), 0)
+        self.wait_run()
+        self.assertEqual(self.proj()['chantiers'], {key: key})
+        self.assertNotIn('desktop_request', self.proj()['threads'][key])
+        self.assertEqual(self.run_script(), 0)
+        self.assertEqual(len(self.runs()), 1)
+        self.assertEqual(self.creates(), [])
+        self.assertEqual(len([s for s in self.sent() if '[THREAD REPORT' in s['text']]), 1)
+
+    def test_parallel_desktop_thread_rejects_changed_coordinator(self):
+        key = self.desktop_request('other-session')
+        self.assertEqual(self.run_script(), 0)
+        self.assertEqual(self.proj()['threads'][key]['status'], 'error')
+        self.assertEqual(self.runs(), [])
 
     def test_directive_runs_on_claude_code_and_is_reported_once(self):
         self.directive()
@@ -93,12 +150,18 @@ class External(TS.Supervisor):
         self.run_script()
         self.assertEqual(len([s for s in self.sent() if '[THREAD REPORT' in s['text']]), 1, 'reported once')
         self.assertEqual(len(self.runs()), 1, 'never launched twice')
-        # follow-up on the same chantier: same provider session resumed
+        # Changing the default must not relocate an existing provider session.
+        other = self.tmp / 'new-workspace'
+        other.mkdir()
+        pj = self.root / 'projects' / 'demo' / 'project.json'
+        pj.write_text(json.dumps({**self.proj(), 'workdir': str(other)}))
+        self.assertEqual(self.runs()[0]['cwd'], rec['cwd'])
         self.directive(text=FOLLOW)
         self.run_script()
         self.wait_run(2)
         argv = self.runs()[-1]['argv']
         self.assertEqual(argv[argv.index('--resume') + 1], sid)
+        self.assertEqual(self.runs()[-1]['cwd'], rec['cwd'])
         self.assertEqual(len(self.proj()['threads']), 1)
 
     def _ref(self):
@@ -119,7 +182,7 @@ class External(TS.Supervisor):
         """One pass whose supervisor gets SIGKILL inside HX.start(), just before the given line."""
         self.directive()
         stage = self.tmp / 'killed'
-        shutil.copytree(TS.SCRIPT.parent, stage)
+        shutil.copytree(self.script.parent, stage)
         src = (stage / 'pt_harness.py').read_text(encoding='utf-8')
         self.assertEqual(src.count(before), 1)
         (stage / 'pt_harness.py').write_text(src.replace(before, '    os.kill(os.getpid(), signal.SIGKILL)\n' + before), encoding='utf-8')
@@ -308,6 +371,73 @@ class Interchangeable(External):
         self.assertNotIn('harness', threads[k4])
         self.assertEqual((threads[k1]['harness'], threads[k2]['harness']), ('codex', 'antigravity'))
 
+    def test_antigravity_engine_ceiling_applies_to_new_and_existing_threads(self):
+        engines = {'antigravity': {'binary': FAKE_AGY}}
+        self.settings({'harnesses': {'enabled': ['antigravity'], 'default': 'antigravity', 'engines': engines}})
+        self.directive()
+        self.run_script()
+        self.wait_run()
+        self.run_script()
+        (key, rec), = self.proj()['threads'].items()
+        self.assertEqual(rec['permission'], 'workspace-write')
+        agy = [json.loads(l) for l in (self.tmp / 'agy-argv.log').read_text().splitlines() if '"-p"' in l]
+        self.assertEqual(agy[-1]['argv'][agy[-1]['argv'].index('--mode') + 1], 'accept-edits')
+        self.assertIn('--sandbox', agy[-1]['argv'])
+        # The person sets Antigravity to Full: the SAME thread's next turn runs `--mode auto` (no sandbox),
+        # never at the level recorded when the thread was created; never --dangerously-skip-permissions.
+        self.settings({'harnesses': {'enabled': ['antigravity'], 'default': 'antigravity',
+                                     'engines': {'antigravity': {'binary': FAKE_AGY, 'permission': 'full'}}}})
+        self.directive(text=FOLLOW)
+        self.run_script()
+        self.wait_run(2)
+        self.run_script()
+        agy = [json.loads(l) for l in (self.tmp / 'agy-argv.log').read_text().splitlines() if '"-p"' in l]
+        argv = agy[-1]['argv']
+        self.assertEqual(argv[argv.index('--mode') + 1], 'auto')
+        self.assertNotIn('--sandbox', argv)
+        self.assertNotIn('--dangerously-skip-permissions', argv)
+        self.assertIn('--conversation', argv, 'same conversation resumed')
+        self.assertEqual(self.proj()['threads'][key]['permission'], 'full')
+        # A project set lower still wins, for the existing thread too.
+        pj = self.root / 'projects' / 'demo' / 'project.json'
+        p = json.loads(pj.read_text())
+        p['security'] = {'permission': 'read-only'}
+        pj.write_text(json.dumps(p))
+        self.directive(text=FOLLOW.replace('Ajoute un test.', 'Ajoute un autre test.'))
+        self.run_script()
+        self.wait_run(3)
+        agy = [json.loads(l) for l in (self.tmp / 'agy-argv.log').read_text().splitlines() if '"-p"' in l]
+        self.assertEqual(agy[-1]['argv'][agy[-1]['argv'].index('--mode') + 1], 'plan')
+
+
+    def test_antigravity_person_follow_up_new_model_same_conversation(self):
+        """Recette GX10 2026-12-30: the person changes the thread's model and writes to it. The next turn is
+        `--model <new> --conversation <same>`, and the thread card shows this turn's outcome."""
+        self.settings({'harnesses': {'enabled': ['antigravity'], 'default': 'antigravity',
+                                     'engines': {'antigravity': {'binary': FAKE_AGY}}}})
+        self.directive()
+        self.run_script()
+        self.wait_run()
+        self.run_script()
+        (key, rec), = self.proj()['threads'].items()
+        sid = rec['harness_session']['session_id']
+        pj = self.root / 'projects' / 'demo' / 'project.json'
+        p = json.loads(pj.read_text())
+        p['threads'][key].update(harness_model='gemini-4-neon-low', pending_followups=[
+            {'ref': 'person-1', 'task': 'Vérifie encore SUITE42', 'from': 'person', 'at': '2026-12-30T00:00:00Z'}])
+        pj.write_text(json.dumps(p))
+        self.run_script()
+        self.wait_run(2)
+        self.run_script()
+        agy = [json.loads(l) for l in (self.tmp / 'agy-argv.log').read_text().splitlines() if '"-p"' in l]
+        argv = agy[-1]['argv']
+        self.assertEqual(argv[argv.index('--model') + 1], 'gemini-4-neon-low')
+        self.assertEqual(argv[argv.index('--conversation') + 1], sid)
+        rec = self.proj()['threads'][key]
+        self.assertEqual(rec['harness_session']['session_id'], sid, 'same thread, same conversation')
+        self.assertEqual(len(self.proj()['threads']), 1, 'never a new thread')
+        self.assertIn('SUITE42', rec['summary'], 'the card shows the latest turn, not the first one')
+
 
 class NativeUntouched(TS.Supervisor):
     locals().update({n: None for n in dir(TS.Supervisor) if n.startswith('test')})
@@ -338,3 +468,63 @@ class SeveralAtOnce(External):
         self.assertEqual(len(self.runs()), 3, 'each launched exactly once')
         self.run_script()
         self.assertEqual(len(self.runs()), 3, 'never launched twice')
+
+
+class ExternalParityAndWorktrees(External):
+    locals().update({n: None for n in dir(External) if n.startswith('test')})
+
+    def _init_git_workdir(self):
+        repo = self.tmp / 'repo'
+        repo.mkdir(exist_ok=True)
+        g = lambda *a: subprocess.run(['git', '-C', str(repo), *a], check=True, capture_output=True)
+        g('init', '-q', '-b', 'main')
+        g('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init')
+        pj = self.root / 'projects' / 'demo' / 'project.json'
+        p = json.loads(pj.read_text())
+        p['workdir'] = str(repo)
+        pj.write_text(json.dumps(p))
+        return repo
+
+    def test_threads_overview_includes_external_threads_without_top_level_session_id(self):
+        from importlib import util
+        spec = util.spec_from_file_location('retour_ov', TS.SCRIPT)
+        m = util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        threads = {
+            'thread-native': {'session_id': 's1', 'bot': 'alice', 'title': 'Native', 'status': 'active', 'updated_at': '2026-12-01T00:00:02Z'},
+            'thread-codex': {'session_id': None, 'harness': 'codex', 'bot': 'alice', 'title': 'Codex WT', 'status': 'active', 'updated_at': '2026-12-01T00:00:03Z'},
+            'thread-direct': {'session_id': None, 'harness': 'antigravity', 'bot': '', 'title': 'Direct AGY', 'status': 'idle', 'updated_at': '2026-12-01T00:00:01Z'},
+        }
+        ov = m.threads_overview('fr', threads, 'thread-native', {'labels': {'alice': 'Alice'}}, now=m.to_epoch('2026-12-01T00:05:00Z'))
+        self.assertIn('Codex WT (Alice)', ov)
+        self.assertIn('Direct AGY (antigravity)', ov)
+        self.assertNotIn('Native', ov)
+
+    def test_codex_and_antigravity_print_threads_get_worktrees_unless_disabled(self):
+        repo = self._init_git_workdir()
+        for engine, binary, chantier in [('codex', FAKE_CODEX, 'Wt Codex'), ('antigravity', FAKE_AGY, 'Wt Agy')]:
+            self.settings({'harnesses': {'enabled': [engine], 'default': engine,
+                                         'engines': {engine: {'binary': binary}}}})
+            self.directive(text='```hermes-delegate\n{"bot":"alice","chantier":"%s","title":"%s","task":"Fais un test."}\n```' % (chantier, chantier))
+            self.run_script()
+            self.wait_run()
+            self.run_script()
+        threads = list(self.proj()['threads'].values())
+        self.assertEqual(len(threads), 2)
+        for rec in threads:
+            self.assertEqual(rec['transport'], 'print')
+            self.assertIn('worktree', rec, rec['harness'])
+            self.assertTrue(rec['worktree']['branch'].startswith('threads/'))
+            self.assertEqual(rec['cwd'], rec['worktree']['cwd'])
+            self.assertTrue(Path(rec['worktree']['path']).is_dir())
+        # Disabled per project: new thread works directly in workdir without worktree
+        pj = self.root / 'projects' / 'demo' / 'project.json'
+        p = json.loads(pj.read_text())
+        p['security'] = {**(p.get('security') or {}), 'worktrees': 'off'}
+        pj.write_text(json.dumps(p))
+        self.directive(text='```hermes-delegate\n{"bot":"alice","chantier":"No Wt","title":"No Wt","task":"Sans worktree."}\n```')
+        self.run_script()
+        self.wait_run()
+        nowt = next(r for r in self.proj()['threads'].values() if r.get('chantier') == 'no-wt')
+        self.assertNotIn('worktree', nowt)
+        self.assertEqual(nowt['cwd'], str(repo))

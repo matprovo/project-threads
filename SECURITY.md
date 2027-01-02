@@ -52,3 +52,23 @@ Know these limits before giving a bot access to a project:
   `workspace-write` sandbox confines writes to the working folder; reads are not confined. Antigravity at
   the `full` level has no sandbox.
 - **Updates** come from this repository's GitHub Releases over HTTPS; release assets are not signed.
+
+## Optional coordinator review of local diagnostics
+
+In a Claude Code project, choose **Approvals → Coordinator for diagnostics** to ask the
+project coordinator about one-time ACP permission requests in shared, delegated turns.
+Other projects keep their current policy. Only these complete Bash commands qualify.
+
+- `/usr/bin/getconf LONG_BIT`
+- `/usr/bin/getconf PAGESIZE`
+- `/usr/bin/uname -m`
+- `/usr/bin/date -u`
+
+The runner checks the actual request, current binding, project, thread and session.
+Only the standard Claude permission mode and a workspace-write turn qualify.
+It accepts a fresh, explicit one-time decision from the same coordinator conversation.
+It never runs the command itself or creates a persistent grant. A private turn, additional
+arguments, an ambiguous decision or an unavailable coordinator leaves the original
+prompt for a person. Existing policy denials and approval deadlines still apply.
+A response from the thread or a general chat message cannot authorize a command.
+The runner and Desktop share the local OS account trust boundary.

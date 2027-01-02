@@ -29,6 +29,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from fastapi import APIRouter, Header, HTTPException, Query
 import importlib.util as _ilu
@@ -77,6 +79,45 @@ def _plugin_update_url() -> str | None:
 
 PLUGIN_VERSION = _plugin_version()
 PLUGIN_UPDATE_URL = _plugin_update_url()
+GITHUB_RELEASE_API = 'https://api.github.com/repos/matprovo/project-threads/releases/latest'
+_SEMVER_RE = re.compile(r'^v?(\d+)\.(\d+)\.(\d+)')
+
+
+def _semver_tuple(v) -> tuple[int, int, int] | None:
+    if not isinstance(v, str):
+        return None
+    m = _SEMVER_RE.match(v.strip())
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+
+def check_latest_release(*, url: str | None = None, timeout: float = 5.0) -> dict:
+    """Strictly read-only check against GitHub Releases (never sends tokens, never downloads assets)."""
+    target = (url or os.environ.get('HERMES_PROJECTS_RELEASE_URL') or GITHUB_RELEASE_API).strip()
+    if not target.startswith(('https://api.github.com/repos/', 'http://127.0.0.1:', 'http://localhost:')):
+        return {'ok': False, 'latest': None, 'tag': None, 'url': None, 'published_at': None, 'error': 'invalid_release_url'}
+    req = urllib.request.Request(
+        target,
+        headers={'Accept': 'application/vnd.github+json', 'User-Agent': 'hermes-projects/' + _plugin_version()},
+        method='GET',
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(64 * 1024)
+        data = json.loads(raw.decode('utf-8'))
+        if not isinstance(data, dict):
+            return {'ok': False, 'latest': None, 'tag': None, 'url': None, 'published_at': None, 'error': 'unreadable_release'}
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError) as e:
+        return {'ok': False, 'latest': None, 'tag': None, 'url': None, 'published_at': None, 'error': str(e)[:160]}
+    tag = str(data.get('tag_name') or '').strip()
+    tup = _semver_tuple(tag)
+    latest = '%d.%d.%d' % tup if tup else None
+    html_url = str(data.get('html_url') or '').strip()
+    if not html_url.startswith('https://github.com/'):
+        html_url = None
+    published_at = str(data.get('published_at') or '').strip() or None
+    if not latest:
+        return {'ok': False, 'latest': None, 'tag': tag or None, 'url': html_url, 'published_at': published_at, 'error': 'unreadable_release'}
+    return {'ok': True, 'latest': latest, 'tag': tag, 'url': html_url, 'published_at': published_at, 'error': None}
 
 SETTINGS_FILE = 'settings.json'
 _PROFILE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$')
@@ -260,6 +301,9 @@ def validate_settings(doc) -> dict:
             _bad('harnesses')
         if 'permission' in h and h['permission'] not in HARNESS_PERMISSIONS:
             _bad('harnesses')
+        if 'claude_binding' in h and h['claude_binding'] not in ('', None) and (
+                not isinstance(h['claude_binding'], str) or not re.fullmatch('[0-9a-f]{64}', h['claude_binding'])):
+            _bad('harnesses')
         engines = h.get('engines', {})
         if not isinstance(engines, dict) or len(engines) > 32 or any(not _ENGINE_ID_RE.fullmatch(str(k)) or not isinstance(v, dict) for k, v in engines.items()):
             _bad('engines')
@@ -271,6 +315,10 @@ def validate_settings(doc) -> dict:
                 _bad('env_pass')
             if 'max_turns' in e:
                 _int(e['max_turns'], 1, 500, 'engines')
+            if 'permission' in e and e['permission'] not in HARNESS_PERMISSIONS:
+                _bad('engines')
+            if 'transport' in e and e['transport'] not in ('print', 'acp'):
+                _bad('engines')
             for k in ('binary', 'model'):
                 if k in e and (not isinstance(e[k], str) or len(e[k]) > 300 or any(ord(c) < 32 for c in e[k])):
                     _bad('engines')
@@ -419,6 +467,38 @@ class CheckBinary(BaseModel):
 
 class KanbanLookup(BaseModel):
     ids: list[str] = Field(default_factory=list, max_length=64)
+
+
+class ThreadMessage(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    text: str = Field(max_length=20000)
+    interrupt: bool = False
+    ref: str | None = Field(default=None, max_length=64, pattern=r'^[A-Za-z0-9._:-]+$')
+
+
+class ThreadSteer(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    text: str = Field(max_length=20000)
+    ref: str | None = Field(default=None, max_length=64, pattern=r'^[A-Za-z0-9._:-]+$')
+
+
+class ThreadEventsQuery(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    since: dict[str, int] = Field(default_factory=dict, max_length=60)
+
+
+class ThreadApproval(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    run: str = Field(max_length=64)
+    request_id: str = Field(max_length=128)
+    decision: str = Field(pattern=r'^(allow_once|allow_always|deny)$')
+
+
+class ThreadPrCreate(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    title: str = Field(default='', max_length=200)
+    body: str = Field(default='', max_length=16000)
+    draft: bool = True
 
 
 # Native Hermes Kanban, READ-ONLY. A thread links to a card only by the card's exact id (t_ + 8 hex,
@@ -689,18 +769,60 @@ def _name(name: str) -> str:
     return name
 
 
-def _open_base(base: Path) -> int:
+def _unsafe_dir(what: str, path: Path, err: OSError, parent_fd: int | None = None) -> HTTPException:
+    """403 that names the path and the rule it broke, so the person can fix it without reading code.
+    The rule itself is unchanged: no symlink anywhere on the way, a real directory, readable."""
+    import errno
+    code = err.errno
+    if code in (errno.ELOOP, errno.ENOTDIR) and parent_fd is not None:
+        try:
+            target = os.readlink(path.name, dir_fd=parent_fd)
+        except OSError:
+            target = None
+        if target is not None:
+            why = (f'{path} is a symbolic link (-> {target}); symbolic links are refused for safety. '
+                   f'Put the real directory back at {path}, or set HERMES_PROJECTS_HOME to the real '
+                   f'(non-link) path and restart the Desktop backend')
+        else:
+            why = f'{path} is not a directory'
+    elif code == errno.ELOOP:
+        why = f'{path} is a symbolic link; symbolic links are refused for safety'
+    elif code == errno.ENOTDIR:
+        why = f'{path} is not a directory'
+    elif code == errno.ENOENT:
+        why = f'{path} does not exist'
+    elif code in (errno.EACCES, errno.EPERM):
+        why = f'{path} is not accessible to user {_whoami()} (permission denied)'
+    elif code == errno.EROFS:
+        why = f'{path} is on a read-only file system'
+    else:
+        why = f'{path}: {os.strerror(code) if code else err}'
+    return HTTPException(403, f'{what} is unavailable or unsafe: {why}')
+
+
+def _whoami() -> str:
+    try:
+        import pwd
+        return pwd.getpwuid(os.geteuid()).pw_name
+    except (ImportError, KeyError, AttributeError):
+        return str(getattr(os, 'geteuid', lambda: '?')())
+
+
+def _open_base(base: Path, what: str = 'Projects base directory') -> int:
     """Open the base dir component by component, refusing any symlink on the way (as plugin_api.py)."""
     fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    cur = Path('/')
     try:
         for part in base.parts[1:]:
+            cur = cur / part
             nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = nxt
         return fd
-    except OSError:
+    except OSError as e:
+        exc = _unsafe_dir(what, cur, e, fd)
         os.close(fd)
-        raise HTTPException(403, 'Projects base directory absent or unsafe') from None
+        raise exc from None
 
 
 def _open_project(base_fd: int, pid: str) -> int:
@@ -1098,7 +1220,8 @@ def project_sessions(doc: dict) -> list[dict]:
     threads = doc.get('threads') if isinstance(doc.get('threads'), dict) else {}
     for key, rec in threads.items():
         if isinstance(rec, dict):
-            out.append({'key': str(key)[:100], 'session_id': str(rec.get('session_id') or '')[:200], 'bot': str(rec.get('bot') or '')[:64],
+            sid = rec.get('session_id') or ((rec.get('harness_session') or {}).get('session_id') if isinstance(rec.get('harness_session'), dict) else '')
+            out.append({'key': str(key)[:100], 'session_id': str(sid or '')[:200], 'bot': str(rec.get('bot') or '')[:64],
                         'title': str(rec.get('title') or '')[:200], 'status': str(rec.get('status') or '')[:40]})
     return out
 
@@ -1166,6 +1289,56 @@ try:
     HX = _load_harness()
 except Exception:      # an older install without the module: the native path is unaffected
     HX = None
+
+
+def _load_threads():
+    """scripts/pt_threads.py (direct conversation with a live thread) and pt_runner_client.py, re-imported
+    when their files change, like pt_harness. None on an install without them: the old thread view stays."""
+    import sys as _sys
+    scripts = Path(__file__).resolve().parent.parent / 'scripts'
+    if HX is None or not (scripts / 'pt_threads.py').is_file():
+        return None
+    sig = tuple((str(f), f.stat().st_size, f.stat().st_mtime_ns)
+                for f in (scripts / 'pt_threads.py', scripts / 'pt_runner_client.py') if f.is_file())
+    cached = _sys.modules.get('pt_threads')
+    if cached is not None and getattr(cached, '_PT_SIG', None) == sig and cached.HX is HX:
+        return cached
+    for name in ('pt_threads', 'pt_runner_client'):
+        _sys.modules.pop(name, None)
+    spec = _ilu.spec_from_file_location('pt_threads', scripts / 'pt_threads.py')
+    mod = _ilu.module_from_spec(spec)
+    mod._PT_SIG = sig
+    _sys.modules['pt_threads'] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        _sys.modules.pop('pt_threads', None)
+        return None
+    return mod
+
+
+def _load_worktree():
+    """scripts/pt_worktree.py (per-thread git worktrees), re-imported when its file changes."""
+    import sys as _sys
+    path = Path(__file__).resolve().parent.parent / 'scripts' / 'pt_worktree.py'
+    if not path.is_file():
+        return None
+    st = path.stat()
+    sig = (str(path), st.st_size, st.st_mtime_ns)
+    cached = _sys.modules.get('pt_worktree')
+    if cached is not None and getattr(cached, '_WT_SIG', None) == sig:
+        return cached
+    _sys.modules.pop('pt_worktree', None)
+    spec = _ilu.spec_from_file_location('pt_worktree', path)
+    mod = _ilu.module_from_spec(spec)
+    mod._WT_SIG = sig
+    _sys.modules['pt_worktree'] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        _sys.modules.pop('pt_worktree', None)
+        return None
+    return mod
 
 
 def public_harness_settings(raw) -> dict:
@@ -1409,9 +1582,11 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
         if bootstrap_from is None:
             return _open_base(base)
         parts = base.relative_to(bootstrap_from).parts
-        fd = _open_base(bootstrap_from)
+        fd = _open_base(bootstrap_from, 'Projects data directory')
+        cur = bootstrap_from
         try:
             for part in parts:
+                cur = cur / part
                 try:
                     os.mkdir(part, 0o700, dir_fd=fd)
                 except FileExistsError:
@@ -1419,9 +1594,10 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                 nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
                 os.close(fd)
                 fd = nxt
-        except OSError:
+        except OSError as e:
+            exc = _unsafe_dir('Projects data directory', cur, e, fd)
             os.close(fd)
-            raise HTTPException(403, 'Projects data directory is unavailable or unsafe') from None
+            raise exc from None
         return fd
 
     def has_pilot():
@@ -1444,7 +1620,7 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                 'update_url': PLUGIN_UPDATE_URL,
                 'root': str(base), 'legacy_root': str(pilot) if has_pilot() else None, 'files': sorted(FILES), 'projects': ids,
                 'settings': settings(), 'workdir': True, 'lifecycle': True, 'media': True, 'inbox_enabled': inbox_token(base.parent) is not None, 'inbox_claim': True, 'settings_page': SETTINGS_SCHEMA,
-                'supervisor': supervisor_status(base.parent)}
+                'supervisor': supervisor_status(base.parent), 'live_threads': _load_threads() is not None}
 
     # -- Settings page (Settings ▸ Plugins ▸ Project Threads) --------------------------------------
     def open_root():
@@ -1487,7 +1663,7 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
             os.close(fd)
         return {'exported_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'plugin': 'hermes-projects',
                 'version': PLUGIN_VERSION, 'schema_version': doc['schema_version'], 'settings': redact_settings(doc['settings']),
-                'inbox_enabled': inbox_token(base.parent) is not None, 'supervisor': supervisor_status(base.parent)}
+                'inbox_enabled': inbox_token(base.parent) is not None, 'supervisor': supervisor_status(base.parent), 'live_threads': _load_threads() is not None}
 
     @router.get('/harnesses')
     def harnesses():
@@ -1629,7 +1805,7 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
             if not isinstance(rec, dict):
                 continue
             stamps.append(rec.get('updated_at'))
-            rows.append({'status': _text(rec.get('status'), 40), 'review': _text(rec.get('review'), 40), 'unread': rec.get('unread') is True})
+            rows.append({'status': _text(rec.get('status'), 40), 'review': _text(rec.get('review'), 40), 'unread': rec.get('unread') is True, 'archived': bool(rec.get('archived'))})
         stamps = [x for x in stamps if isinstance(x, str) and 0 < len(x) <= 40]
         return {'goal': _text(doc.get('goal'), 400), 'icon': _text(doc.get('icon'), 16),
                 'workdir': _text(doc.get('workdir'), 400), 'repo_url': _text(doc.get('repo_url'), 300),
@@ -2217,6 +2393,315 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
                 pass
             return {'run': run, 'cancel': 'requested'}
         return with_runs(_pid(project), mark)
+
+
+    # -- Live threads (transport "acp", served by the runner) ----------------------------------------
+    # The person talks to the thread directly; the backend only goes through scripts/pt_threads.py
+    # (same flock as the supervisor) and the runner's Unix socket. It never starts an engine itself.
+    def _live(project: str):
+        PT = _load_threads()
+        if PT is None:
+            raise HTTPException(404, 'threads.unsupported')
+        pid = _pid(project)
+        if pid == 'test':
+            raise HTTPException(409, 'thread.notLive')
+        pdir = base / pid
+        if not (pdir / 'project.json').is_file():
+            raise HTTPException(404, 'Unknown project')
+        return PT, pdir
+
+    def _thread_rec(PT, pdir, key):
+        try:
+            proj = json.loads((pdir / 'project.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            raise HTTPException(404, 'Unknown project') from None
+        rec = (proj.get('threads') or {}).get(key)
+        if not isinstance(rec, dict):
+            raise HTTPException(404, 'thread.unknown')
+        return rec
+
+    @router.post('/projects/{project}/threads/{key}/messages')
+    def thread_message(project: str, key: str, body: ThreadMessage):
+        PT, pdir = _live(project)
+        try:
+            return PT.send(pdir, key, body.text, 'person', body.interrupt, body.ref)
+        except PT.ThreadError as e:
+            raise HTTPException(e.status, e.code) from None
+        except PT.HX.HarnessError as e:
+            raise HTTPException(409, str(e)) from None
+
+    # Steer: the instruction joins the turn running now (engine steering), never a queued message.
+    @router.post('/projects/{project}/threads/{key}/steer')
+    def thread_steer(project: str, key: str, body: ThreadSteer):
+        PT, pdir = _live(project)
+        try:
+            return PT.steer(pdir, key, body.text, body.ref)
+        except PT.ThreadError as e:
+            raise HTTPException(e.status, e.code) from None
+
+    @router.post('/projects/{project}/threads/{key}/events')
+    def thread_events(project: str, key: str, body: ThreadEventsQuery):
+        PT, pdir = _live(project)
+        rec = _thread_rec(PT, pdir, key)
+        since = {k: v for k, v in body.since.items() if RUN_RE.fullmatch(k)}
+        out = PT.thread_events(pdir, rec, since)
+        out['thread'] = {'transport': rec.get('transport') or 'print', 'harness': rec.get('harness'),
+                         'branch': (rec.get('worktree') or {}).get('branch'), 'status': rec.get('status'),
+                         'session': rec.get('harness_session')}
+        return out
+
+    @router.post('/projects/{project}/threads/{key}/approvals')
+    def thread_approval(project: str, key: str, body: ThreadApproval):
+        PT, pdir = _live(project)
+        rec = _thread_rec(PT, pdir, key)
+        if not RUN_RE.fullmatch(body.run) or body.run not in (rec.get('runs') or []):
+            raise HTTPException(404, 'Unknown run')
+        rc = PT.HX.runner_client()
+        try:
+            return rc.request('POST', '/approvals', {
+                'project_dir': str(pdir), 'run_id': body.run, 'request_id': body.request_id,
+                'decision': body.decision, 'by': 'person'}, root=base.parent)
+        except rc.RunnerError as e:
+            raise HTTPException(e.status or 503, e.error or 'runner.unavailable') from None
+
+    @router.post('/projects/{project}/threads/{key}/interrupt')
+    def thread_interrupt(project: str, key: str):
+        PT, pdir = _live(project)
+        rec = _thread_rec(PT, pdir, key)
+        if not rec.get('run'):
+            return {'canceled': False, 'why': 'idle'}
+        return {'canceled': True, 'result': PT.HX.cancel(pdir, rec['run'])}
+
+    @router.get('/projects/{project}/worktrees')
+    def project_worktrees(project: str):
+        WT = _load_worktree()
+        if WT is None:
+            raise HTTPException(404, 'worktree.unsupported')
+        pid = _pid(project)
+        with lock:
+            fd = open_data()
+            try:
+                pfd = _open_project(fd, pid)
+                try:
+                    _, doc = read_doc(pfd)
+                finally:
+                    os.close(pfd)
+            finally:
+                os.close(fd)
+        try:
+            data = WT.project_worktrees(base.parent, pid, doc)
+        except WT.WorktreeError as e:
+            raise HTTPException(409, 'worktree.listFailed: ' + str(e)[:200]) from None
+        enabled = ((doc.get('security') or {}).get('worktrees', 'on') != 'off')
+        return {'project': pid, 'enabled': enabled, **data}
+
+    @router.post('/projects/{project}/threads/{key}/worktree/remove')
+    def remove_thread_worktree(project: str, key: str):
+        WT = _load_worktree()
+        if WT is None:
+            raise HTTPException(404, 'worktree.unsupported')
+        pid = _pid(project)
+        if not re.fullmatch(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$', key):
+            raise HTTPException(422, 'worktree.invalidThread')
+        active_states = ('queued', 'starting', 'running', 'waiting_approval')
+        with lock:
+            fd = open_data()
+            try:
+                pfd = _open_project(fd, pid)
+                try:
+                    cur, doc = read_doc(pfd)
+                    rec = (doc.get('threads') or {}).get(key)
+                    wt = rec.get('worktree') if isinstance(rec, dict) else None
+                    if not isinstance(wt, dict) or not wt.get('path'):
+                        raise HTTPException(404, 'worktree.none')
+                    if rec.get('status') in ('creating', 'active') or rec.get('run_state') in active_states:
+                        raise HTTPException(409, 'worktree.running')
+                    if rec.get('run') and HX is not None:
+                        run = HX.load_run(base / pid, rec['run'])
+                        if run and run.get('state') in active_states:
+                            raise HTTPException(409, 'worktree.running')
+                    try:
+                        WT.remove(wt, root=base.parent)
+                    except WT.WorktreeError as e:
+                        raise HTTPException(409, 'worktree.removeFailed: ' + str(e)[:200]) from None
+                    rec.pop('worktree', None)
+                    rec['worktree_removed'] = {'branch': wt.get('branch'),
+                                               'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
+                    _write(pfd, 'project.json', json.dumps(doc, ensure_ascii=False, indent=2), cur['sha256'])
+                    return {'removed': True, 'thread': key, 'branch': wt.get('branch'), 'path': wt.get('path')}
+                finally:
+                    os.close(pfd)
+            finally:
+                os.close(fd)
+
+    @router.get('/projects/{project}/threads/{key}/worktree/diff')
+    def thread_worktree_diff(project: str, key: str):
+        WT = _load_worktree()
+        if WT is None:
+            raise HTTPException(404, 'worktree.unsupported')
+        pid = _pid(project)
+        if not re.fullmatch(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$', key):
+            raise HTTPException(422, 'worktree.invalidThread')
+        with lock:
+            fd = open_data()
+            try:
+                pfd = _open_project(fd, pid)
+                try:
+                    _, doc = read_doc(pfd)
+                finally:
+                    os.close(pfd)
+            finally:
+                os.close(fd)
+        rec = (doc.get('threads') or {}).get(key)
+        wt = rec.get('worktree') if isinstance(rec, dict) else None
+        if not isinstance(wt, dict) or not wt.get('path'):
+            raise HTTPException(404, 'worktree.none')
+        try:
+            return WT.diff(wt, root=base.parent)
+        except WT.WorktreeError as e:
+            raise HTTPException(409, str(e)[:200]) from None
+
+    @router.get('/projects/{project}/threads/{key}/pr')
+    def thread_pr_status(project: str, key: str):
+        WT = _load_worktree()
+        if WT is None:
+            raise HTTPException(404, 'worktree.unsupported')
+        pid = _pid(project)
+        if not re.fullmatch(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$', key):
+            raise HTTPException(422, 'worktree.invalidThread')
+        with lock:
+            fd = open_data()
+            try:
+                pfd = _open_project(fd, pid)
+                try:
+                    _, doc = read_doc(pfd)
+                finally:
+                    os.close(pfd)
+            finally:
+                os.close(fd)
+        rec = (doc.get('threads') or {}).get(key)
+        wt = rec.get('worktree') if isinstance(rec, dict) else None
+        if not isinstance(wt, dict) or not wt.get('path'):
+            raise HTTPException(404, 'worktree.none')
+        try:
+            return WT.pr_status(wt, root=base.parent)
+        except WT.WorktreeError as e:
+            raise HTTPException(409, str(e)[:200]) from None
+
+    @router.post('/projects/{project}/threads/{key}/pr')
+    def thread_pr_create(project: str, key: str, body: ThreadPrCreate):
+        WT = _load_worktree()
+        if WT is None:
+            raise HTTPException(404, 'worktree.unsupported')
+        pid = _pid(project)
+        if not re.fullmatch(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$', key):
+            raise HTTPException(422, 'worktree.invalidThread')
+        active_states = ('queued', 'starting', 'running', 'waiting_approval')
+        with lock:
+            fd = open_data()
+            try:
+                pfd = _open_project(fd, pid)
+                try:
+                    cur, doc = read_doc(pfd)
+                    rec = (doc.get('threads') or {}).get(key)
+                    wt = rec.get('worktree') if isinstance(rec, dict) else None
+                    if not isinstance(wt, dict) or not wt.get('path'):
+                        raise HTTPException(404, 'worktree.none')
+                    if rec.get('status') in ('creating', 'active') or rec.get('run_state') in active_states:
+                        raise HTTPException(409, 'worktree.running')
+                    if rec.get('run') and HX is not None:
+                        run = HX.load_run(base / pid, rec['run'])
+                        if run and run.get('state') in active_states:
+                            raise HTTPException(409, 'worktree.running')
+                    pr_title = (body.title.strip() or str(rec.get('title') or wt.get('branch') or key))[:200]
+                    try:
+                        out = WT.push_and_create_pr(wt, title=pr_title, body=body.body, draft=body.draft, root=base.parent)
+                    except WT.WorktreeError as e:
+                        raise HTTPException(409, str(e)[:200]) from None
+                    pr = out.get('pr') if isinstance(out, dict) else None
+                    if isinstance(pr, dict) and pr.get('url'):
+                        delivs = rec.get('deliverables') if isinstance(rec.get('deliverables'), list) else []
+                        if not any(isinstance(x, dict) and x.get('kind') == 'pr' and x.get('ref') == pr['url'] for x in delivs):
+                            delivs.append({'kind': 'pr', 'ref': pr['url']})
+                        rec['deliverables'] = delivs
+                        rec['pr'] = {'number': pr.get('number'), 'url': pr.get('url'), 'state': pr.get('state'),
+                                     'draft': bool(pr.get('draft')), 'updated_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
+                        _write(pfd, 'project.json', json.dumps(doc, ensure_ascii=False, indent=2), cur['sha256'])
+                    return out
+                finally:
+                    os.close(pfd)
+            finally:
+                os.close(fd)
+
+    @router.get('/runner')
+    def runner_status():
+        PT = _load_threads()
+        if PT is None:
+            return {'available': False, 'why': 'unsupported'}
+        h = PT.HX.runner_client().health(base.parent)
+        return {'available': bool(h), **(h or {})}
+
+    @router.get('/updates')
+    def updates_status():
+        """Read-only comparison of backend, live runner and latest GitHub Release."""
+        backend = _plugin_version()
+        PT = _load_threads()
+        rh = None
+        if PT is not None:
+            try:
+                rh = PT.HX.runner_client().health(base.parent, timeout=1.5)
+            except Exception:
+                rh = None
+        runner = {'running': bool(rh), 'version': (rh or {}).get('version')}
+        rel = check_latest_release()
+        bt = _semver_tuple(backend)
+        lt = _semver_tuple(rel.get('latest'))
+        rt = _semver_tuple(runner.get('version'))
+        update_available = bool(rel.get('ok') and bt and lt and lt > bt)
+        runner_outdated = bool(runner['running'] and bt and rt and rt < bt)
+        return {
+            'checked_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            'backend': backend,
+            'runner': runner,
+            'runner_outdated': runner_outdated,
+            'latest': rel.get('latest'),
+            'tag': rel.get('tag'),
+            'url': rel.get('url'),
+            'published_at': rel.get('published_at'),
+            'update_available': update_available,
+            'ok': bool(rel.get('ok')),
+            'error': rel.get('error'),
+        }
+
+
+    # -- Claude account (Settings -> Providers -> Claude Code (subscription)) ----------------------------
+    def _raw_settings():
+        try:
+            raw = json.loads((base.parent / SETTINGS_FILE).read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            raw = {}
+        return raw if isinstance(raw, dict) else {}
+
+    @router.get('/claude-connection')
+    def claude_connection():
+        """Read installation and runner state, plus the provider's safe identity if supported.
+        No turn, account selection or project write."""
+        cli = runner = False
+        if HX is not None:
+            try:
+                cli = bool(HX.adapter('claude-code', _raw_settings()).binary())
+            except Exception:
+                cli = False
+            try:
+                runner = bool(HX.runner_client().serves('claude-code', base.parent))
+            except Exception:
+                runner = False
+        result = {'cli': cli, 'runner': runner}
+        if runner and cli:
+            identity = HX.runner_identity(base.parent)
+            if identity:
+                result['identity'] = identity
+        return result
 
     # Start now instead of waiting for the next supervisor pass (cron every 2-3 minutes): the Desktop asks
     # right after it hands a thread to an external engine, or queues a message for one. It runs the SAME

@@ -3,8 +3,9 @@
 
 The task lands in the project's queue (inbox.json). When the project is open in Hermes Desktop, the
 plugin writes it into the coordinator conversation as a message from the person (tagged with the
-bot's name), and the coordinator delegates it to a thread as usual. While the project is NOT open in
-Desktop, the task simply waits in the queue.
+bot's name), and the coordinator delegates it to a thread as usual. Direct deposits from the primary
+profile on a standard local Hermes installation also wake the supervisor. Use --no-start to leave
+delivery to Desktop or the scheduled pass.
 
 Two ways to deliver:
   * local (default): write the queue on disk. Run on the machine that hosts the Hermes data
@@ -39,6 +40,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 import urllib.error
@@ -170,6 +172,34 @@ def queue_http(pid: str, item: dict, tok: str) -> dict:
         die(4, f'cannot reach {url}: {e}')
 
 
+def local_interpreter(root: Path) -> Path | None:
+    """Only recognize the standard install. Do not execute a binary from a project or a custom data root."""
+    home = Path.home()
+    base = home / '.hermes'
+    python = base / 'hermes-agent' / 'venv' / 'bin' / 'python'
+    if (root != home / 'hermes-projects' or os.environ.get('HERMES_HOME', '') not in ('', str(base))
+            or Path(__file__).resolve().parent != base / 'plugins' / 'hermes-projects' / 'scripts'
+            or not python.is_file() or not os.access(python, os.X_OK)):
+        return None
+    return python
+
+
+def wake_project(root: Path, pid: str, mid: str, interpreter: Path | None = None) -> bool:
+    """Wake only the new local mandate. A durable enqueue never fails because the wake failed."""
+    script = Path(__file__).resolve().with_name('project-retour.py')
+    if not script.is_file() or not PID.fullmatch(pid) or not M.MANDATE_ID.fullmatch(mid):
+        return False
+    try:
+        subprocess.Popen([str(interpreter or sys.executable), '-I', str(script), '--once-project', pid,
+                          '--wake-mandate', mid, '--wait-lease', '180'],
+                         env={**os.environ, 'HERMES_PROJECTS_HOME': str(root)},
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, close_fds=True)
+    except OSError:
+        return False
+    return True
+
+
 def main():
     global JSON_OUT
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
@@ -184,7 +214,12 @@ def main():
     ap.add_argument('--status', metavar='MANDATE_ID', help='show the state of a mandate (needs --project)')
     ap.add_argument('--json', action='store_true', help='machine-readable output on stdout')
     ap.add_argument('--http', action='store_true', help='deliver through the plugin endpoint instead of the local queue')
+    ap.add_argument('--start', action=argparse.BooleanOptionalAction, help='wake the local supervisor after a new deposit')
+    ap.add_argument('--forward', nargs=3, metavar=('ORIGIN', 'THREAD', 'REQUEST'),
+                    help='deliver an existing Desktop request from its coordinator Bot Chat')
     a = ap.parse_args()
+    if a.start and (a.http or a.list or a.status):
+        ap.error('--start requires a local deposit')
     JSON_OUT = a.json
     root = data_root()
     if a.list:
@@ -205,6 +240,20 @@ def main():
     tok = token(root)
     if not tok:
         die(3, f'bot inbox disabled: create {root / "inbox.token"} (chmod 600) or set HERMES_PROJECTS_INBOX_TOKEN')
+    if a.forward:
+        if a.http or a.text or a.source or a.idempotency_key or a.chantier:
+            die(2, 'forward takes only a stored request')
+        try:
+            pid, item = M.handoff_item(root, *a.forward)
+        except (OSError, ValueError, M.SenderNotAllowed) as exc:
+            die(2, 'handoff unavailable: ' + str(exc))
+        if os.environ.get('HERMES_PROFILE', 'default') != item['via']:
+            die(2, 'wrong Bot Mode profile')
+        res = queue_local({'dir': root / 'projects' / pid, 'id': pid}, item)
+        if not res['duplicate']:
+            res['wake_requested'] = wake_project(root, pid, res['mandate_id'], local_interpreter(root))
+        print(json.dumps({'ok': True, 'project': pid, **res}))
+        return
     if not a.project:
         die(2, 'which project? use --project (or HERMES_PROJECTS_DEFAULT); --list shows them')
     text = ' '.join(a.text).strip() or sys.stdin.read().strip()
@@ -234,6 +283,10 @@ def main():
     key = key_in or M.derive_key(pid, source or sender, text, chantier)
     item = M.new_item(sender, text, chantier, key=key, source=source, via=sender)
     res = queue_http(pid, item, tok) if a.http else queue_local(p, item)
+    if not a.http and a.start is not False:
+        python = local_interpreter(root)
+        if a.start or (python and sender == 'default' and not source):
+            res['wake_requested'] = not res['duplicate'] and wake_project(root, pid, res['mandate_id'], python)
     if a.json:
         print(json.dumps({'ok': True, 'project': pid, **res}, ensure_ascii=False))
         return

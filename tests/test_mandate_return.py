@@ -75,6 +75,81 @@ class MandateReturn(Base):
         finally:
             M.os.close(fd)
 
+    def test_external_result_uses_shared_summary_without_a_native_session(self):
+        for engine in ('codex', 'antigravity', 'claude-code'):
+            with self.subTest(engine=engine):
+                self.mid = self.drop(engine, age=3600)
+                before = len(self.results())
+                attrs = dict(harness=engine, session_id=None, run='r-123456789abc',
+                             harness_session={'harness': engine, 'session_id': 'provider-only'},
+                             run_state='completed', summary='COBALT 5058')
+                for change in [dict(report_pending=True), dict(pending_followups=[{'task': 'Next'}]),
+                               dict(run_state='running'), dict(review='awaiting_input'), dict(status='active')]:
+                    self.threads(**{**attrs, **change})
+                    self.run_script('--once-project', 'demo')
+                    self.assertEqual(len(self.results()), before)
+                self.threads(**attrs)
+                self.run_script('--once-project', 'demo')
+                self.run_script()
+                self.assertEqual(len(self.results()), before + 1)
+                self.assertIn('COBALT 5058', self.results()[-1]['text'])
+                self.assertEqual(self.record()['status'], 'done')
+
+    def test_early_return_requires_one_matching_delegation_report_and_final_answer(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('retour_early', Path(__file__).resolve().parents[1] / 'scripts/project-retour.py')
+        rt = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rt)
+        block = '```hermes-delegate\n' + json.dumps(dict(task='Test', chantier='demo', mandate=self.mid)) + '\n```'
+        self.threads(session_id=None, harness='codex', run='r-123456789abc', run_state='completed',
+                     summary='COBALT 5058', updated_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                     ref=rt.delegation_ref(rt.parse_delegations(block)[0]))
+        def message(text):
+            self.coord.execute("INSERT INTO messages (session_id,role,content) VALUES ('main-1','user',?)", (text,))
+            self.coord.commit()
+        message(M.wrap_out_of_band('carol', 'Test', self.mid))
+        self.turn(self.coord, 'main-1', text=block)
+        message('[THREAD REPORT thread=thread-aaaa1111 bot=default status=done ref=12345678 title=Test]\nCOBALT 5058')
+        self.turn(self.coord, 'main-1', text='COBALT 5058\n' + block)
+        self.run_script()
+        self.assertEqual(self.results(), [])
+        self.coord.execute("UPDATE messages SET content='Test — COBALT 5058' WHERE id=(SELECT MAX(id) FROM messages)")
+        self.coord.commit()
+        self.run_script()
+        self.run_script()
+        self.assertEqual(len(self.results()), 1)
+
+    def test_external_private_followup_never_goes_to_the_bot(self):
+        self.threads(session_id=None, harness='codex', run='r-123456789abc', run_state='completed',
+                     summary_private=True, summary='private note', delegated_summary='public answer')
+        self.run_script()
+        (result,) = self.results()
+        self.assertIn('public answer', result['text'])
+        self.assertNotIn('private note', result['text'])
+
+    def test_external_result_uses_the_run_for_this_mandate_not_the_next_one(self):
+        import pt_harness as hx
+        ids = ['r-111111111111', 'r-222222222222']
+        for rid, mid, text in zip(ids, [self.mid, 'm-222222222222'], ['Full report', 'Another task']):
+            hx.save_run(self.pdir, dict(id=rid, thread='thread-aaaa1111', harness='codex',
+                                       mandate=mid, state='completed', result={'result': text}))
+        self.threads(session_id=None, harness='codex', run=ids[-1], runs=ids, run_state='completed',
+                     summary='Another task', mandates=[self.mid, 'm-222222222222'])
+        self.run_script()
+        (result,) = self.results()
+        self.assertIn('Full report', result['text'])
+        self.assertNotIn('Another task', result['text'])
+
+    def test_no_result_from_a_private_turn_after_an_unanswered_mandate(self):
+        self.project({})
+        env = M.wrap_out_of_band('carol', 'Question', self.mid)
+        self.coord.executemany("INSERT INTO messages (session_id,role,content,finish_reason) VALUES ('main-1',?,?,?)",
+                               [('user', env, None), ('assistant', 'Checking', 'tool_calls'),
+                                ('user', 'Private question', None), ('assistant', 'Private answer', 'stop')])
+        self.coord.commit()
+        self.run_script()
+        self.assertEqual(self.results(), [])
+
     def test_private_answer_is_not_a_mandate_result(self):
         self.threads(summary_private=True, summary='Réponse privée.', delegated_summary='Export prêt.')
         self.turn(self.alice, 'th-1', text='Réponse privée.')

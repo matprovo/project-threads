@@ -41,7 +41,18 @@ Le cœur fournit `start()`, `poll()`, `cancel()`, `result_text()` :
    d'appliquer les exigences de sécurité du projet. Sinon : **aucun repli** ; le fil attend la personne
    (`ask`) ou échoue (`fail`). L'ancienne valeur `next` est traitée comme `ask`.
 3. Niveau de permission = **minimum** des plafonds global, projet, agent et de la demande
-   (`read-only` < `workspace-write` < `full`).
+   (`read-only` < `workspace-write` < `full`). Un moteur peut avoir son propre plafond
+   (`harnesses.engines.<id>.permission`, Réglages ▸ Moteurs) qui remplace le plafond global pour lui
+   seul ; le projet et l'agent s'appliquent toujours. Le niveau est recalculé à **chaque tour** : une
+   suite dans un fil existant prend le réglage du moment, pas celui de la création du fil.
+   Ce que « Complet » (`full`) veut dire, par moteur, sans aucun clic humain :
+   - **Claude Code** (runner ACP) : le mode reste `default`, mais le broker approuve d'office chaque
+     demande ordinaire (édition, commande locale, installation) ; push, SSH, SQL, déploiements,
+     redémarrages et releases (`gate`) restent à la personne, la fusion reste refusée (`never`).
+   - **Codex** : `--sandbox danger-full-access` (réseau ouvert), offert **seulement** si
+     `harnesses.engines.codex.permission = full` ; un plafond global seul ne l'ouvre pas. Jamais le
+     contournement d'approbation. Un projet « sans réseau » refuse alors Codex.
+   - **Antigravity** : `agy --mode auto` sans bac à sable.
 4. Le moteur est **figé** à la création du fil. Changer le moteur du projet ne vaut que pour les
    nouveaux fils ; un fil ouvert garde son moteur et sa session.
 5. `harnesses.default` (installation) ne sert qu'à initialiser un **nouveau** projet.
@@ -58,6 +69,21 @@ restent disponibles).
 Les modèles Orchestrator d'Antigravity n'exposent pas de niveau de raisonnement côté CLI. Le modèle
 Hermes du coordinateur n'est jamais modifié.
 
+**Changer le modèle d'un fil Antigravity ouvert (0.10.14).** Vue du fil ▸ « Modèle de ce fil » écrit
+`threads.<clé>.harness_model` ; le **prochain** tour lance `agy --model <nouveau> --conversation <même id>`
+(même session, même historique, aucun nouveau fil). Vérifié sur le GX10 (agy 1.6.5, 30 déc.) : la
+conversation garde son identifiant et se souvient du tour précédent. Offert seulement pour Antigravity
+(voie un processus par tour) : la reprise avec un autre modèle n'est pas vérifiée pour Codex, et Claude
+Code passe par le runner.
+
+**Mode lecture seule (`--mode plan`).** agy 1.6.5 écrit son plan dans
+`~/.gemini/antigravity-cli/brain/<conversation>/*.md` et répond seulement par un lien `file://` : l'adaptateur
+recopie ces fichiers (dossier de CETTE conversation, pas de lien symbolique, plafonnés) dans le résultat,
+pour que le coordinateur lise le plan.
+
+**Consigne écrite directement dans un fil externe.** Rien n'est envoyé au coordinateur (inchangé), mais la
+carte du fil montre maintenant le résultat de ce tour au lieu de celui du tour précédent.
+
 ## Réglages (`settings.json`, tous facultatifs)
 
 ```json
@@ -67,7 +93,8 @@ Hermes du coordinateur n'est jamais modifié.
     "default": "hermes-native",
     "on_unavailable": "ask",
     "permission": "workspace-write",
-    "engines": {"claude-code": {"auth_mode": "subscription", "model": "sonnet", "max_turns": 40}}
+    "engines": {"claude-code": {"auth_mode": "subscription", "model": "sonnet", "max_turns": 40},
+                "antigravity": {"permission": "full"}}
   },
   "agents": {"<profil>": {"harness": "claude-code", "harnesses": ["hermes-native", "claude-code"], "permission": "workspace-write"}}
 }
@@ -103,6 +130,8 @@ répondait en **2 à 12 s**, mais un tour attendait jusqu'à ~3 min avant d'êtr
 - Le cron reste le filet de sécurité ; un seul passage à la fois (bail du superviseur).
 
 ## Claude Code CLI (`claude-code`)
+
+> 0.10.0 : quand le runner est installé, les nouveaux fils Claude Code tournent **en direct** sur ACP (réponse en continu, approbations dans le fil, écriture directe, file d'attente, interruption, worktree par fil). Voir [LIVE-THREADS.md](LIVE-THREADS.md). Sans runner, le chemin ci-dessous (un processus `claude -p` par tour) reste celui utilisé.
 
 Module `scripts/pt_harness_claude.py`. Niveau « run » : un processus `claude -p --output-format stream-json --verbose`
 par tour, lancé par la tâche de fond (superviseur), jamais par le Desktop.
@@ -197,3 +226,70 @@ il n'apparaît jamais sur la ligne de commande.
 3. `agy --version` (non documenté) ; sinon la détection passe par `agy --help`.
 4. Le texte exact des notices de refus sur stderr et du message de quota épuisé.
 5. SIGINT pendant un outil : statut `INTERRUPTED` et conversation reprenable.
+
+## Worktrees multi-moteurs et parité des fils externes (0.10.15)
+
+- **Worktrees Git pour tous les moteurs externes** : la création d'un worktree isolé
+  (`<data>/worktrees/<projet>/<fil>`, branche `threads/<fil>-<slug>`) n'est plus réservée au
+  runner ACP (`claude-code`). **Codex** et **Antigravity** (mode un processus par tour), ainsi que
+  le premier tour d'un fil `direct_chat`, reçoivent chacun leur propre worktree lorsque le dossier
+  du projet est un dépôt Git et que `security.worktrees` vaut `'on'` (défaut).
+- **Nettoyage dans l'UI** :
+  - `GET /projects/<projet>/worktrees` expose l'état Git (`exists`, `dirty`, `dirty_files`,
+    `commits_ahead`) et les dossiers orphelins.
+  - `POST /projects/<projet>/threads/<clé>/worktree/remove` refuse `409 worktree.running` sur un
+    fil actif, vérifie que le chemin reste sous `<data>/worktrees/`, supprime worktree et branche
+    `threads/...`, retire `worktree` de `project.json` en gardant `cwd` intact et trace
+    `worktree_removed`.
+  - Section **Worktrees des fils** dans Réglages ▸ Environnement (toggle `security.worktrees`,
+    badges d'état, suppression en deux clics) et bouton de suppression dans l'en-tête de
+    `ExternalThreadView` et `LiveThreadView`.
+- **Parité des fils externes / ACP** : `threadsOverview`, `threads_overview`, `threadsSnapshot`,
+  `setPaused`, `runThreadActions` (`stop`), `threadMeta` et `project_sessions` incluent désormais
+  les fils externes (sans `session_id` racine).
+
+## Streaming multi-tours et boucle PR/CI GitHub (0.10.16)
+
+- **Streaming en direct et historique multi-tours (`Codex`, `Antigravity`, mode `print`)** :
+  - `pt_harness.live_events()` relit en lecture seule les lignes JSONL déjà écrites dans
+    `runs/<rid>.out` avant même la passe `poll()`, sans muter `run.json` ni `.events.jsonl`.
+  - `pt_threads.print_events_to_live()` et `pt_threads.thread_events()` convertissent les tours
+    `print` (consigne utilisateur synthétisée depuis `run.user_text`, outils `in_progress`/`completed`,
+    deltas dédupliqués par `step`, erreurs, refus) vers le schéma unifié `liveRows` avec
+    `replace: true`.
+  - `ExternalThreadView` affiche l'historique multi-tours et le flux en cours dans `ext-stream`
+    lorsque le backend renvoie des événements, tout en gardant le repli `run-result`.
+- **Diff worktree, statut PR/CI GitHub et actions explicites** :
+  - `GET /projects/<projet>/threads/<clé>/worktree/diff` : commits locaux, `--numstat`, fichiers
+    non suivis et diff unifié masqué (secrets expurgés, plafond 64 Ko).
+  - `GET /projects/<projet>/threads/<clé>/pr` : état GitHub via `gh` (lecture seule : PR
+    `DRAFT`/`OPEN`/`MERGED`/`CLOSED`, `reviewDecision`, `CheckRun` + `StatusContext`, `landing`).
+  - `POST /projects/<projet>/threads/<clé>/pr` : action explicite qui pousse la branche
+    (`git push -u origin <branch>`, jamais `--force`) et ouvre une PR (brouillon par défaut),
+    puis enregistre la PR dans `deliverables` et `rec.pr`.
+  - Barre `WorktreePrBar` montée dans `ExternalThreadView` et `LiveThreadView` : diff repliable,
+    badges PR/CI/Landing, « Demander au fil de corriger » (en cas d'échec CI ou `CHANGES_REQUESTED`),
+    et « Résoudre et supprimer le worktree » en deux clics après fusion.
+
+## Adaptateurs ACP opt-in (Antigravity, Codex) et surveillance PR/CI (0.10.17)
+
+- **Transport ACP optionnel pour Antigravity et Codex** (`print` reste le défaut) :
+  - `harnesses.engines.antigravity.transport: "acp"` ou `harnesses.engines.codex.transport: "acp"`
+    (configurable dans Réglages ▸ Moteurs, validé côté API `dashboard/plugin_api.py`).
+  - `runner/pt-runner.mjs` résout les exécutables via `PATH` ou chemin absolu (`resolveExecutable`) :
+    - **Antigravity** : `PT_AGY_BIN` ou `agy` avec `agy acp --process-per-session [--sandbox]`
+      (jamais `--dangerously-skip-permissions`, mode `accept-edits` / `auto` / `plan` selon le plafond).
+      `pt_harness_antigravity.probe()` détecte `transport.acp` via `agy --help`.
+    - **Codex** : `PT_CODEX_ACP_BIN`, binaire local ou `codex-acp` (`@agentclientprotocol/codex-acp`),
+      avec `NO_BROWSER=1`, `CODEX_PATH` et `INITIAL_AGENT_MODE=read-only` (modes `read-only`,
+      `workspace-write`, `agent`, `agent-full-access`).
+  - `runner/lib/acp.mjs` transmet `model` et `effort` en meilleur effort lors de `AcpSession.open()`
+    (`session/set_config_option` ou `session/set_model` pour les agents hors Claude Code).
+- **Surveillance PR/CI et auto-fix borné** (`security.pr_watch` : `'off'` | `'watch'` | `'autofix'`) :
+  - Réglable dans Réglages ▸ Environnement ▸ **Worktrees des fils**.
+  - En mode `watch`, `pr_watch_pass()` (`scripts/project-retour.py`) synchronise périodiquement
+    (120 s) `rec.pr`, `deliverables` et `review` (`ready_review`, `awaiting_input`, `resolved` si fusionnée).
+  - En mode `autofix`, un fil inactif sur projet non mis en pause reçoit une demande de correction
+    en cas d'échec CI ou `CHANGES_REQUESTED`, dédupliquée par signature `(PR, HEAD, checks, review)` et
+    plafonnée à 2 tentatives (`PR_AUTOFIX_MAX = 2`). **Aucune fusion automatique.**
+  - `threadWork` et `threadMeta` exposent l'URL de `rec.pr` ainsi que les puces `landing` et `ci` en échec.

@@ -33,7 +33,7 @@ class FollowupKilled(TE.External):
     def killed_pass(self, before):
         """One pass whose supervisor gets SIGKILL just before the given line."""
         stage = self.tmp / 'killed'
-        shutil.copytree(TS.SCRIPT.parent, stage)
+        shutil.copytree(self.script.parent, stage)
         script = stage / TS.SCRIPT.name
         src = script.read_text(encoding='utf-8')
         self.assertEqual(src.count(before), 1)

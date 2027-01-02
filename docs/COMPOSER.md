@@ -79,7 +79,9 @@ Même voie que le composer natif (`use-slash-completions.ts`, `use-at-completion
 | Modèle + réflexion dans le composer | ✅ (0.6.6) | `config.set` même session |
 | Dictée micro | ✅ (0.6.9) | `/api/audio/transcribe` |
 | Conversation vocale | ↗ ouvre la même session dans le chat natif | composants voix non exportés au SDK |
-| Orienter un tour en cours (fil) | ✅ | `session.steer` |
+| Orienter un tour en cours (fil Hermes natif) | ✅ | `session.steer` : la consigne entre dans le tour en cours après l'étape d'outil en cours ; si le tour finit avant, Hermes la traite juste après (comportement natif) |
+| Mettre en file pour le prochain tour (fil Hermes natif) | ✅ 0.10.9 | `prompt.submit` avec `queued: true` : le tour en cours n'est pas modifié |
+| Orienter un tour en cours (fil Claude Code en direct) | ✅ 0.10.9 | runner → ACP `_session/steering` (voir LIVE-THREADS.md) ; Codex/Antigravity en mode « print » : non disponible, dit tel quel |
 | Réactions emoji | ✅ 0.6.20 (coordinateur + fils) | `message.react` ; sélecteur complet d'emoji non exporté → 6 rapides |
 | Séparateur « Nouveau » | ✅ 0.6.20 | local au plugin |
 | Répondre / question à côté | ✅ 0.6.20 (coordinateur) | citation `>` ; `prompt.btw` |

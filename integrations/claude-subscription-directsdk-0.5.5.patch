@@ -1,0 +1,48 @@
+--- a/claude-subscription-directsdk/__init__.py
++++ b/claude-subscription-directsdk/__init__.py
+@@ -177,6 +177,44 @@
+     # and picker rows are built on the gateway's event loop.
+     def missing_command_hint(self):
+         return _directsdk_setup.INSTALL_STEP
++
++    def resolve_cli_account(self):
++        """Proposed host-local contract. Return only an active managed directory login.
++
++        The caller must compare the binding before spawning, and may publish only
++        id/profile/binding. No fallback to the ambient login or a setup token.
++        """
++        import hashlib
++        from pathlib import Path
++        from agent.credential_pool import load_pool, STATUS_DEAD, STATUS_EXHAUSTED
++        from hermes_constants import get_hermes_home, profile_name_for_home
++        from hermes_cli.auth_external_process import external_process_command_and_path
++
++        home = get_hermes_home()
++        owner = profile_name_for_home(home)
++        row = load_pool(self.name).peek()
++        if (not owner or row is None or not row.id or row.provider != self.name
++                or row.last_status in (STATUS_DEAD, STATUS_EXHAUSTED)
++                or row.source != _login_pool.SOURCES["config_dir"]):
++            return None
++        folder = Path((row.extra or {}).get("login_dir") or "")
++        # Only the directories created by Settings > Providers in this profile.
++        parent = home / "cli-logins" / self.name
++        if (not folder.is_absolute() or folder.parent != parent
++                or not folder.name.startswith("account-") or not folder.is_dir()
++                or folder.resolve() != folder or folder.stat().st_uid != os.getuid()):
++            return None
++        _, binary = external_process_command_and_path(self)
++        if not binary or not os.path.isabs(binary):
++            return None
++        status = _login_pool.login_status(("config_dir", str(folder)), command=[binary], timeout=5)
++        subject = (status.get("email") or "").strip().casefold()
++        if not subject or not status.get("logged_in") or status.get("metered"):
++            return None
++        # A sign-in to a different subscription in the same directory invalidates old sessions.
++        identity = "\0".join((self.name, owner, row.id, str(folder), subject))
++        return {"id": row.id, "profile": owner, "binding": hashlib.sha256(identity.encode()).hexdigest(),
++                "command": binary, "env": {self.login_dir_env_var: str(folder)}}
+-
++
+     def login_env(self):
+         config_dir = _directsdk_setup.profile_login_dir()

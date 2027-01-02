@@ -87,6 +87,10 @@ SECRET_PATTERNS = [re.compile(p) for p in (
     r'AIza[0-9A-Za-z_-]{20,}', r'xox[abposr]-[A-Za-z0-9-]{10,}', r'(?i)bearer\s+[A-Za-z0-9._~+/=-]{16,}',
     r'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}')]
 
+TRANSPORTS = ('print', 'acp')     # print: one headless process per turn ; acp: the runner's live session
+ACP_ENGINES = ('claude-code',)    # engines on ACP by default
+ACP_OPTIN_ENGINES = ('antigravity', 'codex')  # engines that opt into ACP via harnesses.engines.<id>.transport = 'acp'
+
 STATUS_FILE = 'harnesses.status.json'
 STATUS_MAX_AGE = 600.0
 RUNS_DIR = 'runs'
@@ -127,7 +131,10 @@ def harness_settings(conf) -> dict:
     default = raw.get('default') if isinstance(raw.get('default'), str) and HARNESS_ID.match(raw['default']) else NATIVE
     out = {'enabled': enabled, 'default': default,
            'on_unavailable': raw.get('on_unavailable') if raw.get('on_unavailable') in ON_UNAVAILABLE else 'ask',
-           'permission': _level(raw.get('permission')) or DEFAULT_PERMISSION, 'engines': {}}
+           'permission': _level(raw.get('permission')) or DEFAULT_PERMISSION, 'engines': {},
+           # Not a secret: a digest of the runner's Claude identity, approved once for every project.
+           'claude_binding': raw['claude_binding'] if isinstance(raw.get('claude_binding'), str)
+           and re.fullmatch('[0-9a-f]{64}', raw['claude_binding']) else ''}
     engines = raw.get('engines') if isinstance(raw.get('engines'), dict) else {}
     for hid, opts in list(engines.items())[:16]:
         if HARNESS_ID.match(str(hid)) and isinstance(opts, dict):
@@ -156,8 +163,13 @@ def engine_options(hid, opts) -> dict:
         o['max_turns'] = opts['max_turns']
     if isinstance(opts.get('mcp_servers'), dict) and len(json.dumps(opts['mcp_servers'])) < 16384:
         o['mcp_servers'] = opts['mcp_servers']          # passed explicitly; the folder's own .mcp.json never loads
+    if opts.get('permission') in PERMISSION_LEVELS:
+        # This engine's own ceiling, in place of the global one (project and agent ceilings still apply).
+        o['permission'] = opts['permission']
     if isinstance(opts.get('disable_skills'), bool):
         o['disable_skills'] = opts['disable_skills']
+    if opts.get('transport') in TRANSPORTS:            # 'print' pins the one-process-per-turn path
+        o['transport'] = opts['transport']
     if isinstance(opts.get('env_pass'), list):          # names only (e.g. a proxy variable), never values
         o['env_pass'] = [n for n in opts['env_pass'][:16] if isinstance(n, str) and re.fullmatch(r'[A-Z][A-Z0-9_]{0,63}', n)]
     return o
@@ -175,7 +187,7 @@ def project_harness(project) -> dict:
         'permission': _level(security.get('permission')),
         'network': security.get('network') if security.get('network') in ('none', 'any') else 'any',
         'data': security.get('data') if security.get('data') in ('local-only', 'any') else 'any',
-        'approvals': security.get('approvals') if security.get('approvals') in ('human', 'policy') else 'policy',
+        'approvals': security.get('approvals') if security.get('approvals') in ('human', 'policy', 'coordinator', 'coordinator_local', 'development', 'autonomous') else 'policy',
         'on_unavailable': security.get('on_unavailable') if security.get('on_unavailable') in ON_UNAVAILABLE else '',
         'agent_prefs': {b: v['harness'] for b, v in prefs.items()
                         if BOT.match(str(b)) and isinstance(v, dict) and isinstance(v.get('harness'), str) and HARNESS_ID.match(v['harness'])},
@@ -246,10 +258,23 @@ def allowed(conf, project=None, bot=None) -> list[str]:
     return list(harness_settings(conf)['enabled'])
 
 
-def effective_permission(conf, project, bot, requested=None) -> str:
+def effective_permission(conf, project, bot, requested=None, harness=None) -> str:
+    """Minimum of the ceilings: global (or the engine's own, settings.json harnesses.engines.<id>.permission,
+    when set), project, agent and request."""
     g, p = harness_settings(conf), project_harness(project)
-    levels = [g['permission'], p['permission'], (g['agents'].get(bot) or {}).get('permission'), _level(requested)]
+    top = ((g['engines'].get(harness) or {}).get('permission') if harness else None) or g['permission']
+    levels = [top, p['permission'], (g['agents'].get(bot) or {}).get('permission'), _level(requested)]
     return PERMISSION_LEVELS[min(PERMISSION_LEVELS.index(lv) for lv in levels if lv in PERMISSION_LEVELS)]
+
+
+def engine_permission(perm, manifest, native=False):
+    """The effective level is a CEILING: the engine runs at the highest level it supports under it
+    (None when it supports none of them)."""
+    if native:
+        return perm
+    levels = ((manifest or {}).get('capabilities') or {}).get('permission.levels') or []
+    ok = [lv for lv in PERMISSION_LEVELS[:PERMISSION_LEVELS.index(perm) + 1] if lv in levels]
+    return ok[-1] if ok else None
 
 
 def security_gaps(project, manifest) -> list[str]:
@@ -261,7 +286,7 @@ def security_gaps(project, manifest) -> list[str]:
         gaps.append('network')
     if p['data'] == 'local-only' and caps.get('model.local') is not True:
         gaps.append('data')
-    if p['approvals'] == 'human' and caps.get('approvals.delegated') is not True:
+    if p['approvals'] in ('human', 'coordinator', 'coordinator_local', 'development', 'autonomous') and caps.get('approvals.delegated') is not True:
         gaps.append('approvals')
     return gaps
 
@@ -280,15 +305,10 @@ def resolve(conf, project, bot, requested=None, availability=None) -> dict:
     configured = allowed(conf, project, bot)
     policy = 'fail' if (p['on_unavailable'] or g['on_unavailable']) == 'fail' else 'ask'
     want, by = project_engine(project)
-    perm = effective_permission(conf, project, bot)
+    perm = effective_permission(conf, project, bot, harness=want)
 
-    def engine_permission(h):
-        # The effective level is a CEILING: the engine runs at the highest level it supports under it.
-        if h == NATIVE:
-            return perm
-        levels = (((availability.get(h) or {}).get('manifest') or {}).get('capabilities') or {}).get('permission.levels') or []
-        ok = [lv for lv in PERMISSION_LEVELS[:PERMISSION_LEVELS.index(perm) + 1] if lv in levels]
-        return ok[-1] if ok else None
+    def engine_level(h):
+        return engine_permission(perm, (availability.get(h) or {}).get('manifest'), native=h == NATIVE)
 
     def unavailable(h):
         if h == NATIVE:
@@ -308,13 +328,18 @@ def resolve(conf, project, bot, requested=None, availability=None) -> dict:
         gaps = security_gaps(project, st.get('manifest'))
         if gaps:
             return 'security:' + ','.join(gaps)
-        if engine_permission(h) is None:
+        if engine_level(h) is None:
             return 'permission_level'
         return None
 
+    # Terminal authentication is never evidence of a Hermes-bound identity.
+    reason = ((availability.get(want) or {}).get('auth') or {}).get('reason')
+    if reason == 'claude_account.unsupported' and want == 'claude-code':
+        return {'harness': None, 'resolved_by': by, 'permission': perm, 'skipped': [],
+                'refused': {'harness': want, 'reason': reason}, 'decision': 'fail'}
     why = unavailable(want)
     if why is None:
-        return {'harness': want, 'resolved_by': by, 'permission': engine_permission(want), 'skipped': [], 'refused': None, 'decision': 'run'}
+        return {'harness': want, 'resolved_by': by, 'permission': engine_level(want), 'skipped': [], 'refused': None, 'decision': 'run'}
     return {'harness': None, 'resolved_by': by, 'permission': perm, 'skipped': [],
             'refused': {'harness': want, 'reason': why}, 'decision': policy}
 
@@ -658,6 +683,24 @@ def availability(conf, root: Path, max_age=STATUS_MAX_AGE, force=False, env=None
         opts = g['engines'].get(hid) or {}
         sig = json.dumps(opts, sort_keys=True)
         c = cached.get(hid)
+        # Check before probing, including on re-detect. A legacy cache can still claim
+        # that the terminal is signed in, even with auth_mode=api. Only stat the CLI.
+        try:
+            check_account(hid)
+        except AccountRefused as exc:
+            ad = adapter(hid, conf, env)
+            binary = ad.binary()
+            detected = {'installed': True, 'binary': binary, 'version': None} if binary else ad.not_found()
+            detected.pop('login', None)
+            auth = {'state': 'blocked', 'reason': exc.code, 'method': None}
+            if (not force and c and c.get('detect') == detected and c.get('auth') == auth
+                    and c.get('options_sig') == sig):
+                out[hid] = c
+                continue
+            out[hid] = {'detect': detected, 'auth': auth, 'manifest': ad.manifest(detected, auth, {}),
+                        'probed_at': now_iso(), 'options_sig': sig}
+            changed = True
+            continue
         try:
             fresh = c and c.get('options_sig') == sig and time.time() - _epoch(c.get('probed_at')) < max_age
         except (TypeError, ValueError):
@@ -690,6 +733,9 @@ def public_status(root: Path) -> dict:
         if not isinstance(e, dict):
             continue
         a = e.get('auth') or {}
+        # Never present a cached terminal login as the connected Hermes account.
+        if hid == 'claude-code' and a.get('reason') != 'claude_account.unsupported':
+            continue
         m = e.get('manifest') or {}
         d = e.get('detect') or {}
         engines[hid] = {'installed': bool(d.get('installed')), 'version': d.get('version'),
@@ -751,19 +797,204 @@ def _append_events(pdir: Path, run: dict, events) -> None:
         pass
 
 
+def runner_client():
+    """scripts/pt_runner_client.py, loaded once (the runner's Unix-socket client)."""
+    mod = sys.modules.get('pt_runner_client')
+    if mod is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('pt_runner_client', Path(__file__).with_name('pt_runner_client.py'))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sys.modules['pt_runner_client'] = mod
+    return mod
+
+
+def account_module():
+    """scripts/pt_claude_account.py, loaded once (which Claude account a thread may run on)."""
+    mod = sys.modules.get('pt_claude_account')
+    if mod is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('pt_claude_account', Path(__file__).with_name('pt_claude_account.py'))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sys.modules['pt_claude_account'] = mod
+    return mod
+
+
+class AccountRefused(HarnessError):
+    """A turn refused before anything is written: no Hermes-chosen account can be given to the engine."""
+
+    def __init__(self, err):
+        super().__init__('auth', err.message)
+        self.code = err.code
+
+
+def runner_identity(root):
+    """Return only non-secret metadata from the runner for this installation."""
+    rc = runner_client()
+    try:
+        if rc.serves('claude-code', root):
+            row = rc.request('GET', '/claude-account', root=root, timeout=11)
+            if isinstance(row, dict):
+                if row.get('error') == 'claude_account.unavailable':
+                    return {'error': row['error']}
+                if (all(isinstance(row.get(k), str) and 0 < len(row[k]) <= 128 for k in ('profile', 'id'))
+                        and re.fullmatch('[0-9a-f]{64}', str(row.get('binding') or ''))):
+                    identity = {k: row[k] for k in ('profile', 'id', 'binding')}
+                    if row.get('primary') is True and row['profile'] == 'default' and row['id'] == 'primary':
+                        identity['primary'] = True
+                    return identity
+    except rc.RunnerError:
+        pass
+    return None
+
+
+def host_claude_binding(root) -> str:
+    """The Claude Code account approved once for every project of this installation (settings.json
+    harnesses.claude_binding, set from Settings ▸ Plugins). One sign-in per host: a project without its
+    own binding uses it. Only a 64-hex binding counts; the runner still has to report the same one."""
+    try:
+        conf = json.loads((Path(root) / 'settings.json').read_text(encoding='utf-8'))
+        v = (conf.get('harnesses') or {}).get('claude_binding')
+    except (OSError, ValueError, AttributeError, TypeError):
+        return ''
+    return v if isinstance(v, str) and re.fullmatch('[0-9a-f]{64}', v) else ''
+
+
+def project_claude_binding(project, root) -> str:
+    """A project's own binding, else the installation's (Desktop: projectClaudeBinding)."""
+    own = ((project or {}).get('defaults') or {}).get('claude_binding')
+    return own if isinstance(own, str) and own else host_claude_binding(root)
+
+
+def check_account(harness: str, pdir=None, thread=None):
+    """A new thread uses project defaults. An existing thread NEVER inherits a new default."""
+    CA = account_module()
+    if not CA.needs_account(harness):
+        return None
+    expected = None
+    if pdir is not None:
+        try:
+            project = json.loads((Path(pdir) / 'project.json').read_text(encoding='utf-8'))
+            if thread is None:
+                expected = project_claude_binding(project, Path(pdir).resolve().parent.parent)
+            else:
+                rec = (project.get('threads') or {}).get(thread) or {}
+                if rec.get('harness') == harness and rec.get('transport') == 'acp':
+                    expected = rec.get('claude_binding')
+        except (OSError, ValueError, AttributeError):
+            pass
+    try:
+        return CA.check(harness, expected, runner_identity(Path(pdir).resolve().parent.parent) if expected else None)
+    except CA.AccountError as e:
+        raise AccountRefused(e) from None
+
+
+def resolve_project(conf, project, bot, pdir):
+    # A machine-level cache cannot grant an account. Recheck per project at delegation time.
+    av = availability(conf, Path(pdir).resolve().parent.parent)
+    engine = project_engine(project)[0]
+    if not account_module().needs_account(engine):
+        return resolve(conf, project, bot, None, av)
+    opts = harness_settings(conf)['engines'].get(engine) or {}
+    try:
+        binding = check_account(engine, pdir)
+        if opts.get('auth_mode') == 'api' or transport_for(engine, conf) != 'acp':
+            raise AccountRefused(account_module().AccountError('claude_account.unsupported'))
+    except AccountRefused as exc:
+        return dict(resolve(conf, project, bot, None, av), decision='fail', harness=None,
+                    refused={'harness': engine, 'reason': exc.code})
+    status = av.get(engine) or {}
+    caps = {'permission.levels': list(PERMISSION_LEVELS), 'approvals.delegated': True,
+            'network.restrict': 'partial', 'model.local': False}
+    av[engine] = dict(status, auth={'state': 'ok'}, manifest={'capabilities': caps})
+    return dict(resolve(conf, project, bot, None, av), claude_binding=binding)
+
+
+def transport_for(harness: str, conf=None, root: Path | None = None) -> str:
+    """Transport of a NEW thread on this engine: 'acp' for ACP_ENGINES unless pinned to 'print';
+    'print' for ACP_OPTIN_ENGINES (antigravity, codex) unless explicitly opted into 'acp'.
+    Fixed for the thread's whole life. Whether the runner is up never changes it."""
+    eng = ((harness_settings(conf).get('engines') or {}).get(harness) or {}) if conf is not None else {}
+    if harness in ACP_ENGINES:
+        return 'print' if eng.get('transport') == 'print' else 'acp'
+    if harness in ACP_OPTIN_ENGINES:
+        return 'acp' if eng.get('transport') == 'acp' else 'print'
+    return 'print'
+
+
+def _start_acp(pdir: Path, ad: Adapter, manifest: dict, run: dict, prompt: str, *, user_text=None, sender=None, ref=None) -> dict:
+    """Hands the turn to the runner (live ACP session). The record exists before; the runner owns it from
+    then on. A runner that is not running = the turn fails honestly, it is never retried in another way."""
+    rc = runner_client()
+    run.update(transport='acp', argv=None)
+    save_run(pdir, run)
+    body = {'run_path': str(run_path(pdir, run['id'])), 'project_dir': str(Path(pdir).resolve()), 'thread': run['thread'],
+            'harness': ad.id, 'cwd': run['cwd'], 'session_id': run.get('session_id') if run.get('resumed') else None,
+            'prompt': prompt, 'permission': run['permission'], 'model': run.get('model'), 'effort': run.get('effort'),
+            'env': None if run.get('claude_binding') else ad.env(),
+            'engine_binary': ad.binary() if hasattr(ad, 'binary') else None, 'ref': ref, 'from': sender or 'coordinator'}
+    if run.get('claude_binding'):
+        body.pop('env')
+        body.pop('engine_binary')
+    if user_text:
+        body['user_text'] = user_text
+    try:
+        out = rc.request('POST', '/turns', body, root=Path(pdir).resolve().parent.parent)
+    except rc.RunnerError as e:
+        if e.status == 409 and e.error == 'thread_busy':
+            run.update(state='canceled', ended_at=now_iso(), error={'category': 'invalid_request', 'message': 'thread busy'})
+            save_run(pdir, run)
+            raise HarnessError('busy', 'this thread already has a turn in progress') from None
+        if str(e.error).startswith('claude_account.'):
+            CA = account_module()
+            run.update(state='blocked_auth', ended_at=now_iso(), error=CA.blocked_error(CA.AccountError(e.error)))
+            save_run(pdir, run)
+            return run
+        run.update(state='harness_unavailable', ended_at=now_iso(),
+                   error={'category': 'harness_unavailable', 'message': 'runner: %s' % e.error})
+        save_run(pdir, run)
+        return run
+    if out.get('duplicate'):
+        run.update(state='canceled', ended_at=now_iso(), error={'category': 'invalid_request', 'message': 'duplicate of ' + str(out.get('run_id'))})
+        save_run(pdir, run)
+        return load_run(pdir, out['run_id']) or run
+    return load_run(pdir, run['id']) or run
+
+
 def start(pdir: Path, ad: Adapter, manifest: dict, *, thread: str, bot: str, prompt: str, cwd: str, permission: str,
           session_id: str | None = None, model: str | None = None, mandate: str | None = None, wrapper=None,
-          effort: str | None = None, git: str = 'none', on_exit=None, ref: str | None = None) -> dict:
+          effort: str | None = None, git: str = 'none', transport: str = 'print', user_text: str | None = None,
+          sender: str | None = None, ref: str | None = None, on_exit=None) -> dict:
     """Start one turn, detached. The run record (state 'starting', session id when the tool lets us
     choose it) is written BEFORE the process exists: a crash between the two is reconciled as
-    'unknown' by poll() and never relaunched. Returns the run record."""
+    'unknown' by poll() and never relaunched. Returns the run record.
+    transport 'acp': the turn goes to the runner's live session for this thread (scripts/pt_runner_client.py)."""
     if ad.kind != 'external':
         raise HarnessError('invalid_request', 'Hermes Native runs through its own native path')
     if permission not in PERMISSION_LEVELS:
         raise HarnessError('invalid_request', 'invalid permission level')
     if not cwd or not Path(cwd).is_dir():
         raise HarnessError('invalid_request', 'working folder missing')
+    # Before anything is written (no run record, no process, no session): an engine that may run only on
+    # the account chosen in Hermes is refused when that account cannot be given to it. Print or acp, new or
+    # resumed: the same rule.
+    binding = check_account(ad.id, pdir, thread)
+    if binding and (transport != 'acp' or ad.options.get('auth_mode') == 'api'):
+        raise AccountRefused(account_module().AccountError('claude_account.unsupported'))
     resume = bool(session_id)
+    if transport == 'acp':
+        rid = 'r-' + uuid.uuid4().hex[:12]
+        run = {'id': rid, 'contract': CONTRACT, 'thread': thread, 'bot': bot, 'harness': ad.id, 'transport': 'acp',
+               'harness_version': ((manifest or {}).get('detected') or {}).get('version'),
+               'session_id': session_id if resume else None, 'resumed': resume, 'cwd': str(cwd), 'permission': permission,
+               'mandate': mandate, 'ref': ref, 'git': git, 'model': model if model and MODEL_RE.match(model) else None,
+               'effort': effort if effort and EFFORT_RE.match(effort) else None,
+               'state': 'starting', 'started_at': now_iso(), 'pid': None, 'last_event_seq': 0, 'result': None, 'error': None}
+        if binding:
+            run['claude_binding'] = binding
+        save_run(pdir, run)
+        return _start_acp(pdir, ad, manifest, run, prompt, user_text=user_text, sender=sender, ref=ref)
     sid = session_id or str(uuid.uuid4())
     kw = {'effort': effort} if effort and EFFORT_RE.match(effort) else {}
     if git == 'local' and getattr(ad, 'GIT_AWARE', False):
@@ -780,6 +1011,10 @@ def start(pdir: Path, ad: Adapter, manifest: dict, *, thread: str, bot: str, pro
            'result': None, 'error': None, 'argv': argv}
     if isinstance(on_exit, list) and on_exit and all(isinstance(x, str) for x in on_exit):
         run['on_exit'] = on_exit                         # the supervisor's own pass for this project (never shown)
+    if isinstance(user_text, str) and user_text.strip():
+        run['user_text'] = redact(user_text, TEXT_MAX)
+    if isinstance(sender, str) and sender.strip():
+        run['sender'] = sender.strip()[:32]
     save_run(pdir, run)
     pfile = d / ('%s.prompt' % rid)
     fd = os.open(str(pfile), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -879,6 +1114,8 @@ def poll(pdir: Path, rid: str, ad: Adapter) -> dict | None:
     if not run or run.get('state') in TERMINAL:
         return run
     d = runs_dir(pdir)
+    if run.get('transport') == 'acp':
+        return _poll_acp(pdir, run)
     if (d / ('%s.cancel' % rid)).exists() and not run.get('cancel_requested'):
         cancel(pdir, rid)                                 # asked from the Desktop (backend wrote the marker)
         run = load_run(pdir, rid) or run
@@ -921,6 +1158,14 @@ def poll(pdir: Path, rid: str, ad: Adapter) -> dict | None:
             run['last_retry'] = data.get('category')
         elif kind == 'usage':
             run['usage'] = data
+        elif kind == 'message' and data.get('delta'):
+            # Streamed fragments of one answer step: appended; a new step starts a new answer. A final
+            # event that repeats the whole text replaces the fragments instead of doubling them.
+            text, prev = data.get('text') or '', run.get('last_message') or ''
+            if run.get('last_message_step') != data.get('step'):
+                prev = ''
+            run['last_message'] = text if (prev and text.startswith(prev)) else prev + text
+            run['last_message_step'] = data.get('step')
         elif kind == 'message':
             run['last_message'] = data.get('text') or ''
         elif kind == 'error':
@@ -954,7 +1199,10 @@ def poll(pdir: Path, rid: str, ad: Adapter) -> dict | None:
     if ended is not None:
         run['exit_code'] = ended.get('code')
         try:
-            run['stderr_tail'] = redact((d / ('%s.err' % rid)).read_text(encoding='utf-8', errors='replace')[-1500:], 1500)
+            errtext = (d / ('%s.err' % rid)).read_text(encoding='utf-8', errors='replace')
+            run['stderr_tail'] = redact(errtext[-1500:], 1500)
+            if len(errtext) > 1500:
+                run['stderr_head'] = redact(errtext[:800], 800)   # start-up warnings (e.g. a mode the tool could not apply)
         except OSError:
             pass
         state, cat = ad.final_state(run)
@@ -966,13 +1214,89 @@ def poll(pdir: Path, rid: str, ad: Adapter) -> dict | None:
     return run
 
 
+def live_events(pdir: Path, run: dict, ad: Adapter | None = None) -> tuple[list[dict], str | None]:
+    """Read-only snapshot of a run's events and derived state, including un-polled lines in `.out`
+    for active print-mode turns. Never modifies `run.json` or `.events.jsonl`."""
+    d = runs_dir(pdir)
+    rid = run['id']
+    events = []
+    last_seq = int(run.get('last_event_seq') or 0)
+    evp = d / ('%s.events.jsonl' % rid)
+    if evp.exists():
+        try:
+            for line in evp.read_text(encoding='utf-8', errors='replace').splitlines():
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(e, dict):
+                    events.append(e)
+                    last_seq = max(last_seq, int(e.get('seq') or 0))
+        except OSError:
+            pass
+    st = live_state(run, (d / ('%s.pid' % rid)).exists(), (d / ('%s.exit' % rid)).exists())
+    if run.get('transport') != 'acp' and run.get('state') not in TERMINAL:
+        if ad is None:
+            try:
+                ad = adapter(run.get('harness'), {})
+            except HarnessError:
+                ad = None
+        outp = d / ('%s.out' % rid)
+        if ad is not None and outp.exists():
+            try:
+                with open(outp, 'rb') as f:
+                    f.seek(int(run.get('out_offset') or 0))
+                    chunk = f.read(OUT_MAX)
+                last_nl = chunk.rfind(b'\n')
+                if last_nl >= 0:
+                    at = run.get('updated_at') or now_iso()
+                    for raw in chunk[:last_nl].splitlines():
+                        try:
+                            line = json.loads(raw)
+                        except ValueError:
+                            continue
+                        if isinstance(line, dict):
+                            for kind, data in ad.normalize(line):
+                                last_seq += 1
+                                events.append({'seq': last_seq, 'at': at, 'kind': kind, 'data': data, 'live': True})
+            except OSError:
+                pass
+    return events[-EVENTS_MAX:], st
+
+
+ACP_STALE_S = 120.0
+
+
+def _poll_acp(pdir: Path, run: dict) -> dict:
+    """Read-only: the runner writes this record. If the runner is gone and the record has not moved for
+    ACP_STALE_S, the turn is settled 'unknown' (never relaunched); a restarted runner does the same."""
+    d = runs_dir(pdir)
+    if (d / ('%s.cancel' % run['id'])).exists() and not run.get('cancel_requested'):
+        cancel(pdir, run['id'])
+        run = load_run(pdir, run['id']) or run
+    if time.time() - _epoch(run.get('updated_at')) > ACP_STALE_S and runner_client().health(Path(pdir).resolve().parent.parent) is None:
+        run.update(state='unknown', ended_at=now_iso(),
+                   error={'category': 'harness_crash', 'message': 'the runner stopped during this turn (not relaunched)'})
+        save_run(pdir, run)
+    return run
+
+
 def cancel(pdir: Path, rid: str) -> str:
-    """SIGINT (Claude Code ends the turn cleanly). 'requested' until the process is gone."""
+    """SIGINT (Claude Code ends the turn cleanly). 'requested' until the process is gone.
+    An ACP turn is cancelled by the runner (session/cancel), which keeps the session."""
     run = load_run(pdir, rid)
     if not run:
         return 'unknown_run'
     if run.get('state') in TERMINAL:
         return 'already_ended'
+    if run.get('transport') == 'acp':
+        rc = runner_client()
+        try:
+            rc.request('POST', '/cancel', {'project_dir': str(Path(pdir).resolve()), 'run_id': rid},
+                       root=Path(pdir).resolve().parent.parent)
+            return 'requested'
+        except rc.RunnerError as e:
+            return 'not_running' if e.status == 404 else 'runner_unavailable'
     run['cancel_requested'] = now_iso()
     save_run(pdir, run)
     for pid in (run.get('pid'), run.get('wrapper_pid')):
@@ -988,12 +1312,13 @@ def cancel(pdir: Path, rid: str) -> str:
 def public_run(run: dict, events: list | None = None) -> dict:
     """What the Desktop may show of a run: state, provider session id, result or error, usage. Never argv/env."""
     keys = ('id', 'thread', 'bot', 'harness', 'harness_version', 'session_id', 'resumed', 'permission', 'state', 'model',
-            'started_at', 'ended_at', 'updated_at', 'usage', 'denials', 'denied_tools', 'error', 'cancel_requested', 'exit_code')
+            'started_at', 'ended_at', 'updated_at', 'usage', 'denials', 'denied_tools', 'error', 'cancel_requested', 'exit_code',
+            'transport', 'mode', 'steering', 'progress', 'question', 'submitted', 'last_event_seq', 'user_text', 'sender')
     out = {k: run.get(k) for k in keys if run.get(k) is not None}
     res = run.get('result') or {}
     if res.get('result'):
         out['result'] = redact(res['result'], TEXT_MAX)
-    out['cancelable'] = run.get('state') in ('starting', 'running') and not run.get('cancel_requested')
+    out['cancelable'] = run.get('state') in ('queued', 'starting', 'running', 'waiting_approval') and not run.get('cancel_requested')
     if events is not None:
         out['events'] = events[-40:]
     return out
@@ -1007,6 +1332,13 @@ def permission_note(run: dict, fr=True) -> str:
     if remote:
         return ('permission : push/PR/fusion refusés au moteur ; à faire par toi ou le coordinateur après accord'
                 if fr else 'permission: push/PR/merge are refused to the engine; done by you or the coordinator after approval')
+    if run.get('harness') == 'antigravity' and run.get('permission') != 'full':
+        # agy headless: a shell command it cannot run inside its sandbox needs the "command" permission,
+        # which nobody can grant during an unattended turn (it is auto-denied, the turn stops).
+        return ('permission : Antigravity refuse en mode %s les commandes shell hors de son bac à sable ; il faut soit '
+                'Permission « full » pour ce projet, soit des règles d’autorisation pour ces commandes (décision à prendre)'
+                if fr else 'permission: in %s mode Antigravity denies shell commands outside its sandbox; this project needs '
+                'either Permission "full" or allow rules for those commands (a decision to make)') % (run.get('permission') or '?')
     if git and run.get('permission') == 'read-only':
         return ('permission : le projet est en lecture seule ; passer « Permission » à « workspace-write » dans les réglages du projet'
                 if fr else 'permission: the project is read-only; set Permission to workspace-write in the project settings')
@@ -1017,11 +1349,38 @@ def permission_note(run: dict, fr=True) -> str:
             if fr else 'permission: actions denied by the engine (%s); check the project working folder and permission') % (tools or '?')
 
 
+def empty_reason(run: dict, fr=True) -> str:
+    """A completed turn with no answer text: say so, with what the run shows (never a bare 'done')."""
+    bits = []
+    u = run.get('usage') or {}
+    if u.get('output_tokens') is not None:
+        bits.append(('%s jetons produits' if fr else '%s tokens produced') % u['output_tokens'])
+    tail = ' '.join((run.get('stderr_tail') or '').split())
+    if tail:
+        bits.append(('sortie d’erreur du moteur : « %s »' if fr else 'engine stderr: "%s"') % redact(tail, 300))
+    head = ('Terminé sans texte de résultat : le moteur n’a renvoyé aucune réponse' if fr
+            else 'Finished without a result text: the engine returned no answer')
+    return head + (' (' + ' ; '.join(bits) + ')' if bits else '') + '.'
+
+
 def result_text(run: dict, lang='fr') -> str:
     """Text of the report for the coordinator: the tool's own result, or an honest failure line."""
     fr = lang == 'fr'
     st = run.get('state')
     res = (run.get('result') or {}).get('result') or ''
+    sub = run.get('submitted') if isinstance(run.get('submitted'), dict) else None
+    if sub and sub.get('summary'):
+        # Structured deliverable handed in through the project-threads MCP tool submit_result.
+        lines = [sub['summary']]
+        for key, fr_l, en_l in (('files_changed', 'Fichiers modifiés', 'Files changed'), ('tests_run', 'Tests lancés', 'Tests run'),
+                                ('risks', 'Risques', 'Risks'), ('open_questions', 'Questions ouvertes', 'Open questions')):
+            items = [x for x in (sub.get(key) or []) if isinstance(x, str)]
+            if items:
+                lines.append('%s : %s' % (fr_l, ', '.join(items[:30])) if fr else '%s: %s' % (en_l, ', '.join(items[:30])))
+        res = '\n'.join(lines)
+    if st == 'completed' and run.get('question') and '```hermes-status' not in res:
+        # ask_coordinator: the thread waits for the coordinator's answer (it arrives as its next message).
+        res = (res + '\n\n' if res else '') + '```hermes-status\n' + json.dumps({'state': 'waiting', 'note': run['question']}, ensure_ascii=False) + '\n```'
     if st == 'completed':
         tail = ''
         if run.get('denials'):
@@ -1035,8 +1394,39 @@ def result_text(run: dict, lang='fr') -> str:
                 tail += '\n\n```hermes-status\n' + json.dumps({'state': 'blocked', 'note': note}, ensure_ascii=False) + '\n```'
             elif not vcs:
                 tail += '\n' + note
-        return (res or ('Terminé sans texte de résultat.' if fr else 'Finished without a result text.')) + tail
+        deg = run.get('mode_degraded') if isinstance(run.get('mode_degraded'), dict) else None
+        if deg:
+            tail += ('\n\n(Mode demandé « %s » non appliqué par le moteur sur cette machine : « %s »)' if fr
+                     else '\n\n(Requested mode "%s" not applied by the engine on this machine: "%s")') % (deg.get('requested') or '?', deg.get('detail') or '')
+        return (res or empty_reason(run, fr)) + tail
     err = run.get('error') or {}
+    deg = run.get('mode_degraded') if isinstance(run.get('mode_degraded'), dict) else None
+    if err.get('category') == 'sandbox' and deg:
+        tools = ', '.join(run.get('denied_tools') or []) or '?'
+        if fr:
+            note = ('le moteur n’a pas pu appliquer le mode demandé (%s) sur cette machine et est retombé dans son mode par défaut, '
+                    'qui refuse les commandes en tour sans surveillance. Changer le modèle ou le plafond n’y fait rien : '
+                    'il faut que la machine autorise le bac à sable du moteur (décision de la personne). Message du moteur : « %s »') % (deg.get('requested') or '?', deg.get('detail') or '')
+            line = '%s (bloqué, sandbox) : %d action(s) refusée(s) (%s), arrêt sans réponse ; rien d’autre n’a été fait. ' % (
+                run.get('harness') or '', int(run.get('denials') or 0) or 1, tools)
+        else:
+            note = ('the engine could not apply the requested mode (%s) on this machine and fell back to its default mode, which '
+                    'denies commands in an unattended turn. Changing the model or the ceiling does not help: the machine must allow '
+                    'the engine sandbox (the person decides). Engine message: "%s"') % (deg.get('requested') or '?', deg.get('detail') or '')
+            line = '%s (blocked, sandbox): %d action(s) denied (%s), stopped without an answer; nothing else was done. ' % (
+                run.get('harness') or '', int(run.get('denials') or 0) or 1, tools)
+        return line + note + '\n\n```hermes-status\n' + json.dumps({'state': 'blocked', 'note': note[:400]}, ensure_ascii=False) + '\n```'
+    if err.get('category') == 'permission_denied':
+        tools = ', '.join(run.get('denied_tools') or []) or '?'
+        n = int(run.get('denials') or 0) or 1
+        if fr:
+            line = ('%s (bloqué, permission_denied) : le moteur a refusé %d action(s) qu’un tour sans surveillance ne peut pas '
+                    'approuver (%s) et s’est arrêté sans réponse ; rien d’autre n’a été fait. ') % (run.get('harness') or '', n, tools)
+        else:
+            line = ('%s (blocked, permission_denied): the engine denied %d action(s) that an unattended turn cannot approve '
+                    '(%s) and stopped without an answer; nothing else was done. ') % (run.get('harness') or '', n, tools)
+        return line + permission_note(run, fr) + '\n\n```hermes-status\n' + json.dumps(
+            {'state': 'blocked', 'note': permission_note(run, fr)}, ensure_ascii=False) + '\n```'
     label = {'blocked_auth': 'connexion requise' if fr else 'sign-in required',
              'blocked_quota': "limite d'usage atteinte" if fr else 'usage limit reached',
              'canceled': 'arrêté' if fr else 'stopped', 'interrupted': 'interrompu' if fr else 'interrupted',

@@ -1,0 +1,17 @@
+{
+  "name": "project-threads-runner",
+  "private": true,
+  "version": "0.10.0",
+  "description": "Long-lived ACP runner for Project Threads: one ACP session per external thread, approvals relayed to the thread chat.",
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=22.13" },
+  "bin": { "pt-runner": "pt-runner.mjs" },
+  "scripts": { "test": "node --test --test-timeout=60000 test/*.test.mjs" },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "2.15.0"
+  },
+  "optionalDependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.117.1"
+  }
+}

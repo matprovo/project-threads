@@ -60,7 +60,13 @@ class ReleaseInstallTest(unittest.TestCase):
         workflow = (ROOT / '.github/workflows/release.yml').read_text()
         upload = workflow.split('gh release create "$TAG"', 1)[1].split('--target', 1)[0]
         for name in re.findall(r'^\s+([^\s]+)\s+\\$', upload, re.M):
-            shutil.copyfile(ROOT / name, self.assets / Path(name).name)
+            src = ROOT / name
+            dst = self.assets / Path(name).name
+            if name == 'pt-runner.tar.gz' and not src.exists():
+                subprocess.run(['tar', '-czf', str(dst), '--exclude=node_modules', '--exclude=test', 'runner'],
+                               cwd=ROOT, check=True)
+            else:
+                shutil.copyfile(src, dst)
         self.bin = self.root / 'bin'
         self.bin.mkdir()
         for name in ('gh', 'curl'):
