@@ -758,8 +758,10 @@ test('conversation text is selectable and a long instruction can be copied whole
 });
 
 test('conversation typography follows the native chat text scale (same scope as the native thread)',()=>{
-  for(const k of ['--conversation-text-font-size','--conversation-caption-font-size','--conversation-line-height'])
+  for(const k of ['--conversation-text-font-size','--conversation-caption-font-size'])
     assert.match(mod.CONVERSATION_SCOPE[k],/var\(--chat-text-scale, 1\)/,k);
+  // Native chat: unitless line height (1.6), so it follows the scaled font size by itself.
+  assert.equal(mod.CONVERSATION_SCOPE['--conversation-line-height'],'var(--dt-line-height, 1.6)');
 });
 
 test('Harnesses: a missing engine says where it looked, gives the official install and sign-in commands, and a typed path is checked before saving',async()=>{
