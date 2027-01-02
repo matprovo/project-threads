@@ -452,7 +452,7 @@ test('group adjacent forwards only and keep internal blocks hidden across usage 
   } finally {cleanup();}
 });
 
-test('Desktop Threads look: one label per turn, 80 % bubbles, long logs folded by lines, new-message button keeps the reading place',async()=>{
+test('Desktop Threads look: one label per turn, native-width bubbles, long logs folded by lines, new-message button keeps the reading place',async()=>{
   const log='```\n'+Array.from({length:40},(_,i)=>'ligne '+i).join('\n')+'\n```';
   let events=[
     {seq:1,kind:'user.message',at:'2026-12-15T17:27:46Z',data:{text:'Fais le test',from:'coordinator'}},
@@ -470,7 +470,7 @@ test('Desktop Threads look: one label per turn, 80 % bubbles, long logs folded b
     // "Claude" is said once for the turn that a tool call interrupts, again after the person's message.
     assert.equal(v.getAllByText('Claude').length,2);
     assert.equal(v.container.querySelectorAll('[data-cont="true"]').length,1);
-    assert.equal(v.getAllByTestId('live-user')[0].style.maxWidth,'80%');
+    assert.equal(v.getAllByTestId('live-user')[0].style.maxWidth,'min(100%, max(23.75rem, 60%))');
     assert.equal(v.getAllByTestId('live-fold').length,1);
     assert.match(v.getByTestId('live-fold').textContent,/ligne 39/);
     assert.equal(v.getByTestId('live-meta').style.whiteSpace,'nowrap');
