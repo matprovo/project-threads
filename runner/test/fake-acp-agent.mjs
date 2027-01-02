@@ -66,11 +66,14 @@ const app = agent()
   })
   .onRequest('session/new', ({params}) => {
     const sessionId = 'sess-' + Math.random().toString(16).slice(2, 10);
-    state.sessions[sessionId] = {prompts: [], mode: START_MODE, cwd: params.cwd};
+    state.sessions[sessionId] = {prompts: [], mode: START_MODE, cwd: params.cwd, model: null, effort: null};
     save(state);
     const srv = (params.mcpServers || []).find(s => s.name === 'project-threads');
     if (srv) mcp.set(sessionId, srv);
-    return {sessionId, modes: {currentModeId: START_MODE, availableModes: MODES}};
+    const configOptions = process.env.FAKE_ACP_CONFIG === '1'
+      ? [{id: 'model', currentValue: 'default'}, {id: 'thought_level', currentValue: 'medium'}]
+      : undefined;
+    return {sessionId, modes: {currentModeId: START_MODE, availableModes: MODES}, ...(configOptions ? {configOptions} : {})};
   })
   .onRequest('session/load', async ({params, client: c}) => {
     const s = state.sessions[params.sessionId];
@@ -92,6 +95,20 @@ const app = agent()
   })
   .onRequest('session/set_mode', ({params}) => {
     state.sessions[params.sessionId].mode = params.modeId; save(state);
+    return {};
+  })
+  .onRequest('session/set_config_option', {parse: p => p}, ({params}) => {
+    const s = state.sessions[params.sessionId];
+    if (s) {
+      if (params.configId === 'model') s.model = params.value;
+      if (['thought_level', 'reasoning_effort', 'effort'].includes(params.configId)) s.effort = params.value;
+      save(state);
+    }
+    return {configOptions: []};
+  })
+  .onRequest('session/set_model', {parse: p => p}, ({params}) => {
+    const s = state.sessions[params.sessionId];
+    if (s) { s.model = params.modelId; save(state); }
     return {};
   })
   .onNotification('session/cancel', ({params}) => { cancelled.add(params.sessionId); })

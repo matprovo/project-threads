@@ -8,6 +8,11 @@
 > streaming en direct via `thread_events` ; les fils avec worktree affichent le diff, le statut
 > PR/CI GitHub et les actions explicites (pousser/ouvrir une PR, demander une correction CI,
 > résoudre et nettoyer après fusion). Voir [HARNESSES.md](HARNESSES.md).
+>
+> **0.10.17** : le runner prend désormais en charge **Antigravity (`agy acp`)** et **Codex
+> (`codex-acp`)** en mode ACP **opt-in** (`print` reste le défaut) et le superviseur propose la
+> surveillance / auto-fix borné PR/CI (`security.pr_watch` : `off` | `watch` | `autofix`, max 2,
+> jamais de fusion automatique). Voir [HARNESSES.md](HARNESSES.md).
 
 ## Claude Code on Hermes stable 1.0.4
 
@@ -196,9 +201,11 @@ is subject to the same account check. Existing threads keep their transport.
 The standalone developer spike exercises a terminal login outside Project Threads. Do not use it
 for connection diagnostics or as evidence of a Hermes-bound identity.
 
-## Limits (0.10.0)
+## Limits (0.10.17)
 
-- Claude Code only. Codex and Antigravity are not on the runner yet.
+- Claude Code uses ACP by default when the runner is installed. Antigravity (`agy acp`) and Codex
+  (`codex-acp`) remain on `print` by default and support ACP as an explicit opt-in in
+  Settings ▸ Engines (`harnesses.engines.<id>.transport: "acp"`).
 - Desktop requests a project supervisor pass on delegation. The runner requests a pass at the end
   of a turn before draining queued messages. A scheduled pass covers a busy coordinator or a missed wake-up.
 - The coordinator is not notified while a thread waits for an approval; the thread shows it.

@@ -826,6 +826,141 @@ LEASE_POLL = 0.5
 ON_EXIT_WAIT_LEASE = 600
 INFLIGHT_SECONDS = 600          # a delegation claimed by someone (Desktop or a pass) is theirs for this long
 EXT_STARTS_PER_PASS = 4        # external-engine directives started per project and pass (concurrency still applies)
+PR_WATCH_MODES = ('off', 'watch', 'autofix')
+PR_WATCH_INTERVAL_S = 120.0
+PR_AUTOFIX_MAX = 2
+
+
+def pr_watch_pass(pid, pj, proj, conf, lang, now, dry=False, *, interval=PR_WATCH_INTERVAL_S) -> int:
+    """Optional background PR/CI watcher (security.pr_watch: 'off' | 'watch' | 'autofix').
+    Syncs rec['pr'], deliverables, and review state; in 'autofix' mode, asks idle threads to fix
+    failing CI or CHANGES_REQUESTED once per (PR, HEAD, failed checks, review) signature, up to
+    PR_AUTOFIX_MAX times. Never auto-merges."""
+    mode = (proj.get('security') or {}).get('pr_watch') or 'off'
+    if WT is None or dry or mode not in ('watch', 'autofix'):
+        return 0
+    active_states = ('queued', 'starting', 'running', 'waiting_approval')
+    stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))
+    queued = 0
+    for key, rec in list((proj.get('threads') or {}).items()):
+        if not isinstance(rec, dict) or rec.get('archived') or rec.get('review') == 'resolved':
+            continue
+        if rec.get('status') in ('creating', 'active') or rec.get('run_state') in active_states:
+            continue
+        wt = rec.get('worktree')
+        if not isinstance(wt, dict) or not str(wt.get('branch') or '').startswith('threads/'):
+            continue
+        prev_pr = rec.get('pr') if isinstance(rec.get('pr'), dict) else {}
+        last_checked = to_epoch(prev_pr.get('checked_at'))
+        if last_checked is not None and now - last_checked < interval:
+            continue
+        try:
+            st = WT.pr_status(wt, root=data_root())
+        except Exception as e:
+            log('%s/%s: pr_watch indisponible (%s)' % (pid, key, e))
+            continue
+        if not st.get('available'):
+            continue
+        pr = st.get('pr')
+        if not isinstance(pr, dict):
+            if prev_pr:
+                def touch_empty(p, k=key, ts=stamp):
+                    t = (p.get('threads') or {}).get(k)
+                    if isinstance(t, dict) and isinstance(t.get('pr'), dict):
+                        t['pr']['checked_at'] = ts
+                write_project(pj, touch_empty)
+            continue
+        checks = pr.get('checks') if isinstance(pr.get('checks'), dict) else {}
+        prev_count = int(prev_pr.get('autofix_count') or 0)
+        prev_key = str(prev_pr.get('autofix_key') or '')
+        pr_snap = {
+            'number': pr.get('number'),
+            'url': pr.get('url'),
+            'state': pr.get('state'),
+            'draft': bool(pr.get('draft')),
+            'reviewDecision': str(pr.get('reviewDecision') or ''),
+            'landing': bool(pr.get('landing')),
+            'checks': checks,
+            'checked_at': stamp,
+            'autofix_count': prev_count,
+            'autofix_key': prev_key,
+        }
+        needs_fix = pr.get('state') == 'OPEN' and (int(checks.get('failed') or 0) > 0 or pr_snap['reviewDecision'] == 'CHANGES_REQUESTED')
+        new_review = rec.get('review')
+        if pr.get('state') == 'MERGED':
+            new_review = 'resolved'
+        elif needs_fix:
+            new_review = 'awaiting_input'
+        elif (pr.get('state') == 'OPEN' and not pr_snap['draft']
+              and int(checks.get('total') or 0) > 0 and int(checks.get('failed') or 0) == 0 and int(checks.get('pending') or 0) == 0):
+            new_review = 'ready_review'
+
+        def sync_pr(p, k=key, snap=pr_snap, rv=new_review, url=pr.get('url')):
+            t = (p.get('threads') or {}).get(k)
+            if not isinstance(t, dict):
+                return
+            t['pr'] = dict(snap)
+            if url:
+                delivs = t.get('deliverables') if isinstance(t.get('deliverables'), list) else []
+                if not any(isinstance(x, dict) and x.get('kind') == 'pr' and x.get('ref') == url for x in delivs):
+                    delivs.append({'kind': 'pr', 'ref': url})
+                t['deliverables'] = delivs
+            if rv:
+                t['review'] = rv
+        write_project(pj, sync_pr)
+
+        if (mode == 'autofix' and not proj.get('paused') and needs_fix
+                and not rec.get('pending_followups') and prev_count < PR_AUTOFIX_MAX):
+            head_sha = WT.git(wt['path'], 'rev-parse', 'HEAD', check=False)[:12]
+            failed_names = sorted(str(n) for n in (checks.get('failed_names') or []))
+            sig = '%s:%s:%s:%s' % (pr.get('number'), head_sha, ','.join(failed_names), pr_snap['reviewDecision'])
+            if sig != prev_key:
+                details = []
+                if failed_names:
+                    details.append(', '.join(failed_names))
+                elif int(checks.get('failed') or 0) > 0:
+                    details.append('%d check(s) failed' % int(checks['failed']))
+                if pr_snap['reviewDecision'] == 'CHANGES_REQUESTED':
+                    details.append('CHANGES_REQUESTED')
+                detail_txt = ' ; '.join(details) or pr.get('state')
+                if lang == 'fr':
+                    task = ('La PR #%s sur la branche %s demande une correction (%s). '
+                            'Examine les échecs ou retours, corrige, relance les tests et commite sur cette branche.'
+                            % (pr.get('number'), wt.get('branch'), detail_txt))
+                else:
+                    task = ('PR #%s on branch %s needs attention (%s). '
+                            'Inspect the failures/review, fix them, run tests, and commit on this branch.'
+                            % (pr.get('number'), wt.get('branch'), detail_txt))
+                fix_ref = 'prfix-' + hashlib.sha256(sig.encode('utf-8')).hexdigest()[:12]
+                next_count = prev_count + 1
+
+                def mark_fix(p, k=key, cnt=next_count, sg=sig):
+                    t = (p.get('threads') or {}).get(k)
+                    if isinstance(t, dict) and isinstance(t.get('pr'), dict):
+                        t['pr']['autofix_count'] = cnt
+                        t['pr']['autofix_key'] = sg
+                        if t.get('review') == 'awaiting_input':
+                            t.pop('review', None)
+                write_project(pj, mark_fix)
+                if rec.get('transport') == 'acp' and PT is not None:
+                    try:
+                        PT.send(pj.parent, key, task, sender='coordinator', ref=fix_ref, conf=conf)
+                        queued += 1
+                        log('%s/%s: auto-fix PR #%s envoyé en direct (%d/%d)' % (pid, key, pr.get('number'), next_count, PR_AUTOFIX_MAX))
+                    except Exception as e:
+                        log('%s/%s: auto-fix PR #%s refusé (%s)' % (pid, key, pr.get('number'), e))
+                else:
+                    def queue_fix(p, k=key, ref=fix_ref, msg=task, ts=stamp):
+                        t = (p.get('threads') or {}).get(k)
+                        if isinstance(t, dict):
+                            q = t.get('pending_followups') if isinstance(t.get('pending_followups'), list) else []
+                            if not any(isinstance(x, dict) and x.get('ref') == ref for x in q):
+                                q.append({'ref': ref, 'task': msg, 'from': 'coordinator', 'at': ts})
+                            t['pending_followups'] = q
+                    write_project(pj, queue_fix)
+                    queued += 1
+                    log('%s/%s: auto-fix PR #%s mis en file (%d/%d)' % (pid, key, pr.get('number'), next_count, PR_AUTOFIX_MAX))
+    return queued
 NEW_THREAD_SETTLE = 180.0       # an open Desktop creates a thread within seconds: only older directives here
 # Hermes prints the id as 'Session: <id>' (older CLIs, /new) or 'session_id: <id>' at the END of a -Q
 # turn (Hermes 1.0.x, hermes_cli/cli_single_query.py): accept both.
@@ -3547,6 +3682,12 @@ def _pass(a, root, summary):
                 dispatch_handoffs(pid, pj, proj)
             reconcile_creating(pid, pj, proj, now, a.dry_run)
             proj = json.loads(pj.read_text(encoding='utf-8'))
+            if not a.dry_run and (proj.get('security') or {}).get('pr_watch') in PR_WATCH_MODES[1:]:
+                try:
+                    pr_watch_pass(pid, pj, proj, conf, lang, now, a.dry_run)
+                except Exception as e:
+                    log('%s: pr_watch indisponible (%s)' % (pid, type(e).__name__))
+                proj = json.loads(pj.read_text(encoding='utf-8'))
             # Several threads delegated together all start in this pass (bounded), not one per pass:
             # three threads used to wait up to three passes (6 minutes).
             started = 0

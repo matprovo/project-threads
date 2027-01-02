@@ -161,6 +161,17 @@ test('external and ACP threads: threadsOverview, threadsSnapshot, threadMeta, se
   const meta = mod.threadMeta(threads['thread-acp'], null, {});
   assert.equal(meta.find(x => x.id === 'session')?.copy, 'cc-sess-123456');
   assert.equal(meta.find(x => x.id === 'worktree')?.label, 'threads/thread-acp-live');
+  const withPr = {
+    ...threads['thread-acp'],
+    pr: {number: 42, url: 'https://github.com/acme/repo/pull/42', state: 'OPEN', landing: true, checks: {total: 2, failed: 1, pending: 0, failed_names: ['tests']}},
+  };
+  const work = mod.threadWork(withPr, null, {});
+  assert.deepEqual(work.prs, [{num: '42', url: 'https://github.com/acme/repo/pull/42'}]);
+  const metaPr = mod.threadMeta(withPr, null, {});
+  assert.equal(metaPr.find(x => x.id === 'pr')?.href, 'https://github.com/acme/repo/pull/42');
+  assert.equal(metaPr.find(x => x.id === 'landing')?.tone, 'good');
+  assert.equal(metaPr.find(x => x.id === 'ci')?.tone, 'bad');
+  assert.match(metaPr.find(x => x.id === 'ci')?.title || '', /tests/);
 
   // Snapshot, setPaused, and hermes-thread stop on external/ACP threads
   const f = fixture(); Object.assign(sdk.host, f.h);

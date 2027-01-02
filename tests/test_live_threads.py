@@ -295,6 +295,11 @@ class LiveThreads(unittest.TestCase):
         pinned = {'harnesses': {'engines': {ENGINE: {'transport': 'print'}}}}
         self.assertEqual(H.transport_for(ENGINE, pinned, self.root), 'print')
         self.assertEqual(H.transport_for('codex', self.conf, self.root), 'print')
+        self.assertEqual(H.transport_for('antigravity', self.conf, self.root), 'print')
+        for eng in ('codex', 'antigravity'):
+            opted = {'harnesses': {'engines': {eng: {'transport': 'acp'}}}}
+            self.assertEqual(H.transport_for(eng, opted, self.root), 'acp')
+            self.assertEqual(H.transport_for(eng, opted, Path(tempfile.mkdtemp())), 'acp')
         # No runner there: still 'acp' (the turn then fails explicitly), never a silent switch to 'print'.
         self.assertEqual(H.transport_for(ENGINE, self.conf, Path(tempfile.mkdtemp())), 'acp')
         self.assertEqual(H.transport_for('claude-code', self.conf, Path(tempfile.mkdtemp())), 'acp')
@@ -649,6 +654,133 @@ class Worktrees(unittest.TestCase):
         self.assertEqual(res['runs'][0]['durable_seq'], 2)
         res2 = PT.thread_events(pdir, rec, {'r-000000000001': 2})
         self.assertEqual([x['run']['id'] for x in res2['runs']], ['r-000000000002'])
+
+
+@unittest.skipUnless(shutil.which('git'), 'git missing')
+class PrWatchTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.repo = Path(tempfile.mkdtemp())
+        g = lambda *a: subprocess.run(['git', '-C', str(self.repo), *a], check=True, capture_output=True)
+        g('init', '-q', '-b', 'main')
+        g('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init')
+        self.pdir = self.root / 'projects' / 'demo'
+        self.pdir.mkdir(parents=True)
+        self.pj = self.pdir / 'project.json'
+        self.wt = WT.create(self.repo, self.root, 'demo', 'thread-prwatch1', 'Fix CI')
+        self.gh_log = self.root / 'gh.log'
+        self.gh_json = self.root / 'gh.json'
+        self.gh = self.root / 'fake-gh'
+        self.gh.write_text(
+            '#!/usr/bin/env python3\n'
+            'import os, sys\n'
+            f'open({str(self.gh_log)!r}, "a", encoding="utf-8").write(" ".join(sys.argv[1:]) + "\\n")\n'
+            f'print(open({str(self.gh_json)!r}, "r", encoding="utf-8").read())\n',
+            encoding='utf-8',
+        )
+        self.gh.chmod(0o755)
+        self._old_env = {k: os.environ.get(k) for k in ('HERMES_PROJECTS_HOME', 'PT_GH_BIN')}
+        os.environ['HERMES_PROJECTS_HOME'] = str(self.root)
+        os.environ['PT_GH_BIN'] = str(self.gh)
+        spec = importlib.util.spec_from_file_location('project_retour_prw', ROOT / 'scripts' / 'project-retour.py')
+        self.retour = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.retour)
+
+    def tearDown(self):
+        for k, v in self._old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def _write_proj(self, mode='watch', *, paused=False, thread_extra=None):
+        rec = {'harness': 'codex', 'transport': 'print', 'status': 'idle', 'worktree': self.wt}
+        if thread_extra:
+            rec.update(thread_extra)
+        doc = {'security': {'pr_watch': mode}, 'paused': paused, 'threads': {'thread-prwatch1': rec}}
+        self.pj.write_text(json.dumps(doc), encoding='utf-8')
+        return doc
+
+    def _set_pr(self, state='OPEN', draft=False, review='', checks=None):
+        pr = {'number': 12, 'url': 'https://github.com/acme/repo/pull/12', 'state': state, 'isDraft': draft,
+              'reviewDecision': review, 'statusCheckRollup': checks or []}
+        self.gh_json.write_text(json.dumps([pr]), encoding='utf-8')
+
+    def _read_thread(self):
+        return json.loads(self.pj.read_text(encoding='utf-8'))['threads']['thread-prwatch1']
+
+    def test_pr_watch_modes_dedup_cap_and_pause(self):
+        now = 1800000000.0
+        # off -> untouched
+        proj = self._write_proj('off')
+        self._set_pr(checks=[{'name': 'tests', 'status': 'COMPLETED', 'conclusion': 'FAILURE'}])
+        self.assertEqual(self.retour.pr_watch_pass('demo', self.pj, proj, {}, 'en', now), 0)
+        self.assertNotIn('pr', self._read_thread())
+
+        # watch: green non-draft -> ready_review
+        proj = self._write_proj('watch')
+        self._set_pr(checks=[{'name': 'tests', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}])
+        self.assertEqual(self.retour.pr_watch_pass('demo', self.pj, proj, {}, 'en', now), 0)
+        t = self._read_thread()
+        self.assertEqual(t['review'], 'ready_review')
+        self.assertEqual(t['deliverables'][0]['ref'], 'https://github.com/acme/repo/pull/12')
+
+        # watch: failing CI -> awaiting_input, no autofix queued
+        proj = self._write_proj('watch')
+        self._set_pr(checks=[{'name': 'tests', 'status': 'COMPLETED', 'conclusion': 'FAILURE'}])
+        self.assertEqual(self.retour.pr_watch_pass('demo', self.pj, proj, {}, 'en', now + 200), 0)
+        t = self._read_thread()
+        self.assertEqual(t['review'], 'awaiting_input')
+        self.assertFalse(t.get('pending_followups'))
+
+        # watch: merged -> resolved
+        proj = self._write_proj('watch')
+        self._set_pr(state='MERGED')
+        self.assertEqual(self.retour.pr_watch_pass('demo', self.pj, proj, {}, 'en', now + 400), 0)
+        self.assertEqual(self._read_thread()['review'], 'resolved')
+
+        # autofix: queues once per signature, caps at PR_AUTOFIX_MAX=2, skips paused
+        proj = self._write_proj('autofix')
+        self._set_pr(checks=[{'name': 'ci-a', 'status': 'COMPLETED', 'conclusion': 'FAILURE'}])
+        self.assertEqual(self.retour.pr_watch_pass('demo', self.pj, proj, {}, 'en', now), 1)
+        t = self._read_thread()
+        self.assertEqual(t['pr']['autofix_count'], 1)
+        self.assertEqual(len(t['pending_followups']), 1)
+        self.assertNotIn('review', t)
+
+        # Same signature after follow-up drained -> deduped (count remains 1)
+        t.pop('pending_followups', None)
+        t['pr']['checked_at'] = '2020-01-01T00:00:00Z'
+        proj = {'security': {'pr_watch': 'autofix'}, 'paused': False, 'threads': {'thread-prwatch1': t}}
+        self.pj.write_text(json.dumps(proj), encoding='utf-8')
+        self.assertEqual(self.retour.pr_watch_pass('demo', self.pj, proj, {}, 'en', now + 300), 0)
+        self.assertEqual(self._read_thread()['pr']['autofix_count'], 1)
+
+        # Second distinct failure -> count reaches 2
+        self._set_pr(checks=[{'name': 'ci-b', 'status': 'COMPLETED', 'conclusion': 'FAILURE'}])
+        proj = json.loads(self.pj.read_text(encoding='utf-8'))
+        self.assertEqual(self.retour.pr_watch_pass('demo', self.pj, proj, {}, 'en', now + 600), 1)
+        t = self._read_thread()
+        self.assertEqual(t['pr']['autofix_count'], 2)
+
+        # Third distinct failure -> capped at 2
+        t.pop('pending_followups', None)
+        t['pr']['checked_at'] = '2020-01-01T00:00:00Z'
+        proj = {'security': {'pr_watch': 'autofix'}, 'paused': False, 'threads': {'thread-prwatch1': t}}
+        self.pj.write_text(json.dumps(proj), encoding='utf-8')
+        self._set_pr(checks=[{'name': 'ci-c', 'status': 'COMPLETED', 'conclusion': 'FAILURE'}])
+        self.assertEqual(self.retour.pr_watch_pass('demo', self.pj, proj, {}, 'en', now + 900), 0)
+        self.assertEqual(self._read_thread()['pr']['autofix_count'], 2)
+
+        # Paused project -> never queues autofix
+        proj = self._write_proj('autofix', paused=True)
+        self._set_pr(checks=[{'name': 'ci-d', 'status': 'COMPLETED', 'conclusion': 'FAILURE'}])
+        self.assertEqual(self.retour.pr_watch_pass('demo', self.pj, proj, {}, 'en', now + 1200), 0)
+        self.assertFalse(self._read_thread().get('pending_followups'))
+
+        # Never auto-merges
+        for line in self.gh_log.read_text(encoding='utf-8').splitlines():
+            self.assertTrue(line.startswith('pr list '), line)
 
 
 if __name__ == '__main__':

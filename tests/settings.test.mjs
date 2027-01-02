@@ -1224,6 +1224,8 @@ test('SettingsEnv WorktreesSection: shows dirty/ahead status, toggles security.w
   assert.match(v.getByTestId('worktree-row').textContent, /1 ahead/);
   fireEvent.click(v.getByTestId('worktrees-toggle'));
   await waitFor(() => assert.equal(f.project().security?.worktrees, 'off'));
+  fireEvent.change(v.getByTestId('pr-watch-select'), {target: {value: 'autofix'}});
+  await waitFor(() => assert.equal(f.project().security?.pr_watch, 'autofix'));
   fireEvent.click(v.getByTestId('worktree-remove'));
   assert.deepEqual(calls, [], 'requires explicit second click');
   fireEvent.click(v.getByTestId('worktree-remove-confirm'));
@@ -1231,4 +1233,18 @@ test('SettingsEnv WorktreesSection: shows dirty/ahead status, toggles security.w
   await waitFor(() => assert.match(v.getByTestId('worktrees-section').textContent, /No thread worktree/));
   assert.match(notices[0], /threads\/thread-wt1-fix-csv/);
   v.unmount(); p.dispose();
+});
+
+test('Harnesses: Antigravity and Codex expose an opt-in ACP transport toggle (default print)', async () => {
+  const b = backend({settings: {harnesses: {enabled: ['hermes-native', 'antigravity', 'codex']}}});
+  const v = render(React.createElement(mod.SettingsPage, {ctx: b.ctx, page: 'harnesses'}));
+  for (const id of ['antigravity', 'codex']) {
+    const row = await waitFor(() => v.getByTestId('ps-engine-transport-' + id));
+    assert.match(row.textContent, /Transport/);
+    fireEvent.click(within(row).getByText('ACP (live)'));
+    await waitFor(() => assert.equal(b.doc().harnesses.engines[id].transport, 'acp'));
+    fireEvent.click(within(row).getByText('Print (default)'));
+    await waitFor(() => assert.equal(b.doc().harnesses.engines[id].transport, undefined));
+  }
+  v.unmount();
 });

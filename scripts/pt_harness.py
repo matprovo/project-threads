@@ -88,7 +88,8 @@ SECRET_PATTERNS = [re.compile(p) for p in (
     r'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}')]
 
 TRANSPORTS = ('print', 'acp')     # print: one headless process per turn ; acp: the runner's live session
-ACP_ENGINES = ('claude-code',)    # engines the runner serves (Phase 1)
+ACP_ENGINES = ('claude-code',)    # engines on ACP by default
+ACP_OPTIN_ENGINES = ('antigravity', 'codex')  # engines that opt into ACP via harnesses.engines.<id>.transport = 'acp'
 
 STATUS_FILE = 'harnesses.status.json'
 STATUS_MAX_AGE = 600.0
@@ -911,16 +912,15 @@ def resolve_project(conf, project, bot, pdir):
 
 
 def transport_for(harness: str, conf=None, root: Path | None = None) -> str:
-    """Transport of a NEW thread on this engine: 'acp' for the engines the runner serves, unless the
-    settings pin `harnesses.engines.<id>.transport: print` (an explicit choice). Fixed for the thread's
-    whole life. Whether the runner is up never changes it: a down runner is an explicit failure of the
-    turn, never a silent switch to the one-process-per-turn path."""
-    if harness not in ACP_ENGINES:
-        return 'print'
+    """Transport of a NEW thread on this engine: 'acp' for ACP_ENGINES unless pinned to 'print';
+    'print' for ACP_OPTIN_ENGINES (antigravity, codex) unless explicitly opted into 'acp'.
+    Fixed for the thread's whole life. Whether the runner is up never changes it."""
     eng = ((harness_settings(conf).get('engines') or {}).get(harness) or {}) if conf is not None else {}
-    if eng.get('transport') == 'print':
-        return 'print'
-    return 'acp'
+    if harness in ACP_ENGINES:
+        return 'print' if eng.get('transport') == 'print' else 'acp'
+    if harness in ACP_OPTIN_ENGINES:
+        return 'acp' if eng.get('transport') == 'acp' else 'print'
+    return 'print'
 
 
 def _start_acp(pdir: Path, ad: Adapter, manifest: dict, run: dict, prompt: str, *, user_text=None, sender=None, ref=None) -> dict:
@@ -931,7 +931,7 @@ def _start_acp(pdir: Path, ad: Adapter, manifest: dict, run: dict, prompt: str, 
     save_run(pdir, run)
     body = {'run_path': str(run_path(pdir, run['id'])), 'project_dir': str(Path(pdir).resolve()), 'thread': run['thread'],
             'harness': ad.id, 'cwd': run['cwd'], 'session_id': run.get('session_id') if run.get('resumed') else None,
-            'prompt': prompt, 'permission': run['permission'], 'model': run.get('model'),
+            'prompt': prompt, 'permission': run['permission'], 'model': run.get('model'), 'effort': run.get('effort'),
             'env': None if run.get('claude_binding') else ad.env(),
             'engine_binary': ad.binary() if hasattr(ad, 'binary') else None, 'ref': ref, 'from': sender or 'coordinator'}
     if run.get('claude_binding'):
@@ -988,7 +988,8 @@ def start(pdir: Path, ad: Adapter, manifest: dict, *, thread: str, bot: str, pro
         run = {'id': rid, 'contract': CONTRACT, 'thread': thread, 'bot': bot, 'harness': ad.id, 'transport': 'acp',
                'harness_version': ((manifest or {}).get('detected') or {}).get('version'),
                'session_id': session_id if resume else None, 'resumed': resume, 'cwd': str(cwd), 'permission': permission,
-               'mandate': mandate, 'ref': ref, 'git': git, 'model': model if model and MODEL_RE.match(model) else None, 'effort': None,
+               'mandate': mandate, 'ref': ref, 'git': git, 'model': model if model and MODEL_RE.match(model) else None,
+               'effort': effort if effort and EFFORT_RE.match(effort) else None,
                'state': 'starting', 'started_at': now_iso(), 'pid': None, 'last_event_seq': 0, 'result': None, 'error': None}
         if binding:
             run['claude_binding'] = binding

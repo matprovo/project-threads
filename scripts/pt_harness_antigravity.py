@@ -150,6 +150,7 @@ class Antigravity(H.Adapter):
         recent = v is None or v >= self.MIN_VERSION          # no documented --version: the flags decide
         ok = bool(detect.get('installed') and recent and {'--print', '--output-format', '--input-format', '--mode'} <= flags)
         levels = ['read-only', 'workspace-write', 'full'] if ok and '--sandbox' in flags else (['full'] if ok else [])
+        has_acp = bool(re.search(r'^\s*acp\b', text, re.M))
         caps = {
             'run.headless': ok, 'events.stream': ok, 'session.preassign_id': False,
             'session.resume': ok and '--conversation' in flags, 'session.fork': False,
@@ -159,7 +160,7 @@ class Antigravity(H.Adapter):
             'permission.levels': levels,
             'network.restrict': 'unknown', 'model.local': False, 'models.list': False,
             'models.select': '--model' in flags, 'usage.cost': False, 'usage.quota': ok, 'worktree.native': False,
-            'guard.project_config': False,
+            'guard.project_config': False, 'transport.acp': bool(ok and has_acp),
         }
         if not ok:
             caps['unsupported'] = 'Antigravity %s: needs `agy -p` with --input-format/--output-format stream-json and --mode' % (detect.get('version') or '?')

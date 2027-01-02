@@ -41,8 +41,22 @@ const identityFor = new WeakMap();
 
 const int = (v, d) => { const n = parseInt(v, 10); return Number.isFinite(n) && n > 0 ? n : d; };
 
-/** Adapter command per engine. Claude Code only in Phase 1 (pinned in package.json). */
+function resolveExecutable(cmd, env = process.env) {
+  if (!cmd || typeof cmd !== 'string') return null;
+  if (cmd.includes('/')) {
+    try { fs.accessSync(cmd, fs.constants.X_OK); return cmd; } catch { return null; }
+  }
+  const search = (env.PATH || process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  for (const dir of search) {
+    const cand = path.join(dir, cmd);
+    try { fs.accessSync(cand, fs.constants.X_OK); return cand; } catch {}
+  }
+  return null;
+}
+
+/** Adapter command per engine. Claude Code uses the pinned package; Antigravity/Codex are opt-in ACP. */
 export function adapterTable(env = process.env) {
+  const codexLocal = path.join(HERE, 'node_modules', '.bin', 'codex-acp');
   const table = {
     'claude-code': {
       command: path.join(HERE, 'node_modules', '.bin', 'claude-agent-acp'), args: [],
@@ -56,6 +70,23 @@ export function adapterTable(env = process.env) {
         allowDangerouslySkipPermissions: false,
         ...(model ? {model} : {}),
       }}}),
+    },
+    antigravity: {
+      command: env.PT_AGY_BIN || resolveExecutable('agy', env) || 'agy',
+      args: ({permission}) => ['acp', '--process-per-session', ...(permission && permission !== 'full' ? ['--sandbox'] : [])],
+      env: () => ({}),
+      meta: () => null,
+      allowEngineBinary: true,
+    },
+    codex: {
+      command: env.PT_CODEX_ACP_BIN || (fs.existsSync(codexLocal) ? codexLocal : (resolveExecutable('codex-acp', env) || 'codex-acp')),
+      args: () => [],
+      env: ({engineBinary, permission}) => ({
+        NO_BROWSER: '1',
+        ...(engineBinary ? {CODEX_PATH: engineBinary} : {}),
+        ...(permission === 'read-only' ? {INITIAL_AGENT_MODE: 'read-only'} : {}),
+      }),
+      meta: () => null,
     },
   };
   if (env.PT_RUNNER_ADAPTERS) {
@@ -123,8 +154,7 @@ export class Runner {
   health() {
     const adapters = {};
     for (const [id, a] of Object.entries(this.adapters)) {
-      let installed = false;
-      try { installed = fs.existsSync(a.command) || !a.command.includes('/'); } catch {}
+      const installed = Boolean(resolveExecutable(a.command, this.env));
       adapters[id] = {command: a.command, installed};
     }
     return {ok: true, version: VERSION, pid: process.pid, instance: this.instance, protocol: 1, node: process.version,
@@ -205,11 +235,17 @@ export class Runner {
     entry.token = token;
     this.tokens.set(token, key);
     const port = 20000 + (parseInt(crypto.createHash('sha256').update(key).digest('hex').slice(0, 6), 16) % 10000);
+    const engineBinary = typeof b.engine_binary === 'string' && path.isAbsolute(b.engine_binary)
+      && !b.engine_binary.split(path.sep).includes('..') && resolveExecutable(b.engine_binary, this.env)
+      ? b.engine_binary : null;
+    const cmd = (a.allowEngineBinary && engineBinary) ? engineBinary : a.command;
+    const args = typeof a.args === 'function' ? a.args({permission: b.permission, model: b.model, effort: b.effort}) : (a.args || []);
+    const extraEnv = typeof a.env === 'function' ? a.env({engineBinary, permission: b.permission}) : (a.env || {});
     const env = b.harness === 'claude-code' ? adapterEnvironment(this.env, identityFor.get(b))
-      : {...(b.env && typeof b.env === 'object' ? b.env : {}), ...a.env};
+      : {...(b.env && typeof b.env === 'object' ? b.env : {}), ...extraEnv};
     env.THREAD_PORT = String(port);
     env.PATH = [path.dirname(process.execPath), env.PATH || process.env.PATH || '/usr/bin:/bin'].join(':');
-    const acp = new AcpSession({command: a.command, args: a.args || [], env, cwd: b.cwd, log: l => this.log(l),
+    const acp = new AcpSession({command: cmd, args, env, cwd: b.cwd, log: l => this.log(l),
       emit: (kind, data) => entry.run?.event(kind, data),
       onPermission: params => {
         const w = entry.run;
@@ -232,7 +268,8 @@ export class Runner {
     // The project's own approvals choice (never an inherited default): only "policy" changes the mode.
     const approvals = readJson(path.join(path.dirname(path.dirname(writer.runPath)), 'project.json'))?.security?.approvals;
     const opened = await acp.open({sessionId, cwd: b.cwd, mcpServers, meta: a.meta({model: b.model}), permission: b.permission,
-      approvals: b.harness === 'claude-code' && approvals === 'policy' ? 'policy' : undefined});
+      approvals: ['claude-code', 'antigravity'].includes(b.harness) && approvals === 'policy' ? 'policy' : undefined,
+      model: b.model, effort: b.effort});
     this.store.saveSession(key, {project_dir: path.dirname(path.dirname(writer.runPath)), harness: b.harness, session_id: opened.sessionId,
       cwd: b.cwd, protocol: init.protocolVersion, mode: opened.mode, adapter_version: init.agentInfo?.version || null});
     writer.event('status', {state: sessionId ? 'session.resumed' : 'session.started', session_id: opened.sessionId,
