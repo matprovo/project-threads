@@ -27,14 +27,16 @@ export class AcpError extends Error {
  * Every command (tests, git, python...) still reaches the broker: push/SSH/deploy gated, merge refused. */
 export function wantedMode(permission, available, approvals) {
   const ids = new Set((available || []).map(m => m.id));
-  if (permission === 'workspace-write' && approvals === 'policy' && ids.has('acceptEdits')) return 'acceptEdits';
+  if (permission === 'workspace-write' && approvals === 'policy') {
+    for (const id of ['acceptEdits', 'accept-edits']) if (ids.has(id)) return id;
+  }
   const order = permission === 'read-only' ? ['plan', 'read-only', 'ask', 'default']
-    : ['default', 'ask', 'read-only'];
+    : ['default', 'ask', 'workspace-write', 'agent', 'read-only'];
   for (const id of order) if (ids.has(id)) return id;
   return null;
 }
 /** Modes that would take the person out of the loop: never accepted, forced back. */
-export const UNSAFE_MODES = new Set(['bypassPermissions', 'auto', 'acceptEdits', 'full-access', 'yolo']);
+export const UNSAFE_MODES = new Set(['bypassPermissions', 'auto', 'acceptEdits', 'accept-edits', 'full-access', 'agent-full-access', 'yolo']);
 
 export class AcpSession {
   /**
@@ -119,7 +121,7 @@ export class AcpSession {
   }
 
   /** Opens the thread's session: new, or resumed by id. */
-  async open({sessionId, cwd, mcpServers = [], meta, permission, approvals}) {
+  async open({sessionId, cwd, mcpServers = [], meta, permission, approvals, model, effort}) {
     let res;
     if (sessionId) {
       if (this.canResume) {
@@ -146,6 +148,28 @@ export class AcpSession {
     if (this.wanted && this.mode !== this.wanted) await this.setMode(this.wanted);
     else if (!this.wanted && UNSAFE_MODES.has(this.mode)) {
       throw new AcpError('unsafe_mode', `engine starts in mode "${this.mode}" and offers no asking mode`);
+    }
+    const opts = Array.isArray(res?.configOptions) ? res.configOptions : [];
+    if (model && !meta?.claudeCode) {
+      try {
+        if (opts.some(o => o?.id === 'model')) {
+          await this.conn.agent.request('session/set_config_option', {sessionId: this.sessionId, configId: 'model', value: model});
+        } else {
+          await this.conn.agent.request('session/set_model', {sessionId: this.sessionId, modelId: model});
+        }
+      } catch (e) {
+        this.log(`model set skipped: ${e.message}`);
+      }
+    }
+    if (effort) {
+      const effOpt = opts.find(o => ['thought_level', 'reasoning_effort', 'effort'].includes(o?.id));
+      if (effOpt) {
+        try {
+          await this.conn.agent.request('session/set_config_option', {sessionId: this.sessionId, configId: effOpt.id, value: effort});
+        } catch (e) {
+          this.log(`effort set skipped: ${e.message}`);
+        }
+      }
     }
     this.o.emit('mode', {mode: this.mode});
     return {sessionId: this.sessionId, mode: this.mode, modes: modes?.availableModes || []};

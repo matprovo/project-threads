@@ -271,3 +271,25 @@ il n'apparaît jamais sur la ligne de commande.
     badges PR/CI/Landing, « Demander au fil de corriger » (en cas d'échec CI ou `CHANGES_REQUESTED`),
     et « Résoudre et supprimer le worktree » en deux clics après fusion.
 
+## Adaptateurs ACP opt-in (Antigravity, Codex) et surveillance PR/CI (0.10.17)
+
+- **Transport ACP optionnel pour Antigravity et Codex** (`print` reste le défaut) :
+  - `harnesses.engines.antigravity.transport: "acp"` ou `harnesses.engines.codex.transport: "acp"`
+    (configurable dans Réglages ▸ Moteurs, validé côté API `dashboard/plugin_api.py`).
+  - `runner/pt-runner.mjs` résout les exécutables via `PATH` ou chemin absolu (`resolveExecutable`) :
+    - **Antigravity** : `PT_AGY_BIN` ou `agy` avec `agy acp --process-per-session [--sandbox]`
+      (jamais `--dangerously-skip-permissions`, mode `accept-edits` / `auto` / `plan` selon le plafond).
+      `pt_harness_antigravity.probe()` détecte `transport.acp` via `agy --help`.
+    - **Codex** : `PT_CODEX_ACP_BIN`, binaire local ou `codex-acp` (`@agentclientprotocol/codex-acp`),
+      avec `NO_BROWSER=1`, `CODEX_PATH` et `INITIAL_AGENT_MODE=read-only` (modes `read-only`,
+      `workspace-write`, `agent`, `agent-full-access`).
+  - `runner/lib/acp.mjs` transmet `model` et `effort` en meilleur effort lors de `AcpSession.open()`
+    (`session/set_config_option` ou `session/set_model` pour les agents hors Claude Code).
+- **Surveillance PR/CI et auto-fix borné** (`security.pr_watch` : `'off'` | `'watch'` | `'autofix'`) :
+  - Réglable dans Réglages ▸ Environnement ▸ **Worktrees des fils**.
+  - En mode `watch`, `pr_watch_pass()` (`scripts/project-retour.py`) synchronise périodiquement
+    (120 s) `rec.pr`, `deliverables` et `review` (`ready_review`, `awaiting_input`, `resolved` si fusionnée).
+  - En mode `autofix`, un fil inactif sur projet non mis en pause reçoit une demande de correction
+    en cas d'échec CI ou `CHANGES_REQUESTED`, dédupliquée par signature `(PR, HEAD, checks, review)` et
+    plafonnée à 2 tentatives (`PR_AUTOFIX_MAX = 2`). **Aucune fusion automatique.**
+  - `threadWork` et `threadMeta` exposent l'URL de `rec.pr` ainsi que les puces `landing` et `ci` en échec.

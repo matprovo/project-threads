@@ -222,7 +222,7 @@ test('validation: a run outside the data root or an unknown engine is refused', 
   const {runPath} = newRun('t-x');
   const r1 = await call(runner.sock, 'POST', '/turns', {run_path: runPath, project_dir: '/etc', thread: 't-x', harness: 'acp-test', cwd, prompt: 'x'});
   assert.equal(r1.status, 403);
-  const r2 = await call(runner.sock, 'POST', '/turns', {run_path: runPath, project_dir: pdir, thread: 't-x', harness: 'codex', cwd, prompt: 'x'});
+  const r2 = await call(runner.sock, 'POST', '/turns', {run_path: runPath, project_dir: pdir, thread: 't-x', harness: 'unknown-engine', cwd, prompt: 'x'});
   assert.equal(r2.status, 422);
 });
 
@@ -333,4 +333,46 @@ test('steer: an engine that does not announce steering is refused with the exact
   assert.ok(!events(first.runPath).some(e => e.kind === 'user.message' && e.data.steer));
   await call(runner.sock, 'POST', '/cancel', {project_dir: pdir, run_id: first.id});
   assert.equal((await done(first.runPath)).state, 'canceled');
+});
+
+test('antigravity and codex opt-in ACP adapters configure args/env and forward model/effort', async () => {
+  const {adapterTable} = await import('../pt-runner.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ptr-acp-optin-'));
+  const wrapper = path.join(tmp, 'fake-acp.sh');
+  const state3 = path.join(tmp, 'state.json');
+  fs.writeFileSync(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${FAKE}" "$@"\n`, {mode: 0o755});
+  const table = adapterTable({PT_AGY_BIN: wrapper, PT_CODEX_ACP_BIN: wrapper});
+  assert.equal(table.antigravity.allowEngineBinary, true);
+  assert.deepEqual(table.antigravity.args({permission: 'workspace-write'}), ['acp', '--process-per-session', '--sandbox']);
+  assert.deepEqual(table.antigravity.args({permission: 'full'}), ['acp', '--process-per-session']);
+  assert.deepEqual(table.codex.env({engineBinary: wrapper, permission: 'read-only'}), {
+    NO_BROWSER: '1', CODEX_PATH: wrapper, INITIAL_AGENT_MODE: 'read-only',
+  });
+  const p3 = path.join(tmp, 'projects', 'demo');
+  fs.mkdirSync(path.join(p3, 'runs'), {recursive: true});
+  const r3 = new Runner({root: tmp, drainCmd: null, env: {
+    PT_AGY_BIN: wrapper, PT_CODEX_ACP_BIN: wrapper, PT_MAX_PER_ENGINE: '2', PT_APPROVAL_TIMEOUT_S: '3',
+  }});
+  await r3.listen();
+  try {
+    const h = await call(r3.sock, 'GET', '/health');
+    assert.equal(h.body.adapters.antigravity.installed, true);
+    assert.equal(h.body.adapters.codex.installed, true);
+    for (const [harness, model, effort] of [['antigravity', 'gemini-3-pro', 'high'], ['codex', 'gpt-5-codex', 'medium']]) {
+      const id = 'r-' + crypto.randomBytes(6).toString('hex');
+      const rp = path.join(p3, 'runs', id + '.json');
+      fs.writeFileSync(rp, JSON.stringify({id, contract: 1, thread: 't-' + harness, harness, state: 'starting', transport: 'acp', last_event_seq: 0}));
+      const res = await call(r3.sock, 'POST', '/turns', {
+        run_path: rp, project_dir: p3, thread: 't-' + harness, harness, cwd, prompt: 'hello ' + harness,
+        permission: 'workspace-write', model, effort,
+        env: {HOME: os.homedir(), FAKE_ACP_STATE: state3, FAKE_ACP_CONFIG: '1'},
+      });
+      assert.equal(res.status, 202);
+      const run = await done(rp);
+      assert.equal(run.state, 'completed');
+      const fake = JSON.parse(fs.readFileSync(state3, 'utf8'));
+      assert.equal(fake.sessions[run.session_id].model, model);
+      assert.equal(fake.sessions[run.session_id].effort, effort);
+    }
+  } finally { await r3.close(); }
 });

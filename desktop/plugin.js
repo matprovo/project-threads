@@ -16,7 +16,7 @@ const KICK_DEBOUNCE_MS = 1000, KICK_RETRY_MS = [6000, 15000, 40000];
 // While an external thread starts or runs, project.json is reread this often (the supervisor writes the
 // run, its end and the result there; the Desktop used to see them only at its next own write).
 export const EXTERNAL_POLL_MS = 3000;
-export const VERSION = '0.10.16';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.10.17';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -898,6 +898,11 @@ export const MESSAGES = {
     'wt.title': 'Thread worktrees',
     'wt.toggle': 'Create an isolated Git worktree per external thread',
     'wt.toggleHint': 'Applies to new Claude Code, Codex and Antigravity threads when the project folder is a Git repository. Existing threads are unaffected.',
+    'wt.prWatch.label': 'Automatic PR / CI monitoring',
+    'wt.prWatch.off': 'Off',
+    'wt.prWatch.watch': 'Watch only',
+    'wt.prWatch.autofix': 'Watch & auto-fix (max 2)',
+    'wt.prWatch.hint': 'Syncs GitHub PR status and checks in the background for thread worktrees. Auto-fix sends failing CI or requested changes back to an idle thread (capped at 2 per PR). Never auto-merges.',
     'wt.refresh': 'Refresh',
     'wt.loading': 'Reading worktrees…',
     'wt.unavailable': 'Could not read worktrees ({reason}).',
@@ -1321,6 +1326,10 @@ export const MESSAGES = {
     'ps.h.enginePermFull.codex': 'Full = Codex runs without its sandbox (danger-full-access, network on); it never asks anyway. Only offered when chosen here.',
     'ps.h.enginePermFull.antigravity': 'Full = agy --mode auto without its sandbox: shell commands are no longer auto-denied.',
     'ps.h.enginePermGlobal': 'Global',
+    'ps.h.transport': 'Transport',
+    'ps.h.transportHint': 'Print runs one CLI process per turn (default). ACP connects through the live runner for streaming, approvals and steering (opt-in; requires runner + ACP adapter).',
+    'ps.h.transport.print': 'Print (default)',
+    'ps.h.transport.acp': 'ACP (live)',
     'ps.sec.unavailable': 'When the chosen engine is unavailable',
     'ps.sec.unavailableHint': 'Ask = the thread waits for your decision. Never a silent switch when a thread asked for an engine explicitly.',
     'ps.unav.ask': 'Ask me',
@@ -2214,6 +2223,11 @@ export const MESSAGES = {
     'wt.title': 'Worktrees des fils',
     'wt.toggle': 'Créer un worktree Git isolé pour chaque fil externe',
     'wt.toggleHint': 'S’applique aux nouveaux fils Claude Code, Codex et Antigravity lorsque le dossier du projet est un dépôt Git. Les fils existants ne sont pas touchés.',
+    'wt.prWatch.label': 'Surveillance automatique PR / CI',
+    'wt.prWatch.off': 'Désactivée',
+    'wt.prWatch.watch': 'Surveiller seulement',
+    'wt.prWatch.autofix': 'Surveiller et corriger (max 2)',
+    'wt.prWatch.hint': 'Synchronise en arrière-plan le statut GitHub et la CI des worktrees de fils. L’auto-fix renvoie les échecs CI ou demandes de modifications au fil inactif (max 2 par PR). Ne fusionne jamais automatiquement.',
     'wt.refresh': 'Actualiser',
     'wt.loading': 'Lecture des worktrees…',
     'wt.unavailable': 'Impossible de lire les worktrees ({reason}).',
@@ -2634,6 +2648,10 @@ export const MESSAGES = {
     'ps.h.enginePermFull.codex': 'Complet = Codex tourne sans son bac à sable (danger-full-access, réseau ouvert) ; il ne demande jamais rien. Offert seulement si choisi ici.',
     'ps.h.enginePermFull.antigravity': 'Complet = agy --mode auto sans bac à sable : les commandes shell ne sont plus refusées d’office.',
     'ps.h.enginePermGlobal': 'Global',
+    'ps.h.transport': 'Transport',
+    'ps.h.transportHint': 'Print lance un processus CLI par tour (défaut). ACP passe par le runner en direct pour le streaming, les approbations et le pilotage (opt-in ; requiert le runner et l’adaptateur ACP).',
+    'ps.h.transport.print': 'Print (défaut)',
+    'ps.h.transport.acp': 'ACP (direct)',
     'ps.sec.unavailable': 'Quand le moteur choisi est indisponible',
     'ps.sec.unavailableHint': 'Me demander = le fil attend ta décision. Jamais de bascule silencieuse quand un fil a demandé un moteur explicitement.',
     'ps.unav.ask': 'Me demander',
@@ -4856,6 +4874,11 @@ export function createProjects(h, ctx, id = () => crypto.randomUUID(), options =
     },
     saveWorktreesEnabled: async on => {
       await update(p => { p.security = {...(p.security || {}), worktrees: on ? 'on' : 'off'}; });
+      emit();
+    },
+    savePrWatch: async mode => {
+      const m = ['off', 'watch', 'autofix'].includes(mode) ? mode : 'off';
+      await update(p => { p.security = {...(p.security || {}), pr_watch: m}; });
       emit();
     },
     worktreeDiff: key => rest('/projects/' + projectId + '/threads/' + encodeURIComponent(key) + '/worktree/diff'),
@@ -8338,6 +8361,7 @@ export function SettingsEnv({ctx, p, setNotice}) {
 function WorktreesSection({p, setNotice}) {
   const project = p.state.project || {};
   const enabled = project.security?.worktrees !== 'off';
+  const prWatch = ['off', 'watch', 'autofix'].includes(project.security?.pr_watch) ? project.security.pr_watch : 'off';
   const [data, setData] = useState(null);
   const [busy, setBusy] = useState('');
   const [confirm, setConfirm] = useState('');
@@ -8350,6 +8374,12 @@ function WorktreesSection({p, setNotice}) {
   const toggle = async () => {
     setBusy('toggle');
     try { await p.saveWorktreesEnabled(!enabled); }
+    catch (e) { setNotice?.(isConflict(e) ? t('conflict') : (e?.message || String(e))); }
+    finally { setBusy(''); }
+  };
+  const setPrWatch = async mode => {
+    setBusy('prWatch');
+    try { await p.savePrWatch(mode); }
     catch (e) { setNotice?.(isConflict(e) ? t('conflict') : (e?.message || String(e))); }
     finally { setBusy(''); }
   };
@@ -8373,6 +8403,13 @@ function WorktreesSection({p, setNotice}) {
       jsx(Check, {'data-testid': 'worktrees-toggle', label: t('wt.toggle'), checked: enabled, disabled: !!busy, onChange: toggle}),
       t('wt.toggle')]}),
     jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('wt.toggleHint')}),
+    jsxs('label', {style: {display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', ...S.small}, children: [
+      jsx('span', {style: {flex: 1}, children: t('wt.prWatch.label')}),
+      jsxs(Choice, {'data-testid': 'pr-watch-select', 'aria-label': t('wt.prWatch.label'), value: prWatch, disabled: !!busy, onChange: ev => setPrWatch(ev.target.value), children: [
+        jsx('option', {value: 'off', children: t('wt.prWatch.off')}),
+        jsx('option', {value: 'watch', children: t('wt.prWatch.watch')}),
+        jsx('option', {value: 'autofix', children: t('wt.prWatch.autofix')})]})]}),
+    jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('wt.prWatch.hint')}),
     !data ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('wt.loading')})
       : data.error ? jsx('p', {role: 'alert', style: {...S.small, color: 'var(--ui-yellow)', margin: 0}, children: t('wt.unavailable', {reason: data.error})})
       : !rows.length ? jsx('p', {style: {...S.small, ...S.muted, margin: 0}, children: t('wt.empty')})
@@ -9436,6 +9473,11 @@ export function threadWork(rec, view, project, extraKanban = []) {
     if (ex) { if (url && !ex.url) ex.url = url; return; }
     prs.push({num: n, url: url || ''});
   };
+  if (rec?.pr?.url) {
+    const m = String(rec.pr.url).match(/\/pull\/(\d+)/);
+    const num = rec.pr.number || (m ? m[1] : '');
+    if (num) addPr(num, rec.pr.url);
+  }
   for (const d of Array.isArray(rec?.deliverables) ? rec.deliverables : []) if (d?.kind === 'pr' && typeof d.ref === 'string') { const m = d.ref.match(/\/pull\/(\d+)/); if (m) addPr(m[1], d.ref); }
   for (const m of src.matchAll(PR_RE)) addPr(m[1], m[0]);
   for (const m of src.replace(PR_RE, ' ').matchAll(PR_NUM_RE)) addPr(m[1], repo ? 'https://github.com/' + repo[1] + '/pull/' + m[1] : '');
@@ -9505,6 +9547,12 @@ export function threadMeta(rec, view, project, liveWhy = '') {
   else if (project?.repo_branch) out.push({id: 'repo', icon: 'git-branch', label: project.repo_branch, title: t('tm.branch')});
   const work = threadWork(rec, view, project);
   for (const pr of work.prs) out.push({id: 'pr', icon: 'git-pull-request', label: 'PR #' + pr.num, title: (pr.url || 'PR #' + pr.num) + ' — ' + t('tm.cited'), href: pr.url || undefined});
+  if (rec.pr?.landing) out.push({id: 'landing', icon: 'git-merge', tone: 'good', label: t('wt.pr.landing'), title: t('wt.pr.landing')});
+  if ((rec.pr?.checks?.failed || 0) > 0) {
+    const label = t('wt.pr.checksFail', {failed: rec.pr.checks.failed});
+    const detail = (rec.pr.checks.failed_names || []).length ? rec.pr.checks.failed_names.join(', ') : label;
+    out.push({id: 'ci', icon: 'warning', tone: 'bad', label, title: detail});
+  }
   for (const b of work.branches) if (b !== project?.repo_branch) out.push({id: 'branch', icon: 'git-branch', label: b, title: t('tm.citedBranch'), copy: b});
   for (const c of work.commits) out.push({id: 'commit', icon: 'git-commit', label: c.slice(0, 7), title: t('tm.citedCommit', {sha: c}), copy: c});
   const err = rec.status === 'error' || String(rec.status || '').startsWith('uncertain') ? (rec.error || statusLabel(rec.status)) : (view?.error || '');
@@ -10913,6 +10961,9 @@ function EngineCard({e, conf, st, store}) {
       jsx(Row, {testid: 'ps-engine-permission-' + e.id, title: t('ps.h.enginePerm'), description: t('ps.h.enginePermHint') + (MESSAGES.fr['ps.h.enginePermFull.' + e.id] ? ' ' + t('ps.h.enginePermFull.' + e.id) : ''), action: jsx(Segmented, {label: t('ps.h.enginePerm') + ' — ' + e.label,
         value: PERMISSIONS.includes(engineConf.permission) ? engineConf.permission : '', disabled: !st.meta, onChange: v => set('permission', v || undefined),
         options: [{id: '', label: t('ps.h.enginePermGlobal')}, ...PERMISSIONS.map(id => ({id, label: t('ps.perm.' + id)}))]})}),
+      ['antigravity', 'codex'].includes(e.id) ? jsx(Row, {testid: 'ps-engine-transport-' + e.id, title: t('ps.h.transport'), description: t('ps.h.transportHint'), action: jsx(Segmented, {label: t('ps.h.transport') + ' — ' + e.label,
+        value: engineConf.transport === 'acp' ? 'acp' : 'print', disabled: !st.meta, onChange: v => set('transport', v === 'acp' ? 'acp' : undefined),
+        options: [{id: 'print', label: t('ps.h.transport.print')}, {id: 'acp', label: t('ps.h.transport.acp')}]})}) : null,
     ]}) : null
   ]});
 }
