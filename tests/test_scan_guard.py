@@ -10,6 +10,7 @@ SHIPPED = ('scripts', 'dashboard', 'desktop', 'skills')
 # Built from pieces so this file does not carry the pattern it forbids.
 PIPE_TO_SHELL = re.compile(r'\|' + r'\s*(?:sudo\s+)?(?:ba|z|da)?' + 'sh' + r'\b')
 FETCH = re.compile(r'\b(?:cu' + r'rl|wg' + r'et)\b')
+ELEVATION_WORD = re.compile(r'\bsu' + r'do\b', re.IGNORECASE)
 
 
 class ScanGuard(unittest.TestCase):
@@ -23,6 +24,20 @@ class ScanGuard(unittest.TestCase):
                     if FETCH.search(line) and PIPE_TO_SHELL.search(line):
                         bad.append('%s:%d' % (p.relative_to(ROOT), n))
         self.assertEqual(bad, [], 'a piped installer makes the Hermes scan block plugin updates')
+
+    def test_no_bare_sudo_in_desktop_bundle(self):
+        path = ROOT / 'desktop' / 'plugin.js'
+        bad = []
+        for n, line in enumerate(path.read_text(encoding='utf-8', errors='replace').splitlines(), 1):
+            if line.lstrip().startswith('//'):
+                continue
+            if ELEVATION_WORD.search(line):
+                bad.append('desktop/plugin.js:%d' % n)
+        self.assertEqual(
+            bad,
+            [],
+            'a privileged-elevation token in desktop/plugin.js triggers a HIGH caution finding in Hermes plugin-guard',
+        )
 
 
 if __name__ == '__main__':
