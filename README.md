@@ -7,9 +7,9 @@ branch rather than pinning an individual commit. The plugin identifier is `herme
 
 Set **Auto-update** in the Hermes profile you use (or run `hermes plugins auto-update on`).
 It applies to all tracked plugins in that profile. Hermes checks every update and may
-require review if the plugin's capabilities change. While this repository is private,
-the computer running Hermes needs a GitHub login with read access.
-An existing GitHub CLI login on that computer can provide access; no token belongs in this repository.
+require review if the plugin's capabilities change. No token belongs in this repository.
+**Settings ▸ Project Threads ▸ Diagnostics** also offers a read-only check comparing the
+Desktop, backend, and live runner versions against the latest GitHub Release.
 
 `main` is the single branch: the runnable plugin, its tests (`tests/`), developer notes
 (`docs/`) and maintenance scripts live together. Hermes only loads the plugin entry points;

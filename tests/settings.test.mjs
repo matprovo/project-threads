@@ -31,13 +31,14 @@ const REGISTRY={contract:1,updated_at:'2026-12-13T20:00:00Z',implemented:['claud
   'claude-code':{installed:true,version:'2.1.0',auth:{state:'ok',method:'claude.ai',mode:'subscription'},capabilities:{'run.headless':true,'session.resume':true,'turn.cancel':'signal','models.list':false,'network.restrict':'unknown'},unknowns:['usage.quota'],probed_at:'2026-12-13T20:00:00Z'},
   codex:{installed:false,auth:{state:'unknown',login:'codex login'},capabilities:{}}}};
 
-function backend({settings={}, sha='s0', harnesses=REGISTRY, conflictOnce=false}={}){
+function backend({settings={}, sha='s0', harnesses=REGISTRY, conflictOnce=false, updates=null}={}){
   const calls=[];let doc=JSON.parse(JSON.stringify(settings)), rev=sha, n=0, clash=conflictOnce, inbox=false, skill=new Set();
   const meta=()=>({settings:JSON.parse(JSON.stringify(doc)),sha256:rev,exists:true,valid:true,schema_version:doc.schema_version||1,latest_schema:2,backups:{v1:true,previous:false}});
   const store={};
   const ctx={storage:{get:(k,d)=>(k in store?store[k]:d),set:(k,v)=>{store[k]=v;}},register:(c)=>calls.push(['register',c]),
     rest:async(path,o={})=>{calls.push([o.method||'GET',path,o.body]);
       if(path==='/status')return {plugin:'hermes-projects',version:'9.9.9',multiproject:true,settings_page:2,inbox_enabled:inbox,settings:{labels:doc.labels||{}},supervisor:{active:true,heartbeat_at:new Date().toISOString().slice(0,19)+'Z'}};
+      if(path==='/updates')return updates||{ok:true,backend:'9.9.9',latest:'9.9.9',update_available:false,runner:{running:false,version:null},runner_outdated:false};
       if(path==='/settings'&&!o.method)return meta();
       if(path==='/settings'&&o.method==='PUT'){
         if(clash){clash=false;doc={...doc,other_writer:true};rev='other';}
@@ -582,6 +583,27 @@ test('Diagnostics: versions, contract, export without secrets, restore asks for 
   assert.ok(!b.calls.some(c=>c[1]==='/settings/restore'),'one click only arms the restore');
   fireEvent.click(v.getByText('Confirm: restore v1'));
   await waitFor(()=>assert.ok(b.calls.some(c=>c[1]==='/settings/restore'&&c[2].backup==='v1')));
+});
+
+test('Diagnostics: read-only update check reports newer release, outdated runner command, and up-to-date state',async()=>{
+  const b1=backend({updates:{ok:true,backend:'0.10.17',latest:'99.0.0',tag:'v99.0.0',url:'https://github.com/matprovo/project-threads/releases/tag/v99.0.0',update_available:true,runner:{running:true,version:'0.10.0'},runner_outdated:true}});
+  const v1=render(React.createElement(mod.SettingsPage,{ctx:b1.ctx,page:'diagnostics'}));
+  await waitFor(()=>v1.getByTestId('ps-check-updates'));
+  fireEvent.click(v1.getByTestId('ps-check-updates'));
+  const res1=await waitFor(()=>v1.getByTestId('ps-updates-result'));
+  assert.match(res1.textContent,/v99\.0\.0/);
+  assert.match(res1.textContent,/Plugins/);
+  assert.match(res1.textContent,/install-runner\.sh/);
+  assert.equal(within(res1).getByText('View release on GitHub').getAttribute('href'),'https://github.com/matprovo/project-threads/releases/tag/v99.0.0');
+  v1.unmount();
+
+  const b2=backend({updates:{ok:true,backend:mod.VERSION,latest:mod.VERSION,tag:'v'+mod.VERSION,url:'https://github.com/matprovo/project-threads/releases/tag/v'+mod.VERSION,update_available:false,runner:{running:true,version:mod.VERSION},runner_outdated:false}});
+  const v2=render(React.createElement(mod.SettingsPage,{ctx:b2.ctx,page:'diagnostics'}));
+  await waitFor(()=>v2.getByTestId('ps-check-updates'));
+  fireEvent.click(v2.getByTestId('ps-check-updates'));
+  const res2=await waitFor(()=>v2.getByTestId('ps-updates-result'));
+  assert.match(res2.textContent,/Up to date/);
+  v2.unmount();
 });
 
 function projectFixture(project){

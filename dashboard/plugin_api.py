@@ -29,6 +29,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from fastapi import APIRouter, Header, HTTPException, Query
 import importlib.util as _ilu
@@ -77,6 +79,45 @@ def _plugin_update_url() -> str | None:
 
 PLUGIN_VERSION = _plugin_version()
 PLUGIN_UPDATE_URL = _plugin_update_url()
+GITHUB_RELEASE_API = 'https://api.github.com/repos/matprovo/project-threads/releases/latest'
+_SEMVER_RE = re.compile(r'^v?(\d+)\.(\d+)\.(\d+)')
+
+
+def _semver_tuple(v) -> tuple[int, int, int] | None:
+    if not isinstance(v, str):
+        return None
+    m = _SEMVER_RE.match(v.strip())
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+
+def check_latest_release(*, url: str | None = None, timeout: float = 5.0) -> dict:
+    """Strictly read-only check against GitHub Releases (never sends tokens, never downloads assets)."""
+    target = (url or os.environ.get('HERMES_PROJECTS_RELEASE_URL') or GITHUB_RELEASE_API).strip()
+    if not target.startswith(('https://api.github.com/repos/', 'http://127.0.0.1:', 'http://localhost:')):
+        return {'ok': False, 'latest': None, 'tag': None, 'url': None, 'published_at': None, 'error': 'invalid_release_url'}
+    req = urllib.request.Request(
+        target,
+        headers={'Accept': 'application/vnd.github+json', 'User-Agent': 'hermes-projects/' + _plugin_version()},
+        method='GET',
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(64 * 1024)
+        data = json.loads(raw.decode('utf-8'))
+        if not isinstance(data, dict):
+            return {'ok': False, 'latest': None, 'tag': None, 'url': None, 'published_at': None, 'error': 'unreadable_release'}
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError) as e:
+        return {'ok': False, 'latest': None, 'tag': None, 'url': None, 'published_at': None, 'error': str(e)[:160]}
+    tag = str(data.get('tag_name') or '').strip()
+    tup = _semver_tuple(tag)
+    latest = '%d.%d.%d' % tup if tup else None
+    html_url = str(data.get('html_url') or '').strip()
+    if not html_url.startswith('https://github.com/'):
+        html_url = None
+    published_at = str(data.get('published_at') or '').strip() or None
+    if not latest:
+        return {'ok': False, 'latest': None, 'tag': tag or None, 'url': html_url, 'published_at': published_at, 'error': 'unreadable_release'}
+    return {'ok': True, 'latest': latest, 'tag': tag, 'url': html_url, 'published_at': published_at, 'error': None}
 
 SETTINGS_FILE = 'settings.json'
 _PROFILE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$')
@@ -2599,6 +2640,38 @@ def make_router(base: Path, *, keep_pilot: bool = False, bootstrap_from: Path | 
             return {'available': False, 'why': 'unsupported'}
         h = PT.HX.runner_client().health(base.parent)
         return {'available': bool(h), **(h or {})}
+
+    @router.get('/updates')
+    def updates_status():
+        """Read-only comparison of backend, live runner and latest GitHub Release."""
+        backend = _plugin_version()
+        PT = _load_threads()
+        rh = None
+        if PT is not None:
+            try:
+                rh = PT.HX.runner_client().health(base.parent, timeout=1.5)
+            except Exception:
+                rh = None
+        runner = {'running': bool(rh), 'version': (rh or {}).get('version')}
+        rel = check_latest_release()
+        bt = _semver_tuple(backend)
+        lt = _semver_tuple(rel.get('latest'))
+        rt = _semver_tuple(runner.get('version'))
+        update_available = bool(rel.get('ok') and bt and lt and lt > bt)
+        runner_outdated = bool(runner['running'] and bt and rt and rt < bt)
+        return {
+            'checked_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            'backend': backend,
+            'runner': runner,
+            'runner_outdated': runner_outdated,
+            'latest': rel.get('latest'),
+            'tag': rel.get('tag'),
+            'url': rel.get('url'),
+            'published_at': rel.get('published_at'),
+            'update_available': update_available,
+            'ok': bool(rel.get('ok')),
+            'error': rel.get('error'),
+        }
 
 
     # -- Claude account (Settings -> Providers -> Claude Code (subscription)) ----------------------------

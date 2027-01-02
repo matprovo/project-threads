@@ -29,8 +29,16 @@ import {ApprovalBroker} from './lib/broker.mjs';
 import {RunWriter, Store, TERMINAL, RUN_ID, nowIso, readJson} from './lib/store.mjs';
 import {redact} from './lib/normalize.mjs';
 
-export const VERSION = '0.10.0';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+function readPluginVersion() {
+  try {
+    const raw = fs.readFileSync(path.resolve(HERE, '..', 'plugin.yaml'), 'utf8');
+    const m = raw.match(/^version:\s*(.+)$/m);
+    if (m) return m[1].trim().replace(/^["']|["']$/g, '');
+  } catch {}
+  return '0.10.18';
+}
+export const VERSION = readPluginVersion();
 const SCRIPTS = path.resolve(HERE, '..', 'scripts');
 const THREAD_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$/;
 const HARNESS_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;

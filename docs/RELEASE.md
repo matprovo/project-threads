@@ -60,6 +60,10 @@ Pour publier une version, mettre à jour `version` dans `plugin.yaml` et fusionn
 `main`. Le workflow produit aussi une Release GitHub pour l’installation manuelle.
 L’URL JSON de cette Release n’est pas un flux de mise à jour Hermes.
 
+- **Vérification intégrée** : **Réglages ▸ Project Threads ▸ Diagnostics ▸ Vérifier**
+  effectue une lecture seule (`GET /updates`) qui compare les versions Desktop, backend,
+  runner et la dernière Release GitHub, sans jamais télécharger ni installer de code.
+
 Ne désinstalle pas le plugin pour changer de dépôt : sauvegarde les données projet et
 préserve les sessions. Après un changement de version, compare la version sur disque
 et celle que présente réellement Desktop; voir [INSTALL.md](INSTALL.md).

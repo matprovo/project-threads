@@ -16,7 +16,7 @@ const KICK_DEBOUNCE_MS = 1000, KICK_RETRY_MS = [6000, 15000, 40000];
 // While an external thread starts or runs, project.json is reread this often (the supervisor writes the
 // run, its end and the result there; the Desktop used to see them only at its next own write).
 export const EXTERNAL_POLL_MS = 3000;
-export const VERSION = '0.10.17';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.10.18';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -1358,6 +1358,19 @@ export const MESSAGES = {
     'ps.diag.contractValue': 'v{n} · {list}',
     'ps.diag.unreachable': 'unreachable',
     'ps.diag.noSettingsApi': 'backend without settings API',
+    'ps.diag.updates': 'Updates',
+    'ps.diag.updatesTitle': 'Check for a new release',
+    'ps.diag.updatesHint': 'Read-only check against GitHub Releases. The plugin never downloads or installs code itself; updates go through Hermes Plugins.',
+    'ps.diag.checkUpdates': 'Check now',
+    'ps.diag.checkingUpdates': 'Checking…',
+    'ps.diag.upToDate': 'Up to date (v{version}).',
+    'ps.diag.updateAvailable': 'New release v{latest} available (installed: v{current}).',
+    'ps.diag.updateHow': 'Update from Hermes ▸ Plugins ▸ Update (or enable Auto-update), then reopen Desktop.',
+    'ps.diag.releaseNotes': 'View release on GitHub',
+    'ps.diag.updatesFailed': 'Could not check releases ({error}).',
+    'ps.diag.desktopDrift': 'Desktop bundle (v{desktop}) differs from backend (v{backend}). Reopen Hermes Desktop or update the local plugin copy.',
+    'ps.diag.runnerVersion': 'Live runner: v{version}',
+    'ps.diag.runnerOutdated': 'Runner (v{runner}) is older than the backend (v{backend}). Re-run install-runner.sh on the Hermes host:',
     'ps.diag.backups': 'Backups',
     'ps.diag.backupsTitle': 'Restore settings.json',
     'ps.diag.backupsHint': 'v1 = the file before the first migration. Previous = before the last change. A restore is itself undoable.',
@@ -2680,6 +2693,19 @@ export const MESSAGES = {
     'ps.diag.contractValue': 'v{n} · {list}',
     'ps.diag.unreachable': 'injoignable',
     'ps.diag.noSettingsApi': 'backend sans API de réglages',
+    'ps.diag.updates': 'Mises à jour',
+    'ps.diag.updatesTitle': 'Vérifier les nouvelles versions',
+    'ps.diag.updatesHint': 'Vérification en lecture seule sur GitHub Releases. Le plugin ne télécharge et n’installe jamais de code lui-même ; les mises à jour passent par Hermes Plugins.',
+    'ps.diag.checkUpdates': 'Vérifier',
+    'ps.diag.checkingUpdates': 'Vérification…',
+    'ps.diag.upToDate': 'À jour (v{version}).',
+    'ps.diag.updateAvailable': 'Nouvelle version v{latest} disponible (installée : v{current}).',
+    'ps.diag.updateHow': 'Mets à jour depuis Hermes ▸ Plugins ▸ Update (ou active Auto-update), puis rouvre Desktop.',
+    'ps.diag.releaseNotes': 'Voir la release sur GitHub',
+    'ps.diag.updatesFailed': 'Impossible de vérifier les versions ({error}).',
+    'ps.diag.desktopDrift': 'Le paquet Desktop (v{desktop}) diffère du backend (v{backend}). Rouvre Hermes Desktop ou mets à jour la copie locale.',
+    'ps.diag.runnerVersion': 'Runner direct : v{version}',
+    'ps.diag.runnerOutdated': 'Le runner (v{runner}) est plus ancien que le backend (v{backend}). Relance install-runner.sh sur la machine Hermes :',
     'ps.diag.backups': 'Sauvegardes',
     'ps.diag.backupsTitle': 'Restaurer settings.json',
     'ps.diag.backupsHint': 'v1 = le fichier avant la première migration. Précédente = avant le dernier changement. Une restauration s’annule elle-même.',
@@ -10792,7 +10818,18 @@ export function settingsStore(ctx, h = host) {
     try { const out = await ctx.rest('/settings/export'); emit({exported: JSON.stringify(out, null, 2)}); return out; }
     catch (e) { emit({error: settingsError(e)}); return null; }
   }
-  const store = {get: () => state, subscribe: f => { subs.add(f); return () => subs.delete(f); }, load, save, restore, probe, exportConfig, refreshStatus, stale, checkBinary, setInbox};
+  async function checkUpdates() {
+    emit({updatesBusy: true, updatesError: ''});
+    try {
+      const out = await ctx.rest('/updates');
+      emit({updatesBusy: false, updates: out});
+      return out;
+    } catch (e) {
+      emit({updatesBusy: false, updatesError: errText(e)});
+      return null;
+    }
+  }
+  const store = {get: () => state, subscribe: f => { subs.add(f); return () => subs.delete(f); }, load, save, restore, probe, exportConfig, checkUpdates, refreshStatus, stale, checkBinary, setInbox};
   STORES.set(ctx, store);
   return store;
 }
@@ -11168,7 +11205,17 @@ function PSAppearance({ctx}) {
   ]});
 }
 
-// Diagnostics — versions, capacités, superviseur, sauvegardes, export sans secrets.
+// Diagnostics — versions, capacites, superviseur, sauvegardes, export sans secrets.
+export function compareSemver(a, b) {
+  const pa = String(a || '').trim().match(/^v?(\d+)\.(\d+)\.(\d+)/);
+  const pb = String(b || '').trim().match(/^v?(\d+)\.(\d+)\.(\d+)/);
+  if (!pa || !pb) return null;
+  for (let i = 1; i <= 3; i++) {
+    const da = Number(pa[i]), db = Number(pb[i]);
+    if (da !== db) return da < db ? -1 : 1;
+  }
+  return 0;
+}
 export function diagnostics({status, meta, registry}, mod = sdk) {
   const kit = nativeKit(mod);
   return {desktop: VERSION, backend: status?.version || null, schema: meta ? meta.schema_version : null, latestSchema: meta?.latest_schema || null,
@@ -11188,6 +11235,32 @@ function PSDiagnostics({ctx}) {
       const a = document.createElement('a'); a.href = url; a.download = 'project-threads-config.json'; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch { /* the JSON stays shown below, ready to copy */ }
   };
+  const updatesBelow = st.updatesError
+    ? jsx(Note, {testid: 'ps-updates-result', tone: 'warn', children: t('ps.diag.updatesFailed', {error: st.updatesError})})
+    : st.updates ? (() => {
+        const u = st.updates;
+        const cur = u.backend || d.backend || VERSION;
+        const newer = !!(u.ok && (u.update_available || (u.latest && compareSemver(u.latest, VERSION) === 1)));
+        return jsxs('div', {'data-testid': 'ps-updates-result', style: {display: 'flex', flexDirection: 'column', gap: 4}, children: [
+          !u.ok ? jsx(Note, {tone: 'warn', children: t('ps.diag.updatesFailed', {error: u.error || '?'})})
+            : newer ? jsxs('div', {style: {display: 'flex', flexDirection: 'column', gap: 4}, children: [
+                jsx(Note, {tone: 'warn', children: t('ps.diag.updateAvailable', {latest: u.latest, current: cur})}),
+                jsx(Note, {children: t('ps.diag.updateHow')}),
+                typeof u.url === 'string' && u.url.startsWith('https://github.com/')
+                  ? jsx('a', {href: u.url, target: '_blank', rel: 'noreferrer', style: {...S.small, color: 'var(--ui-accent)', alignSelf: 'flex-start'}, children: t('ps.diag.releaseNotes')})
+                  : null
+              ]})
+            : jsx(Note, {children: t('ps.diag.upToDate', {version: cur})}),
+          d.backend && d.backend !== VERSION ? jsx(Note, {tone: 'warn', children: t('ps.diag.desktopDrift', {desktop: VERSION, backend: d.backend})}) : null,
+          u.runner?.running ? (u.runner_outdated
+            ? jsxs('div', {style: {display: 'flex', flexDirection: 'column', gap: 4}, children: [
+                jsx(Note, {tone: 'warn', children: t('ps.diag.runnerOutdated', {runner: u.runner.version || '?', backend: cur})}),
+                jsx(CopyCommand, {cmd: 'bash ~/.hermes/plugins/hermes-projects/scripts/install-runner.sh'})
+              ]})
+            : u.runner.version ? jsx(Note, {children: t('ps.diag.runnerVersion', {version: u.runner.version})}) : null) : null
+        ]});
+      })()
+    : null;
   return jsx(PageFrame, {page: 'diagnostics', store, intro: t('ps.diagnostics.intro'), children: [
     jsx(Heading, {children: t('ps.diag.versions')}),
     line('desktop', d.desktop, 'ps-diag-desktop'), line('backend', d.backend || t('ps.diag.unreachable'), 'ps-diag-backend'),
@@ -11197,6 +11270,8 @@ function PSDiagnostics({ctx}) {
     ...executionRows(st).slice(1, 3),
     line('contract', d.contract === null ? t('ps.diag.contractMissing') : t('ps.diag.contractValue', {n: d.contract, list: d.implemented.join(', ') || '—'}), 'ps-diag-contract'),
     ...d.loadErrors.map((x, i) => jsx(Note, {tone: 'warn', children: x}, 'le' + i)),
+    jsx(Heading, {children: t('ps.diag.updates')}),
+    jsx(Row, {testid: 'ps-updates', title: t('ps.diag.updatesTitle'), description: t('ps.diag.updatesHint'), action: jsx(Ghost, {icon: 'refresh', 'data-testid': 'ps-check-updates', disabled: !!st.updatesBusy, onClick: () => store.checkUpdates(), children: t(st.updatesBusy ? 'ps.diag.checkingUpdates' : 'ps.diag.checkUpdates')}), below: updatesBelow}),
     jsx(Heading, {children: t('ps.diag.backups')}),
     st.meta ? jsx(Row, {testid: 'ps-backups', title: t('ps.diag.backupsTitle'), description: t('ps.diag.backupsHint'), action: jsxs('div', {style: {display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end'}, children:
       Object.entries(st.meta.backups || {}).filter(([, ok]) => ok).map(([k]) => confirm === k
