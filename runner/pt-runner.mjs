@@ -36,7 +36,7 @@ function readPluginVersion() {
     const m = raw.match(/^version:\s*(.+)$/m);
     if (m) return m[1].trim().replace(/^["']|["']$/g, '');
   } catch {}
-  return '0.10.19';
+  return '0.10.20';
 }
 export const VERSION = readPluginVersion();
 const SCRIPTS = path.resolve(HERE, '..', 'scripts');

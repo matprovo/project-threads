@@ -63,6 +63,19 @@ L’URL JSON de cette Release n’est pas un flux de mise à jour Hermes.
 - **Vérification intégrée** : **Réglages ▸ Project Threads ▸ Diagnostics ▸ Vérifier**
   effectue une lecture seule (`GET /updates`) qui compare les versions Desktop, backend,
   runner et la dernière Release GitHub, sans jamais télécharger ni installer de code.
+- **Bouton Update bloqué sur un ancien commit** : si l'installation venait d'une autre branche
+  ou d'un commit de prévisualisation figé, `git pull --ff-only` répond déjà à jour sans avancer
+  vers `main`. Réattache l'installation une fois à `main` (les données dans `~/hermes-projects`
+  restent intactes) :
+  ```sh
+  hermes plugins install https://github.com/matprovo/project-threads --force
+  bash ~/.hermes/plugins/hermes-projects/scripts/install-runner.sh
+  hermes plugins check-updates
+  systemctl --user restart hermes-desktop-backend hermes-remote-access
+  ```
+- **Backend distant (`unavailable (remote backend)`)** : un client Desktop connecté à un backend
+  distant ne synchronise pas automatiquement sa copie locale de `plugin.js`. Mets à jour la
+  moitié Desktop sur la machine cliente (ou ouvre la Webapp servie par l'hôte Hermes).
 
 Ne désinstalle pas le plugin pour changer de dépôt : sauvegarde les données projet et
 préserve les sessions. Après un changement de version, compare la version sur disque

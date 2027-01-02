@@ -16,7 +16,7 @@ const KICK_DEBOUNCE_MS = 1000, KICK_RETRY_MS = [6000, 15000, 40000];
 // While an external thread starts or runs, project.json is reread this often (the supervisor writes the
 // run, its end and the result there; the Desktop used to see them only at its next own write).
 export const EXTERNAL_POLL_MS = 3000;
-export const VERSION = '0.10.19';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.10.20';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -1430,7 +1430,7 @@ export const MESSAGES = {
     'pe.approvals.policy': 'Engine policy',
     'pe.approvals.coordinator': 'Coordinator for diagnostics',
     'pe.approvals.coordinator_local': 'Coordinator · all local edits and commands',
-    'pe.localDev': 'Live Claude Code threads only. The coordinator answers, once each time, file edits inside the thread’s working folder and local commands (tests, builds, local git). Push, SSH, deploys, network, installs, sudo and paths outside the folder always come to you; merge is refused. If the coordinator is busy, unsure or does not answer exactly, the request comes to you. Each decision is logged and shows in the coordinator chat.',
+    'pe.localDev': 'Live Claude Code threads only. The coordinator answers, once each time, file edits inside the thread’s working folder and local commands (tests, builds, local git). Push, SSH, deploys, network, installs, elevated privileges and paths outside the folder always come to you; merge is refused. If the coordinator is busy, unsure or does not answer exactly, the request comes to you. Each decision is logged and shows in the coordinator chat.',
     'pe.policyClaude': 'Claude Code (live threads, workspace-write): Claude Code edits files in the thread’s working folder by itself (its own acceptEdits rule). Every command (tests, git, python…) still asks you; push, SSH and deploys stay gated and merge refused. Applies when a thread opens its session.',
     'pe.diagnostics': 'For shared Claude Code threads only. The coordinator can approve one exact diagnostic at a time. Other requests need your decision in the thread.',
     'pe.approvals.development': 'Coordinator · local development',
@@ -2765,7 +2765,7 @@ export const MESSAGES = {
     'pe.approvals.policy': 'Politique du moteur',
     'pe.approvals.coordinator': 'Coordinateur pour les diagnostics',
     'pe.approvals.coordinator_local': 'Coordinateur · toutes éditions et commandes locales',
-    'pe.localDev': 'Fils Claude Code en direct uniquement. Le coordinateur répond, une fois à chaque demande, aux modifications de fichiers dans le dossier de travail du fil et aux commandes locales (tests, builds, git local). Push, SSH, déploiements, réseau, installations, sudo et chemins hors du dossier te reviennent toujours ; la fusion est refusée. Si le coordinateur est occupé, hésite ou ne répond pas exactement, la demande te revient. Chaque décision est journalisée et visible dans le chat du coordinateur.',
+    'pe.localDev': 'Fils Claude Code en direct uniquement. Le coordinateur répond, une fois à chaque demande, aux modifications de fichiers dans le dossier de travail du fil et aux commandes locales (tests, builds, git local). Push, SSH, déploiements, réseau, installations, privilèges élevés et chemins hors du dossier te reviennent toujours ; la fusion est refusée. Si le coordinateur est occupé, hésite ou ne répond pas exactement, la demande te revient. Chaque décision est journalisée et visible dans le chat du coordinateur.',
     'pe.policyClaude': 'Claude Code (fils en direct, workspace-write) : Claude Code modifie seul les fichiers du dossier de travail du fil (sa propre règle acceptEdits). Chaque commande (tests, git, python…) te reste demandée ; push, SSH et déploiements restent soumis à ton accord et la fusion refusée. S’applique quand un fil ouvre sa session.',
     'pe.diagnostics': 'Fils partagés de Claude Code uniquement. Le coordinateur peut autoriser un diagnostic précis une seule fois. Les autres demandes attendent ta décision dans le fil.',
     'pe.approvals.development': 'Coordinateur · développement local',
