@@ -4352,3 +4352,23 @@ test('R11 gallery form offers explicit coordinator role and submits the displaye
     v.unmount();
   }
 });
+
+test('chat natif Hermes : bulle ajustée à droite (coins 6 px, fond du chat natif), réponse libre sans étiquette de nom',()=>{
+  const messages=[{role:'user',content:'Corrige le bouton export'},{role:'assistant',content:'Je confie ça à Julien.'}];
+  const v=render(React.createElement(mod.Transcript,{view:{messages,live:'En cours de rédaction'},name:'Jarvis'}));
+  const scroller=v.container.querySelector('[data-room-transcript]');
+  assert.ok(scroller,'le fil porte le crochet de prose du chat natif');
+  assert.ok(scroller.querySelector('[data-room-transcript-column]'));
+  const bubble=v.getByTestId('user-bubble');
+  assert.equal(bubble.textContent,'Corrige le bouton export');
+  assert.equal(bubble.style.width,'fit-content');
+  assert.match(bubble.style.borderRadius,/portal-radius-surface, 6px/);
+  assert.match(bubble.style.background,/--dt-user-bubble/);
+  const rows=[...v.container.querySelectorAll('[data-message-row]')];
+  assert.deepEqual(rows.map(r=>r.getAttribute('data-room-message')),['user','member']);
+  // Comme le chat natif : aucune ligne « Jarvis » au-dessus de la réponse ni du texte en direct.
+  assert.ok(!rows[1].textContent.startsWith('Jarvis'));
+  assert.equal(v.getByTestId('live-reply').textContent,'En cours de rédaction');
+  assert.equal(mod.LIVE_BUBBLE.borderRadius,mod.USER_BUBBLE.borderRadius);
+  v.unmount();
+});

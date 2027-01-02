@@ -66,3 +66,28 @@ Desktop récent) et lesquels sont remplacés. Aucun plantage de chargement sur u
   SDK v0.23.6 (ils lisent la SessionView du chat principal). La barre reprend leur géométrie
   (`--composer-control-size`, texte tertiaire) avec le menu natif. Le menu de réflexion natif
   (Thinking / Fast) n'est pas exporté non plus : pas de bascule « Fast » (aucune voie d'écriture plugin).
+
+## Chat aligné sur le chat natif de Hermes (0.10.18)
+
+Référence : le chat natif redessiné de Hermes Desktop (dépôt public `NousResearch/hermes-agent`,
+`apps/desktop/src/components/assistant-ui/thread/redesign.css` et `app/redesign/tokens/shape.css`,
+lus le 2027-01-02). Rien n'est copié : le plugin reprend la géométrie et les jetons CSS.
+
+- **Ta question** : bulle ajustée au texte, collée à droite, largeur max `min(100%, max(23.75rem, 60%))`,
+  sans bordure, coins `--portal-radius-surface` (6 px), fond `--dt-user-bubble` /
+  `--portal-conversation-fill` (encre 5 % en sombre). Même style pour les consignes longues repliées et
+  les bulles des fils à moteur externe.
+- **Réponse du bot** : texte libre pleine colonne, **sans étiquette de nom** au-dessus (ni pour le texte
+  en direct). Le nom reste dans l'en-tête, l'indicateur « travaille » et les cartes.
+- **Rythme** : 30 px entre deux tours (`--portal-conversation-turn-gap`), 20 px entre la question et
+  sa réponse (`--turn-block-gap`) ; texte 14 px, interligne 1,6 ; colonne `--portal-column-conversation`
+  (60rem) partagée avec le composer, marge `--portal-conversation-inset`.
+- **Crochets hôte** : le fil porte `data-room-transcript` / `data-room-transcript-column` et chaque
+  message `data-room-message="user|member"`. Sur un Desktop au shell « portal », la feuille de style de
+  Hermes applique alors ses propres règles de prose (listes, titres, code, tableaux) à nos réponses ;
+  ailleurs les replis en ligne gardent le même rendu.
+
+Limites exactes (SDK) : les composants du fil natif (`UserMessage`, `AssistantMessage`, barre d'actions,
+horodatage au survol, épingle de question, édition de la question) ne sont **pas exportés** par
+`@hermes/plugin-sdk` ; seul `MessageTextContent` l'est (utilisé pour la prose). Le plugin garde donc ses
+propres lignes, avec la même géométrie.

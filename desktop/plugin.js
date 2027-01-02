@@ -16,7 +16,7 @@ const KICK_DEBOUNCE_MS = 1000, KICK_RETRY_MS = [6000, 15000, 40000];
 // While an external thread starts or runs, project.json is reread this often (the supervisor writes the
 // run, its end and the result there; the Desktop used to see them only at its next own write).
 export const EXTERNAL_POLL_MS = 3000;
-export const VERSION = '0.10.17';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
+export const VERSION = '0.10.18';   // repli ; la source de vérité est plugin.yaml, relayée par /status (state.backend.version)
 const PROJECT_ID = 'test';          // dossier « projet d'origine » optionnel (install mono-projet antérieure)
 const PATH = '/projects';
 const COORDINATOR = 'default';     // profil principal de Hermes
@@ -5873,12 +5873,13 @@ export function ensureTextSelectable(doc = typeof document !== 'undefined' ? doc
 // Netteté : lissage des polices du système, comme les vues de conversation de Hermes.
 const CRISP = {WebkitFontSmoothing: 'antialiased', MozOsxFontSmoothing: 'grayscale', textRendering: 'optimizeLegibility'};
 // Même portée typographique que le fil natif ([data-slot=aui_thread-content]) : le texte suit le
-// réglage « taille du texte du chat » de Hermes au lieu de rester figé en pixels.
+// réglage « taille du texte du chat » de Hermes au lieu de rester figé en pixels. Replis = valeurs du
+// chat natif redessiné (hermes-agent apps/desktop …/thread/redesign.css) : 14 px, interligne 1,6.
 export const CONVERSATION_SCOPE = {
   '--conversation-text-scale': 'var(--chat-text-scale, 1)',
-  '--conversation-text-font-size': 'calc(var(--conversation-text-base-size, 0.8125rem) * var(--chat-text-scale, 1))',
+  '--conversation-text-font-size': 'calc(var(--conversation-text-base-size, 0.875rem) * var(--chat-text-scale, 1))',
   '--conversation-caption-font-size': 'calc(var(--conversation-caption-base-size, 0.75rem) * var(--chat-text-scale, 1))',
-  '--conversation-line-height': 'calc(var(--conversation-base-line-height, 1.125rem) * var(--chat-text-scale, 1))',
+  '--conversation-line-height': 'var(--dt-line-height, 1.6)',
   '--conversation-caption-line-height': 'calc(var(--conversation-caption-base-line-height, 1rem) * var(--chat-text-scale, 1))'
 };
 const S = {
@@ -5892,7 +5893,8 @@ const S = {
   h2: {margin: 0, fontSize: 13, fontWeight: 600, flex: 1, color: 'var(--ui-text-primary)'},
   field: {...{display: 'flex', flexDirection: 'column'}, gap: 4, fontSize: 12, color: 'var(--ui-text-secondary)'},
   input: {padding: '4px 8px', minHeight: 28, borderRadius: 4, background: 'transparent', color: 'var(--ui-text-primary)', border: '1px solid var(--ui-stroke-secondary)', font: 'inherit', fontSize: 12, ...NO_DRAG},
-  column: {width: '100%', maxWidth: 'var(--composer-width, 760px)', margin: '0 auto'}
+  // Colonne de conversation native (--portal-column-conversation, 60rem), partagée par le fil et le composer.
+  column: {width: '100%', maxWidth: 'var(--portal-column-conversation, var(--composer-width, 60rem))', margin: '0 auto'}
 };
 
 // ---------------------------------------------------------------------------
@@ -6403,11 +6405,22 @@ function MessageActions({m, onReact, onReply, align}) {
   ]});
 }
 
+// Géométrie du chat natif de Hermes (hermes-agent apps/desktop, thread/redesign.css, shell « portal ») :
+// la question de la personne est une bulle ajustée au texte, collée à droite, sans bordure, coins 6 px,
+// fond --portal-conversation-fill ; la réponse du bot est du texte libre pleine colonne, sans étiquette
+// de nom ; 30 px entre deux tours, 20 px entre la question et sa réponse. Jetons natifs avec replis.
+export const USER_BUBBLE = {boxSizing: 'border-box', width: 'fit-content', maxWidth: 'min(100%, max(23.75rem, 60%))',
+  borderRadius: 'var(--portal-radius-surface, 6px)', border: '1px solid transparent', padding: 'calc(0.375rem - 1px) calc(0.625rem - 1px)',
+  background: 'var(--dt-user-bubble, var(--portal-conversation-fill, var(--portal-raw-ink-5, var(--ui-chat-bubble-background, var(--ui-bg-elevated)))))',
+  color: 'var(--ui-text-primary)', lineHeight: 'var(--conversation-line-height, 1.6)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', wordBreak: 'break-word'};
+const TURN_GAP = 'var(--portal-conversation-turn-gap, 1.875rem)';
+const BLOCK_GAP = 'var(--turn-block-gap, 1.25rem)';
+
 function MessageRow({m, align, onReact, onReply, children}) {
   const [hover, setHover] = useState(false);
   const interactive = !!(onReact || onReply);
-  return jsxs('div', {'data-message-row': '', onMouseEnter: () => setHover(true), onMouseLeave: () => setHover(false), onFocus: () => setHover(true), onBlur: e => { if (!e.currentTarget.contains(e.relatedTarget)) setHover(false); },
-    style: {display: 'flex', flexDirection: 'column', alignItems: align === 'end' ? 'flex-end' : 'stretch', margin: '18px 0 6px'}, children: [
+  return jsxs('div', {'data-message-row': '', 'data-room-message': align === 'end' ? 'user' : 'member', onMouseEnter: () => setHover(true), onMouseLeave: () => setHover(false), onFocus: () => setHover(true), onBlur: e => { if (!e.currentTarget.contains(e.relatedTarget)) setHover(false); },
+    style: {display: 'flex', flexDirection: 'column', alignItems: align === 'end' ? 'flex-end' : 'stretch', margin: (align === 'end' ? TURN_GAP : BLOCK_GAP) + ' 0 0'}, children: [
     children,
     jsx(Reactions, {m, onReact}),
     interactive ? jsx('div', {'data-visible': hover ? '' : undefined, style: {opacity: hover ? 1 : 0, transition: 'opacity .12s', marginTop: 2}, children: jsx(MessageActions, {m, onReact, onReply, align})}) : null
@@ -6524,8 +6537,8 @@ export function CompactPrompt({text, label}) {
   const [copied, setCopied] = useState(false);
   const copy = () => Promise.resolve(navigator.clipboard?.writeText?.(text)).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); }).catch(() => {});
   const first = String(text || '').split('\n').map(x => x.trim()).find(Boolean) || '';
-  return jsxs('div', {'data-testid': 'compact-prompt', 'data-open': open, style: {maxWidth: '85%', width: '100%', boxSizing: 'border-box', borderRadius: 12,
-    background: 'var(--ui-chat-bubble-background, var(--ui-bg-elevated))', border: '1px solid var(--ui-stroke-tertiary, transparent)'}, children: [
+  return jsxs('div', {'data-testid': 'compact-prompt', 'data-open': open, style: {maxWidth: USER_BUBBLE.maxWidth, width: '100%', boxSizing: 'border-box', borderRadius: USER_BUBBLE.borderRadius,
+    background: USER_BUBBLE.background, border: USER_BUBBLE.border}, children: [
       jsxs('button', {type: 'button', 'aria-expanded': open, 'aria-label': t(open ? 'tr.collapse' : 'tr.expand'), onClick: () => setOpen(v => !v), ...ND,
         style: {all: 'unset', ...NO_DRAG, boxSizing: 'border-box', cursor: 'pointer', width: '100%', display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px'}, children: [
           jsx(Icon, {name: open ? 'chevron-down' : 'chevron-right', size: 12, style: S.muted}),
@@ -6662,21 +6675,20 @@ export function Transcript({threadKey = 'main', view, name, empty, onReact, onRe
           jsx('img', {src: im.src, alt: im.name, title: im.name, style: {maxWidth: 220, maxHeight: 160, borderRadius: 10, border: '1px solid var(--ui-stroke-secondary)', objectFit: 'cover'}}, j))}) : null,
         compactPrompts && isLongPrompt(body)
           ? jsx(CompactPrompt, {text: body, label: via ? t('tr.from', {bot: botLabel(via)}) : t('tr.instruction')})
-          : jsx('div', {style: {background: 'var(--ui-chat-bubble-background, var(--ui-bg-elevated))', borderRadius: 12, padding: '10px 14px', maxWidth: '85%', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', wordBreak: 'break-word'}, children: body})
+          : jsx('div', {'data-testid': 'user-bubble', style: USER_BUBBLE, children: body})
       ]}, i)];
     }
     return [...divider, jsxs(MessageRow, {m, onReact, onReply, children: [
-      jsx('div', {style: {...S.muted, ...S.caption, marginBottom: 4}, children: name}),
       jsx(Markdown, {text: stripDelegations(textOf(m))}),
       jsx(CoordinatorLinks, {text: textOf(m), project, prsOf, onOpenThread})
     ]}, i)];
   });
   useEffect(() => { ensureTextSelectable(); }, []);
-  return jsxs('div', {ref: scroller, onScroll, 'data-deltas': view?.deltas || 0, 'data-session': view?.stored || '', 'data-selectable-text': 'true', [TEXT_SCOPE]: '', style: {flex: 1, overflowY: 'auto', minHeight: 0, ...SELECTABLE, ...CONVERSATION_SCOPE}, children: [
-    jsxs('div', {style: {...S.column, padding: '8px 24px 24px', fontSize: 'var(--conversation-text-font-size, 0.8125rem)', lineHeight: 'var(--conversation-line-height, 1.125rem)'}, children: [
+  return jsxs('div', {ref: scroller, onScroll, 'data-deltas': view?.deltas || 0, 'data-session': view?.stored || '', 'data-selectable-text': 'true', [TEXT_SCOPE]: '', 'data-room-transcript': '', style: {flex: 1, overflowY: 'auto', minHeight: 0, padding: 0, maxWidth: 'none', scrollbarGutter: 'stable both-edges', ...SELECTABLE, ...CONVERSATION_SCOPE}, children: [
+    jsxs('div', {'data-room-transcript-column': '', style: {...S.column, boxSizing: 'border-box', padding: '8px var(--portal-conversation-inset, var(--portal-composer-inset, 1.25rem)) 24px', fontSize: 'var(--conversation-text-font-size, 0.875rem)', lineHeight: 'var(--conversation-line-height, 1.6)'}, children: [
       rows.length || view?.live ? null : jsx('p', {style: {...S.muted, ...S.caption, marginTop: 40, textAlign: 'center'}, children: empty}),
       ...rows,
-      live.text ? jsxs('div', {style: {margin: '18px 0'}, children: [jsx('div', {style: {...S.muted, ...S.caption, marginBottom: 4}, children: name}), jsx('div', {style: {whiteSpace: 'pre-wrap', overflowWrap: 'anywhere'}, children: live.text})]}) : null,
+      live.text ? jsx('div', {'data-room-message': 'member', 'data-testid': 'live-reply', style: {margin: BLOCK_GAP + ' 0 0', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere'}, children: live.text}) : null,
       live.pending === 'delegate' || live.pending === 'suggest' ? jsxs('div', {'data-testid': 'delegation-pending', role: 'status', style: {...S.caption, ...S.muted, display: 'flex', gap: 6, alignItems: 'center', margin: '4px 0'}, children: [
         jsx(Icon, {name: 'arrow-right', size: 12}), t(live.pending === 'suggest' ? 'deleg.suggesting' : 'deleg.preparing')]}) : null,
       view?.running ? jsxs('div', {role: 'status', style: {...S.muted, ...S.caption, display: 'flex', gap: 6, alignItems: 'center'}, children: [sdk.GlyphSpinner ? jsx(sdk.GlyphSpinner, {}) : jsx(Icon, {name: 'loading', spin: true}), t('tr.working', {name})]}) : null,
@@ -8917,7 +8929,7 @@ export function ExternalThreadView({ctx, p, k, onBack, setNotice, direct = false
       rec?.integration_error ? jsx('div', {role: 'alert', children: rec.integration_error}) : null,
       rec?.kanban?.id ? jsx('div', {children: t('integration.waitCard', {id: rec.kanban.id})}) : null,
       streamRows.length > 0
-        ? jsxs('div', {'data-testid': 'ext-stream', style: {...S.column, fontSize: 'var(--conversation-text-font-size, 0.8125rem)', lineHeight: 'var(--conversation-line-height, 1.125rem)'}, children: [
+        ? jsxs('div', {'data-testid': 'ext-stream', style: {...S.column, fontSize: 'var(--conversation-text-font-size, 0.875rem)', lineHeight: 'var(--conversation-line-height, 1.6)'}, children: [
             ...conversationRows(streamRows).map(row => jsx(LiveRow, {row, speaker: speakerName(rec?.harness), coordinator: p.coordinatorLabel,
               streaming: isBusy && lastRun?.id === row.run}, row.key)),
             isBusy && lastRun ? jsx(LiveProgress, {p, run: lastRun, events: streamRuns.at(-1)?.events}) : null]})
@@ -9097,8 +9109,8 @@ function LiveApproval({row, coordinator, onDecide}) {
 // on the right, the engine's answers on the left without background, long ones folded.
 const LIVE_WRAP = {minWidth: 0, overflowWrap: 'anywhere', wordBreak: 'break-word'};
 const ELLIPSIS = {minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'};
-export const LIVE_BUBBLE = {...LIVE_WRAP, boxSizing: 'border-box', maxWidth: '80%', padding: '8px 12px', borderRadius: 12,
-  background: 'var(--ui-chat-bubble-background, var(--ui-bg-elevated))'};
+export const LIVE_BUBBLE = {...LIVE_WRAP, boxSizing: 'border-box', maxWidth: USER_BUBBLE.maxWidth, padding: USER_BUBBLE.padding,
+  borderRadius: USER_BUBBLE.borderRadius, border: USER_BUBBLE.border, background: USER_BUBBLE.background};
 export const LIVE_LONG_TEXT = 2400, LIVE_LONG_LINES = 24;
 // Long technical output (logs, code, reports) folds by size OR by line count.
 export const isLongLive = text => String(text || '').length > LIVE_LONG_TEXT || String(text || '').split('\n').length > LIVE_LONG_LINES;
@@ -9275,7 +9287,7 @@ export function LiveThreadView({p, k, onBack, setNotice}) {
     jsx(WorktreePrBar, {p, k, rec, busy, setNotice}),
     jsxs('div', {style: {position: 'relative', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column'}, children: [
     jsx('div', {ref: scroller, onScroll, 'data-testid': 'live-scroll', 'data-selectable-text': 'true', [TEXT_SCOPE]: '', style: {flex: 1, overflowY: 'auto', overflowX: 'hidden', minHeight: 0, ...SELECTABLE, ...CONVERSATION_SCOPE}, children:
-      jsxs('div', {style: {...S.column, boxSizing: 'border-box', padding: '8px 20px 24px', fontSize: 'var(--conversation-text-font-size, 0.8125rem)', lineHeight: 'var(--conversation-line-height, 1.125rem)'}, children: [
+      jsxs('div', {style: {...S.column, boxSizing: 'border-box', padding: '8px 20px 24px', fontSize: 'var(--conversation-text-font-size, 0.875rem)', lineHeight: 'var(--conversation-line-height, 1.6)'}, children: [
         readError ? jsx('div', {role: 'alert', style: S.small, children: t('live.readError', {error: readError})}) : null,
         rows.length || readError ? null : jsx('p', {style: {...S.muted, ...S.caption, marginTop: 40, textAlign: 'center'}, children: t('live.empty', {engine})}),
         ...conversationRows(rows).map(row => jsx(LiveRow, {row, speaker: speakerName(rec?.harness), coordinator: p.coordinatorLabel,
